@@ -1,6 +1,6 @@
 from datetime import timedelta
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import APIBaseTest
 from unittest.mock import patch
 
@@ -8,11 +8,15 @@ from django.utils.timezone import now
 
 from parameterized import parameterized
 
-from posthog.temporal.session_replay.rasterize_recording.types import RASTERIZE_WORKFLOW_TIMEOUT
-
+from products.exports.backend.facade.exporters import get_asset_renderer
 from products.exports.backend.models.exported_asset import ExportedAsset
 from products.exports.backend.stuck_exports import fail_stuck_video_exports
 from products.exports.backend.tasks.failure_handler import FAILURE_TYPE_TIMEOUT_GENERATION
+
+# The renderer session replay registers for video exports bounds how long one may take.
+_video_renderer = get_asset_renderer("video/mp4")
+assert _video_renderer is not None
+RASTERIZE_WORKFLOW_TIMEOUT = _video_renderer.timeout
 
 _PAST_ENVELOPE = RASTERIZE_WORKFLOW_TIMEOUT + timedelta(minutes=1)
 
@@ -30,7 +34,7 @@ class TestFailStuckVideoExports(APIBaseTest):
             "created_by": self.user,
         }
         fields.update(overrides)
-        with freeze_time(now() - age):
+        with time_machine.travel(now() - age, tick=False):
             return ExportedAsset.objects.create(**fields)
 
     def test_fails_a_video_export_whose_workflow_never_reported_back(self) -> None:

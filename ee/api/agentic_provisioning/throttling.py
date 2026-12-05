@@ -6,8 +6,6 @@ limits keyed on something other than a partner:
 
 - :class:`ClientRegistrationThrottle` and :class:`CIMDRegistrationThrottle`,
   per client_id / IP / domain, screening callers that are not partners yet.
-- ``enforce_wizard_run_user_rate_limit``, per end user, shared between the
-  granular wizard_runs action and the bundled account_requests wizard block.
 - :class:`RegionProxyThrottle`, per IP, checked by the region proxy in
   ``dispatch`` before DRF has authenticated the caller.
 
@@ -18,8 +16,9 @@ across a window boundary (``limit`` at :59:59 plus ``limit`` at :00:00).
 from __future__ import annotations
 
 import time
+import functools
 from hashlib import sha256
-from typing import ClassVar, cast
+from typing import TYPE_CHECKING, ClassVar, cast
 from urllib.parse import urlparse
 
 from django.core.cache import cache
@@ -35,6 +34,7 @@ from rest_framework.views import APIView
 from posthog.api.oauth import cimd
 from posthog.models.oauth import OAuthApplication
 from posthog.rate_limit import IPThrottle
+from posthog.utils import get_trusted_client_ip
 
 from ee.api.agentic_provisioning.analytics import capture_provisioning_event
 from ee.api.agentic_provisioning.constants import (
@@ -45,13 +45,23 @@ from ee.api.agentic_provisioning.constants import (
     CLIENT_REGISTRATION_RATE_LIMIT_MAX,
     CLIENT_REGISTRATION_RATE_LIMIT_PREFIX,
     CLIENT_REGISTRATION_RATE_LIMIT_WINDOW_SECONDS,
+    REGION_PROXY_OUTAGE_RATE_LIMIT,
     REGION_PROXY_RATE_LIMIT,
-    WIZARD_RUN_USER_RATE_LIMIT_PREFIX,
-    WIZARD_RUN_USER_RATE_LIMITS,
 )
-from ee.api.agentic_provisioning.exceptions import ProvisioningError
+
+if TYPE_CHECKING:
+    from django.core.cache.backends.base import BaseCache
 
 logger = structlog.get_logger(__name__)
+
+
+@functools.cache
+def process_forwarding_budget() -> BaseCache:
+    """The forwarding cap counts here when Redis fails, so a Redis outage neither stops a forward to the healthy
+    region nor lifts the cap."""
+    from django.core.cache.backends.locmem import LocMemCache
+
+    return LocMemCache("agentic-region-proxy-forwarding", {})
 
 
 def _fixed_window_count(cache_key: str, window_seconds: int) -> int:
@@ -93,7 +103,14 @@ class RegionProxyThrottle(IPThrottle):
 
     scope = "agentic_provisioning_region_proxy"
     rate = REGION_PROXY_RATE_LIMIT
+    outage_rate = REGION_PROXY_OUTAGE_RATE_LIMIT
     error_message: ClassVar[str] = "Too many cross-region requests. Try again later."
+
+    def get_cache_key(self, request: Request, view: APIView) -> str:
+        # The left-most X-Forwarded-For entry is the client's own claim unless every proxy hop is trusted, so an
+        # untrusted chain counts against the transport peer instead.
+        ident = get_trusted_client_ip(request) or request.META.get("REMOTE_ADDR", "")
+        return self.cache_format % {"scope": self.scope, "ident": ident}
 
     def allow_http_request(self, request: HttpRequest) -> bool:
         """Count a request from the proxy's ``dispatch``, where DRF's ``Request`` doesn't exist yet.
@@ -101,29 +118,13 @@ class RegionProxyThrottle(IPThrottle):
         The key comes from the IP alone, so the plain Django request carries
         everything this throttle reads, and the view argument goes unused.
         """
-        return self.allow_request(cast(Request, request), cast(APIView, None))
-
-
-def enforce_wizard_run_user_rate_limit(user_id: int, resource_id: str = "") -> None:
-    """Cache-counter equivalent of the session cloud_run endpoint's per-user throttles;
-    shared across the granular wizard_runs action and the bundled account_requests path
-    so retries can't double-spend the budget."""
-    for label, limit, window_seconds in WIZARD_RUN_USER_RATE_LIMITS:
-        window_index = int(time.time()) // window_seconds
-        key = f"{WIZARD_RUN_USER_RATE_LIMIT_PREFIX}{label}:{user_id}:{window_index}"
-        count = _fixed_window_count(key, window_seconds)
-        if count > limit:
-            capture_provisioning_event(
-                "rate_limited", "rate_limited", endpoint="wizard_runs_user", limit=limit, window=label
-            )
-            raise ProvisioningError(
-                "rate_limited",
-                "Too many wizard runs for this user. Try later.",
-                status=429,
-                envelope="status",
-                resource_id=resource_id,
-                retry_after=_window_retry_after(window_seconds),
-            )
+        try:
+            return self.allow_request(cast(Request, request), cast(APIView, None))
+        except (RedisError, ConnectionInterrupted):
+            logger.warning("provisioning.proxy.forwarding_budget_cache_unavailable")
+            self.cache = process_forwarding_budget()
+            self.num_requests, self.duration = self.parse_rate(self.outage_rate)
+            return self.allow_request(cast(Request, request), cast(APIView, None))
 
 
 class ClientRegistrationThrottle(BaseThrottle):

@@ -2,37 +2,38 @@ use std::fmt;
 use std::str::FromStr;
 
 use envconfig::Envconfig;
+pub use personhog_common::h2_window::{Http2Windows, WindowSize};
 use personhog_coordination::authority::AuthorityClock;
 use personhog_coordination::coordinator::REVOKE_TIMEOUT as COORDINATOR_REVOKE_TIMEOUT;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReplicaDiscoveryMode {
+pub enum DiscoveryMode {
     /// DNS mode: static channels to ClusterIP URL.
     Dns,
     /// K8s mode: EndpointSlice watcher with client-side p2c balancing.
     K8s,
 }
 
-impl fmt::Display for ReplicaDiscoveryMode {
+impl fmt::Display for DiscoveryMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ReplicaDiscoveryMode::Dns => write!(f, "dns"),
-            ReplicaDiscoveryMode::K8s => write!(f, "k8s"),
+            DiscoveryMode::Dns => write!(f, "dns"),
+            DiscoveryMode::K8s => write!(f, "k8s"),
         }
     }
 }
 
-impl FromStr for ReplicaDiscoveryMode {
+impl FromStr for DiscoveryMode {
     type Err = String;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().as_str() {
-            "dns" => Ok(ReplicaDiscoveryMode::Dns),
-            "k8s" => Ok(ReplicaDiscoveryMode::K8s),
+            "dns" => Ok(DiscoveryMode::Dns),
+            "k8s" => Ok(DiscoveryMode::K8s),
             other => Err(format!(
-                "unknown replica discovery mode '{other}', expected 'dns' or 'k8s'"
+                "unknown discovery mode '{other}', expected 'dns' or 'k8s'"
             )),
         }
     }
@@ -91,7 +92,7 @@ pub struct Config {
     /// Discovery mode for replica endpoints: "dns" (default)
     /// or "k8s" (EndpointSlice watcher with client-side balancing)
     #[envconfig(default = "dns")]
-    pub replica_discovery_mode: ReplicaDiscoveryMode,
+    pub replica_discovery_mode: DiscoveryMode,
 
     /// Kubernetes service name to watch for replica endpoints (k8s mode only)
     #[envconfig(default = "personhog-replica")]
@@ -105,6 +106,45 @@ pub struct Config {
     /// gRPC port on replica pods (k8s mode only)
     #[envconfig(default = "50051")]
     pub replica_port: u16,
+
+    /// Forward identity and lifecycle RPCs to personhog-identity. Off, the
+    /// router answers those service names with UNIMPLEMENTED.
+    #[envconfig(default = "false")]
+    pub identity_enabled: bool,
+
+    /// URL of the personhog-identity backend (DNS mode only)
+    #[envconfig(default = "http://127.0.0.1:50055")]
+    pub identity_url: String,
+
+    /// Number of gRPC channels to open to the identity service (DNS mode only)
+    #[envconfig(default = "4")]
+    pub identity_channels: usize,
+
+    /// Discovery mode for identity endpoints: "dns" (default) or "k8s"
+    #[envconfig(default = "dns")]
+    pub identity_discovery_mode: DiscoveryMode,
+
+    /// Kubernetes service name to watch for identity endpoints (k8s mode only)
+    #[envconfig(default = "personhog-identity")]
+    pub identity_service_name: String,
+
+    /// Kubernetes namespace for identity endpoint discovery (k8s mode only).
+    /// If empty, reads from the service account mount.
+    #[envconfig(default = "")]
+    pub identity_service_namespace: String,
+
+    /// gRPC port on identity pods (k8s mode only)
+    #[envconfig(default = "50055")]
+    pub identity_port: u16,
+
+    /// Timeout for identity backend requests in milliseconds. Lifecycle RPCs
+    /// run their saga inline, so this sits well above the replica timeout.
+    #[envconfig(default = "30000")]
+    pub identity_timeout_ms: u64,
+
+    /// Number of gRPC channels to open to each leader pod (leader mode only)
+    #[envconfig(default = "4")]
+    pub leader_channels: usize,
 
     /// Timeout for backend requests in milliseconds
     #[envconfig(default = "5000")]
@@ -137,13 +177,30 @@ pub struct Config {
     #[envconfig(default = "10")]
     pub grpc_keepalive_timeout_secs: u64,
 
-    /// Interval between HTTP/2 keepalive pings sent to the replica backend (0 = disabled)
+    /// Maximum age of an inbound gRPC connection before a graceful GOAWAY (0 = disabled)
+    #[envconfig(default = "300")]
+    pub grpc_max_connection_age_secs: u64,
+
+    /// Interval between HTTP/2 keepalive pings sent to the replica, identity and leader
+    /// backends (0 = disabled)
     #[envconfig(default = "30")]
     pub backend_keepalive_interval_secs: u64,
 
-    /// Timeout for a keepalive ping ack from the replica backend
+    /// Timeout for a keepalive ping ack from a backend
     #[envconfig(default = "10")]
     pub backend_keepalive_timeout_secs: u64,
+
+    #[envconfig(default = "0")]
+    pub grpc_initial_stream_window_bytes: WindowSize,
+
+    #[envconfig(default = "0")]
+    pub grpc_initial_connection_window_bytes: WindowSize,
+
+    #[envconfig(default = "0")]
+    pub backend_initial_stream_window_bytes: WindowSize,
+
+    #[envconfig(default = "0")]
+    pub backend_initial_connection_window_bytes: WindowSize,
 
     /// Maximum request body size the proxy will collect before forwarding,
     /// in bytes. Oversized requests are rejected with RESOURCE_EXHAUSTED.
@@ -162,6 +219,26 @@ pub struct Config {
 
     #[envconfig(default = "/personhog/")]
     pub etcd_prefix: String,
+
+    /// Follower instances this router reads people from, as `name=etcd-prefix` pairs
+    /// separated by commas. Empty disables followed reads.
+    #[envconfig(default = "")]
+    pub follower_instances: String,
+
+    /// How long connecting to one follower may take before the read moves on to the next
+    /// instance. Short, because a follower that died is still the listed owner until its
+    /// lease expires.
+    #[envconfig(default = "250")]
+    pub follower_connect_timeout_ms: u64,
+
+    /// How long a connected follower may take to answer before the read goes to any
+    /// replica. Well under a caller's own deadline, so the replica's answer still fits in it.
+    #[envconfig(default = "250")]
+    pub follower_request_timeout_ms: u64,
+
+    /// The follower instance to try first, normally the one in this router's zone.
+    #[envconfig(default = "")]
+    pub follower_preferred_instance: String,
 
     /// Router name for etcd registration (typically set from K8s downward API)
     #[envconfig(default = "router-0")]
@@ -319,6 +396,14 @@ pub struct Config {
     #[envconfig(default = "120")]
     pub coordinator_handoff_deadline_secs: u64,
 
+    /// Frozen partitions are a write outage, so a migration cancels past this.
+    #[envconfig(default = "30")]
+    pub coordinator_migration_pre_flip_deadline_secs: u64,
+
+    /// Coalesces a burst of watch events into one migration pass.
+    #[envconfig(default = "10")]
+    pub coordinator_migration_debounce_ms: u64,
+
     // ── K8s awareness (leader mode only) ────────────────────────
     /// Enable K8s-aware departure classification for smarter rebalancing.
     /// When disabled, falls back to lease-based behavior.
@@ -400,6 +485,10 @@ mod tests {
         // A replica router registers no lease, so the same pair is dead
         // config there and must not refuse startup.
         assert!(leased(10, 0).validate_lease_timescales().is_ok());
+        // Unless it joins a follower instance, where it registers one.
+        let mut with_followers = leased(10, 0);
+        with_followers.follower_instances = "zone-a=/followers-a/".to_string();
+        assert!(with_followers.validate_lease_timescales().is_err());
     }
 
     /// A heartbeat past the renewal margin exhausts the lease by sleeping,
@@ -582,20 +671,20 @@ mod tests {
         );
     }
 
-    // ── ReplicaDiscoveryMode ──────────────────────────────────────────────────
+    // ── DiscoveryMode ──────────────────────────────────────────────────
 
     #[test]
-    fn replica_discovery_mode_from_str_valid_variants() {
+    fn discovery_mode_from_str_valid_variants() {
         let cases = [
-            ("dns", ReplicaDiscoveryMode::Dns),
-            ("k8s", ReplicaDiscoveryMode::K8s),
+            ("dns", DiscoveryMode::Dns),
+            ("k8s", DiscoveryMode::K8s),
             // case-insensitive
-            ("DNS", ReplicaDiscoveryMode::Dns),
-            ("K8S", ReplicaDiscoveryMode::K8s),
-            ("Dns", ReplicaDiscoveryMode::Dns),
+            ("DNS", DiscoveryMode::Dns),
+            ("K8S", DiscoveryMode::K8s),
+            ("Dns", DiscoveryMode::Dns),
         ];
         for (input, expected) in cases {
-            let result: Result<ReplicaDiscoveryMode, _> = input.parse();
+            let result: Result<DiscoveryMode, _> = input.parse();
             assert_eq!(
                 result.unwrap(),
                 expected,
@@ -605,10 +694,10 @@ mod tests {
     }
 
     #[test]
-    fn replica_discovery_mode_from_str_invalid_returns_error() {
+    fn discovery_mode_from_str_invalid_returns_error() {
         let invalid_inputs = ["endpoint", "", "replica", "kubernetes", "k8s1"];
         for input in invalid_inputs {
-            let result: Result<ReplicaDiscoveryMode, _> = input.parse();
+            let result: Result<DiscoveryMode, _> = input.parse();
             assert!(result.is_err(), "'{input}' should be an error");
             let msg = result.unwrap_err();
             assert!(
@@ -619,16 +708,16 @@ mod tests {
     }
 
     #[test]
-    fn replica_discovery_mode_display() {
-        assert_eq!(ReplicaDiscoveryMode::Dns.to_string(), "dns");
-        assert_eq!(ReplicaDiscoveryMode::K8s.to_string(), "k8s");
+    fn discovery_mode_display() {
+        assert_eq!(DiscoveryMode::Dns.to_string(), "dns");
+        assert_eq!(DiscoveryMode::K8s.to_string(), "k8s");
     }
 
     #[test]
-    fn replica_discovery_mode_roundtrips() {
-        for mode in [ReplicaDiscoveryMode::Dns, ReplicaDiscoveryMode::K8s] {
+    fn discovery_mode_roundtrips() {
+        for mode in [DiscoveryMode::Dns, DiscoveryMode::K8s] {
             let s = mode.to_string();
-            let parsed: ReplicaDiscoveryMode = s.parse().unwrap();
+            let parsed: DiscoveryMode = s.parse().unwrap();
             assert_eq!(
                 parsed, mode,
                 "Display → FromStr roundtrip failed for {mode:?}"
@@ -689,6 +778,10 @@ impl Config {
         Duration::from_millis(self.backend_timeout_ms)
     }
 
+    pub fn identity_timeout(&self) -> Duration {
+        Duration::from_millis(self.identity_timeout_ms)
+    }
+
     pub fn backend_connect_timeout(&self) -> Duration {
         Duration::from_millis(self.backend_connect_timeout_ms)
     }
@@ -709,6 +802,14 @@ impl Config {
         }
     }
 
+    pub fn grpc_max_connection_age(&self) -> Option<Duration> {
+        if self.grpc_max_connection_age_secs == 0 {
+            None
+        } else {
+            Some(Duration::from_secs(self.grpc_max_connection_age_secs))
+        }
+    }
+
     pub fn backend_keepalive_interval(&self) -> Option<Duration> {
         if self.backend_keepalive_interval_secs == 0 {
             None
@@ -723,6 +824,20 @@ impl Config {
         } else {
             Some(Duration::from_secs(self.backend_keepalive_timeout_secs))
         }
+    }
+
+    pub fn grpc_http2_windows(&self) -> Http2Windows {
+        Http2Windows::new(
+            self.grpc_initial_stream_window_bytes,
+            self.grpc_initial_connection_window_bytes,
+        )
+    }
+
+    pub fn backend_http2_windows(&self) -> Http2Windows {
+        Http2Windows::new(
+            self.backend_initial_stream_window_bytes,
+            self.backend_initial_connection_window_bytes,
+        )
     }
 
     pub fn retry_config(&self) -> RetryConfig {
@@ -745,6 +860,12 @@ impl Config {
         Duration::from_secs(self.heartbeat_interval_secs)
     }
 
+    /// Whether this router registers with a coordination instance: the leaders', in
+    /// leader mode, or a follower instance's.
+    fn holds_routing_tables(&self) -> bool {
+        self.router_mode == RouterMode::Leader || !self.follower_instances.trim().is_empty()
+    }
+
     /// Refuse a heartbeat the lease cannot survive: a zero interval
     /// times out every renewal instantly and a slow one sleeps through
     /// the margin, so either exhausts the lease against healthy etcd
@@ -752,11 +873,12 @@ impl Config {
     /// election lease runs the same keepalive with its own knobs, so it
     /// gets the same refusal.
     pub fn validate_lease_timescales(&self) -> Result<(), String> {
-        // Everything here is the routing table's, and the routing table
-        // only exists in leader mode — a replica router registers no
-        // lease and reads none of these, and refusing startup over dead
-        // config would turn it into an outage.
-        if self.router_mode == RouterMode::Leader {
+        // Everything here is the routing table's. A router has one in
+        // leader mode and one for each follower instance it joins; a
+        // replica router with neither registers no lease and reads none
+        // of these, and refusing startup over dead config would turn it
+        // into an outage.
+        if self.holds_routing_tables() {
             Self::validate_keepalive_pair(
                 "HEARTBEAT_INTERVAL_SECS",
                 self.heartbeat_interval(),
@@ -788,10 +910,10 @@ impl Config {
             }
         }
         // Only where a coordinator can actually run — which takes both
-        // the flag and leader mode, since replica routers never register
-        // one: refusing startup over knobs a coordinator that cannot
-        // exist never reads would turn dead config into an outage.
-        if !self.coordinator_enabled || self.router_mode != RouterMode::Leader {
+        // the flag and a routing table to coordinate: refusing startup
+        // over knobs a coordinator that cannot exist never reads would
+        // turn dead config into an outage.
+        if !self.coordinator_enabled || !self.holds_routing_tables() {
             return Ok(());
         }
         Self::validate_keepalive_pair(
@@ -947,6 +1069,14 @@ impl Config {
         Duration::from_secs(self.coordinator_handoff_deadline_secs)
     }
 
+    pub fn coordinator_migration_pre_flip_deadline(&self) -> Duration {
+        Duration::from_secs(self.coordinator_migration_pre_flip_deadline_secs)
+    }
+
+    pub fn coordinator_migration_debounce_interval(&self) -> Duration {
+        Duration::from_millis(self.coordinator_migration_debounce_ms)
+    }
+
     pub fn router_reconcile_interval(&self) -> Duration {
         Duration::from_secs(self.router_reconcile_secs)
     }
@@ -966,29 +1096,30 @@ impl Config {
 
     /// Resolve the replica service namespace from config or the service account mount.
     pub fn resolve_replica_namespace(&self) -> Result<String, String> {
-        if !self.replica_service_namespace.is_empty() {
-            return Ok(self.replica_service_namespace.clone());
-        }
-        std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-            .map(|s| s.trim().to_string())
-            .map_err(|e| {
-                format!(
-                    "replica_service_namespace not set and failed to read from service account: {e}"
-                )
-            })
+        namespace_or_service_account(&self.replica_service_namespace, "replica_service_namespace")
+    }
+
+    /// Resolve the identity service namespace from config or the service account mount.
+    pub fn resolve_identity_namespace(&self) -> Result<String, String> {
+        namespace_or_service_account(
+            &self.identity_service_namespace,
+            "identity_service_namespace",
+        )
     }
 
     /// Resolve the K8s namespace from config or the service account mount.
     pub fn resolve_k8s_namespace(&self) -> Result<String, String> {
-        if !self.k8s_namespace.is_empty() {
-            return Ok(self.k8s_namespace.clone());
-        }
-        std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
-            .map(|s| s.trim().to_string())
-            .map_err(|e| {
-                format!("k8s_namespace not set and failed to read from service account: {e}")
-            })
+        namespace_or_service_account(&self.k8s_namespace, "k8s_namespace")
     }
+}
+
+fn namespace_or_service_account(configured: &str, field: &str) -> Result<String, String> {
+    if !configured.is_empty() {
+        return Ok(configured.to_string());
+    }
+    std::fs::read_to_string("/var/run/secrets/kubernetes.io/serviceaccount/namespace")
+        .map(|s| s.trim().to_string())
+        .map_err(|e| format!("{field} not set and failed to read from service account: {e}"))
 }
 
 #[derive(Clone, Copy, Debug)]

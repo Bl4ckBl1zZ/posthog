@@ -2,6 +2,7 @@ import {
     MakeLogicType,
     BuiltLogic,
     actions,
+    afterMount,
     connect,
     kea,
     listeners,
@@ -12,16 +13,17 @@ import {
 } from 'kea'
 import type { BreakPointFunction } from 'kea'
 import { combineUrl, router, urlToAction } from 'kea-router'
-import { objectsEqual } from 'kea-test-utils'
 import posthog from 'posthog-js'
 
 import api from 'lib/api'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
+import { preflightLogic } from 'lib/logic/preflightLogic'
 import { trackedActionToUrl } from 'lib/logic/scenes/trackedActionToUrl'
-import { InsightEventSource, eventUsageLogic } from 'lib/utils/eventUsageLogic'
+import { InsightEventSource, sanitizeQuery } from 'lib/utils/eventUsageLogic'
 import { isEmptyObject, isObject } from 'lib/utils/guards'
-import { isDashboardFilterEmpty } from 'scenes/dashboard/dashboardFilterEmpty'
-import { dashboardLogic } from 'scenes/dashboard/dashboardLogic'
+import { objectsEqual } from 'lib/utils/objects'
+import { analyticsBackLink } from 'scenes/analytics/analyticsBackLink'
+import { analyticsParentBreadcrumb } from 'scenes/analytics/analyticsParentBreadcrumb'
 import {
     SEARCH_PARAM_FILTERS_KEY,
     dashboardSearchParamsFromOverrides,
@@ -30,7 +32,6 @@ import {
 import { createEmptyInsight, insightLogic } from 'scenes/insights/insightLogic'
 import type { insightLogicType } from 'scenes/insights/insightLogic'
 import { MaxContextInput, createMaxContextHelpers } from 'scenes/max/maxTypes'
-import { preflightLogic } from 'scenes/PreflightCheck/preflightLogic'
 import { sceneLogic } from 'scenes/sceneLogic'
 import { Scene } from 'scenes/sceneTypes'
 import { filterTestAccountsDefaultsLogic } from 'scenes/settings/environment/filterTestAccountDefaultsLogic'
@@ -40,7 +41,11 @@ import { urls } from 'scenes/urls'
 import { sidePanelStateLogic } from '~/layout/navigation-3000/sidepanel/sidePanelStateLogic'
 import { SIDE_PANEL_CONTEXT_KEY, SidePanelSceneContext } from '~/layout/navigation-3000/sidepanel/types'
 import { sceneLayoutLogic } from '~/layout/scenes/sceneLayoutLogic'
+import { dashboardsModel } from '~/models/dashboardsModel'
 import { getDefaultQuery } from '~/queries/nodes/InsightViz/utils'
+import { DataVisualizationRenderer, InsightVizRenderer } from '~/queries/Query/queryNodeRenderers'
+import { isDataTableNode, isHogQLQuery, isInsightVizNode } from '~/queries/schema/node-guards'
+import { checkLatestVersionsOnQuery } from '~/queries/schema/query-versions'
 import {
     DashboardFilter,
     FileSystemIconType,
@@ -50,12 +55,7 @@ import {
     QueryLogTags,
     TileFilters,
 } from '~/queries/schema/schema-general'
-import {
-    checkLatestVersionsOnQuery,
-    convertDataTableNodeToDataVisualizationNode,
-    isDataTableNode,
-    isInsightVizNode,
-} from '~/queries/utils'
+import { convertDataTableNodeToDataVisualizationNode } from '~/queries/utils'
 import {
     ActivityScope,
     Breadcrumb,
@@ -66,11 +66,12 @@ import {
     InsightType,
     ItemMode,
     ProjectTreeRef,
-    QueryBasedInsightModel,
+    InsightModel,
     SidePanelTab,
 } from '~/types'
 
 import { AlertType } from 'products/alerts/frontend/types'
+import { isDashboardFilterOverrideEmpty } from 'products/dashboards/frontend/dashboardFilterEmpty'
 import { PRODUCT_ANALYTICS_DEFAULT_QUERY_TAGS } from 'products/product_analytics/frontend/constants'
 
 import type { FeatureFlagsSet } from '../../lib/logic/featureFlagLogic'
@@ -78,15 +79,43 @@ import type { QuerySchema } from '../../queries/schema/schema-general'
 import type { TeamPublicType, TeamType } from '../../types'
 import { insightDataLogic } from './insightDataLogic'
 import type { insightDataLogicType } from './insightDataLogic'
-import { getInsightIconTypeFromQuery, parseDraftQueryFromURL } from './utils'
+import { getInsightIconTypeFromQuery, opensOutsideInsightScene, parseDraftQueryFromURL } from './utils'
 
 const NEW_INSIGHT = 'new' as const
+let insightStartedTimeout: ReturnType<typeof setTimeout> | undefined
 export type InsightId = InsightShortId | typeof NEW_INSIGHT | null
 function normalizeItemId(itemId: string | undefined): number | null {
     if (!itemId) {
         return null
     }
     return Number(itemId) || null
+}
+
+// Editing discards a dashboard's overrides, as the Edit button warns, so a save cannot write them into the insight
+function withoutDashboardOverrides(search: string): string {
+    const params = new URLSearchParams(search)
+    for (const key of ['filters_override', 'variables_override', 'tile_filters_override']) {
+        params.delete(key)
+    }
+    const remaining = params.toString()
+    return remaining ? `?${remaining}` : ''
+}
+
+// Hand-built links skip `urls.insightNew()`, and this scene cannot edit a new SQL query
+function newInsightUrlOutsideScene(q: unknown, dashboard: unknown, tileGroup: unknown): string | null {
+    const query = typeof q === 'string' ? parseDraftQueryFromURL(q) : (q as Node | undefined)
+    if (!opensOutsideInsightScene(query)) {
+        return null
+    }
+    // The SQL editor keeps only a visualization node's source, so carry table settings and filters inside one
+    const editorQuery = isHogQLQuery(query)
+        ? { kind: NodeKind.DataVisualizationNode, source: query }
+        : convertDataTableNodeToDataVisualizationNode(query as Node)
+    return urls.insightNew({
+        query: editorQuery as Node,
+        dashboardId: dashboard ? Number(dashboard) : undefined,
+        tileGroupKey: typeof tileGroup === 'string' ? tileGroup : undefined,
+    })
 }
 
 // Tag a new insight's query with the product_analytics productKey (on the executed source query) so
@@ -129,7 +158,7 @@ export interface insightSceneLogicValues {
     filtersOverride: DashboardFilter | null
     freshQuery: boolean
     hasOverrides: boolean
-    insight: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined
+    insight: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined
     insightData: Record<string, any> | null | undefined
     insightDataLogicRef: {
         logic: BuiltLogic<insightDataLogicType>
@@ -139,6 +168,7 @@ export interface insightSceneLogicValues {
         | ((state: any, props?: InsightLogicProps<QuerySchema> | undefined) => Record<string, any>)
         | undefined
     insightId: InsightId | null
+    insightLoading: boolean
     insightLogicRef: {
         logic: BuiltLogic<insightLogicType>
         unmount: () => void
@@ -152,7 +182,7 @@ export interface insightSceneLogicValues {
         | ((
               state: any,
               props?: InsightLogicProps<QuerySchema> | undefined
-          ) => Partial<QueryBasedInsightModel<Node<Record<string, any>>>>)
+          ) => Partial<InsightModel<Node<Record<string, any>>>>)
         | undefined
     isNewSubscription: boolean
     itemId: number | null
@@ -169,6 +199,9 @@ export interface insightSceneLogicActions {
     setScenePanelIsPresent: (active: boolean) => {
         active: boolean
     } // sceneLayoutLogic
+    reportInsightStarted: (query: Node | null) => {
+        query: Node<Record<string, any>> | null
+    }
     setFreshQuery: (freshQuery: boolean) => {
         freshQuery: boolean
     }
@@ -256,6 +289,7 @@ export interface insightSceneLogicMeta {
             } | null
         ) => ((state: any, props?: InsightLogicProps<QuerySchema> | undefined) => Record<string, any>) | undefined
         insightData: (arg: Record<string, any> | null | undefined) => Record<string, any> | null | undefined
+        insightLoading: (arg: boolean) => boolean
         insightSelector: (
             insightLogicRef: {
                 logic: BuiltLogic<insightLogicType>
@@ -265,11 +299,11 @@ export interface insightSceneLogicMeta {
             | ((
                   state: any,
                   props?: InsightLogicProps<QuerySchema> | undefined
-              ) => Partial<QueryBasedInsightModel<Node<Record<string, any>>>>)
+              ) => Partial<InsightModel<Node<Record<string, any>>>>)
             | undefined
         insight: (
-            arg: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined
-        ) => Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined
+            arg: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined
+        ) => Partial<InsightModel<Node<Record<string, any>>>> | null | undefined
         dashboardBackPath: (
             dashboardId: number | null,
             variablesOverride: Record<string, HogQLVariable> | null,
@@ -280,19 +314,22 @@ export interface insightSceneLogicMeta {
                 logic: BuiltLogic<insightLogicType>
                 unmount: () => void
             } | null,
-            insight: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined,
+            insight: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined,
             insightQuery: Node<Record<string, any>> | null | undefined,
             dashboardId: number | null,
             dashboardName: string | null,
             sceneSource: InsightSceneSource | null,
-            dashboardBackPath: string | null
+            dashboardBackPath: string | null,
+            arg: string | undefined,
+            searchParams: Record<string, any>,
+            featureFlags: FeatureFlagsSet
         ) => Breadcrumb[]
         projectTreeRef: (insightId: InsightId) => ProjectTreeRef
         sidePanelContext: (
-            insight: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined
+            insight: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined
         ) => SidePanelSceneContext | null
         maxContext: (
-            insight: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined,
+            insight: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined,
             filtersOverride: DashboardFilter | null,
             variablesOverride: Record<string, HogQLVariable> | null
         ) => MaxContextInput[]
@@ -311,10 +348,14 @@ export type insightSceneLogicType = MakeLogicType<
     insightSceneLogicMeta
 >
 
+// A dashboard tile mounts insightLogic for the same insight and dashboard. Sharing its instance would hand the
+// editor the tile's query, which has the dashboard's filters merged in, and saving it would write them into the insight.
+export const insightSceneTabId = (dashboardId: DashboardType['id'] | null | undefined): string | undefined =>
+    dashboardId != null ? 'insight-scene' : undefined
+
 export const insightSceneLogic = kea<insightSceneLogicType>([
     path(['scenes', 'insights', 'insightSceneLogic']),
     connect(() => ({
-        logic: [eventUsageLogic],
         values: [
             teamLogic,
             ['currentTeam', 'currentTeamId'],
@@ -332,6 +373,7 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
         actions: [sceneLayoutLogic, ['setScenePanelIsPresent']],
     })),
     actions({
+        reportInsightStarted: (query: Node | null) => ({ query }),
         setInsightId: (insightId: InsightShortId) => ({ insightId }),
         setInsightMode: (insightMode: ItemMode, source: InsightEventSource | null) => ({ insightMode, source }),
         setSceneState: (
@@ -501,6 +543,13 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
             ],
             (insightData: Record<string, any> | null | undefined) => insightData,
         ],
+        insightLoading: [
+            (s) => [
+                (state, props) =>
+                    s.insightLogicRef(state, props)?.logic.selectors.insightLoading(state, props) ?? false,
+            ],
+            (insightLoading: boolean): boolean => insightLoading,
+        ],
         insightSelector: [
             (s) => [s.insightLogicRef],
             (
@@ -521,7 +570,7 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                     }
                 },
             ],
-            (insight: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined) => insight,
+            (insight: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined) => insight,
         ],
         // The insight and the dashboard name the same overrides differently, so a link back to the dashboard
         // has to translate them. Take the filters from the url instead of from `filtersOverride`, because an
@@ -553,69 +602,81 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                 s.dashboardName,
                 s.sceneSource,
                 s.dashboardBackPath,
+                (state, props) => s.insightLogicRef(state, props)?.logic.selectors.insightName(state, props),
+                router.selectors.searchParams,
+                featureFlagLogic.selectors.featureFlags,
             ],
             (
                 insightLogicRef: {
                     logic: BuiltLogic<insightLogicType>
                     unmount: () => void
                 } | null,
-                insight: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined,
+                insight: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined,
                 insightQuery: Node<Record<string, any>> | null | undefined,
                 dashboardId: DashboardType['id'] | null,
                 dashboardName: DashboardType['name'] | null,
                 sceneSource: InsightSceneSource | null,
-                dashboardBackPath: string | null
+                dashboardBackPath: string | null,
+                insightName: string | undefined,
+                searchParams: Record<string, any>,
+                featureFlags: FeatureFlagsSet
             ): Breadcrumb[] => {
                 const dashboardLabel = dashboardName ?? 'Dashboard'
+                // The Analytics list that opened the insight names the way back, like the dashboard scene allows.
+                const backLink = analyticsBackLink(searchParams, featureFlags)
+                const dashboardsParent = analyticsParentBreadcrumb(searchParams, featureFlags, {
+                    key: Scene.Dashboards,
+                    name: 'Dashboards',
+                    path: urls.dashboards(),
+                    iconType: 'dashboard',
+                })
+                const productAnalyticsParent = analyticsParentBreadcrumb(searchParams, featureFlags, {
+                    key: Scene.SavedInsights,
+                    name: 'Product analytics',
+                    path: urls.savedInsights(),
+                    iconType: 'product_analytics',
+                })
                 return [
-                    ...(dashboardId !== null
-                        ? [
-                              {
-                                  key: Scene.Dashboards,
-                                  name: 'Dashboards',
-                                  path: urls.dashboards(),
-                                  iconType: 'dashboard' as FileSystemIconType,
-                              },
-                              {
-                                  key: Scene.Dashboard,
-                                  name: dashboardLabel,
-                                  // Going back must land on the dashboard as the user left it, not on its saved state
-                                  path: dashboardBackPath ?? urls.dashboard(dashboardId),
-                                  iconType: 'dashboard' as FileSystemIconType,
-                              },
-                          ]
-                        : [
-                              sceneSource === 'web-analytics'
-                                  ? {
-                                        key: Scene.WebAnalytics,
-                                        name: 'Web analytics',
-                                        path: urls.webAnalytics(),
-                                        iconType: 'web_analytics' as FileSystemIconType,
-                                    }
-                                  : sceneSource === 'llm-analytics'
+                    ...(backLink && dashboardId === null
+                        ? [productAnalyticsParent]
+                        : dashboardId !== null
+                          ? [
+                                dashboardsParent,
+                                {
+                                    key: Scene.Dashboard,
+                                    name: dashboardLabel,
+                                    // Going back must land on the dashboard as the user left it, not on its saved state
+                                    path: dashboardBackPath ?? urls.dashboard(dashboardId),
+                                    iconType: 'dashboard' as FileSystemIconType,
+                                },
+                            ]
+                          : [
+                                sceneSource === 'web-analytics'
                                     ? {
-                                          key: 'AIObservability',
-                                          name: 'AI observability',
-                                          path: urls.aiObservabilityDashboard(),
-                                          iconType: 'llm_analytics' as FileSystemIconType,
+                                          key: Scene.WebAnalytics,
+                                          name: 'Web analytics',
+                                          path: urls.webAnalytics(),
+                                          iconType: 'web_analytics' as FileSystemIconType,
                                       }
-                                    : sceneSource === 'endpoints'
+                                    : sceneSource === 'llm-analytics'
                                       ? {
-                                            key: Scene.Endpoints,
-                                            name: 'endpoints',
-                                            path: urls.endpoints(),
-                                            iconType: 'endpoints' as FileSystemIconType,
+                                            key: 'AIObservability',
+                                            name: 'AI observability',
+                                            path: urls.aiObservabilityDashboard(),
+                                            iconType: 'llm_analytics' as FileSystemIconType,
                                         }
-                                      : {
-                                            key: Scene.SavedInsights,
-                                            name: 'Product analytics',
-                                            path: urls.savedInsights(),
-                                            iconType: 'product_analytics' as FileSystemIconType,
-                                        },
-                          ]),
+                                      : sceneSource === 'endpoints'
+                                        ? {
+                                              key: Scene.Endpoints,
+                                              name: 'endpoints',
+                                              path: urls.endpoints(),
+                                              iconType: 'endpoints' as FileSystemIconType,
+                                          }
+                                        : productAnalyticsParent,
+                            ]),
                     {
                         key: [Scene.Insight, insight?.short_id || 'new'],
-                        name: insightLogicRef?.logic.values.insightName,
+                        name: insightName,
                         forceEditMode: insightLogicRef?.logic.values.canEditInsight,
                         iconType: getInsightIconTypeFromQuery(insightQuery),
                     },
@@ -632,7 +693,7 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
         [SIDE_PANEL_CONTEXT_KEY]: [
             (s) => [s.insight],
             (
-                insight: Partial<QueryBasedInsightModel<Node<Record<string, any>>>> | null | undefined
+                insight: Partial<InsightModel<Node<Record<string, any>>>> | null | undefined
             ): SidePanelSceneContext | null => {
                 if (!insight?.id) {
                     // An unsaved insight has no numeric id yet. Still declare the Insight scope so
@@ -660,7 +721,7 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
         maxContext: [
             (s) => [s.insight, s.filtersOverride, s.variablesOverride],
             (
-                insight: Partial<QueryBasedInsightModel>,
+                insight: Partial<InsightModel>,
                 filtersOverride: DashboardFilter | null,
                 variablesOverride: Record<string, HogQLVariable> | null
             ): MaxContextInput[] => {
@@ -682,12 +743,12 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                 variablesOverride: Record<string, HogQLVariable> | null,
                 tileFiltersOverride: TileFilters | null
             ) =>
-                !isDashboardFilterEmpty(filtersOverride) ||
+                !isDashboardFilterOverrideEmpty(filtersOverride) ||
                 (isObject(variablesOverride) && !isEmptyObject(variablesOverride)) ||
-                !isDashboardFilterEmpty(tileFiltersOverride),
+                !isDashboardFilterOverrideEmpty(tileFiltersOverride),
         ],
     }),
-    sharedListeners(({ actions, values }) => ({
+    sharedListeners(({ actions, values, cache }) => ({
         /**
          * The editor must show the insight in the URL and the tile the user opened—not a different saved insight.
          * After "Save as" from a dashboard, the tile still belongs to the original; if we kept the wrong editor
@@ -701,8 +762,6 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
             const propsMismatch = Boolean(insightId && mountedDashboardItemId && mountedDashboardItemId !== insightId)
 
             if (logicInsightId !== insightId || propsMismatch) {
-                const oldRef = values.insightLogicRef // free old logic after mounting new one
-                const oldRef2 = values.insightDataLogicRef // free old logic after mounting new one
                 if (insightId) {
                     const insightProps: InsightLogicProps = {
                         dashboardItemId: insightId,
@@ -710,6 +769,7 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                         filtersOverride: values.filtersOverride,
                         variablesOverride: values.variablesOverride,
                         tileFiltersOverride: values.tileFiltersOverride,
+                        tabId: insightSceneTabId(values.dashboardId),
                     }
 
                     const logic = insightLogic.build(insightProps)
@@ -719,15 +779,20 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                     const logic2 = insightDataLogic.build(insightProps)
                     const unmount2 = logic2.mount()
                     actions.setInsightDataLogicRef(logic2, unmount2)
+
+                    // Mount the new owners before releasing the old ones to preserve shared insight state.
+                    cache.disposables.add(
+                        () => () => {
+                            unmount()
+                            unmount2()
+                        },
+                        'insightLogics',
+                        { pauseOnPageHidden: false }
+                    )
                 } else {
                     actions.setInsightLogicRef(null, null)
                     actions.setInsightDataLogicRef(null, null)
-                }
-                if (oldRef) {
-                    oldRef.unmount()
-                }
-                if (oldRef2) {
-                    oldRef2.unmount()
+                    cache.disposables.dispose('insightLogics')
                 }
             } else if (insightId) {
                 values.insightLogicRef?.logic.actions.loadInsight(
@@ -740,6 +805,15 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
         },
     })),
     listeners(({ sharedListeners, values }) => ({
+        reportInsightStarted: ({ query }) => {
+            // "insight started" means the user opened a blank insight editor (intent — it may never be
+            // persisted). The actual creation is tracked server-side as "insight created".
+            // Debounce to avoid multiple quick "New insight" clicks being reported
+            clearTimeout(insightStartedTimeout)
+            insightStartedTimeout = setTimeout(() => {
+                posthog.capture('insight started', { ...sanitizeQuery(query), source: 'web' })
+            }, 500)
+        },
         setInsightMode: sharedListeners.reloadInsightLogic,
         setSceneState: [
             sharedListeners.reloadInsightLogic,
@@ -818,6 +892,12 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
             if (shortId === 'quick-start') {
                 return
             }
+            const outsideSceneUrl =
+                shortId === 'new' ? newInsightUrlOutsideScene(q, dashboard, searchParams.tile_group) : null
+            if (outsideSceneUrl) {
+                router.actions.replace(outsideSceneUrl)
+                return
+            }
             const insightMode =
                 mode === 'subscriptions'
                     ? ItemMode.Subscriptions
@@ -869,7 +949,9 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                 return
             }
 
-            const dashboardName = dashboardLogic.findMounted({ id: dashboard })?.values.dashboard?.name
+            const dashboardName = dashboard
+                ? dashboardsModel.findMounted()?.values.rawDashboards[dashboard]?.name
+                : undefined
             const filtersOverride = searchParams['filters_override']
             const variablesOverride = searchParams['variables_override']
             const tileFiltersOverride = searchParams['tile_filters_override']
@@ -894,9 +976,9 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                     itemId,
                     alert_id,
                     // Only pass filters/variables if overrides exist
-                    filtersOverride && isDashboardFilterEmpty(filtersOverride) ? undefined : filtersOverride,
+                    filtersOverride && isDashboardFilterOverrideEmpty(filtersOverride) ? undefined : filtersOverride,
                     variablesOverride && !isEmptyObject(variablesOverride) ? variablesOverride : undefined,
-                    tileFiltersOverride && isDashboardFilterEmpty(tileFiltersOverride)
+                    tileFiltersOverride && isDashboardFilterOverrideEmpty(tileFiltersOverride)
                         ? undefined
                         : tileFiltersOverride,
                     dashboard,
@@ -945,7 +1027,7 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                         actions.setFreshQuery(true)
                     }
 
-                    eventUsageLogic.actions.reportInsightStarted(query)
+                    actions.reportInsightStarted(query)
                 } else {
                     // queryFromUrl can also come from the insightType hash param (above), so only
                     // treat it as a shared link's query when q itself is present.
@@ -975,13 +1057,24 @@ export const insightSceneLogic = kea<insightSceneLogicType>([
                 return [urls.insightNew(), window.location.search, window.location.hash]
             }
 
-            const baseUrl = insightMode === ItemMode.View ? urls.insightView(insightId) : urls.insightEdit(insightId)
-            return [baseUrl, window.location.search, window.location.hash]
+            if (insightMode === ItemMode.View) {
+                return [urls.insightView(insightId), window.location.search, window.location.hash]
+            }
+            return [
+                urls.insightEdit(insightId),
+                withoutDashboardOverrides(window.location.search),
+                window.location.hash,
+            ]
         }
 
         return {
             setInsightId: actionToUrl,
             setInsightMode: actionToUrl,
         }
+    }),
+    afterMount(() => {
+        // An insight is a chart or a SQL visualization. Fetch both renderers alongside the insight itself.
+        void InsightVizRenderer.preload()
+        void DataVisualizationRenderer.preload()
     }),
 ])

@@ -71,6 +71,20 @@ export interface ErrorTrackingAlertDestinationApi {
     config: ErrorTrackingAlertSlackConfigApi
     /** Unique identifier of the destination. */
     readonly id: string
+    /**
+     * When a notification last reached this destination.
+     * @nullable
+     */
+    readonly last_delivered_at: string | null
+    /**
+     * When delivery to this destination last failed.
+     * @nullable
+     */
+    readonly last_failure_at: string | null
+    /** Message of the most recent delivery failure. */
+    readonly last_error: string
+    /** Delivery failures since the last successful delivery. */
+    readonly consecutive_failures: number
 }
 
 export interface ErrorTrackingAlertApi {
@@ -128,9 +142,9 @@ export interface ErrorTrackingAlertCreateRequestApi {
     /** Property filters a transition must match to open a notification thread. Same shape as hog function filters; the bytecode is compiled on save. */
     filters?: ErrorTrackingAlertFiltersApi
     /**
-     * Minimum seconds between thread-opening notifications per issue. 0 disables the throttle.
+     * Minimum seconds between thread-opening notifications per issue, at most 30 days. 0 disables the throttle.
      * @minimum 0
-     * @maximum 2147483647
+     * @maximum 2592000
      */
     throttle_seconds?: number
     /** Delivery targets notifications fan out to. */
@@ -148,9 +162,9 @@ export interface ErrorTrackingAlertPutRequestApi {
     /** Property filters a transition must match to open a notification thread. Same shape as hog function filters; the bytecode is compiled on save. */
     filters?: ErrorTrackingAlertFiltersApi
     /**
-     * Minimum seconds between thread-opening notifications per issue. 0 disables the throttle.
+     * Minimum seconds between thread-opening notifications per issue, at most 30 days. 0 disables the throttle.
      * @minimum 0
-     * @maximum 2147483647
+     * @maximum 2592000
      */
     throttle_seconds?: number
     /** Delivery targets notifications fan out to. */
@@ -172,9 +186,9 @@ export interface PatchedErrorTrackingAlertUpdateRequestApi {
     /** Property filters a transition must match to open a notification thread. Omit to keep the current filters. */
     filters?: ErrorTrackingAlertFiltersApi
     /**
-     * Minimum seconds between thread-opening notifications per issue. Omit to keep the current value.
+     * Minimum seconds between thread-opening notifications per issue, at most 30 days. Omit to keep the current value.
      * @minimum 0
-     * @maximum 2147483647
+     * @maximum 2592000
      */
     throttle_seconds?: number
     /** Delivery targets notifications fan out to. When provided, replaces all current destinations. */
@@ -245,6 +259,7 @@ export const PropertyOperatorApi = {
     In: 'in',
     NotIn: 'not_in',
     IsCleanedPathExact: 'is_cleaned_path_exact',
+    IsCleanedPathNotExact: 'is_cleaned_path_not_exact',
     FlagEvaluatesTo: 'flag_evaluates_to',
     SemverEq: 'semver_eq',
     SemverNeq: 'semver_neq',
@@ -320,6 +335,10 @@ export interface SessionPropertyFilterApi {
 }
 
 export interface CohortPropertyFilterApi {
+    /** Set by the feature flag API when the cohort is deleted or does not exist. */
+    cohort_deleted?: boolean | null
+    /** Set by the feature flag API when the cohort does not exist, so it cannot be restored. */
+    cohort_missing?: boolean | null
     cohort_name?: string | null
     key?: 'id'
     label?: string | null
@@ -617,22 +636,51 @@ export interface PatchedErrorTrackingAssignmentRuleUpdateRequestApi {
 }
 
 /**
- * @nullable
+ * Mapping from assignment rule UUID to its new evaluation order.
  */
-export type PatchedErrorTrackingAssignmentRuleApiAssignee = {
-    readonly type?: 'user' | 'role'
-    readonly id?: number | string
-} | null
+export type PatchedErrorTrackingAssignmentRuleReorderRequestApiOrders = { [key: string]: number }
 
-export interface PatchedErrorTrackingAssignmentRuleApi {
-    readonly id?: string
-    filters?: unknown
-    /** @nullable */
-    readonly assignee?: PatchedErrorTrackingAssignmentRuleApiAssignee
-    order_key?: number
-    disabled_data?: unknown
-    readonly created_at?: string
-    readonly updated_at?: string
+export interface PatchedErrorTrackingAssignmentRuleReorderRequestApi {
+    /** Mapping from assignment rule UUID to its new evaluation order. */
+    orders?: PatchedErrorTrackingAssignmentRuleReorderRequestApiOrders
+}
+
+/**
+ * * `client` - Client
+ * * `server` - Server
+ */
+export type BuiltInFilterEvaluationEnumApi =
+    (typeof BuiltInFilterEvaluationEnumApi)[keyof typeof BuiltInFilterEvaluationEnumApi]
+
+export const BuiltInFilterEvaluationEnumApi = {
+    Client: 'client',
+    Server: 'server',
+} as const
+
+export interface ErrorTrackingBuiltInFilterApi {
+    /** Stable identifier of the built-in filter, for example `web_crawlers`. */
+    readonly key: string
+    /** Display name of the built-in filter. */
+    readonly name: string
+    /** One sentence on which exceptions the filter drops. */
+    readonly description: string
+    /** Where the filter runs. `client` filters also run in the web SDK, which drops matching exceptions before it sends them. `server` filters run only during ingestion.
+     *
+     * * `client` - Client
+     * * `server` - Server */
+    readonly evaluation: BuiltInFilterEvaluationEnumApi
+    /** Whether the filter drops exceptions for this project. */
+    readonly enabled: boolean
+    /**
+     * Set when ingestion turned the filter off because it failed on an event. Turning the filter on again resets it.
+     * @nullable
+     */
+    readonly disabled_reason: string | null
+}
+
+export interface PatchedErrorTrackingBuiltInFilterUpdateRequestApi {
+    /** `true` drops matching exceptions for this project. `false` stops dropping them. */
+    enabled?: boolean
 }
 
 export interface ErrorTrackingBypassRuleApi {
@@ -674,19 +722,14 @@ export interface PatchedErrorTrackingBypassRuleUpdateRequestApi {
     filters?: PropertyGroupFilterValueApi
 }
 
-export interface PatchedErrorTrackingBypassRuleApi {
-    /** Unique identifier of the bypass rule. */
-    readonly id?: string
-    /** Property-group filters that define which incoming error events bypass rate limiting. */
-    filters?: unknown
-    /** Position of the rule in the team's ordered list. Rules are evaluated greedily in ascending order. */
-    order_key?: number
-    /** Populated when the rule has been automatically disabled (for example, after its filters failed to evaluate during ingestion). Null while the rule is active. */
-    disabled_data?: unknown
-    /** When the rule was created. */
-    readonly created_at?: string
-    /** When the rule was last updated. */
-    readonly updated_at?: string
+/**
+ * Mapping from bypass rule UUID to its new evaluation order.
+ */
+export type PatchedErrorTrackingBypassRuleReorderRequestApiOrders = { [key: string]: number }
+
+export interface PatchedErrorTrackingBypassRuleReorderRequestApi {
+    /** Mapping from bypass rule UUID to its new evaluation order. */
+    orders?: PatchedErrorTrackingBypassRuleReorderRequestApiOrders
 }
 
 export interface ErrorTrackingExternalReferenceIntegrationResultApi {
@@ -708,6 +751,10 @@ export interface ErrorTrackingExternalReferenceResultApi {
     readonly integration: ErrorTrackingExternalReferenceIntegrationResultApi
     /** URL of the linked external issue in the provider's system. */
     readonly external_url: string
+    /** Provider-native identifier of the linked issue. */
+    readonly external_id: string
+    /** Title of the linked issue. */
+    readonly title: string
 }
 
 export interface PaginatedErrorTrackingExternalReferenceResultListApi {
@@ -720,7 +767,7 @@ export interface PaginatedErrorTrackingExternalReferenceResultListApi {
 }
 
 /**
- * Provider-specific fields describing the external issue to create. Required keys depend on the integration kind: github -> {repository, title, body}; gitlab -> {title, body}; linear -> {team_id, title, description}; jira -> {project_key, title, description}. Examples: github {"repository":"posthog","title":"Checkout TypeError","body":"Stack trace"}; linear {"team_id":"team-id","title":"Checkout TypeError","description":"Stack trace"}; jira {"project_key":"ENG","title":"Checkout TypeError","description":"Stack trace"}.
+ * Provider-specific fields describing the external issue to create. Required keys depend on the integration kind: github -> {repository, title, body}; gitlab -> {title, body}; linear -> {team_id, title, description}; jira -> {project_key, title, description}. Examples: github {"repository":"posthog","title":"Checkout TypeError","body":"Stack trace"}; linear {"team_id":"team-id","title":"Checkout TypeError","description":"Stack trace"}; jira {"project_key":"ENG","title":"Checkout TypeError","description":"Stack trace"}. Every kind also accepts an optional assignee key: a Linear user ID, a GitHub login, a GitLab user ID, or a Jira account ID.
  */
 export type ErrorTrackingExternalReferenceCreateApiConfig = { [key: string]: string }
 
@@ -734,16 +781,20 @@ export interface ErrorTrackingExternalReferenceCreateApi {
     readonly integration: ErrorTrackingExternalReferenceIntegrationResultApi
     /** URL of the linked external issue in the provider's system. */
     readonly external_url: string
+    /** Provider-native identifier of the linked issue. */
+    readonly external_id: string
+    /** Title of the linked issue. */
+    readonly title: string
     /** ID of the connected integration to create the external issue with. List the project's integrations to find the right ID and its kind (one of 'github', 'gitlab', 'linear', 'jira'). */
     integration_id: number
-    /** Provider-specific fields describing the external issue to create. Required keys depend on the integration kind: github -> {repository, title, body}; gitlab -> {title, body}; linear -> {team_id, title, description}; jira -> {project_key, title, description}. Examples: github {"repository":"posthog","title":"Checkout TypeError","body":"Stack trace"}; linear {"team_id":"team-id","title":"Checkout TypeError","description":"Stack trace"}; jira {"project_key":"ENG","title":"Checkout TypeError","description":"Stack trace"}. */
+    /** Provider-specific fields describing the external issue to create. Required keys depend on the integration kind: github -> {repository, title, body}; gitlab -> {title, body}; linear -> {team_id, title, description}; jira -> {project_key, title, description}. Examples: github {"repository":"posthog","title":"Checkout TypeError","body":"Stack trace"}; linear {"team_id":"team-id","title":"Checkout TypeError","description":"Stack trace"}; jira {"project_key":"ENG","title":"Checkout TypeError","description":"Stack trace"}. Every kind also accepts an optional assignee key: a Linear user ID, a GitHub login, a GitLab user ID, or a Jira account ID. */
     config: ErrorTrackingExternalReferenceCreateApiConfig
     /** ID of the error tracking issue to link the reference to. */
     issue: string
 }
 
 /**
- * Identifier of the existing external issue to link, as returned by the search-issues endpoint. Required keys depend on the integration kind: github -> {repository, number}; gitlab -> {issue_id}; linear -> {id}; jira -> {key}.
+ * Identifier and optional title of the existing external issue to link, as returned by the search-issues endpoint. Required keys depend on the integration kind: github -> {repository, number}; gitlab -> {issue_id}; linear -> {id}; jira -> {key}. For GitHub, add resource_type 'pull_request' to link a pull request instead of an issue.
  */
 export type ErrorTrackingExternalReferenceLinkApiExternalContext = { [key: string]: unknown }
 
@@ -752,7 +803,7 @@ export interface ErrorTrackingExternalReferenceLinkApi {
     integration_id: number
     /** ID of the error tracking issue to link the reference to. */
     issue: string
-    /** Identifier of the existing external issue to link, as returned by the search-issues endpoint. Required keys depend on the integration kind: github -> {repository, number}; gitlab -> {issue_id}; linear -> {id}; jira -> {key}. */
+    /** Identifier and optional title of the existing external issue to link, as returned by the search-issues endpoint. Required keys depend on the integration kind: github -> {repository, number}; gitlab -> {issue_id}; linear -> {id}; jira -> {key}. For GitHub, add resource_type 'pull_request' to link a pull request instead of an issue. */
     external_context: ErrorTrackingExternalReferenceLinkApiExternalContext
 }
 
@@ -875,35 +926,13 @@ export interface PatchedErrorTrackingGroupingRuleUpdateRequestApi {
 }
 
 /**
- * @nullable
+ * Mapping from grouping rule UUID to its new evaluation order.
  */
-export type PatchedErrorTrackingGroupingRuleApiAssignee = {
-    readonly type?: 'user' | 'role'
-    readonly id?: number | string
-} | null
+export type PatchedErrorTrackingGroupingRuleReorderRequestApiOrders = { [key: string]: number }
 
-/**
- * Issue linked to this rule
- * @nullable
- */
-export type PatchedErrorTrackingGroupingRuleApiIssue = { [key: string]: string } | null
-
-export interface PatchedErrorTrackingGroupingRuleApi {
-    readonly id?: string
-    filters?: unknown
-    /** @nullable */
-    readonly assignee?: PatchedErrorTrackingGroupingRuleApiAssignee
-    /** @nullable */
-    description?: string | null
-    /**
-     * Issue linked to this rule
-     * @nullable
-     */
-    readonly issue?: PatchedErrorTrackingGroupingRuleApiIssue
-    order_key?: number
-    disabled_data?: unknown
-    readonly created_at?: string
-    readonly updated_at?: string
+export interface PatchedErrorTrackingGroupingRuleReorderRequestApi {
+    /** Mapping from grouping rule UUID to its new evaluation order. */
+    orders?: PatchedErrorTrackingGroupingRuleReorderRequestApiOrders
 }
 
 export type ErrorTrackingIssueSeverityApi =
@@ -927,6 +956,73 @@ export interface ErrorTrackingIssueCohortReadApi {
 }
 
 /**
+ * * `blue` - Blue
+ * * `teal` - Teal
+ * * `green` - Green
+ * * `yellow` - Yellow
+ * * `orange` - Orange
+ * * `red` - Red
+ * * `pink` - Pink
+ * * `purple` - Purple
+ */
+export type IssueTagColorEnumApi = (typeof IssueTagColorEnumApi)[keyof typeof IssueTagColorEnumApi]
+
+export const IssueTagColorEnumApi = {
+    Blue: 'blue',
+    Teal: 'teal',
+    Green: 'green',
+    Yellow: 'yellow',
+    Orange: 'orange',
+    Red: 'red',
+    Pink: 'pink',
+    Purple: 'purple',
+} as const
+
+export interface ErrorTrackingIssueTagReadApi {
+    /** Key of the tag. To filter the issue list, put it in `issueTags.has` to keep the issues that have the tag, or in `issueTags.hasNot` to keep the issues that do not. */
+    key: string
+    /** Short name of the tag. */
+    label: string
+    /** What the tag means, for a tooltip. */
+    description: string
+    /** Color of the tag, from a fixed set of named colors. Null shows the tag in a color picked from its label.
+     *
+     * * `blue` - Blue
+     * * `teal` - Teal
+     * * `green` - Green
+     * * `yellow` - Yellow
+     * * `orange` - Orange
+     * * `red` - Red
+     * * `pink` - Pink
+     * * `purple` - Purple */
+    color: IssueTagColorEnumApi | null
+    /** The tagger that applied the tag: `jev` for AI, `manual` for a person. */
+    source: string
+}
+
+/**
+ * * `next_occurrence` - Next occurrence
+ * * `new_release` - New release
+ */
+export type ResolvedUntilEnumApi = (typeof ResolvedUntilEnumApi)[keyof typeof ResolvedUntilEnumApi]
+
+export const ResolvedUntilEnumApi = {
+    NextOccurrence: 'next_occurrence',
+    NewRelease: 'new_release',
+} as const
+
+export interface ErrorTrackingIssueReleaseReadApi {
+    /** ID of the release. */
+    id: string
+    /** Version of the release, as the build reported it. */
+    version: string
+    /** Project the release belongs to. */
+    project: string
+    /** When the release was created. Releases are ordered by it. */
+    created_at: string
+}
+
+/**
  * Read-only serializer for issue contract types returned by the facade.
  */
 export interface ErrorTrackingIssueReadApi {
@@ -943,6 +1039,20 @@ export interface ErrorTrackingIssueReadApi {
     assignee: ErrorTrackingIssueAssigneeReadApi | null
     external_issues: ErrorTrackingExternalReferenceResultApi[]
     cohort: ErrorTrackingIssueCohortReadApi | null
+    /** The enabled tags that are applied to the issue. Only issue detail returns it, and only while the project has an enabled tag. */
+    tags?: ErrorTrackingIssueTagReadApi[]
+    /**
+     * When the issue was resolved. Null unless the status is resolved, and for issues resolved before this was recorded.
+     * @nullable
+     */
+    resolved_at: string | null
+    /** What reopens the issue while it is resolved. next_occurrence: any new exception. new_release: only an exception from a release newer than latest_release, or an exception without a release. Null unless the status is resolved. A resolved issue with null reopens on the next exception.
+     *
+     * * `next_occurrence` - Next occurrence
+     * * `new_release` - New release */
+    resolved_until: ResolvedUntilEnumApi | null
+    /** The newest release, by creation time, that an exception of this issue came from. An issue resolved until a new release stays resolved for exceptions from this release or older ones. Null when no exception of the issue had a release. */
+    latest_release: ErrorTrackingIssueReleaseReadApi | null
 }
 
 export interface PaginatedErrorTrackingIssueReadListApi {
@@ -954,15 +1064,20 @@ export interface PaginatedErrorTrackingIssueReadListApi {
     results: ErrorTrackingIssueReadApi[]
 }
 
+export interface ErrorTrackingIssueRedirectResponseApi {
+    /** Issue the requested fingerprint now belongs to. */
+    issue_id: string
+}
+
 /**
  * * `active` - active
  * * `resolved` - resolved
  * * `suppressed` - suppressed
  */
-export type ErrorTrackingIssueWriteStatusEnumApi =
-    (typeof ErrorTrackingIssueWriteStatusEnumApi)[keyof typeof ErrorTrackingIssueWriteStatusEnumApi]
+export type ErrorTrackingIssueWritableStatusEnumApi =
+    (typeof ErrorTrackingIssueWritableStatusEnumApi)[keyof typeof ErrorTrackingIssueWritableStatusEnumApi]
 
-export const ErrorTrackingIssueWriteStatusEnumApi = {
+export const ErrorTrackingIssueWritableStatusEnumApi = {
     Active: 'active',
     Resolved: 'resolved',
     Suppressed: 'suppressed',
@@ -974,7 +1089,7 @@ export interface ErrorTrackingIssueWriteApi {
      * * `active` - active
      * * `resolved` - resolved
      * * `suppressed` - suppressed */
-    status?: ErrorTrackingIssueWriteStatusEnumApi
+    status?: ErrorTrackingIssueWritableStatusEnumApi
     /** Issue severity to set, or null to remove the assigned severity. */
     severity?: ErrorTrackingIssueSeverityApi | null
     /**
@@ -987,6 +1102,11 @@ export interface ErrorTrackingIssueWriteApi {
      * @nullable
      */
     description?: string | null
+    /** What reopens the issue while it is resolved. next_occurrence reopens it on any new exception. new_release reopens it only on an exception from a newer release than any it was seen in, or on an exception without a release. Send it together with status resolved. When omitted or null, an issue that becomes resolved gets next_occurrence, and an issue that is already resolved keeps its value.
+     *
+     * * `next_occurrence` - Next occurrence
+     * * `new_release` - New release */
+    resolved_until?: ResolvedUntilEnumApi | null
 }
 
 export interface PatchedErrorTrackingIssueWriteApi {
@@ -995,7 +1115,7 @@ export interface PatchedErrorTrackingIssueWriteApi {
      * * `active` - active
      * * `resolved` - resolved
      * * `suppressed` - suppressed */
-    status?: ErrorTrackingIssueWriteStatusEnumApi
+    status?: ErrorTrackingIssueWritableStatusEnumApi
     /** Issue severity to set, or null to remove the assigned severity. */
     severity?: ErrorTrackingIssueSeverityApi | null
     /**
@@ -1008,6 +1128,11 @@ export interface PatchedErrorTrackingIssueWriteApi {
      * @nullable
      */
     description?: string | null
+    /** What reopens the issue while it is resolved. next_occurrence reopens it on any new exception. new_release reopens it only on an exception from a newer release than any it was seen in, or on an exception without a release. Send it together with status resolved. When omitted or null, an issue that becomes resolved gets next_occurrence, and an issue that is already resolved keeps its value.
+     *
+     * * `next_occurrence` - Next occurrence
+     * * `new_release` - New release */
+    resolved_until?: ResolvedUntilEnumApi | null
 }
 
 export type ErrorTrackingIssueAssigneeIdApi = number | string
@@ -1029,6 +1154,16 @@ export interface PatchedErrorTrackingIssueAssignRequestApi {
 
 export interface ErrorTrackingIssueAssignResponseApi {
     /** Whether the assignment update completed successfully. */
+    success: boolean
+}
+
+export interface ErrorTrackingIssueCohortRequestApi {
+    /** ID of the cohort to attach to the issue. */
+    cohortId: number
+}
+
+export interface ErrorTrackingIssueSuccessResponseApi {
+    /** Whether the update completed successfully. */
     success: boolean
 }
 
@@ -1063,6 +1198,237 @@ export interface ErrorTrackingIssueSplitResponseApi {
     new_issue_ids: string[]
 }
 
+/**
+ * * `ready` - Ready
+ * * `not_generated` - Not Generated
+ * * `unavailable` - Unavailable
+ */
+export type IssueSummaryStatusEnumApi = (typeof IssueSummaryStatusEnumApi)[keyof typeof IssueSummaryStatusEnumApi]
+
+export const IssueSummaryStatusEnumApi = {
+    Ready: 'ready',
+    NotGenerated: 'not_generated',
+    Unavailable: 'unavailable',
+} as const
+
+export interface ErrorTrackingStoredIssueSummaryApi {
+    /** What the exception is and where it happens. */
+    what_happened: string
+    /** The model's hypothesis about the cause. Not a confirmed finding. Can be empty. */
+    likely_cause: string
+    /** Which users, sessions or environments see the issue. */
+    who_is_affected: string
+    /** One concrete step to investigate or fix the issue. */
+    suggested_next_step: string
+    /** Model that wrote the summary. */
+    model: string
+    /** When the summary was written. */
+    generated_at: string
+    /** When generation last wrote the summary. */
+    checked_at: string
+}
+
+/**
+ * * `restricted` - Restricted
+ * * `disabled` - Disabled
+ * * `ai_not_approved` - Ai Not Approved
+ * * `setting_off` - Setting Off
+ */
+export type IssueSummaryUnavailableReasonEnumApi =
+    (typeof IssueSummaryUnavailableReasonEnumApi)[keyof typeof IssueSummaryUnavailableReasonEnumApi]
+
+export const IssueSummaryUnavailableReasonEnumApi = {
+    Restricted: 'restricted',
+    Disabled: 'disabled',
+    AiNotApproved: 'ai_not_approved',
+    SettingOff: 'setting_off',
+} as const
+
+export interface ErrorTrackingIssueSummaryResponseApi {
+    /** ready: `summary` holds the stored summary. not_generated: no summary is stored for this issue. A summary is written when an issue is created, and when a person asks for one with the summarize action. unavailable: no summary can be shown. `reason` says why.
+     *
+     * * `ready` - Ready
+     * * `not_generated` - Not Generated
+     * * `unavailable` - Unavailable */
+    status: IssueSummaryStatusEnumApi
+    /** The stored summary, or null when the status is not ready. */
+    summary: ErrorTrackingStoredIssueSummaryApi | null
+    /** Why the status is unavailable, else null. restricted: the user may not read a property that the summary is written from. disabled: summaries are off for the project. ai_not_approved: the organization has not approved AI data processing. setting_off: the project has not turned summaries on, and no summary is stored.
+     *
+     * * `restricted` - Restricted
+     * * `disabled` - Disabled
+     * * `ai_not_approved` - Ai Not Approved
+     * * `setting_off` - Setting Off */
+    reason: IssueSummaryUnavailableReasonEnumApi | null
+}
+
+/**
+ * * `ready` - Ready
+ * * `disabled` - Disabled
+ * * `restricted` - Restricted
+ * * `setting_off` - Setting Off
+ * * `ai_not_approved` - Ai Not Approved
+ * * `out_of_credits` - Out Of Credits
+ * * `rate_limited` - Rate Limited
+ * * `in_progress` - In Progress
+ * * `issue_missing` - Issue Missing
+ * * `no_exception` - No Exception
+ * * `failed` - Failed
+ */
+export type IssueSummarizeOutcomeEnumApi =
+    (typeof IssueSummarizeOutcomeEnumApi)[keyof typeof IssueSummarizeOutcomeEnumApi]
+
+export const IssueSummarizeOutcomeEnumApi = {
+    Ready: 'ready',
+    Disabled: 'disabled',
+    Restricted: 'restricted',
+    SettingOff: 'setting_off',
+    AiNotApproved: 'ai_not_approved',
+    OutOfCredits: 'out_of_credits',
+    RateLimited: 'rate_limited',
+    InProgress: 'in_progress',
+    IssueMissing: 'issue_missing',
+    NoException: 'no_exception',
+    Failed: 'failed',
+} as const
+
+export interface ErrorTrackingIssueSummarizeErrorApi {
+    /** The error category, such as invalid_request or throttled_error. */
+    type: string
+    /** Why no summary was written. restricted, setting_off and ai_not_approved answer 403. out_of_credits answers 402. rate_limited answers 429. in_progress answers 409. no_exception answers 422. failed answers 503.
+     *
+     * * `ready` - Ready
+     * * `disabled` - Disabled
+     * * `restricted` - Restricted
+     * * `setting_off` - Setting Off
+     * * `ai_not_approved` - Ai Not Approved
+     * * `out_of_credits` - Out Of Credits
+     * * `rate_limited` - Rate Limited
+     * * `in_progress` - In Progress
+     * * `issue_missing` - Issue Missing
+     * * `no_exception` - No Exception
+     * * `failed` - Failed */
+    code: IssueSummarizeOutcomeEnumApi
+    /** What happened and what to do next. */
+    detail: string
+    /**
+     * Always null for this endpoint.
+     * @nullable
+     */
+    attr: string | null
+}
+
+export interface PatchedErrorTrackingIssueTagWriteApi {
+    /**
+     * Key of the tag to apply or remove. The tag definitions endpoint lists the tags enabled for the project.
+     * @maxLength 64
+     */
+    key?: string
+    /** True applies the tag. False removes it and stops automatic taggers from applying it again. */
+    applied?: boolean
+}
+
+export interface ErrorTrackingIssueTagCorrectionApi {
+    /** Key of the tag. To filter the issue list, put it in `issueTags.has` to keep the issues that have the tag, or in `issueTags.hasNot` to keep the issues that do not. */
+    key: string
+    /** Short name of the tag. */
+    label: string
+    /** What the tag means, for a tooltip. */
+    description: string
+    /** Color of the tag, from a fixed set of named colors. Null shows the tag in a color picked from its label.
+     *
+     * * `blue` - Blue
+     * * `teal` - Teal
+     * * `green` - Green
+     * * `yellow` - Yellow
+     * * `orange` - Orange
+     * * `red` - Red
+     * * `pink` - Pink
+     * * `purple` - Purple */
+    color: IssueTagColorEnumApi | null
+    /** The tagger that applied the tag: `jev` for AI, `manual` for a person. */
+    source: string
+    /** Whether the tag is applied to the issue after the change. */
+    applied: boolean
+}
+
+/**
+ * * `set_status` - set_status
+ * * `assign` - assign
+ */
+export type ErrorTrackingIssueBulkRequestActionEnumApi =
+    (typeof ErrorTrackingIssueBulkRequestActionEnumApi)[keyof typeof ErrorTrackingIssueBulkRequestActionEnumApi]
+
+export const ErrorTrackingIssueBulkRequestActionEnumApi = {
+    SetStatus: 'set_status',
+    Assign: 'assign',
+} as const
+
+export interface ErrorTrackingIssueBulkRequestApi {
+    /** Which mutation to apply to every listed issue.
+     *
+     * * `set_status` - set_status
+     * * `assign` - assign */
+    action: ErrorTrackingIssueBulkRequestActionEnumApi
+    /** IDs of the issues to update. */
+    ids: string[]
+    /** Status to set. Required when action is set_status.
+     *
+     * * `active` - active
+     * * `resolved` - resolved
+     * * `suppressed` - suppressed */
+    status?: ErrorTrackingIssueWritableStatusEnumApi
+    /** Assignment target. Required when action is assign; null unassigns. */
+    assignee?: ErrorTrackingIssueAssigneeWriteApi | null
+    /** What reopens the issues while they are resolved, as on a single issue update. Only valid when action is set_status and status is resolved. When omitted or null, issues that become resolved get next_occurrence, and issues that are already resolved keep their value.
+     *
+     * * `next_occurrence` - Next occurrence
+     * * `new_release` - New release */
+    resolved_until?: ResolvedUntilEnumApi | null
+}
+
+export interface ErrorTrackingIssueExistsResponseApi {
+    /** Whether the project has recorded any issue at all. */
+    exists: boolean
+}
+
+export interface ErrorTrackingIssueTagDefinitionApi {
+    /** Key of the tag. To filter the issue list, put it in `issueTags.has` to keep the issues that have the tag, or in `issueTags.hasNot` to keep the issues that do not. */
+    key: string
+    /** Short name of the tag. */
+    label: string
+    /** What the tag means, for a tooltip. */
+    description: string
+    /** Color of the tag, from a fixed set of named colors. Null shows the tag in a color picked from its label.
+     *
+     * * `blue` - Blue
+     * * `teal` - Teal
+     * * `green` - Green
+     * * `yellow` - Yellow
+     * * `orange` - Orange
+     * * `red` - Red
+     * * `pink` - Pink
+     * * `purple` - Purple */
+    color: IssueTagColorEnumApi | null
+}
+
+export interface ErrorTrackingIssueTagDefinitionsResponseApi {
+    /** The tags enabled for the project. Empty while issue tags are off for the project. */
+    results: ErrorTrackingIssueTagDefinitionApi[]
+}
+
+export interface ErrorTrackingIssueValueApi {
+    /** One distinct value of the requested property. */
+    name: string
+}
+
+export interface ErrorTrackingIssueValuesResponseApi {
+    /** Distinct values, for the taxonomic filter. */
+    results: ErrorTrackingIssueValueApi[]
+    /** Always false. Kept for the taxonomic filter's shared shape. */
+    refreshing: boolean
+}
+
 export interface ErrorTrackingDateRangeApi {
     /** Start of the date range as an ISO timestamp or relative date such as -7d. Defaults to -7d. */
     date_from?: string
@@ -1081,13 +1447,15 @@ export interface ErrorTrackingIssueQueryRequestApi {
     /** When true, exclude internal/test account data from results. Defaults to true. */
     filterTestAccounts?: boolean
     /**
-     * Volume buckets. Maximum 200.
+     * Integer count of equal-width time buckets across dateRange, from 0 to 200. Not a time unit: 'hour', 'day', and 'week' are invalid. Example: 7 with a 7-day dateRange gives daily buckets. Defaults to 0, or to 12 when includeSparkline is true.
      * @minimum 0
      * @maximum 200
      */
     volumeResolution?: number
     /** Set true to include a compact numeric occurrence sparkline. Defaults to false. */
     includeSparkline?: boolean
+    /** Set true to include the issue page breakdowns: the most common paths (or URLs when events have no path), screens, browsers, OS, libraries, library versions, and app versions, each with a count, plus the sessions with the most events. Covers at most the last 30 days of dateRange. Adds one aggregate query, so request it only to answer where, for whom, or on which platforms the issue happens. Defaults to false. */
+    includeBreakdown?: boolean
 }
 
 export interface ErrorTrackingAssigneeResponseApi {
@@ -1136,6 +1504,76 @@ export interface ErrorTrackingTopFrameApi {
     in_app?: boolean
 }
 
+/**
+ * * `chunk_not_uploaded` - Source map not uploaded
+ * * `no_source_map_linked` - Script links no source map
+ * * `file_not_reachable` - Script or source map not reachable
+ * * `invalid_source_map` - Source map URL returns something else
+ * * `too_large_to_fetch` - Too large to fetch
+ * * `bundle_not_injected` - Bundle not processed by the PostHog CLI
+ * * `mapping_not_uploaded` - Mapping file not uploaded
+ * * `dsym_not_uploaded` - dSYM not uploaded
+ * * `debug_symbols_not_uploaded` - Debug symbols not uploaded
+ */
+export type MissingSymbolsReasonEnumApi = (typeof MissingSymbolsReasonEnumApi)[keyof typeof MissingSymbolsReasonEnumApi]
+
+export const MissingSymbolsReasonEnumApi = {
+    ChunkNotUploaded: 'chunk_not_uploaded',
+    NoSourceMapLinked: 'no_source_map_linked',
+    FileNotReachable: 'file_not_reachable',
+    InvalidSourceMap: 'invalid_source_map',
+    TooLargeToFetch: 'too_large_to_fetch',
+    BundleNotInjected: 'bundle_not_injected',
+    MappingNotUploaded: 'mapping_not_uploaded',
+    DsymNotUploaded: 'dsym_not_uploaded',
+    DebugSymbolsNotUploaded: 'debug_symbols_not_uploaded',
+} as const
+
+/**
+ * * `javascript` - JavaScript
+ * * `java` - Android
+ * * `native` - iOS and native
+ */
+export type SymbolsPlatformEnumApi = (typeof SymbolsPlatformEnumApi)[keyof typeof SymbolsPlatformEnumApi]
+
+export const SymbolsPlatformEnumApi = {
+    Javascript: 'javascript',
+    Java: 'java',
+    Native: 'native',
+} as const
+
+export interface ErrorTrackingMissingSymbolsReasonApi {
+    /** Why the frames miss symbols, as a code. Each code maps to one kind of setup gap.
+     *
+     * * `chunk_not_uploaded` - Source map not uploaded
+     * * `no_source_map_linked` - Script links no source map
+     * * `file_not_reachable` - Script or source map not reachable
+     * * `invalid_source_map` - Source map URL returns something else
+     * * `too_large_to_fetch` - Too large to fetch
+     * * `bundle_not_injected` - Bundle not processed by the PostHog CLI
+     * * `mapping_not_uploaded` - Mapping file not uploaded
+     * * `dsym_not_uploaded` - dSYM not uploaded
+     * * `debug_symbols_not_uploaded` - Debug symbols not uploaded */
+    reason: MissingSymbolsReasonEnumApi
+    /** The platform of the frames. 'javascript' frames need source maps, 'java' (Android) frames need mapping files, and 'native' (iOS and native) frames need debug symbols.
+     *
+     * * `javascript` - JavaScript
+     * * `java` - Android
+     * * `native` - iOS and native */
+    platform: SymbolsPlatformEnumApi
+    /** How many in-app frames miss symbols for this reason. */
+    frames: number
+}
+
+export interface ErrorTrackingIssueMissingSymbolsApi {
+    /** How many in-app frames stay minified or unsymbolicated until the symbols are uploaded. */
+    frames: number
+    /** How many in-app frames the stack traces of the event have. */
+    in_app_frames: number
+    /** Why the frames miss symbols, most frames first. */
+    reasons: ErrorTrackingMissingSymbolsReasonApi[]
+}
+
 export interface ErrorTrackingLatestReleaseApi {
     /** Release version. */
     version?: string
@@ -1160,6 +1598,97 @@ export interface ErrorTrackingImpactApi {
     sessions?: number
 }
 
+/**
+ * * `new` - New
+ * * `increasing` - Increasing
+ * * `decreasing` - Decreasing
+ * * `stable` - Stable
+ */
+export type IssueTrendDirectionEnumApi = (typeof IssueTrendDirectionEnumApi)[keyof typeof IssueTrendDirectionEnumApi]
+
+export const IssueTrendDirectionEnumApi = {
+    New: 'new',
+    Increasing: 'increasing',
+    Decreasing: 'decreasing',
+    Stable: 'stable',
+} as const
+
+export interface ErrorTrackingIssueTrendApi {
+    /** Occurrences in the second half of dateRange against the first half. 'increasing' or 'decreasing' means a change of at least 25%. 'new' means the issue first occurred in the second half, counting merged fingerprints. 'stable' means a smaller change.
+     *
+     * * `new` - New
+     * * `increasing` - Increasing
+     * * `decreasing` - Decreasing
+     * * `stable` - Stable */
+    direction: IssueTrendDirectionEnumApi
+    /** Occurrences in the second half of dateRange. */
+    current_occurrences: number
+    /** Occurrences in the first half of dateRange. */
+    previous_occurrences: number
+    /** Percent change from the first half to the second half. Absent when the first half has no occurrences. */
+    change_percent?: number
+    /** Start of the first half. */
+    previous_from: string
+    /** End of the first half. */
+    previous_to: string
+    /** Start of the second half. The second half ends at the end of dateRange. */
+    current_from: string
+}
+
+export interface ErrorTrackingBreakdownValueApi {
+    /** Property value. */
+    value: string
+    /** Number of matching events with this value. */
+    count: number
+}
+
+export interface ErrorTrackingBreakdownTopValuesApi {
+    /** Most common $pathname values, most frequent first. */
+    path?: ErrorTrackingBreakdownValueApi[]
+    /** Most common $current_url values, most frequent first. Returned only when events have no $pathname, as with backend SDKs. */
+    url?: ErrorTrackingBreakdownValueApi[]
+    /** Most common $screen_name values, most frequent first. */
+    screen?: ErrorTrackingBreakdownValueApi[]
+    /** Most common $browser values, most frequent first. */
+    browser?: ErrorTrackingBreakdownValueApi[]
+    /** Most common $os values, most frequent first. */
+    os?: ErrorTrackingBreakdownValueApi[]
+    /** Most common $lib values, most frequent first. */
+    library?: ErrorTrackingBreakdownValueApi[]
+    /** Most common $lib_version values, most frequent first. */
+    library_version?: ErrorTrackingBreakdownValueApi[]
+    /** Most common $app_version values, most frequent first. */
+    app_version?: ErrorTrackingBreakdownValueApi[]
+}
+
+export interface ErrorTrackingIssueBreakdownApi {
+    /** Start of the range that the breakdown covers. */
+    date_from: string
+    /** End of the range that the breakdown covers. */
+    date_to: string
+    /** True when the requested range was longer than 30 days and the breakdown covers only the last 30. */
+    range_limited: boolean
+    /** Matching exception events in the breakdown range. */
+    occurrences: number
+    /** Up to 5 $session_id values with the most matching events, for session recording lookups. */
+    sample_session_ids: string[]
+    /** Most common values for each dimension. A dimension with no values is left out. */
+    top_values: ErrorTrackingBreakdownTopValuesApi
+}
+
+export interface ErrorTrackingIssueSummaryApi {
+    /** What the error is and where it happens, in plain language. */
+    what_happened: string
+    /** The model's best guess at the cause. A hypothesis to check against the code, never a finding. */
+    likely_cause: string
+    /** Which users, sessions or platforms the error reaches. */
+    who_is_affected: string
+    /** One concrete step to investigate or fix the error. */
+    suggested_next_step: string
+    /** When the summary was written. */
+    generated_at: string
+}
+
 export interface ErrorTrackingIssueDetailApi {
     /** Error tracking issue ID. */
     id: string
@@ -1169,7 +1698,7 @@ export interface ErrorTrackingIssueDetailApi {
      */
     name?: string | null
     /**
-     * Issue description.
+     * Issue description. List rows truncate it to a short preview; the issue detail query returns it in full.
      * @nullable
      */
     description?: string | null
@@ -1208,12 +1737,37 @@ export interface ErrorTrackingIssueDetailApi {
     function?: string | null
     /** Top in_app application frame. */
     top_in_app_frame?: ErrorTrackingTopFrameApi
+    /** In-app frames of the latest event in dateRange that stay minified or unsymbolicated until the project uploads source maps, mapping files or debug symbols. Absent when no in-app frame misses symbols. */
+    missing_symbols?: ErrorTrackingIssueMissingSymbolsApi
     /** Latest release metadata. */
     latest_release?: ErrorTrackingLatestReleaseApi
+    /** Release metadata from the issue's first event, found near first_seen and not limited by dateRange. Compare it with latest_release to see which release introduced the issue. Absent when the first event has no release metadata. */
+    first_release?: ErrorTrackingLatestReleaseApi
     /** Compact impact counts. */
     impact?: ErrorTrackingImpactApi
+    /** Whether the issue is getting worse or better: occurrences in the second half of dateRange against the first half. Absent when the issue has no occurrences in dateRange. */
+    trend?: ErrorTrackingIssueTrendApi
     /** Optional compact occurrence sparkline. */
     sparkline?: number[]
+    /** Aggregate over matching events. Returned only when includeBreakdown is true. */
+    breakdown?: ErrorTrackingIssueBreakdownApi
+    /** Work linked to this issue in GitHub, GitLab, Linear, or Jira, such as provider issues and GitHub pull requests, oldest first. An empty list means nothing is linked. Absent when the lookup failed. */
+    external_issues?: ErrorTrackingExternalReferenceResultApi[]
+    /** An AI-written summary of the issue. Present only when summary_status is 'ready'. Treat likely_cause as a hypothesis, not a fact. */
+    summary?: ErrorTrackingIssueSummaryApi
+    /** 'ready' means summary is present. 'not_generated' means no summary exists for this issue. A summary is written when an issue is created, and when a person asks for one in PostHog. 'unavailable' means no summary can be shown, and summary_reason says why.
+     *
+     * * `ready` - Ready
+     * * `not_generated` - Not Generated
+     * * `unavailable` - Unavailable */
+    summary_status: IssueSummaryStatusEnumApi
+    /** Present only when summary_status is 'unavailable'. 'restricted': the user may not read a property that the summary is written from. 'disabled': summaries are off for the project. 'ai_not_approved': the organization has not approved AI data processing. 'setting_off': the project has not turned summaries on, and no summary is stored.
+     *
+     * * `restricted` - Restricted
+     * * `disabled` - Disabled
+     * * `ai_not_approved` - Ai Not Approved
+     * * `setting_off` - Setting Off */
+    summary_reason?: IssueSummaryUnavailableReasonEnumApi
 }
 
 /**
@@ -1369,9 +1923,10 @@ export const OrderDirectionEnumApi = {
  * * `correlation` - correlation
  * * `diagnostics` - diagnostics
  */
-export type IncludeEnumApi = (typeof IncludeEnumApi)[keyof typeof IncludeEnumApi]
+export type ErrorTrackingIssueEventsQueryRequestIncludeEnumApi =
+    (typeof ErrorTrackingIssueEventsQueryRequestIncludeEnumApi)[keyof typeof ErrorTrackingIssueEventsQueryRequestIncludeEnumApi]
 
-export const IncludeEnumApi = {
+export const ErrorTrackingIssueEventsQueryRequestIncludeEnumApi = {
     Exception: 'exception',
     Stacktrace: 'stacktrace',
     CodeVariables: 'code_variables',
@@ -1413,7 +1968,7 @@ export interface ErrorTrackingIssueEventsQueryRequestApi {
      */
     offset?: number
     /** Context groups to return. Defaults to exception, environment, navigation, and correlation. Request stacktrace for frames, code_variables for captured and SDK-masked frame variables, release for release metadata, or diagnostics for ingestion errors. code_variables implies stacktrace. */
-    include?: IncludeEnumApi[]
+    include?: ErrorTrackingIssueEventsQueryRequestIncludeEnumApi[]
     /** When true, include only stack frames marked in_app. Defaults to true. */
     onlyAppFrames?: boolean
 }
@@ -1483,6 +2038,7 @@ export interface ErrorTrackingAssigneeApi {
  * * `occurrences` - occurrences
  * * `users` - users
  * * `sessions` - sessions
+ * * `severity` - severity
  */
 export type ErrorTrackingIssueOrderByEnumApi =
     (typeof ErrorTrackingIssueOrderByEnumApi)[keyof typeof ErrorTrackingIssueOrderByEnumApi]
@@ -1493,9 +2049,12 @@ export const ErrorTrackingIssueOrderByEnumApi = {
     Occurrences: 'occurrences',
     Users: 'users',
     Sessions: 'sessions',
+    Severity: 'severity',
 } as const
 
 export interface ErrorTrackingIssuesListQueryRequestApi {
+    /** Only include issues first seen strictly after this ISO timestamp or relative date, such as -24h or -7d. Independent of dateRange, which filters occurrences. */
+    firstSeenAfter?: string
     /** Date range for issue aggregates. Defaults to the last 7 days. */
     dateRange?: ErrorTrackingDateRangeApi
     /** Filter by issue status. Defaults to active.
@@ -1524,7 +2083,8 @@ export interface ErrorTrackingIssuesListQueryRequestApi {
      * * `first_seen` - first_seen
      * * `occurrences` - occurrences
      * * `users` - users
-     * * `sessions` - sessions */
+     * * `sessions` - sessions
+     * * `severity` - severity */
     orderBy?: ErrorTrackingIssueOrderByEnumApi
     /** Sort direction. Defaults to DESC.
      *
@@ -1532,7 +2092,7 @@ export interface ErrorTrackingIssuesListQueryRequestApi {
      * * `DESC` - DESC */
     orderDirection?: OrderDirectionEnumApi
     /**
-     * Page size.
+     * Page size. Defaults to 10. Use nextOffset to fetch more rows instead of a large page.
      * @minimum 1
      * @maximum 100
      */
@@ -1543,7 +2103,7 @@ export interface ErrorTrackingIssuesListQueryRequestApi {
      */
     offset?: number
     /**
-     * Number of volume buckets. Defaults to 0 for compact aggregate counts.
+     * Integer count of equal-width time buckets across dateRange, from 0 to 200. Not a time unit: 'hour', 'day', and 'week' are invalid. Example: 7 with a 7-day dateRange gives daily buckets. Defaults to 0, which returns only aggregate counts without volume buckets.
      * @minimum 0
      * @maximum 200
      */
@@ -1551,7 +2111,7 @@ export interface ErrorTrackingIssuesListQueryRequestApi {
     /** Filter by SDK/library value from event $lib, for example posthog-js. */
     library?: string | string[]
     /**
-     * Filter by exact release ID, version, or git commit ID captured in $exception_releases.
+     * Filter by exact release ID, version, or git commit ID captured in $exception_release.
      * @maxLength 500
      */
     release?: string
@@ -1585,7 +2145,7 @@ export interface ErrorTrackingIssueListItemApi {
      */
     name?: string | null
     /**
-     * Issue description.
+     * Issue description. List rows truncate it to a short preview; the issue detail query returns it in full.
      * @nullable
      */
     description?: string | null
@@ -1666,6 +2226,129 @@ export interface PaginatedErrorTrackingRecommendationListApi {
     /** @nullable */
     previous?: string | null
     results: ErrorTrackingRecommendationApi[]
+}
+
+export interface MissingSymbolsIssueApi {
+    /** The issue ID. */
+    id: string
+    /**
+     * The issue name, usually the exception type.
+     * @nullable
+     */
+    name: string | null
+    /**
+     * The issue description, usually the message.
+     * @nullable
+     */
+    description: string | null
+    /** How many of the issue's exceptions in the lookback window contain these frames. */
+    occurrences: number
+}
+
+export interface MissingSymbolsStackFrameApi {
+    /**
+     * The function name, resolved when symbols were available.
+     * @nullable
+     */
+    function: string | null
+    /**
+     * The file, script URL or module of the frame.
+     * @nullable
+     */
+    source: string | null
+    /**
+     * The line number, when known.
+     * @nullable
+     */
+    line: number | null
+    /**
+     * The column number, when known.
+     * @nullable
+     */
+    column: number | null
+    /** Whether the frame is the team's own code. */
+    in_app: boolean
+    /** Whether an upload of symbols would resolve this frame. */
+    missing_symbols: boolean
+}
+
+export interface MissingSymbolsExampleExceptionApi {
+    /**
+     * The issue the exception belongs to, or null when no issue owns its fingerprint.
+     * @nullable
+     */
+    issue_id: string | null
+    /** The exception's fingerprint, which the issue page uses to find it. */
+    fingerprint: string
+    /** When the exception happened. */
+    timestamp: string
+    /**
+     * The exception type, such as TypeError.
+     * @nullable
+     */
+    type: string | null
+    /**
+     * The exception message.
+     * @nullable
+     */
+    value: string | null
+    /** The stack trace, most recent call first, cut to the frames nearest the crash. */
+    frames: MissingSymbolsStackFrameApi[]
+}
+
+export interface MissingSymbolsExampleApi {
+    /** Why the frames miss symbols, as a code. Each code maps to one kind of setup gap.
+     *
+     * * `chunk_not_uploaded` - Source map not uploaded
+     * * `no_source_map_linked` - Script links no source map
+     * * `file_not_reachable` - Script or source map not reachable
+     * * `invalid_source_map` - Source map URL returns something else
+     * * `too_large_to_fetch` - Too large to fetch
+     * * `bundle_not_injected` - Bundle not processed by the PostHog CLI
+     * * `mapping_not_uploaded` - Mapping file not uploaded
+     * * `dsym_not_uploaded` - dSYM not uploaded
+     * * `debug_symbols_not_uploaded` - Debug symbols not uploaded */
+    reason: MissingSymbolsReasonEnumApi
+    /**
+     * Where the frames come from: the script URL or path, the bundle, or an example class or app image.
+     * @nullable
+     */
+    location: string | null
+    /**
+     * The chunk ID, mapping ID or debug ID that the missing symbols must be uploaded under, when known.
+     * @nullable
+     */
+    symbol_id: string | null
+    /**
+     * The HTTP status the script or source map returned, for 'file_not_reachable'.
+     * @nullable
+     */
+    http_status: number | null
+    /** How many distinct stack frames in the lookback window this covers. */
+    frames: number
+    /** Up to five issues whose exceptions in the lookback window contain these frames, most occurrences first. */
+    issues: MissingSymbolsIssueApi[]
+    /** How many issues have exceptions in the lookback window that contain these frames. */
+    issue_count: number
+    /** True when the exception scan searched only a sample of the frames or stopped at its limit, so `issue_count` is a lower bound. */
+    issue_count_capped: boolean
+    /** A recent exception whose stack trace contains these frames, or null when none was found. */
+    example_exception: MissingSymbolsExampleExceptionApi | null
+}
+
+export interface MissingSymbolsExamplesApi {
+    /** The platform the examples are for.
+     *
+     * * `javascript` - JavaScript
+     * * `java` - Android
+     * * `native` - iOS and native */
+    platform: SymbolsPlatformEnumApi
+    /** How many hours of recent stack frames the examples cover. */
+    lookback_hours: number
+    /** False when the exception lookup failed, so `issues` and `example_exception` are unknown, not empty. */
+    exceptions_loaded: boolean
+    /** The files and builds with the most frames missing symbols, most frames first. */
+    results: MissingSymbolsExampleApi[]
 }
 
 /**
@@ -1777,7 +2460,210 @@ export interface PatchedErrorTrackingReleaseUpdateRequestApi {
     metadata?: PatchedErrorTrackingReleaseUpdateRequestApiMetadata
 }
 
+export interface SentryMigrationApplyRequestApi {
+    /**
+     * Sentry auth token with the `org:read` and `project:read` scopes. PostHog uses it for this request only and doesn't store it.
+     * @maxLength 1024
+     */
+    auth_token: string
+    /**
+     * Base URL of the Sentry instance. It must use `https://`. Defaults to `https://sentry.io`. Use your own URL for self-hosted Sentry.
+     * @maxLength 2048
+     */
+    base_url?: string
+    /**
+     * Slug of the Sentry organization.
+     * @maxLength 255
+     */
+    organization_slug: string
+    /**
+     * Slug of the Sentry project to import from.
+     * @maxLength 255
+     */
+    project_slug: string
+    /**
+     * Region URL Sentry reports for the organization, as returned by the projects action. PostHog uses it only when it is on the same host as `base_url`.
+     * @maxLength 2048
+     * @nullable
+     */
+    region_url?: string | null
+    /**
+     * IDs of the preview items to import.
+     * @maxItems 1000
+     * @items.maxLength 255
+     */
+    item_ids: string[]
+}
+
+export interface SentryMigrationApplyResponseApi {
+    /** Number of suppression rules the import created. */
+    suppression_rules_created: number
+    /** Number of automatic suppression rules the import turned on. */
+    built_in_filters_enabled: number
+    /** True when the import set the project rate limit. */
+    rate_limit_updated: boolean
+}
+
+export interface SentryProjectRequestApi {
+    /**
+     * Sentry auth token with the `org:read` and `project:read` scopes. PostHog uses it for this request only and doesn't store it.
+     * @maxLength 1024
+     */
+    auth_token: string
+    /**
+     * Base URL of the Sentry instance. It must use `https://`. Defaults to `https://sentry.io`. Use your own URL for self-hosted Sentry.
+     * @maxLength 2048
+     */
+    base_url?: string
+    /**
+     * Slug of the Sentry organization.
+     * @maxLength 255
+     */
+    organization_slug: string
+    /**
+     * Slug of the Sentry project to import from.
+     * @maxLength 255
+     */
+    project_slug: string
+    /**
+     * Region URL Sentry reports for the organization, as returned by the projects action. PostHog uses it only when it is on the same host as `base_url`.
+     * @maxLength 2048
+     * @nullable
+     */
+    region_url?: string | null
+}
+
+/**
+ * * `rate_limit` - Rate limit
+ * * `error_message` - Error message filter
+ * * `release` - Release filter
+ * * `inbound_filter` - Inbound filter
+ */
+export type SentryMigrationCategoryEnumApi =
+    (typeof SentryMigrationCategoryEnumApi)[keyof typeof SentryMigrationCategoryEnumApi]
+
+export const SentryMigrationCategoryEnumApi = {
+    RateLimit: 'rate_limit',
+    ErrorMessage: 'error_message',
+    Release: 'release',
+    InboundFilter: 'inbound_filter',
+} as const
+
+/**
+ * * `good` - Good
+ * * `partial` - Partial
+ * * `unsupported` - Unsupported
+ */
+export type SentryMigrationFitEnumApi = (typeof SentryMigrationFitEnumApi)[keyof typeof SentryMigrationFitEnumApi]
+
+export const SentryMigrationFitEnumApi = {
+    Good: 'good',
+    Partial: 'partial',
+    Unsupported: 'unsupported',
+} as const
+
+export interface SentryMigrationRateLimitApi {
+    /** Maximum number of exception events per bucket for the project. */
+    value: number
+    /** Bucket window of the rate limit, in minutes. */
+    bucket_size_minutes: number
+}
+
+export interface SentryMigrationBuiltInFilterApi {
+    /** Key of the automatic suppression rule, as the built-in filters endpoint lists it. */
+    key: string
+    /** Name of the automatic suppression rule in PostHog settings. */
+    name: string
+    /** What the automatic suppression rule drops. */
+    description: string
+    /** Short points on what the PostHog rule adds to the Sentry filter, or does differently. */
+    compared_with_sentry: string[]
+}
+
+export interface SentryMigrationItemApi {
+    /** Stable ID of the item. Send it in `item_ids` to import the item. */
+    id: string
+    /** Kind of Sentry setting the item comes from.
+     *
+     * * `rate_limit` - Rate limit
+     * * `error_message` - Error message filter
+     * * `release` - Release filter
+     * * `inbound_filter` - Inbound filter */
+    category: SentryMigrationCategoryEnumApi
+    /** Name of the setting in Sentry. */
+    sentry_setting: string
+    /** Value of the setting in Sentry, such as the filter pattern. */
+    sentry_value: string
+    /** How closely PostHog reproduces the setting. `good` matches the same events, `partial` is an approximation explained in `note`, and `unsupported` can't be imported.
+     *
+     * * `good` - Good
+     * * `partial` - Partial
+     * * `unsupported` - Unsupported */
+    fit: SentryMigrationFitEnumApi
+    /**
+     * Explains how the PostHog version differs from Sentry.
+     * @nullable
+     */
+    note: string | null
+    /** Filters of the suppression rule that the import creates. Null when the item isn't a suppression rule. */
+    suppression_rule_filters: PropertyGroupFilterValueApi | null
+    /** Project rate limit that the import sets. Null when the item isn't a rate limit. */
+    rate_limit: SentryMigrationRateLimitApi | null
+    /** Automatic suppression rule that the import turns on. Null when the item isn't covered by an automatic rule. */
+    built_in_filter: SentryMigrationBuiltInFilterApi | null
+    /** True when the project already has a suppression rule with the same filters, the same automatic rule turned on, or the same rate limit. */
+    already_in_posthog: boolean
+    /** True for a rate limit when the Sentry project has other client keys. Sentry applied the limit to one key, and the PostHog project rate limit also covers exceptions sent with the others. */
+    limits_other_client_keys: boolean
+}
+
+export interface SentryMigrationPreviewResponseApi {
+    /** Sentry settings and the PostHog settings they become. */
+    items: SentryMigrationItemApi[]
+}
+
+export interface SentryConnectionRequestApi {
+    /**
+     * Sentry auth token with the `org:read` and `project:read` scopes. PostHog uses it for this request only and doesn't store it.
+     * @maxLength 1024
+     */
+    auth_token: string
+    /**
+     * Base URL of the Sentry instance. It must use `https://`. Defaults to `https://sentry.io`. Use your own URL for self-hosted Sentry.
+     * @maxLength 2048
+     */
+    base_url?: string
+}
+
+export interface SentryProjectApi {
+    /** Slug of the Sentry organization. */
+    organization_slug: string
+    /** Display name of the Sentry organization. */
+    organization_name: string
+    /** Slug of the Sentry project. */
+    project_slug: string
+    /** Display name of the Sentry project. */
+    project_name: string
+    /**
+     * Sentry platform of the project, such as `javascript`.
+     * @nullable
+     */
+    platform: string | null
+    /**
+     * Region URL of the organization. Send it back with the preview and apply actions.
+     * @nullable
+     */
+    region_url: string | null
+}
+
+export interface SentryProjectListResponseApi {
+    /** Sentry projects the token can read. */
+    projects: SentryProjectApi[]
+}
+
 export interface ErrorTrackingSettingsApi {
+    /** Project preference for adaptive ingestion. Turning this on does not currently change ingestion. */
+    adaptive_ingestion_enabled?: boolean
     /**
      * Maximum number of exception events ingested per bucket for the entire project. Null removes the limit.
      * @minimum 1
@@ -1802,9 +2688,22 @@ export interface ErrorTrackingSettingsApi {
      * @nullable
      */
     per_issue_rate_limit_bucket_size_minutes?: number | null
+    /** Whether the project ingests exception events. When false, ingestion drops every $exception event for this project before it is stored or billed, and the events cannot be recovered. */
+    ingestion_enabled?: boolean
+    /** Whether PostHog writes an AI summary of each new issue in this project. Each summary uses the organization's AI credits. Setting it to true fails until the organization approves AI data processing. Setting it to false always succeeds. */
+    ai_issue_summaries_enabled?: boolean
+    /**
+     * Days without a new exception before an active issue can resolve automatically. Issues with no exception recorded since receipt tracking began stay open. Null turns it off.
+     * @minimum 1
+     * @maximum 365
+     * @nullable
+     */
+    auto_resolve_after_days?: number | null
 }
 
 export interface PatchedErrorTrackingSettingsApi {
+    /** Project preference for adaptive ingestion. Turning this on does not currently change ingestion. */
+    adaptive_ingestion_enabled?: boolean
     /**
      * Maximum number of exception events ingested per bucket for the entire project. Null removes the limit.
      * @minimum 1
@@ -1829,6 +2728,17 @@ export interface PatchedErrorTrackingSettingsApi {
      * @nullable
      */
     per_issue_rate_limit_bucket_size_minutes?: number | null
+    /** Whether the project ingests exception events. When false, ingestion drops every $exception event for this project before it is stored or billed, and the events cannot be recovered. */
+    ingestion_enabled?: boolean
+    /** Whether PostHog writes an AI summary of each new issue in this project. Each summary uses the organization's AI credits. Setting it to true fails until the organization approves AI data processing. Setting it to false always succeeds. */
+    ai_issue_summaries_enabled?: boolean
+    /**
+     * Days without a new exception before an active issue can resolve automatically. Issues with no exception recorded since receipt tracking began stay open. Null turns it off.
+     * @minimum 1
+     * @maximum 365
+     * @nullable
+     */
+    auto_resolve_after_days?: number | null
 }
 
 /**
@@ -2026,10 +2936,10 @@ export interface PaginatedErrorTrackingStackFrameListApi {
 }
 
 export interface ErrorTrackingStackFrameBatchGetRequestApi {
-    /** Raw frame IDs in 'hash/part' format to resolve in a single request. */
-    raw_ids: string[]
+    /** Raw frame IDs in 'hash/part' format to resolve in a single request. Send at most 1000 distinct IDs per request. Required when symbol_set is not set. */
+    raw_ids?: string[]
     /**
-     * Optional symbol set reference to scope the lookup to a single symbol set.
+     * Symbol set reference to scope the lookup to a single symbol set. Required when raw_ids is not set.
      * @nullable
      */
     symbol_set?: string | null
@@ -2092,14 +3002,14 @@ export interface PatchedErrorTrackingSuppressionRuleUpdateRequestApi {
     sampling_rate?: number
 }
 
-export interface PatchedErrorTrackingSuppressionRuleApi {
-    readonly id?: string
-    filters?: unknown
-    order_key?: number
-    disabled_data?: unknown
-    sampling_rate?: number
-    readonly created_at?: string
-    readonly updated_at?: string
+/**
+ * Mapping from suppression rule UUID to its new evaluation order.
+ */
+export type PatchedErrorTrackingSuppressionRuleReorderRequestApiOrders = { [key: string]: number }
+
+export interface PatchedErrorTrackingSuppressionRuleReorderRequestApi {
+    /** Mapping from suppression rule UUID to its new evaluation order. */
+    orders?: PatchedErrorTrackingSuppressionRuleReorderRequestApiOrders
 }
 
 export interface ErrorTrackingSymbolSetApi {
@@ -2134,21 +3044,6 @@ export interface ErrorTrackingSymbolSetFinishUploadApi {
     content_hash: string
 }
 
-export interface ErrorTrackingSymbolSetBulkDeleteApi {
-    /** Symbol set IDs to delete. */
-    ids: string[]
-}
-
-/**
- * Map of symbol set ID to uploaded content hash.
- */
-export type ErrorTrackingSymbolSetBulkFinishUploadApiContentHashes = { [key: string]: string }
-
-export interface ErrorTrackingSymbolSetBulkFinishUploadApi {
-    /** Map of symbol set ID to uploaded content hash. */
-    content_hashes: ErrorTrackingSymbolSetBulkFinishUploadApiContentHashes
-}
-
 export interface ErrorTrackingSymbolSetUploadApi {
     /** Symbol set reference to upload. */
     chunk_id: string
@@ -2162,9 +3057,58 @@ export interface ErrorTrackingSymbolSetUploadApi {
      * @nullable
      */
     content_hash?: string | null
+    /**
+     * Optional byte count of the content about to be uploaded. When given, the upload response also carries a presigned PUT signed for exactly this length, which S3-compatible stores without presigned POST support (such as Cloudflare R2) accept.
+     * @minimum 0
+     * @nullable
+     */
+    content_length?: number | null
+}
+
+export interface ErrorTrackingSymbolSetBulkCheckUploadApi {
+    /** Symbol sets the client intends to upload, with per-symbol release IDs and content hashes. Send at most 1000 per request. */
+    symbol_sets: ErrorTrackingSymbolSetUploadApi[]
+    /** Whether to overwrite uploaded symbol sets whose content hash changed. */
+    force?: boolean
+    /** Whether to skip uploaded symbol sets whose content hash changed instead of failing. */
+    skip_on_conflict?: boolean
+}
+
+export interface ErrorTrackingSymbolSetBulkCheckUploadResponseApi {
+    /** Chunk IDs to send to `bulk_start_upload`: the symbol set is missing, its upload never completed, its content differs, or it still needs the release bound. The other chunks are already uploaded with identical content and were marked as still in use. */
+    chunk_ids_to_upload: string[]
+}
+
+export interface ErrorTrackingSymbolSetBulkDeleteApi {
+    /** Symbol set IDs to delete. */
+    ids: string[]
+}
+
+/**
+ * Map of symbol set ID to uploaded content hash.
+ */
+export type ErrorTrackingSymbolSetBulkFinishUploadApiContentHashes = { [key: string]: string }
+
+export interface ErrorTrackingSymbolSetBulkFinishUploadApi {
+    /** Optional ID from the corresponding bulk start request for upload analytics. */
+    upload_attempt_id?: string
+    /** Optional ID shared by every batch in one CLI upload run, including release-ID retries. */
+    upload_run_id?: string
+    /** Map of symbol set ID to uploaded content hash. */
+    content_hashes: ErrorTrackingSymbolSetBulkFinishUploadApiContentHashes
 }
 
 export interface ErrorTrackingSymbolSetBulkStartUploadApi {
+    /** Symbol sets to upload with per-symbol release IDs and content hashes. */
+    symbol_sets?: ErrorTrackingSymbolSetUploadApi[]
+    /** Whether to overwrite uploaded symbol sets whose content hash changed. */
+    force?: boolean
+    /** Whether to skip uploaded symbol sets whose content hash changed instead of failing. */
+    skip_on_conflict?: boolean
+    /** Optional ID used to correlate upload analytics across start and finish requests. */
+    upload_attempt_id?: string
+    /** Optional ID shared by every batch in one CLI upload run, including release-ID retries. */
+    upload_run_id?: string
     /** Legacy list of symbol set references to upload, all associated with `release_id`. */
     chunk_ids?: string[]
     /**
@@ -2172,12 +3116,6 @@ export interface ErrorTrackingSymbolSetBulkStartUploadApi {
      * @nullable
      */
     release_id?: string | null
-    /** Symbol sets to upload with per-symbol release IDs and content hashes. */
-    symbol_sets?: ErrorTrackingSymbolSetUploadApi[]
-    /** Whether to overwrite uploaded symbol sets whose content hash changed. */
-    force?: boolean
-    /** Whether to skip uploaded symbol sets whose content hash changed instead of failing. */
-    skip_on_conflict?: boolean
 }
 
 /**
@@ -2199,6 +3137,10 @@ export interface ErrorTrackingSymbolSetBulkStartUploadEntryApi {
     presigned_url: ErrorTrackingSymbolSetPresignedPostApi
     /** Presigned POST against the standard S3 endpoint, present only when the primary URL uses transfer acceleration. For clients whose network blocks the accelerated endpoint. */
     fallback_presigned_url?: ErrorTrackingSymbolSetPresignedPostApi
+    /** Presigned PUT for the upload, present only when the request declared `content_length`. Send the raw bytes with a matching `Content-Length` header. Prefer this over `presigned_url`: presigned POST is an AWS extension that some S3-compatible stores reject. */
+    presigned_put_url?: string
+    /** Presigned PUT against the standard S3 endpoint, present only when the primary PUT uses transfer acceleration. */
+    fallback_presigned_put_url?: string
 }
 
 /**
@@ -2211,6 +3153,223 @@ export type ErrorTrackingSymbolSetBulkStartUploadResponseApiIdMap = {
 export interface ErrorTrackingSymbolSetBulkStartUploadResponseApi {
     /** Map of chunk ID to upload details. Chunks skipped because their content is unchanged are omitted. */
     id_map: ErrorTrackingSymbolSetBulkStartUploadResponseApiIdMap
+}
+
+/**
+ * * `property` - Properties match
+ * * `decision_model` - Decision model says yes
+ */
+export type IssueTagRuleKindEnumApi = (typeof IssueTagRuleKindEnumApi)[keyof typeof IssueTagRuleKindEnumApi]
+
+export const IssueTagRuleKindEnumApi = {
+    Property: 'property',
+    DecisionModel: 'decision_model',
+} as const
+
+export interface ErrorTrackingIssueTagRuleFilterGroupApi {
+    type: FilterLogicalOperatorApi
+    values: EventPropertyFilterApi[]
+}
+
+export interface ErrorTrackingIssueTagRuleFiltersApi {
+    type: FilterLogicalOperatorApi
+    values: (ErrorTrackingIssueTagRuleFilterGroupApi | EventPropertyFilterApi)[]
+}
+
+/**
+ * Why the rule was turned off after it failed on an event, or null when the rule is active. A turned-off rule tags no issues until its filters are saved again.
+ * @nullable
+ */
+export type ErrorTrackingIssueTagRuleApiDisabledData = {
+    readonly message?: string
+    readonly issue?: { [key: string]: unknown }
+    readonly properties?: { [key: string]: unknown }
+} | null
+
+export interface ErrorTrackingIssueTagRuleApi {
+    /** Unique identifier of the tag rule. */
+    readonly id: string
+    /** Tag key that issues store for this rule's tag. Use it to filter issues by the tag, or to apply or remove the tag on one issue. It changes when an edit changes which properties the filters read. */
+    readonly key: string
+    /**
+     * Display name of the tag the rule applies to matching issues.
+     * @maxLength 128
+     */
+    label: string
+    /** What the tag means. Shown with the tag. */
+    description: string
+    /** Color of the tag, from a fixed set of named colors. Null shows the tag in a color picked from its label.
+     *
+     * * `blue` - Blue
+     * * `teal` - Teal
+     * * `green` - Green
+     * * `yellow` - Yellow
+     * * `orange` - Orange
+     * * `red` - Red
+     * * `pink` - Pink
+     * * `purple` - Purple */
+    color: IssueTagColorEnumApi | null
+    /** How the rule decides which issues get the tag. A `property` rule tags issues whose event properties match `filters`. A `decision_model` rule asks the decision model, an AI model that answers yes/no questions about an error. It reads the first exception of each new issue, and the issue gets the tag when its answer to `question` is yes. Existing issues are not checked. A rule keeps the kind it was created with.
+     *
+     * * `property` - Properties match
+     * * `decision_model` - Decision model says yes */
+    readonly kind: IssueTagRuleKindEnumApi
+    /** The yes/no question that a `decision_model` rule asks the decision model about each new issue. Empty for a `property` rule. */
+    readonly question: string
+    /** Property-group filters on event properties, for a `property` rule. They are checked against the first event of each new issue, and once a day against the events of the past day. A rule that filters on `$exception_list` is checked against the first event only. At least one filter is required. Person, cohort, HogQL and other filter types are rejected. A `decision_model` rule has an empty filter group. */
+    filters: ErrorTrackingIssueTagRuleFiltersApi
+    /** Starts at 1, and goes up by one each time the filters or the question change. */
+    readonly version: number
+    /** Position in the list of tag rules. Lower values come first. Every matching rule applies its tag, whatever its position. */
+    order_key: number
+    /**
+     * Why the rule was turned off after it failed on an event, or null when the rule is active. A turned-off rule tags no issues until its filters are saved again.
+     * @nullable
+     */
+    readonly disabled_data: ErrorTrackingIssueTagRuleApiDisabledData
+    /** When the rule was created. */
+    readonly created_at: string
+    /** When the rule was last updated. */
+    readonly updated_at: string
+}
+
+/**
+ * * `available` - Available
+ * * `ai_data_processing_not_approved` - AI data processing not approved
+ * * `unavailable` - Unavailable
+ */
+export type DecisionModelRuleAvailabilityEnumApi =
+    (typeof DecisionModelRuleAvailabilityEnumApi)[keyof typeof DecisionModelRuleAvailabilityEnumApi]
+
+export const DecisionModelRuleAvailabilityEnumApi = {
+    Available: 'available',
+    AiDataProcessingNotApproved: 'ai_data_processing_not_approved',
+    Unavailable: 'unavailable',
+} as const
+
+export interface ErrorTrackingIssueTagRuleListResponseApi {
+    /** Tag rules in ascending order key. */
+    results: ErrorTrackingIssueTagRuleApi[]
+    /** Whether the project can create `decision_model` rules. `available` means it can. `ai_data_processing_not_approved` means it can after an organization admin approves AI data processing in organization settings. `unavailable` means it cannot.
+     *
+     * * `available` - Available
+     * * `ai_data_processing_not_approved` - AI data processing not approved
+     * * `unavailable` - Unavailable */
+    decision_model_rule_availability: DecisionModelRuleAvailabilityEnumApi
+}
+
+export interface ErrorTrackingIssueTagRuleCreateRequestApi {
+    /**
+     * Display name of the tag the rule applies to matching issues.
+     * @maxLength 128
+     */
+    label: string
+    /**
+     * What the tag means. Shown with the tag. Defaults to empty.
+     * @maxLength 1000
+     */
+    description?: string
+    /** Color of the tag, from a fixed set of named colors. Null shows the tag in a color picked from its label. Defaults to null.
+     *
+     * * `blue` - Blue
+     * * `teal` - Teal
+     * * `green` - Green
+     * * `yellow` - Yellow
+     * * `orange` - Orange
+     * * `red` - Red
+     * * `pink` - Pink
+     * * `purple` - Purple */
+    color?: IssueTagColorEnumApi | null
+    /** How the rule decides which issues get the tag. A `property` rule tags issues whose event properties match `filters`. A `decision_model` rule asks the decision model, an AI model that answers yes/no questions about an error. It reads the first exception of each new issue, and the issue gets the tag when its answer to `question` is yes. Existing issues are not checked. A rule keeps the kind it was created with. Defaults to `property`.
+     *
+     * * `property` - Properties match
+     * * `decision_model` - Decision model says yes */
+    kind?: IssueTagRuleKindEnumApi
+    /** Property-group filters on event properties, for a `property` rule. They are checked against the first event of each new issue, and once a day against the events of the past day. A rule that filters on `$exception_list` is checked against the first event only. At least one filter is required. Person, cohort, HogQL and other filter types are rejected. Required for a `property` rule. A `decision_model` rule does not take filters. */
+    filters?: ErrorTrackingIssueTagRuleFiltersApi
+    /**
+     * The yes/no question of a `decision_model` rule. Required for that kind. A `property` rule does not take a question. Ask what caused the error, for example "Did this error happen because a network request failed or timed out?". The decision model is rarely confident about how an error affects a person, so those questions tag few issues. The decision model reads the error type and message, the stack trace, the error level, the page URL without query parameters, the SDK, and whether the error was handled. It does not read custom properties or the person. To tag by those, use a `property` rule. When the decision model is not confident that the answer is yes, the issue gets no tag.
+     * @maxLength 500
+     */
+    question?: string
+    /**
+     * Position in the list of tag rules. Lower values come first. Defaults to 0.
+     * @minimum -2147483648
+     * @maximum 2147483647
+     */
+    order_key?: number
+}
+
+export interface ErrorTrackingIssueTagRuleUpdateRequestApi {
+    /**
+     * Replacement display name for the tag. Omit to keep the existing label.
+     * @maxLength 128
+     */
+    label?: string
+    /**
+     * Replacement description. Omit to keep the existing description.
+     * @maxLength 1000
+     */
+    description?: string
+    /** Replacement color. Null switches to a color picked from the label. Omit to keep the existing color.
+     *
+     * * `blue` - Blue
+     * * `teal` - Teal
+     * * `green` - Green
+     * * `yellow` - Yellow
+     * * `orange` - Orange
+     * * `red` - Red
+     * * `pink` - Pink
+     * * `purple` - Purple */
+    color?: IssueTagColorEnumApi | null
+    /** Replacement event property filters, with at least one filter. Omit to keep the existing filters. New filters apply to new issues, and once a day to other issues that had a matching event in the past day. Existing tags stay when the new filters read the same properties. When they read different properties, the rule gets a new key and loses its tags. A `decision_model` rule does not take filters. */
+    filters?: ErrorTrackingIssueTagRuleFiltersApi
+    /**
+     * Replacement yes/no question for a `decision_model` rule. Omit to keep the existing question. A `property` rule does not take a question. A new question applies to new issues. Issues that already have the tag keep it, and the rule keeps its key. Ask what caused the error, for example "Did this error happen because a network request failed or timed out?". The decision model is rarely confident about how an error affects a person, so those questions tag few issues. The decision model reads the error type and message, the stack trace, the error level, the page URL without query parameters, the SDK, and whether the error was handled. It does not read custom properties or the person. To tag by those, use a `property` rule. When the decision model is not confident that the answer is yes, the issue gets no tag.
+     * @maxLength 500
+     */
+    question?: string
+}
+
+export interface PatchedErrorTrackingIssueTagRuleUpdateRequestApi {
+    /**
+     * Replacement display name for the tag. Omit to keep the existing label.
+     * @maxLength 128
+     */
+    label?: string
+    /**
+     * Replacement description. Omit to keep the existing description.
+     * @maxLength 1000
+     */
+    description?: string
+    /** Replacement color. Null switches to a color picked from the label. Omit to keep the existing color.
+     *
+     * * `blue` - Blue
+     * * `teal` - Teal
+     * * `green` - Green
+     * * `yellow` - Yellow
+     * * `orange` - Orange
+     * * `red` - Red
+     * * `pink` - Pink
+     * * `purple` - Purple */
+    color?: IssueTagColorEnumApi | null
+    /** Replacement event property filters, with at least one filter. Omit to keep the existing filters. New filters apply to new issues, and once a day to other issues that had a matching event in the past day. Existing tags stay when the new filters read the same properties. When they read different properties, the rule gets a new key and loses its tags. A `decision_model` rule does not take filters. */
+    filters?: ErrorTrackingIssueTagRuleFiltersApi
+    /**
+     * Replacement yes/no question for a `decision_model` rule. Omit to keep the existing question. A `property` rule does not take a question. A new question applies to new issues. Issues that already have the tag keep it, and the rule keeps its key. Ask what caused the error, for example "Did this error happen because a network request failed or timed out?". The decision model is rarely confident about how an error affects a person, so those questions tag few issues. The decision model reads the error type and message, the stack trace, the error level, the page URL without query parameters, the SDK, and whether the error was handled. It does not read custom properties or the person. To tag by those, use a `property` rule. When the decision model is not confident that the answer is yes, the issue gets no tag.
+     * @maxLength 500
+     */
+    question?: string
+}
+
+/**
+ * Mapping from tag rule UUID to its new order key.
+ */
+export type PatchedErrorTrackingIssueTagRuleReorderRequestApiOrders = { [key: string]: number }
+
+export interface PatchedErrorTrackingIssueTagRuleReorderRequestApi {
+    /** Mapping from tag rule UUID to its new order key. */
+    orders?: PatchedErrorTrackingIssueTagRuleReorderRequestApiOrders
 }
 
 export type ErrorTrackingAlertsListParams = {
@@ -2267,14 +3426,19 @@ export type ErrorTrackingExternalReferencesSearchIssuesRetrieveParams = {
      */
     repository?: string
     /**
-     * Text to match against existing issue titles / keys in the provider. GitHub matches it as an exact phrase. Leave blank for recent issues.
+     * Text to match against existing issue titles or identifiers in the provider. GitHub matches titles as an exact phrase and returns issues only, not pull requests. Leave blank for recent issues.
      */
     search?: string
 }
 
 export type ErrorTrackingFingerprintsListParams = {
     /**
+     * Return only the fingerprints of this issue.
+     */
+    issue_id?: string
+    /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
@@ -2339,12 +3503,31 @@ export type ErrorTrackingGitProviderFileLinksResolveGitlabRetrieveParams = {
 export type ErrorTrackingIssuesListParams = {
     /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
      * The initial index from which to return the results.
      */
     offset?: number
+}
+
+export type ErrorTrackingIssuesRetrieveParams = {
+    /**
+     * Resolve the issue that currently owns this fingerprint first.
+     */
+    fingerprint?: string
+}
+
+export type ErrorTrackingIssuesValuesRetrieveParams = {
+    /**
+     * Issue property to list values for.
+     */
+    key: string
+    /**
+     * Substring the returned values must contain.
+     */
+    value?: string
 }
 
 export type ErrorTrackingRecommendationsListParams = {
@@ -2356,33 +3539,94 @@ export type ErrorTrackingRecommendationsListParams = {
      * The initial index from which to return the results.
      */
     offset?: number
+    /**
+     * True reads the current state without scheduling a refresh.
+     */
+    poll?: boolean
 }
+
+export type ErrorTrackingRecommendationsRefreshCreateParams = {
+    /**
+     * False skips the recompute when the current result is still fresh. Defaults to true.
+     */
+    force?: boolean
+}
+
+export type ErrorTrackingRecommendationsSourceMapsExamplesRetrieveParams = {
+    /**
+     * The platform to list examples for: 'javascript', 'java' (Android) or 'native' (iOS and native).
+     *
+     * * `javascript` - JavaScript
+     * * `java` - Android
+     * * `native` - iOS and native
+     * @minLength 1
+     */
+    platform: ErrorTrackingRecommendationsSourceMapsExamplesRetrievePlatform
+}
+
+export type ErrorTrackingRecommendationsSourceMapsExamplesRetrievePlatform =
+    (typeof ErrorTrackingRecommendationsSourceMapsExamplesRetrievePlatform)[keyof typeof ErrorTrackingRecommendationsSourceMapsExamplesRetrievePlatform]
+
+export const ErrorTrackingRecommendationsSourceMapsExamplesRetrievePlatform = {
+    Javascript: 'javascript',
+    Java: 'java',
+    Native: 'native',
+} as const
 
 export type ErrorTrackingReleasesListParams = {
     /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
      * The initial index from which to return the results.
      */
     offset?: number
+    /**
+     * Exact release name (app or service name).
+     * @minLength 1
+     */
+    project?: string
+    /**
+     * Exact release version.
+     * @minLength 1
+     */
+    version?: string
 }
 
 export type ErrorTrackingSpikeEventsListParams = {
     /**
+     * Include spikes detected at or after this time.
+     */
+    date_from?: string
+    /**
+     * Include spikes detected at or before this time.
+     */
+    date_to?: string
+    /**
+     * Comma-separated issue UUIDs to include.
+     */
+    issue_ids?: string
+    /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
      * The initial index from which to return the results.
      */
     offset?: number
+    /**
+     * Field to order by. Prefix with a hyphen for descending.
+     */
+    order_by?: string
 }
 
 export type ErrorTrackingStackFramesListParams = {
     /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
@@ -2405,6 +3649,7 @@ export type ErrorTrackingSuppressionRulesListParams = {
 export type ErrorTrackingSymbolSetsListParams = {
     /**
      * Number of results to return per page.
+     * @maximum 100
      */
     limit?: number
     /**

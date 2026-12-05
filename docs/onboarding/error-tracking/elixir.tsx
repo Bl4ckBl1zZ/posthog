@@ -1,4 +1,7 @@
-import { OnboardingComponentsContext, createInstallation } from 'scenes/onboarding/shared/OnboardingDocsContentWrapper'
+import {
+    OnboardingComponentsContext,
+    createInstallation,
+} from 'scenes/settings/environment/OnboardingDocsContentWrapper'
 
 import { getElixirSteps as getElixirStepsPA } from '../product-analytics/elixir'
 import { StepDefinition } from '../steps'
@@ -46,7 +49,7 @@ export const getElixirSteps = (ctx: OnboardingComponentsContext): StepDefinition
                 {dedent`
                     Confirm exception events are being captured and sent to PostHog. You should see events appear in the activity feed.
 
-                    [Check for exceptions in PostHog](https://app.posthog.com/activity/explore)
+                    [Check for exceptions in PostHog](https://app.posthog.com/activity/events)
                 `}
             </Markdown>
         ),

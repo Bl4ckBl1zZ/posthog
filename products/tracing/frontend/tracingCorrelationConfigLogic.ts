@@ -2,7 +2,10 @@ import { MakeLogicType, afterMount, connect, kea, path, selectors } from 'kea'
 import { loaders } from 'kea-loaders'
 
 import api from 'lib/api'
+import { userHasAccess } from 'lib/utils/accessControlUtils'
 import { teamLogic } from 'scenes/teamLogic'
+
+import { AccessControlLevel, AccessControlResourceType } from '~/types'
 
 import type { PatchedTeamTracingConfigApi, TeamTracingConfigApi } from 'products/tracing/frontend/generated/api.schemas'
 
@@ -20,6 +23,7 @@ export interface tracingCorrelationConfigLogicValues {
     currentTeamId: number | null // teamLogic
     configuredDistinctIdKeys: string[] | undefined
     configuredSessionIdKeys: string[] | undefined
+    sessionErrorBadgesEnabled: boolean
     tracingConfig: TeamTracingConfigApi | null
     tracingConfigLoading: boolean
 }
@@ -85,11 +89,11 @@ export const tracingCorrelationConfigLogic = kea<tracingCorrelationConfigLogicTy
                 // /api/projects/:pid/environments/:id/ variant, whose viewset rejects every
                 // request, so these URLs are deliberately hand-built.
                 loadTracingConfig: async (): Promise<TeamTracingConfigApi> => {
-                    // nosemgrep: prefer-codegen-api
+                    // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use organizationsProjectsTracingConfigRetrieve() from 'products/tracing/frontend/generated/api' instead.
                     return await api.get(`api/projects/${values.currentTeamId}/tracing_config/`)
                 },
                 updateTracingConfig: async (patch: PatchedTeamTracingConfigApi): Promise<TeamTracingConfigApi> => {
-                    // nosemgrep: prefer-codegen-api
+                    // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use organizationsProjectsTracingConfigPartialUpdate() from 'products/tracing/frontend/generated/api' instead.
                     return await api.update(`api/projects/${values.currentTeamId}/tracing_config/`, patch)
                 },
             },
@@ -110,8 +114,19 @@ export const tracingCorrelationConfigLogic = kea<tracingCorrelationConfigLogicTy
             (tracingConfig: TeamTracingConfigApi | null): string[] | undefined =>
                 tracingConfig?.tracing_session_id_attribute_keys,
         ],
+        // Single owner of the "badge spans whose session hit errors?" rule, for the span list
+        // badge and the trace drawer's Errors tab. Error Tracking viewer access is required as well
+        // because the counts and the issues are that product's data. The endpoints
+        // behind both refuse a caller without it, so this gate is what keeps those surfaces from
+        // rendering a refusal as an error state.
+        sessionErrorBadgesEnabled: [
+            () => [],
+            (): boolean => userHasAccess(AccessControlResourceType.ErrorTracking, AccessControlLevel.Viewer),
+        ],
     }),
     afterMount(({ actions }) => {
+        // Session and person detection reads the configured keys, so load them up front. Until they
+        // arrive, detection falls back to the built-in convention list.
         actions.loadTracingConfig()
     }),
 ])

@@ -1,29 +1,32 @@
+import dataclasses
 from datetime import datetime
 from typing import Literal, Optional
 
 from posthog.hogql import ast
-from posthog.hogql.constants import EXCEPTION_STRING_ARRAY_PROPERTIES
+from posthog.hogql.constants import EXCEPTION_STRING_ARRAY_PROPERTIES, is_virtual_feature_flag_key
 from posthog.hogql.context import HogQLContext
 from posthog.hogql.database.models import BooleanDatabaseField, DateTimeDatabaseField, StringJSONDatabaseField
 from posthog.hogql.database.s3_table import S3Table
-from posthog.hogql.database.schema.events import (
-    EVENTS_TABLE_TYPES,
-    EventsGroupSubTable,
-    EventsPersonSubTable,
-    EventsTable,
+from posthog.hogql.database.schema.ai_events import AiEventsTable
+from posthog.hogql.database.schema.events import EVENTS_TABLE_TYPES, EventsGroupSubTable, EventsPersonSubTable
+from posthog.hogql.database.schema.events_with_flag_calls import (
+    EVENT_ROW_TABLES,
+    EventsWithFlagCallsTable,
+    union_table_of,
 )
+from posthog.hogql.database.schema.flag_evaluations import FlagEvaluationsPersonSubTable
 from posthog.hogql.database.schema.groups import GroupsTable
 from posthog.hogql.database.schema.persons import PersonsTable, RawPersonsTable
-from posthog.hogql.errors import QueryError
 from posthog.hogql.escape_sql import escape_hogql_identifier
+from posthog.hogql.functions.clickhouse.json import JSON_FUNCTIONS, JSON_KEY_PATH_FUNCTIONS, JSON_TYPED_PATH_FUNCTIONS
 from posthog.hogql.helpers.timestamp_visitor import parse_zoned_datetime_string
 from posthog.hogql.property_metadata import load_property_metadata
-from posthog.hogql.property_planner import PropertySourceKind, plan_property_access
+from posthog.hogql.property_planner import PropertySourceKind, metadata_constant_type, plan_property_access
+from posthog.hogql.resolver_utils import projecting_select_type
 from posthog.hogql.restricted_properties import restricted_property_keys_for_table_type
-from posthog.hogql.type_system import normalized_runtime_type, parse_sql_runtime_type
+from posthog.hogql.type_system import least_common_supertype, normalized_runtime_type, parse_sql_runtime_type
 from posthog.hogql.visitor import CloningVisitor, TraversingVisitor
 
-from posthog.clickhouse.events_json import EVENTS_PROPERTIES_JSON_SUBCOLUMNS, PERSON_PROPERTIES_JSON_SUBCOLUMNS
 from posthog.clickhouse.materialized_column_types import MATERIALIZATION_VALID_TABLES, MaterializedColumn
 from posthog.dataclasses import frozen
 
@@ -34,6 +37,30 @@ _JSON_EXTRACT_SCALAR_CASTS: dict[str, tuple[str, object]] = {
     "JSONExtractFloat": ("Float64", 0.0),
     "JSONExtractBool": ("Bool", 0),
 }
+
+_EVENT_PROPERTY_TABLES = (*EVENT_ROW_TABLES, AiEventsTable)
+
+
+def key_json_document(key_read: ast.Expr) -> ast.Call:
+    """The document a JSON function reads for one key of a native properties column: the key's JSON text, or '' when
+    the key is missing.
+
+    `key_json_document_read` recognizes this shape, so change the two together.
+    """
+    json_text = ast.Call(name="toJSONString", args=[key_read], type=ast.StringType(nullable=True))
+    return ast.Call(
+        name="ifNull",
+        args=[json_text, ast.Constant(value="", inline_sentinel=True)],
+        type=ast.StringType(nullable=False),
+    )
+
+
+def key_json_document_read(document: ast.Expr) -> ast.Expr | None:
+    """The key read inside a `key_json_document`, or None for any other expression."""
+    match document:
+        case ast.Call(name="ifNull", args=[ast.Call(name="toJSONString", args=[key_read]), ast.Constant(value="")]):
+            return key_read
+    return None
 
 
 def build_property_swapper(node: ast.AST, context: HogQLContext) -> None:
@@ -114,11 +141,11 @@ class PropertyFinder(TraversingVisitor):
                             if self.group_properties.get(global_group_id) is None:
                                 self.group_properties[global_group_id] = set()
                             self.group_properties[global_group_id].add(property_name)
-                if isinstance(resolved_table, EventsPersonSubTable):
+                if isinstance(resolved_table, EventsPersonSubTable | FlagEvaluationsPersonSubTable):
                     self.person_properties.add(property_name)
                 elif isinstance(resolved_table, EventsGroupSubTable):
                     pass  # group properties are handled above via GroupsTable
-                elif isinstance(resolved_table, EventsTable):
+                elif isinstance(resolved_table, _EVENT_PROPERTY_TABLES):
                     self.event_properties.add(property_name)
 
     def visit_field(self, node: ast.Field):
@@ -133,8 +160,21 @@ class PropertyFinder(TraversingVisitor):
 class ToTimeZoneParts:
     bare_field: ast.Expr
     timezone: str
-    constant: ast.Expr
+    other_side: ast.Expr
     swapped: bool
+
+
+_PERSON_PROPERTIES_TABLES = (*EVENTS_TABLE_TYPES, EventsWithFlagCallsTable)
+
+# These parsers read the stored strings, so property definitions must skip conversion here.
+STRING_INPUT_CONVERSIONS = frozenset({"toFloatOrZero", "toIntOrZero", "toFloatOrDefault", "toIntOrDefault"})
+
+# These functions return one of their arguments unchanged, so the call around them receives the property itself.
+# A property that the outer call needs as its stored string must stay unconverted through them, as in
+# `JSONExtractArrayRaw(properties.items ?? '[]')`.
+NULL_DEFAULT_FUNCTIONS = frozenset({"ifnull", "coalesce"})
+_AI_STRING_AGGREGATES = frozenset({"any", "anylast", "argmax", "argmin", "max", "min"})
+_AI_STRING_CONDITIONALS = frozenset({"if", "multiif", "_casewithexpression"})
 
 
 class PropertySwapper(CloningVisitor):
@@ -144,13 +184,10 @@ class PropertySwapper(CloningVisitor):
         ast.CompareOperationOp.Lt,
         ast.CompareOperationOp.LtEq,
     }
-
-    # ClickHouse string-parsing conversions (toFloat64OrZero, toInt64OrZero,
-    # toFloat64OrDefault, toInt64OrDefault) require a String first argument and raise
-    # ILLEGAL_TYPE_OF_ARGUMENT on numeric input. When a user explicitly wraps a
-    # Numeric-typed property in one of these, we must not auto-convert the property
-    # to Float, the raw String value has to flow through for the parser to work.
-    _STRING_INPUT_CONVERSIONS: set[str] = {"toFloatOrZero", "toIntOrZero", "toFloatOrDefault", "toIntOrDefault"}
+    _EQUALITY_OPS: set[str] = {
+        ast.CompareOperationOp.Eq,
+        ast.CompareOperationOp.NotEq,
+    }
 
     # ClickHouse array-membership functions whose first argument must be an array. Users write these
     # against exception properties (e.g. hasAny(properties.$exception_values, [...])), but those
@@ -167,7 +204,10 @@ class PropertySwapper(CloningVisitor):
         group_properties: dict[str, dict[str, str | None]],
         context: HogQLContext,
         setTimeZones: bool,
+        before_lazy_tables: bool = False,
     ):
+        """`before_lazy_tables` marks the pass that runs before lazy tables resolve. Of the event and person
+        properties, that pass converts only the reads of a union scan, and the pass after it converts the rest."""
         super().__init__(clear_types=False)
         self.timezone = timezone
         self.event_properties = event_properties
@@ -178,6 +218,27 @@ class PropertySwapper(CloningVisitor):
         self._inside_call_depth = 0
         self._inside_where_depth = 0
         self._suppress_numeric_conversion = False
+        self._ai_string_operand: ast.Expr | None = None
+        self._string_compared_operand_ids: frozenset[int] = frozenset()
+        self.before_lazy_tables = before_lazy_tables
+        self._union_scan_depth = 0
+        self._retyped_calls: set[int] = set()
+
+    def visit_join_expr(self, node: ast.JoinExpr) -> ast.JoinExpr:
+        if not (
+            isinstance(node.type, ast.SelectQueryAliasType)
+            and isinstance(node.type.lazy_table, EventsWithFlagCallsTable)
+        ):
+            return super().visit_join_expr(node)
+        # Only the table is the union. The constraint and the joins after it read other tables.
+        self._union_scan_depth += 1
+        try:
+            table = self.visit(node.table)
+        finally:
+            self._union_scan_depth -= 1
+        joined = super().visit_join_expr(dataclasses.replace(node, table=None))
+        joined.table = table
+        return joined
 
     def visit_select_query(self, node: ast.SelectQuery):
         # We need to track when we're inside WHERE/PREWHERE so that the
@@ -239,25 +300,182 @@ class PropertySwapper(CloningVisitor):
             view_name=node.view_name,
         )
 
+    def visit_select_set_query(self, node: ast.SelectSetQuery) -> ast.SelectSetQuery:
+        result = super().visit_select_set_query(node)
+        if isinstance(result.type, ast.SelectSetQueryType) and self._has_retyped_projection(result.type):
+            # The resolver imports this module through grouped_clauses during startup.
+            from posthog.hogql.resolver import unify_select_set_columns  # noqa: PLC0415
+
+            # Set operations infer their common type before aliases can adopt the converted property types.
+            columns = unify_select_set_columns(result.type.types, "clickhouse", self.context)
+            if columns != result.type.columns:
+                result.type.columns = columns
+                self.context.cte_database_table_cache.clear()
+        return result
+
+    def _has_retyped_projection(self, select_type: ast.SelectSetQueryType) -> bool:
+        pending: list[ast.Type] = list(select_type.types)
+        seen: set[int] = set()
+        while pending:
+            column = pending.pop()
+            if id(column) in seen:
+                continue
+            seen.add(id(column))
+            if id(column) in self._retyped_calls:
+                return True
+            if isinstance(column, ast.FieldAliasType):
+                if column.constant_type is not None:
+                    return True
+                pending.append(column.type)
+            elif isinstance(column, ast.FieldType):
+                source = projecting_select_type(column.table_type)
+                if isinstance(source, ast.SelectQueryType) and column.name in source.columns:
+                    pending.append(source.columns[column.name])
+                elif isinstance(source, ast.SelectSetQueryType):
+                    pending.append(source)
+            elif isinstance(column, ast.SelectQueryType):
+                pending.extend(column.columns.values())
+            elif isinstance(column, ast.SelectSetQueryType):
+                pending.extend(column.types)
+        return False
+
+    def visit_alias(self, node: ast.Alias) -> ast.Alias:
+        result = super().visit_alias(node)
+        if (
+            isinstance(result.type, ast.FieldAliasType)
+            and isinstance(result.type.type, ast.PropertyType)
+            and result.expr.type is not None
+        ):
+            value_type = result.expr.type
+            if isinstance(value_type, ast.PropertyType) and value_type.joined_subquery is None:
+                inferred_type = metadata_constant_type(value_type, self.context)
+                if inferred_type is None or isinstance(inferred_type, ast.StringType):
+                    return result
+                # A property definition can infer a type the raw projection never converts to.
+                constant_type = ast.StringJSONType(nullable=True)
+            else:
+                constant_type = value_type.resolve_constant_type(self.context)
+                if isinstance(value_type, ast.PropertyType) and isinstance(constant_type, ast.StringType):
+                    return result
+            if result.type.constant_type != constant_type:
+                result.type.constant_type = constant_type
+                # CTE fields cache alias types before property conversion; the updated expression may have another type.
+                self.context.cte_database_table_cache.clear()
+        return result
+
+    def _visit_json_function_call(self, node: ast.Call) -> ast.Call:
+        # ClickHouse reads the first argument of a JSON function as JSON text and raises ILLEGAL_TYPE_OF_ARGUMENT on
+        # any other type, so a typed property in that position keeps its stored string. The other arguments are keys
+        # and type names, which convert as in any other call.
+        self._suppress_numeric_conversion = True
+        document = self.visit(node.args[0])
+        self._suppress_numeric_conversion = False
+        call = super().visit_call(dataclasses.replace(node, args=node.args[1:]))
+        call.args.insert(0, document)
+        return call
+
     def visit_call(self, node: ast.Call):
-        rewritten = self._try_rewrite_json_extract_to_mat_column(node)
+        rewritten = self._rewrite_json_property_call(node)
         if rewritten is not None:
             return rewritten
 
         # Track whether the immediate enclosing call parses its argument as a
         # string. Re-evaluated per call, so nested non-parsing calls (e.g.
-        # toFloatOrZero(toString(prop))) correctly reset the flag.
+        # toFloatOrZero(toString(prop))) correctly reset the flag. A null default
+        # passes the property through, so it keeps the flag of the call around it.
         saved_suppress = self._suppress_numeric_conversion
-        self._suppress_numeric_conversion = node.name in self._STRING_INPUT_CONVERSIONS
+        name = node.name.lower()
+        is_null_default = name in NULL_DEFAULT_FUNCTIONS
+        result_indices = self._selection_result_indices(name, len(node.args))
+        self._suppress_numeric_conversion = node.name in STRING_INPUT_CONVERSIONS or (
+            saved_suppress and is_null_default
+        )
 
         self._inside_call_depth += 1
         try:
-            result = super().visit_call(node)
+            if node.name in JSON_FUNCTIONS and node.args:
+                result = self._visit_json_function_call(node)
+            elif result_indices is not None:
+                result = self._visit_selection_call(node, name, result_indices)
+            elif is_null_default and node is self._ai_string_operand and self._can_keep_ai_string(node):
+                result = self._visit_call_with_ai_strings(node, set(range(len(node.args))))
+            else:
+                result = super().visit_call(node)
         finally:
             self._inside_call_depth -= 1
             self._suppress_numeric_conversion = saved_suppress
 
+        if is_null_default or result_indices is not None:
+            self._refresh_value_call_type(result, result_indices)
         return self._maybe_extract_exception_string_array(result)
+
+    @staticmethod
+    def _selection_result_indices(name: str, arg_count: int) -> tuple[int, ...] | None:
+        if arg_count and name.removesuffix("if") in _AI_STRING_AGGREGATES:
+            return (0,)
+        if arg_count and name in _AI_STRING_CONDITIONALS:
+            first_result = 2 if name == "_casewithexpression" else 1
+            return (*range(first_result, arg_count - 1, 2), arg_count - 1)
+        return None
+
+    def _visit_selection_call(self, node: ast.Call, name: str, result_indices: tuple[int, ...]) -> ast.Call:
+        if name in _AI_STRING_CONDITIONALS and not all(
+            self._can_keep_ai_string(node.args[index]) for index in result_indices
+        ):
+            return super().visit_call(node)
+
+        # Preserve string ordering for both the result and the sort key of argMin and argMax.
+        source_indices = {0, 1} if name.removesuffix("if") in {"argmin", "argmax"} else set(result_indices)
+        return self._visit_call_with_ai_strings(node, source_indices)
+
+    def _can_keep_ai_string(self, arg: ast.Expr) -> bool:
+        while isinstance(arg, ast.Alias):
+            arg = arg.expr
+        if isinstance(arg, ast.Call) and arg.name.lower() in NULL_DEFAULT_FUNCTIONS:
+            return all(self._can_keep_ai_string(value) for value in arg.args)
+        if isinstance(arg.type, ast.PropertyType):
+            return not self.converts(arg.type, keep_ai_string=True)
+        return arg.type is None or isinstance(
+            arg.type.resolve_constant_type(self.context), (ast.StringType, ast.UnknownType)
+        )
+
+    def _visit_call_with_ai_strings(self, node: ast.Call, source_indices: set[int]) -> ast.Call:
+        args = [
+            self._visit_ai_string_operand(arg) if index in source_indices else self.visit(arg)
+            for index, arg in enumerate(node.args)
+        ]
+        result = super().visit_call(dataclasses.replace(node, args=[]))
+        result.args = args
+        return result
+
+    def _visit_ai_string_operand(self, arg: ast.Expr) -> ast.Expr:
+        saved_operand = self._ai_string_operand
+        operand = arg
+        while isinstance(operand, ast.Alias):
+            operand = operand.expr
+        self._ai_string_operand = operand
+        try:
+            return self.visit(arg)
+        finally:
+            self._ai_string_operand = saved_operand
+
+    def _refresh_value_call_type(self, node: ast.Call, result_indices: tuple[int, ...] | None) -> None:
+        call_type = node.type
+        if not isinstance(call_type, ast.CallType) or len(call_type.arg_types) != len(node.args):
+            return
+        indices = range(len(node.args)) if result_indices is None else result_indices
+        arg_types = call_type.arg_types.copy()
+        for index in indices:
+            arg_type = node.args[index].type
+            if arg_type is not None and not isinstance(arg_type, ast.PropertyType):
+                arg_types[index] = arg_type.resolve_constant_type(self.context)
+        if arg_types != call_type.arg_types:
+            call_type.arg_types = arg_types
+            return_type = least_common_supertype([arg_types[index] for index in indices])
+            if return_type != call_type.return_type:
+                call_type.return_type = return_type
+                self._retyped_calls.add(id(call_type))
+                self.context.cte_database_table_cache.clear()
 
     def _maybe_extract_exception_string_array(self, node: ast.Expr) -> ast.Expr:
         """Wrap a bare exception-array property passed to an array-membership function in
@@ -287,7 +505,7 @@ class PropertySwapper(CloningVisitor):
         table_type = type.field_type.table_type
         if not isinstance(table_type, ast.BaseTableType):
             return False
-        return isinstance(table_type.resolve_database_table(self.context), EventsTable)
+        return isinstance(table_type.resolve_database_table(self.context), EVENT_ROW_TABLES)
 
     @staticmethod
     def _extract_string_array(field: ast.Expr) -> ast.Call:
@@ -304,19 +522,21 @@ class PropertySwapper(CloningVisitor):
             ),
         )
 
-    def _try_rewrite_json_extract_to_mat_column(self, node: ast.Call) -> ast.Expr | None:
-        """Rewrite safe direct JSON property extraction to avoid reading the raw JSON blob.
+    def _rewrite_json_property_call(self, node: ast.Call) -> ast.Expr | None:
+        """A JSON function on `properties` with a constant first key reads that key instead of the whole document.
 
-        When users write raw JSONExtractString(properties, '$foo') in HogQL, ClickHouse otherwise decompresses the full
-        properties JSON blob. Under the native JSON events schema, scalar extracts with constant string paths become
-        direct JSON subcolumn reads plus an explicit cast. Under the legacy schema, simple extracts still rewrite through
-        property access only when that can resolve to an equivalent materialized column.
+        On the native events table `properties` is a JSON column, so a JSON function over it needs the document rebuilt
+        as text from every subcolumn, once per row. With a constant first key, only that key's value is serialized and
+        the function runs on it, for the same answer at a fraction of the cost. The ClickHouse property resolver later
+        removes even that serialization for string, float and Bool extraction (`_rewrite_scalar_json_extract`).
 
-        Complex typed JSONExtract(...) values are left alone because ClickHouse's native JSON subcolumn access exposes
-        leaf values reliably, but not every object/array path round-trips as a standalone subcolumn value.
+        The read is marked `as_json`, so the metadata pass leaves it unconverted and the JSON function determines
+        conversion and defaults. `JSONHas` keeps the whole document: a key holding JSON null and a missing key read the
+        same from a subcolumn, but `JSONHas` tells them apart. Legacy calls rewrite only when an equivalent materialized
+        column exists.
         """
         property_path = self._simple_json_extract_property_path(node)
-        if node.name not in ("JSONExtract", "JSONExtractRaw", *_JSON_EXTRACT_SCALAR_CASTS):
+        if node.name not in JSON_KEY_PATH_FUNCTIONS or node.name == "JSONHas":
             return None
         if not node.args:
             return None
@@ -325,6 +545,15 @@ class PropertySwapper(CloningVisitor):
         field_arg = node.args[0]
         if isinstance(field_arg, ast.Alias):
             field_arg = field_arg.expr
+        if (
+            self.context.uses_new_events_schema()
+            and isinstance(field_arg, ast.Call)
+            and field_arg.name == "toString"
+            and len(field_arg.args) == 1
+        ):
+            field_arg = field_arg.args[0]
+            if isinstance(field_arg, ast.Alias):
+                field_arg = field_arg.expr
         if not isinstance(field_arg, ast.Field):
             return None
 
@@ -349,6 +578,19 @@ class PropertySwapper(CloningVisitor):
         if table_name not in MATERIALIZATION_VALID_TABLES:
             return None
 
+        # events_json holds no `$feature/<key>` subcolumns: the rebuilt document, or the resolver's map read, serves
+        # these keys with the boolean or string type the SDK sent.
+        if (
+            self.context.uses_new_events_schema()
+            and table_name == "events"
+            and database_field.name == "properties"
+            and len(node.args) > 1
+            and isinstance(node.args[1], ast.Constant)
+            and isinstance(node.args[1].value, str)
+            and is_virtual_feature_flag_key(node.args[1].value)
+        ):
+            return None
+
         if (
             self.context.uses_new_events_schema()
             and table_name == "events"
@@ -358,11 +600,12 @@ class PropertySwapper(CloningVisitor):
                 "person_properties",
             )
         ):
-            if property_path is None:
-                if self._json_extract_has_runtime_path(node):
-                    raise QueryError("JSONExtract over native event properties requires a constant first key")
+            first_key = self._json_extract_first_key(node)
+            if first_key is None:
+                # A key computed per row can name any property, so the call keeps the whole document. The native
+                # document stores `$feature/<key>` in the `$feature_flags` map, so a key naming a flag reads as missing.
                 return None
-            return self._json_extract_subcolumn_expr(node, field_arg, field_type, property_path)
+            return self._json_extract_subcolumn_expr(node, field_arg, field_type, first_key)
 
         if property_path is None:
             return None
@@ -392,14 +635,14 @@ class PropertySwapper(CloningVisitor):
 
     @staticmethod
     def _simple_json_extract_property_path(node: ast.Call) -> list[str | int] | None:
-        if node.name == "JSONExtract":
+        if node.name in JSON_TYPED_PATH_FUNCTIONS:
             if len(node.args) < 3:
                 return None
             type_arg = node.args[-1]
             if not isinstance(type_arg, ast.Constant) or not isinstance(type_arg.value, str):
                 return None
             path_args = node.args[1:-1]
-        elif node.name in _JSON_EXTRACT_SCALAR_CASTS or node.name == "JSONExtractRaw":
+        elif node.name in JSON_KEY_PATH_FUNCTIONS:
             path_args = node.args[1:]
         else:
             return None
@@ -415,90 +658,35 @@ class PropertySwapper(CloningVisitor):
         return property_path
 
     @staticmethod
-    def _json_extract_has_runtime_path(node: ast.Call) -> bool:
-        if node.name == "JSONExtract":
-            path_args = node.args[1:-1]
-        elif node.name in _JSON_EXTRACT_SCALAR_CASTS or node.name == "JSONExtractRaw":
-            path_args = node.args[1:]
-        else:
-            return False
-        return any(not isinstance(arg, ast.Constant) for arg in path_args)
+    def _json_extract_first_key(node: ast.Call) -> str | int | None:
+        path_args = node.args[1:-1] if node.name in JSON_TYPED_PATH_FUNCTIONS else node.args[1:]
+        if not path_args or not isinstance(path_args[0], ast.Constant):
+            return None
+        first_key = path_args[0].value
+        return first_key if isinstance(first_key, str | int) else None
 
     def _json_extract_subcolumn_expr(
         self,
         node: ast.Call,
         field_arg: ast.Field,
         field_type: ast.FieldType,
-        property_path: list[str | int],
+        first_key: str | int,
     ) -> ast.Expr | None:
-        first_key = property_path[0]
-        if not isinstance(first_key, str):
-            return ast.Call(
-                start=node.start,
-                end=node.end,
-                type=node.type,
-                name=node.name,
-                args=[ast.Constant(value="{}"), *node.args[1:]],
-                params=node.params,
-                distinct=node.distinct,
-                within_group=node.within_group,
-                order_by=node.order_by,
-                filter_expr=node.filter_expr,
-            )
-        if first_key in restricted_property_keys_for_table_type(field_type.table_type, self.context):
-            return ast.Call(
-                start=node.start,
-                end=node.end,
-                type=node.type,
-                name=node.name,
-                args=[ast.Constant(value="{}"), *node.args[1:]],
-                params=node.params,
-                distinct=node.distinct,
-                within_group=node.within_group,
-                order_by=node.order_by,
-                filter_expr=node.filter_expr,
-            )
-        property_field = ast.Field(
+        if not isinstance(first_key, str) or first_key in restricted_property_keys_for_table_type(
+            field_type.table_type, self.context
+        ):
+            return dataclasses.replace(node, args=[ast.Constant(value="{}"), *node.args[1:]])
+        property_value = ast.Field(
             start=node.start,
             end=node.end,
             chain=[*field_arg.chain, first_key],
-            type=ast.PropertyType(chain=[first_key], field_type=field_type),
-        )
-        subcolumns = (
-            EVENTS_PROPERTIES_JSON_SUBCOLUMNS if field_type.name == "properties" else PERSON_PROPERTIES_JSON_SUBCOLUMNS
-        )
-        declared_type = subcolumns.get(first_key)
-        property_document: ast.Expr = property_field
-        if len(property_path) == 1 or declared_type not in ("String", "Nullable(String)"):
-            property_document = ast.Call(
-                name="toJSONString",
-                args=[property_field],
-                type=ast.StringType(nullable=True),
-            )
-        property_document = ast.Call(
-            name="ifNull",
-            args=[
-                property_document,
-                ast.Constant(value="", inline_sentinel=True),
-            ],
-            type=ast.StringType(nullable=False),
+            # The function parses this value as JSON, so the read is marked `as_json` and the metadata pass leaves a
+            # typed key unconverted.
+            type=ast.PropertyType(chain=[first_key], field_type=field_type, as_json=True),
         )
 
-        # Keep ClickHouse's JSONExtract implementation as the source of truth for coercion and
-        # default-value semantics. Only replace the full document with the first requested
-        # property's serialized value, then apply any remaining path components unchanged.
-        return ast.Call(
-            start=node.start,
-            end=node.end,
-            type=node.type,
-            name=node.name,
-            args=[property_document, *node.args[2:]],
-            params=node.params,
-            distinct=node.distinct,
-            within_group=node.within_group,
-            order_by=node.order_by,
-            filter_expr=node.filter_expr,
-        )
+        # Keep remaining indices on the JSON function: integer indices can address both arrays and object members.
+        return dataclasses.replace(node, args=[key_json_document(property_value), *node.args[2:]])
 
     @staticmethod
     def _json_extract_matches_materialized_column_type(node: ast.Call, mat_col: MaterializedColumn) -> bool:
@@ -524,7 +712,12 @@ class PropertySwapper(CloningVisitor):
         return requested_type.family != "unknown" and requested_type == materialized_type
 
     def visit_compare_operation(self, node: ast.CompareOperation):
-        result = super().visit_compare_operation(node)
+        saved_operand_ids = self._string_compared_operand_ids
+        self._string_compared_operand_ids = saved_operand_ids | self._string_compared_operand_ids_for(node)
+        try:
+            result = super().visit_compare_operation(node)
+        finally:
+            self._string_compared_operand_ids = saved_operand_ids
 
         if (
             not self.setTimeZones
@@ -535,6 +728,25 @@ class PropertySwapper(CloningVisitor):
             return result
 
         return self._move_timezone_from_field_to_constant(result) or result
+
+    @classmethod
+    def _string_compared_operand_ids_for(cls, node: ast.CompareOperation) -> frozenset[int]:
+        """Find the operand of an equality check against '' that is itself a field.
+
+        ClickHouse cannot parse '' as a DateTime, so the property must stay a string
+        for this comparison. Only the operand itself qualifies, never a field nested in a
+        function call, and other constants keep the DateTime conversion.
+        """
+        if node.op not in cls._EQUALITY_OPS:
+            return frozenset()
+        operand_ids: set[int] = set()
+        for operand, other in ((node.left, node.right), (node.right, node.left)):
+            if isinstance(other, ast.Constant) and other.value == "":
+                while isinstance(operand, ast.Alias):
+                    operand = operand.expr
+                if isinstance(operand, ast.Field):
+                    operand_ids.add(id(operand))
+        return frozenset(operand_ids)
 
     def _move_timezone_from_field_to_constant(self, node: ast.CompareOperation) -> ast.CompareOperation | None:
         """Move toTimeZone() from the field side to the constant side of a range comparison.
@@ -561,7 +773,7 @@ class PropertySwapper(CloningVisitor):
         if parts is None:
             return None
 
-        tz_constant = self._ensure_constant_has_timezone(parts.constant, parts.timezone)
+        tz_constant = self._anchor_to_timezone(parts.other_side, parts.timezone)
 
         if parts.swapped:
             return ast.CompareOperation(left=tz_constant, right=parts.bare_field, op=node.op)
@@ -570,7 +782,7 @@ class PropertySwapper(CloningVisitor):
 
     @staticmethod
     def _extract_toTimeZone_parts(node: ast.CompareOperation) -> ToTimeZoneParts | None:
-        """Extract the bare field, timezone, constant and side from a comparison
+        """Extract the bare field, timezone, other side and side from a comparison
         where one side is toTimeZone(field, tz).
 
         Returns None if the pattern doesn't match.
@@ -578,7 +790,7 @@ class PropertySwapper(CloningVisitor):
         """
         for left_is_tz in (True, False):
             tz_side = node.left if left_is_tz else node.right
-            const_side = node.right if left_is_tz else node.left
+            other_side = node.right if left_is_tz else node.left
 
             inner = tz_side
             if isinstance(inner, ast.Alias):
@@ -589,41 +801,31 @@ class PropertySwapper(CloningVisitor):
                     return ToTimeZoneParts(
                         bare_field=inner.args[0],
                         timezone=tz_arg.value,
-                        constant=const_side,
+                        other_side=other_side,
                         swapped=not left_is_tz,
                     )
 
         return None
 
     @staticmethod
-    def _ensure_constant_has_timezone(expr: ast.Expr, tz: str) -> ast.Expr:
-        """Wrap a constant expression with toDateTime64(..., 6, tz) if it doesn't
-        already carry timezone information.
-
-        Constants that are already wrapped in toDateTime64/toDateTime with a tz
-        argument are left unchanged. Bare string/datetime constants get wrapped.
-        """
+    def _anchor_to_timezone(expr: ast.Expr, tz: str) -> ast.Expr:
         inner = expr
         if isinstance(inner, ast.Alias):
             inner = inner.expr
 
-        # Already has timezone: toDateTime64('...', 6, 'tz') or toDateTime('...', 'tz')
         if isinstance(inner, ast.Call):
-            if inner.name == "toDateTime64" and len(inner.args) == 3:
-                return expr
-            if inner.name == "toDateTime" and len(inner.args) == 2:
+            if inner.name in ("toDateTime", "toDateTime64"):
                 return expr
             # Recurse into wrapper functions like assumeNotNull(toDateTime(...))
             if inner.name in ("assumeNotNull",) and len(inner.args) == 1:
-                wrapped_arg = PropertySwapper._ensure_constant_has_timezone(inner.args[0], tz)
+                wrapped_arg = PropertySwapper._anchor_to_timezone(inner.args[0], tz)
                 if wrapped_arg is not inner.args[0]:
-                    new_call = ast.Call(name=inner.name, args=[wrapped_arg])
-                    if isinstance(expr, ast.Alias):
-                        return ast.Alias(alias=expr.alias, expr=new_call)
-                    return new_call
+                    new_call = ast.Call(
+                        name=inner.name, args=[wrapped_arg], type=PropertySwapper._datetime_call_type(inner.name, False)
+                    )
+                    return PropertySwapper._replace_keeping_alias(expr, new_call)
                 return expr
 
-        # Bare constant — wrap with toDateTime64 carrying the timezone.
         # Skip if the value is already a timezone-aware datetime: the printer
         # converts it to the team timezone and emits toDateTime64('...', 6, tz)
         # regardless of the constant's original tzinfo (see escape_sql.py:249).
@@ -634,17 +836,33 @@ class PropertySwapper(CloningVisitor):
             if (zoned := parse_zoned_datetime_string(inner.value)) is not None:
                 inner.value = zoned
                 return expr
-            new_call = ast.Call(
-                name="toDateTime64",
-                args=[inner, ast.Constant(value=6), ast.Constant(value=tz)],
-            )
-            if isinstance(expr, ast.Alias):
-                return ast.Alias(alias=expr.alias, expr=new_call)
-            return new_call
 
-        # For anything else (arithmetic, other calls), leave as-is.
-        # These typically already produce timezone-aware values.
-        return expr
+        new_call = ast.Call(
+            name="toDateTime64",
+            args=[inner, ast.Constant(value=6), ast.Constant(value=tz)],
+            type=PropertySwapper._datetime_call_type("toDateTime64", PropertySwapper._is_nullable_bound(inner)),
+        )
+        return PropertySwapper._replace_keeping_alias(expr, new_call)
+
+    @staticmethod
+    def _replace_keeping_alias(expr: ast.Expr, replacement: ast.Expr) -> ast.Expr:
+        if isinstance(expr, ast.Alias):
+            return ast.Alias(alias=expr.alias, expr=replacement, hidden=expr.hidden)
+        return replacement
+
+    @staticmethod
+    def _datetime_call_type(name: str, nullable: bool) -> ast.CallType:
+        return ast.CallType(name=name, arg_types=[], return_type=ast.DateTimeType(nullable=nullable))
+
+    @staticmethod
+    def _is_nullable_bound(expr: ast.Expr) -> bool:
+        if isinstance(expr, ast.Constant):
+            return expr.value is None
+        if isinstance(expr.type, ast.CallType):
+            return expr.type.return_type.nullable
+        if isinstance(expr.type, ast.ConstantType):
+            return expr.type.nullable
+        return True
 
     def visit_field(self, node: ast.Field):
         if isinstance(node.type, ast.FieldType):
@@ -675,52 +893,79 @@ class PropertySwapper(CloningVisitor):
                 return self._field_type_to_property_call(node, prop_type)
 
         type = node.type
-        if isinstance(type, ast.PropertyType) and type.field_type.name == "properties" and len(type.chain) == 1:
+        if isinstance(type, ast.PropertyType) and type.as_json:
+            # The read is consumed as JSON text, so it keeps the stored value whatever the property's type.
+            return node
+        if isinstance(type, ast.PropertyType):
+            definition = self._property_definition(type, keep_ai_string=node is self._ai_string_operand)
+            if definition is not None:
+                return self._convert_string_property_to_type(node, *definition)
+        return node
+
+    def _property_definition(
+        self, type: ast.PropertyType, *, keep_ai_string: bool = False
+    ) -> tuple[Literal["event", "person", "group"], str] | None:
+        """The metadata entry that applies to this property read, as its kind and key, or None when none does."""
+        if type.field_type.name == "properties" and len(type.chain) == 1:
             property_name = str(type.chain[0])
             if (
                 isinstance(type.field_type.table_type, ast.VirtualTableType)
                 and type.field_type.table_type.field == "poe"
             ):
                 if property_name in self.person_properties:
-                    return self._convert_string_property_to_type(node, "person", property_name)
+                    return ("person", property_name)
             elif isinstance(type.field_type.table_type, ast.BaseTableType):
                 table_type = type.field_type.table_type
                 resolved_table = table_type.resolve_database_table(self.context)
                 if isinstance(resolved_table, (PersonsTable, RawPersonsTable)):
                     if property_name in self.person_properties:
-                        return self._convert_string_property_to_type(node, "person", property_name)
+                        return ("person", property_name)
                 if isinstance(resolved_table, GroupsTable):
                     if isinstance(table_type, ast.LazyJoinType):
                         if table_type.field.startswith("group_"):
                             group_id = int(table_type.field.split("_")[1])
                             if f"{group_id}_{property_name}" in self.group_properties:
-                                return self._convert_string_property_to_type(
-                                    node, "group", f"{group_id}_{property_name}"
-                                )
+                                return ("group", f"{group_id}_{property_name}")
                     elif isinstance(table_type, ast.LazyTableType):
                         global_group_id: Optional[int] = (
                             self.context.globals.get("group_id") if self.context.globals else None
                         )
                         if isinstance(global_group_id, int):
                             if f"{global_group_id}_{property_name}" in self.group_properties:
-                                return self._convert_string_property_to_type(
-                                    node, "group", f"{global_group_id}_{property_name}"
-                                )
-                if isinstance(resolved_table, EventsPersonSubTable):
+                                return ("group", f"{global_group_id}_{property_name}")
+                if isinstance(resolved_table, EventsPersonSubTable | FlagEvaluationsPersonSubTable):
                     if property_name in self.person_properties:
-                        return self._convert_string_property_to_type(node, "person", property_name)
-                elif isinstance(resolved_table, EventsTable):
+                        return ("person", property_name)
+                elif isinstance(resolved_table, _EVENT_PROPERTY_TABLES):
+                    # Detection can misclassify IDs, so native String AI columns keep their schema types.
+                    if isinstance(resolved_table, AiEventsTable) and (
+                        keep_ai_string or resolved_table.maps_to_native_string_column(property_name)
+                    ):
+                        return None
                     if property_name in self.event_properties:
-                        return self._convert_string_property_to_type(node, "event", property_name)
-        if isinstance(type, ast.PropertyType) and type.field_type.name == "person_properties" and len(type.chain) == 1:
+                        return ("event", property_name)
+        if type.field_type.name == "person_properties" and len(type.chain) == 1:
             property_name = str(type.chain[0])
             if isinstance(type.field_type.table_type, ast.BaseTableType):
                 resolved_table = type.field_type.table_type.resolve_database_table(self.context)
-                if isinstance(resolved_table, EVENTS_TABLE_TYPES):
+                if isinstance(resolved_table, _PERSON_PROPERTIES_TABLES):
                     if property_name in self.person_properties:
-                        return self._convert_string_property_to_type(node, "person", property_name)
+                        return ("person", property_name)
+        return None
 
-        return node
+    def converts(self, type: ast.PropertyType, *, keep_ai_string: bool = False) -> bool:
+        """Whether this pass replaces the property read with a typed conversion, so a caller that serializes the read
+        itself knows whether the stored value or the converted value is what a direct read yields."""
+        definition = self._property_definition(type, keep_ai_string=keep_ai_string)
+        if definition is None:
+            return False
+        kind, property_name = definition
+        properties_by_type = {
+            "event": self.event_properties,
+            "person": self.person_properties,
+            "group": self.group_properties,
+        }
+        return properties_by_type[kind].get(property_name, {}).get("type") in ("Numeric", "Boolean", "DateTime")
 
     def _convert_string_property_to_type(
         self,
@@ -733,15 +978,15 @@ class PropertySwapper(CloningVisitor):
             "person": self.person_properties,
             "group": self.group_properties,
         }
+        if property_type != "group" and not self._converts_event_or_person_property(node):
+            return node
         prop_info = properties_by_type[property_type].get(property_name, {})
         field_type = "Float" if prop_info.get("type") == "Numeric" else prop_info.get("type") or "String"
 
         # Add notice about the property type and materialization status
         self._add_property_notice(node, property_type, field_type, prop_info.get("dmat"))
 
-        # The user is parsing this property as a string (toFloatOrZero/toIntOrZero/
-        # toFloatOrDefault). Those ClickHouse functions require a String argument, so
-        # leave the raw materialized-column/JSON value in place rather than casting it.
+        # An explicit parser must receive the stored value rather than a conversion chosen from property metadata.
         if self._suppress_numeric_conversion:
             return node
 
@@ -750,8 +995,20 @@ class PropertySwapper(CloningVisitor):
         # the JSON fallback.
         return self._field_type_to_property_call(node, field_type)
 
+    def _converts_event_or_person_property(self, node: ast.Field) -> bool:
+        # Lazy tables move a union scan's property reads into branches, away from a call such as toFloatOrZero that
+        # needs the raw value. The pass before lazy tables converts each read at its call, so the branches stay raw.
+        if self._union_scan_depth > 0:
+            return False
+        if not self.before_lazy_tables:
+            return True
+        assert isinstance(node.type, ast.PropertyType)
+        return union_table_of(node.type.field_type.table_type) is not None
+
     def _field_type_to_property_call(self, node: ast.Field, field_type: str):
         if field_type == "DateTime":
+            if id(node) in self._string_compared_operand_ids:
+                return ast.Call(name="toString", args=[node])
             # Carry the return type so an enclosing toDateTime() resolves its
             # already-a-datetime overload instead of re-parsing this value
             # (parseDateTime64BestEffortOrNull only accepts strings). Only

@@ -3,8 +3,8 @@
 Warehouse table enrichment and data-modeling view enrichment both draft one-sentence descriptions of
 data assets so PostHog AI picks the right tables/columns and joins. The surface-specific orchestration
 (what to enrich, how to build the prompt, where to persist) lives with each product; the pieces shared
-by both — prompt-injection hardening, the JSON completion + parsing, the feature-flag/consent gates,
-telemetry, the team's business context, and the guarded annotation upsert — live here.
+by both — prompt-injection hardening, the JSON completion + parsing, telemetry, the team's business
+context, and the guarded annotation upsert — live here.
 
 This module deliberately has zero warehouse- or data-modeling-model dependencies: `upsert_column_annotation`
 takes the annotation model class and its owner fields as arguments so one code path serves both
@@ -14,20 +14,41 @@ takes the annotation model class and its owner fields as arguments so one code p
 
 import re
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
+from math import ceil
 from typing import Any
 
 from django.utils import timezone
 
 import posthoganalytics
 
+from posthog.dataclasses import frozen
 from posthog.exceptions_capture import capture_exception
-from posthog.llm.gateway_client import Product, get_llm_client
+from posthog.llm.gateway_client import Product, build_anthropic_client, team_distinct_id
 from posthog.models import Team
 
 DEFAULT_ENRICHMENT_MODEL = "claude-haiku-4-5"
+# Ceiling for one reply, not the value sent: the reply echoes each column name as a JSON key, so a
+# table's need scales with its name lengths. `bound_prompt_over_columns` sizes and bounds the ask.
+MAX_OUTPUT_TOKENS = 16384
+# Floor for the sized ceiling, so a narrow table still has room to answer.
+MIN_OUTPUT_TOKENS = 1024
+# What one `"name": "sentence"` pair costs beyond the name itself: the quotes, colon, comma and
+# newline, then a sentence of description.
+_JSON_PAIR_OVERHEAD_CHARS = 8
+_DESCRIPTION_BUDGET_CHARS = 240
+# Deliberately below the ~3.5 chars/token English average: under-reserving truncates the reply, while
+# over-reserving only leaves headroom unused.
+_CHARS_PER_OUTPUT_TOKEN = 3.0
 # Keep the prompt and response bounded — wide tables shouldn't blow up the context or the cost.
 MAX_COLUMNS_PER_TABLE = 200
+# Calls one run may spend finishing a table one reply cannot hold. A caller whose completion marker
+# covers the whole object has to finish here, or a column it never asked about is latched as done.
+MAX_ENRICHMENT_BATCHES = 4
+# Wall clock after which a run starts no further batches; the first call always runs, so batching
+# cannot breach a deadline one call would have met. Sized inside the enrichment activity's timeout
+# but not derived from it: across packages a silent drift would surface as a timeout, not a shortfall.
+ENRICHMENT_BATCH_BUDGET_SECONDS = 300.0
 # The team's core memory is free-form and unbounded; a large dump alone can push the prompt past the
 # model's 200k-token context window. Cap it — a concise company summary is all the enrichment needs.
 MAX_BUSINESS_CONTEXT_CHARS = 20_000
@@ -55,10 +76,10 @@ def collapse_untrusted(text: str) -> str:
 def extract_json_object(content: str) -> dict[str, Any] | None:
     """Parse the model's JSON reply, tolerating markdown fences or surrounding prose.
 
-    `response_format={"type": "json_object"}` isn't reliably honoured through the gateway's Anthropic
-    route, so the reply can arrive fenced (```json … ```) or with leading text — a bare `json.loads`
-    then dies on the first non-`{` character. Try the whole string, then a fenced block, then the
-    outermost `{…}` span. Returns the dict, or None if nothing parses to a JSON object.
+    Callers that cannot set a response-format parameter, the Messages leg among them, ask for JSON in
+    the prompt, so the reply can arrive fenced (```json … ```) or with leading text and a bare
+    `json.loads` dies on the first non-`{` character. Try the whole string, then a fenced block, then
+    the outermost `{…}` span. Returns the dict, or None if nothing parses to a JSON object.
     """
     text = content.strip()
     candidates = [text]
@@ -76,26 +97,6 @@ def extract_json_object(content: str) -> dict[str, Any] | None:
         if isinstance(parsed, dict):
             return parsed
     return None
-
-
-def enrichment_enabled(team: Team, flag_key: str) -> bool:
-    try:
-        return bool(
-            posthoganalytics.feature_enabled(
-                flag_key,
-                str(team.uuid),
-                groups={"organization": str(team.organization_id), "project": str(team.id)},
-                group_properties={
-                    "organization": {"id": str(team.organization_id)},
-                    "project": {"id": str(team.id)},
-                },
-                only_evaluate_locally=False,
-                send_feature_flag_events=False,
-            )
-        )
-    except Exception as e:
-        capture_exception(e)
-        return False
 
 
 def capture_enrichment_event(team: Team, event: str, properties: dict[str, Any]) -> None:
@@ -123,6 +124,82 @@ def get_team_business_context(team: Team) -> str:
     return (core_memory.text or "").strip() if core_memory else ""
 
 
+class TruncatedCompletionError(ValueError):
+    """The model hit its output ceiling, so the reply is cut off rather than malformed.
+
+    A `ValueError` so the callers' existing `except Exception` handlers keep reporting "partial",
+    but a distinct type and message so a too-small ceiling is separable from a bad reply.
+    """
+
+
+@frozen
+class _Completion:
+    """One model reply."""
+
+    text: str
+    usage: dict[str, Any]
+    truncated: bool
+    # The ceiling this call sent, for the truncation message.
+    max_output_tokens: int
+
+
+class _MessagesClient:
+    """Anthropic Messages, the only shape the Go ai-gateway plans Claude models under."""
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def complete(
+        self, *, model: str, prompt: str, temperature: float, team_id: int, max_output_tokens: int = MAX_OUTPUT_TOKENS
+    ) -> _Completion:
+        response = self._client.messages.create(
+            model=model,
+            max_tokens=max_output_tokens,
+            messages=[{"role": "user", "content": prompt}],
+            temperature=temperature,
+            metadata={"user_id": team_distinct_id(team_id)},
+        )
+        usage_obj = getattr(response, "usage", None)
+        prompt_tokens = getattr(usage_obj, "input_tokens", None)
+        completion_tokens = getattr(usage_obj, "output_tokens", None)
+        return _Completion(
+            text=_messages_text(response),
+            usage=_usage(model, prompt_tokens, completion_tokens),
+            truncated=getattr(response, "stop_reason", None) == "max_tokens",
+            max_output_tokens=max_output_tokens,
+        )
+
+
+def _usage(model: str, prompt_tokens: int | None, completion_tokens: int | None) -> dict[str, Any]:
+    """Token counts under the OpenAI key names the enrichment analytics events already carry."""
+    return {
+        "model": model,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": None
+        if prompt_tokens is None or completion_tokens is None
+        else prompt_tokens + completion_tokens,
+    }
+
+
+def _messages_text(response: Any) -> str:
+    """Concatenate the text blocks of a Messages reply; other block types are ignored."""
+    blocks = getattr(response, "content", None) or []
+    return "".join(getattr(block, "text", None) or "" for block in blocks if getattr(block, "type", None) == "text")
+
+
+def build_enrichment_client(product: Product, team_id: int) -> _MessagesClient:
+    """Client for one enrichment call.
+
+    The Go ai-gateway plans Claude models only under Anthropic's native Messages shape.
+    """
+    # The Messages `metadata.user_id` goes upstream to the provider; capture identity comes from
+    # the X-PostHog-Distinct-Id header this sets, so without it the team is not attributed.
+    return _MessagesClient(
+        build_anthropic_client(ai_product=product, team_id=team_id, distinct_id=team_distinct_id(team_id))
+    )
+
+
 def generate_json_completion(
     *,
     product: Product,
@@ -130,35 +207,55 @@ def generate_json_completion(
     prompt: str,
     model: str = DEFAULT_ENRICHMENT_MODEL,
     temperature: float = 0.2,
-    client: Any = None,
+    client: "_MessagesClient | None" = None,
+    max_output_tokens: int = MAX_OUTPUT_TOKENS,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Call the LLM for a JSON reply. Returns `(parsed_payload, usage)` — usage carries model + tokens.
 
-    `client` lets a caller inject an already-resolved gateway client (the warehouse path does this so
-    its existing test seam keeps working); when omitted we resolve one for `product`/`team_id`.
+    `client` lets a caller inject an already-resolved enrichment client (the warehouse path does this
+    so its existing test seam keeps working); when omitted we resolve one for `product`/`team_id`.
+    Raises `TruncatedCompletionError` when the reply was cut off by the output ceiling.
     """
     if client is None:
-        client = get_llm_client(product=product, team_id=team_id)
-    response = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=temperature,
-        response_format={"type": "json_object"},
-        user=f"team-{team_id}",
+        client = build_enrichment_client(product, team_id)
+    completion = client.complete(
+        model=model, prompt=prompt, temperature=temperature, team_id=team_id, max_output_tokens=max_output_tokens
     )
-    usage_obj = getattr(response, "usage", None)
-    usage: dict[str, Any] = {
-        "model": model,
-        "prompt_tokens": getattr(usage_obj, "prompt_tokens", None),
-        "completion_tokens": getattr(usage_obj, "completion_tokens", None),
-        "total_tokens": getattr(usage_obj, "total_tokens", None),
-    }
-    parsed = extract_json_object(response.choices[0].message.content or "")
+    if completion.truncated:
+        # Terminal even when the fragment parses: the view consumer stores its enrichment hash on
+        # any non-exception return, so a partial column set latches and no later run retries.
+        raise TruncatedCompletionError(f"model response hit the {completion.max_output_tokens}-token output ceiling")
+    parsed = extract_json_object(completion.text)
     if parsed is None:
         # Surface as an LLM failure (caught by the caller → "partial") rather than silently
         # persisting nothing, so the error stays visible in analytics.
         raise ValueError("model response was not valid JSON")
-    return parsed, usage
+    return parsed, completion.usage
+
+
+def projected_output_tokens(column_names: Iterable[str]) -> int:
+    """Tokens the JSON reply needs to answer for `column_names`.
+
+    Every column echoes its own name back as a key before its sentence, so a table of long names needs
+    a far larger ceiling than a table of short ones with the same column count.
+    """
+    chars = sum(len(name) + _JSON_PAIR_OVERHEAD_CHARS + _DESCRIPTION_BUDGET_CHARS for name in column_names)
+    # The enclosing braces, then the floor so a narrow table still has room to answer.
+    return max(MIN_OUTPUT_TOKENS, ceil((chars + 2) / _CHARS_PER_OUTPUT_TOKEN))
+
+
+@frozen
+class BoundedPrompt:
+    """A prompt sized to fit, plus the columns the bounding gave up to make it fit.
+
+    `deferred` is what the caller still owes: it is empty on the ordinary path, and a caller whose
+    idempotency marker covers the whole object must withhold that marker while it is not.
+    """
+
+    prompt: str
+    max_output_tokens: int
+    requested: list[str]
+    deferred: list[str]
 
 
 def bound_prompt_over_columns(
@@ -166,25 +263,45 @@ def bound_prompt_over_columns(
     columns: list[dict[str, Any]],
     columns_needing_description: list[str],
     max_prompt_chars: int = MAX_PROMPT_CHARS,
-) -> str:
-    """Build a prompt via `builder`, dropping tail columns until it fits the context window.
+    max_output_tokens: int = MAX_OUTPUT_TOKENS,
+) -> BoundedPrompt:
+    """Build a prompt via `builder`, dropping tail columns until both the prompt and its reply fit.
 
     `builder(shown_columns, columns_needing_description)` assembles the surface-specific prompt from a
     subset of columns; anything else it depends on (foreign keys, business context, …) is closed over
     by the caller and re-derived from `shown_columns` on each call so the prompt never references a
-    column it no longer lists. If the assembled prompt is still too long — a pathologically wide table,
-    say — columns are dropped from the tail until it fits. Skipped columns keep their place in the
-    idempotency snapshot, so a later pass enriches them.
+    column it no longer lists. Two bounds drop tail columns: an assembled prompt too long for the
+    context window, and an ask list whose reply could not fit under `max_output_tokens`. The second
+    bound otherwise truncates the reply on every attempt, so the table never gets past a partial result.
+
+    Dropping is deferral, not completion: the returned `deferred` names were never asked about, so a
+    caller that records "enriched" for the whole object has to withhold that record until it is empty,
+    or those columns are never described again. A caller whose idempotency is per column (an annotation
+    row each) needs no such guard, because an undescribed column is simply still unannotated.
     """
     shown_columns = columns
     needing = columns_needing_description
     while True:
         prompt = builder(shown_columns, needing)
-        if len(prompt) <= max_prompt_chars or len(shown_columns) <= 1:
-            return prompt
-        # Drop ~10% of the tail columns and re-measure. Prune the ask list to the surviving columns too.
+        needed_tokens = projected_output_tokens(needing)
+        if (len(prompt) <= max_prompt_chars and needed_tokens <= max_output_tokens) or len(shown_columns) <= 1:
+            asked = set(needing)
+            return BoundedPrompt(
+                prompt=prompt,
+                max_output_tokens=min(needed_tokens, max_output_tokens),
+                requested=list(needing),
+                deferred=[name for name in columns_needing_description if name not in asked],
+            )
+        # Unasked columns go first: they cost prompt space without producing an answer, while dropping
+        # an asked one defers real work. This ordering is what lets a caller batch; a blind tail slice
+        # sheds the same names every pass, so the next batch asks for nothing.
         cut = max(1, len(shown_columns) // 10)
-        shown_columns = shown_columns[:-cut]
+        asked = set(needing)
+        tail = range(len(shown_columns) - 1, -1, -1)
+        droppable = [i for i in tail if shown_columns[i]["name"] not in asked]
+        droppable += [i for i in tail if shown_columns[i]["name"] in asked]
+        dropped_indices = set(droppable[:cut])
+        shown_columns = [column for i, column in enumerate(shown_columns) if i not in dropped_indices]
         kept_names = {column["name"] for column in shown_columns}
         needing = [name for name in needing if name in kept_names]
 

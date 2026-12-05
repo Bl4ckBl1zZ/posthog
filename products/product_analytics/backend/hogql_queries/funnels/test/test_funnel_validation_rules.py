@@ -1,15 +1,13 @@
-from posthog.test.base import BaseTest
 from unittest.mock import MagicMock
+
+from django.test import SimpleTestCase, override_settings
 
 from parameterized import parameterized
 from rest_framework.exceptions import ValidationError
 
 from posthog.schema import (
     EventsNode,
-    FunnelCorrelationQuery,
-    FunnelCorrelationResultsType,
     FunnelExclusionEventsNode,
-    FunnelsActorsQuery,
     FunnelsFilter,
     FunnelsQuery,
     FunnelVizType,
@@ -17,10 +15,8 @@ from posthog.schema import (
 )
 
 from posthog.hogql_queries.validation.validation import QueryValidationContext
+from posthog.models import Team
 
-from products.product_analytics.backend.hogql_queries.funnels.funnel_correlation_query_runner import (
-    FunnelCorrelationQueryRunner,
-)
 from products.product_analytics.backend.hogql_queries.funnels.funnel_validation_rules import (
     MAX_FUNNEL_STEPS,
     RequireAtLeastTwoFunnelSteps,
@@ -31,7 +27,12 @@ from products.product_analytics.backend.hogql_queries.funnels.funnel_validation_
 from products.product_analytics.backend.hogql_queries.funnels.funnels_query_runner import FunnelsQueryRunner
 
 
-class TestFunnelValidationRules(BaseTest):
+@override_settings(PERSON_ON_EVENTS_V2_OVERRIDE=True, CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA=True)
+class TestFunnelValidationRules(SimpleTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.team = Team(id=1, timezone="UTC")
+
     def _context(self, query: FunnelsQuery) -> QueryValidationContext:
         runner = MagicMock(query=query, team=self.team, user=None)
         return QueryValidationContext(query=query, team=self.team, user=None, runner=runner)
@@ -66,18 +67,6 @@ class TestFunnelValidationRules(BaseTest):
         )
 
         FunnelsQueryRunner(query=query, team=self.team).validate()
-
-    def test_rejects_correlation_on_funnels_beyond_max_steps(self):
-        funnels_query = FunnelsQuery(series=[EventsNode(event=f"step {i}") for i in range(MAX_FUNNEL_STEPS + 1)])
-        query = FunnelCorrelationQuery(
-            source=FunnelsActorsQuery(source=funnels_query),
-            funnelCorrelationType=FunnelCorrelationResultsType.EVENTS,
-        )
-
-        with self.assertRaises(ValidationError) as context:
-            FunnelCorrelationQueryRunner(query=query, team=self.team).to_query()
-
-        self.assertEqual(context.exception.get_codes(), ["funnel_max_steps_exceeded"])
 
     @parameterized.expand(
         [
@@ -126,6 +115,11 @@ class TestFunnelValidationRules(BaseTest):
                 "end_step_out_of_range",
                 FunnelExclusionEventsNode(event="exclude", funnelFromStep=0, funnelToStep=3),
                 "Exclusion event range is invalid. End of range is greater than number of steps.",
+            ),
+            (
+                "start_step_negative",
+                FunnelExclusionEventsNode(event="exclude", funnelFromStep=-1, funnelToStep=1),
+                "Exclusion event range is invalid. Start of range cannot be negative.",
             ),
         ]
     )

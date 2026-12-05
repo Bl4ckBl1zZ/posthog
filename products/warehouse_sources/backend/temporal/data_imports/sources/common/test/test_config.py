@@ -170,16 +170,26 @@ def test_from_dict_raises_clear_error_on_unconvertible_value():
     assert "not-a-number" not in str(exc_info.value)
 
 
-def test_validate_dict_rejects_unconvertible_value():
+@pytest.mark.parametrize(
+    "converter,value",
+    [
+        (int, "not-a-number"),
+        (config.str_to_bool, {"enabled": "true"}),
+        (config.str_to_bool, None),
+        (config.str_to_optional_int, {"value": 5432}),
+        (config.str_to_optional_int, ["5432"]),
+    ],
+)
+def test_validate_dict_rejects_unconvertible_value(converter, value):
     """`validate_dict` must flag a value that can't convert to the declared type rather than pass and
-    defer the crash to `to_config`. The reported error came from a value that cleared validation."""
+    defer the crash to `to_config`, or raise an unhandled `AttributeError` from the converter."""
 
     @config.config
     class TestConfig(config.Config):
         host: str
-        port: int = config.value(converter=int)
+        option: typing.Any = config.value(converter=converter)
 
-    is_valid, errors = TestConfig.validate_dict({"host": "db.example.com", "port": "not-a-number"})
+    is_valid, errors = TestConfig.validate_dict({"host": "db.example.com", "option": value})
 
     assert is_valid is False
     assert len(errors) == 1
@@ -487,9 +497,9 @@ def test_to_config_union_nested_configs_with_alias():
     "config_dict,expected_selection,expected_integration_id,expected_secret_key,expected_account_id",
     [
         # Flat select payload: the option value as a scalar with the option's fields as
-        # siblings. The scalar isn't mapped to `selection`, so it keeps its default and
-        # the siblings are parsed flat.
-        ({"auth_method": "oauth", "integration_id": 123, "account_id": "acct_x"}, "api_key", 123, None, "acct_x"),
+        # siblings. The scalar names the branch, so it must pick the same one the nested
+        # form picks.
+        ({"auth_method": "oauth", "integration_id": 123, "account_id": "acct_x"}, "oauth", 123, None, "acct_x"),
         # Flat payload whose scalar sibling is a string field — it must survive the flat
         # fallback and land on the nested config (e.g. Stripe's `secret_key`).
         (
@@ -512,19 +522,18 @@ def test_to_config_union_nested_configs_with_alias():
 def test_to_config_scalar_under_nested_config_key(
     config_dict, expected_selection, expected_integration_id, expected_secret_key, expected_account_id
 ):
-    """A scalar under a nested-config key must not crash `to_config`.
+    """A scalar under a nested-config key names the branch and must not crash `to_config`.
 
     A flat select payload (e.g. `auth_method: "oauth"` with the option's fields as
     siblings, instead of the nested `auth_method: {"selection": "oauth", ...}`) puts a
-    scalar where a nested config dict is expected. `validate_config` already treats this
-    as a flat structure (it guards with `isinstance(..., dict)`), so `to_config` must do
-    the same and fall through to flat parsing instead of recursing into the scalar and
-    raising an unhandled `TypeError`.
+    scalar where a nested config dict is expected. `to_config` must read it as the
+    `selection` value instead of recursing into the scalar and raising an unhandled
+    `TypeError`, so the source API honors the branch the caller asked for.
     """
 
     @config.config
     class AuthMethod:
-        selection: str = "api_key"
+        selection: typing.Literal["api_key", "oauth"] = "api_key"
         integration_id: int | None = config.value(converter=config.str_to_optional_int, default_factory=lambda: None)
         secret_key: str | None = None
 
@@ -545,6 +554,22 @@ def test_to_config_scalar_under_nested_config_key(
     assert cfg.auth_method.integration_id == expected_integration_id
     assert cfg.auth_method.secret_key == expected_secret_key
     assert cfg.account_id == expected_account_id
+
+
+def test_validate_dict_rejects_unknown_scalar_under_nested_config_key():
+    @config.config
+    class AuthMethod:
+        selection: typing.Literal["api_key", "oauth"] = "api_key"
+        secret_key: str | None = None
+
+    @config.config
+    class SourceConfig(config.Config):
+        auth_method: AuthMethod
+
+    is_valid, errors = SourceConfig.validate_dict({"auth_method": "oauth_v2"})
+
+    assert is_valid is False
+    assert errors == ["Field 'auth_method' must be one of: api_key, oauth"]
 
 
 @pytest.mark.parametrize("bad_input", ["not a mapping", '"scalar"', "[1, 2, 3]", b"bytes", 5, ["a", "b"], None])
@@ -787,6 +812,47 @@ def test_validate_dict():
     assert len(errors) == 0
 
 
+@pytest.mark.parametrize(
+    "config_dict,expected_errors",
+    [
+        ({"a": None}, ["Required field 'a' is missing"]),
+        ({"a": "test", "b": None}, []),
+        ({"a": "test", "c": None}, []),
+        ({"a": "test", "d": None}, []),
+    ],
+    ids=["required_str_null", "required_optional_null", "defaulted_null", "nested_config_null"],
+)
+def test_validate_dict_null_values(config_dict, expected_errors):
+    @config.config
+    class Nested:
+        x: str = "x"
+
+    @config.config
+    class TestConfig(config.Config):
+        a: str
+        b: str | None
+        c: str = "default"
+        d: Nested = config.value(default_factory=Nested)
+
+    config_dict = {"b": "test", **config_dict}
+
+    is_valid, errors = TestConfig.validate_dict(config_dict)
+
+    assert errors == expected_errors
+    assert is_valid is (not expected_errors)
+
+
+def test_postgres_source_rejects_null_host_before_credential_check():
+    from products.warehouse_sources.backend.temporal.data_imports.sources.postgres.source import PostgresSource
+
+    is_valid, errors = PostgresSource().validate_config(
+        {"host": None, "port": 5432, "database": "db", "user": "reader", "password": "secret", "schema": "public"}
+    )
+
+    assert not is_valid
+    assert "Required field 'host' is missing" in errors
+
+
 def test_validate_dict_alias():
     @config.config
     class TestConfig(config.Config):
@@ -880,6 +946,54 @@ def test_validate_dict_with_nested_dict():
 
     assert is_valid is False
     assert len(errors) == 1
+
+
+@config.config(prefix="group")
+class _SwitchGroupConfig(config.Config):
+    client_id: str
+    retries: int = config.value(converter=config.str_to_int, default=3)
+    enabled: bool = config.value(converter=config.str_to_bool, default=False)
+
+
+@config.config
+class _SourceWithSwitchGroupConfig(config.Config):
+    account_id: str
+    group: _SwitchGroupConfig | None = None
+
+
+_MISSING_CLIENT_ID = ["Required field 'client_id' is missing"]
+_INVALID_RETRIES = ["Field 'retries' has an invalid value"]
+
+
+@pytest.mark.parametrize(
+    "group_inputs, expected_errors",
+    [
+        ({"group": {"enabled": False}}, []),
+        ({"group": {"enabled": "false"}}, []),
+        ({"group": {"enabled": "False"}}, []),
+        ({"group": {"enabled": "no"}}, []),
+        ({"group": False}, []),
+        ({"group": "false"}, []),
+        ({"group": {"enabled": False, "client_id": ""}}, []),
+        ({"group": {"enabled": False, "retries": "abc"}}, _INVALID_RETRIES),
+        ({"group": False, "group_retries": "abc"}, _INVALID_RETRIES),
+        ({"group": {"enabled": True, "client_id": "abc"}}, []),
+        ({"group": {"enabled": True}}, _MISSING_CLIENT_ID),
+        ({"group": {"enabled": "true"}}, _MISSING_CLIENT_ID),
+        ({"group": {}}, _MISSING_CLIENT_ID),
+        ({"group": {"enabled": "on"}}, _MISSING_CLIENT_ID),
+        ({"group": "on"}, _MISSING_CLIENT_ID),
+    ],
+)
+def test_validate_dict_skips_inner_fields_of_disabled_switch_group(group_inputs, expected_errors):
+    inputs = {"account_id": "1", **group_inputs}
+
+    is_valid, errors = _SourceWithSwitchGroupConfig.validate_dict(inputs)
+
+    assert errors == expected_errors
+    assert is_valid is (not expected_errors)
+    if not expected_errors:
+        assert _SourceWithSwitchGroupConfig.from_dict(inputs).account_id == "1"
 
 
 def test_to_config_absent_nested_config_keeps_its_default():

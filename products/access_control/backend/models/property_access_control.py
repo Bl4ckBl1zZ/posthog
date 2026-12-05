@@ -23,8 +23,7 @@ class PropertyAccessControl(UUIDModel):
     property_definition = models.ForeignKey(
         "event_definitions.PropertyDefinition",
         on_delete=models.CASCADE,
-        related_name="property_access_controls",
-        related_query_name="property_access_controls",
+        related_name="+",
         null=True,
     )
 
@@ -48,10 +47,6 @@ class PropertyAccessControl(UUIDModel):
     )
 
     # metadata
-    created_by = models.ForeignKey(
-        "posthog.User",
-        on_delete=models.SET_NULL,
-        null=True,
-    )
+    created_by = models.ForeignKey("posthog.User", on_delete=models.SET_NULL, null=True, related_name="+")
     created_at: models.DateTimeField = models.DateTimeField(auto_now_add=True)
     updated_at: models.DateTimeField = models.DateTimeField(auto_now=True)

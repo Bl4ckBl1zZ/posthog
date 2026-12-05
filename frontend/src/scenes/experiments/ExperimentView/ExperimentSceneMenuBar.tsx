@@ -48,10 +48,11 @@ import {
     confirmUnfreezeExposure,
 } from 'products/experiments/frontend/experimentActions'
 import { isExperimentExposureFrozen, isExperimentPaused } from 'products/experiments/frontend/experimentStatus'
+import { getTotalExposures } from 'products/experiments/frontend/health/exposureHealth'
+import { isLegacyExperiment } from 'products/experiments/frontend/utils'
 
 import { experimentLogic } from '../experimentLogic'
 import { modalsLogic } from '../modalsLogic'
-import { isLegacyExperiment } from '../utils'
 
 const RESOURCE_TYPE = 'experiment'
 
@@ -70,6 +71,7 @@ function ExperimentSceneMenuBarInner(): JSX.Element | null {
         isExperimentLaunched,
         isExperimentStopped,
         isCreatingExperimentDashboard,
+        exposures,
         freezeExposureLoading,
         unfreezeExposureLoading,
         showDebugPanel,
@@ -262,7 +264,9 @@ function ExperimentSceneMenuBarInner(): JSX.Element | null {
                             {showFreezeExposure && (
                                 <SceneMenuBarItem
                                     opensFloatingUi
-                                    onClick={() => confirmFreezeExposure(() => freezeExposure())}
+                                    onClick={() =>
+                                        confirmFreezeExposure(() => freezeExposure(), getTotalExposures(exposures))
+                                    }
                                     disabled={freezeExposureLoading}
                                     tooltip={freezeExposureLoading ? 'Freezing exposure…' : undefined}
                                     data-attr={`${RESOURCE_TYPE}-menubar-freeze-exposure`}

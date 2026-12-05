@@ -65,9 +65,20 @@ export function compileLeafRegex(pattern: unknown): RE2 | null {
     }
 }
 
+const NEGATED_OPERATORS: ReadonlySet<string> = new Set([
+    'is_not',
+    'not_in',
+    'not_icontains',
+    'not_starts_with',
+    'not_ends_with',
+    'not_regex',
+])
+
+/** `missingMatchesNegated` gives a missing value HogQL's meaning: it matches every negated operator. */
 export function matchPropertyFilter(
     filter: PropertyFilterLeaf,
-    overrideValue: string | number | boolean | null | undefined
+    overrideValue: string | number | boolean | null | undefined,
+    missingMatchesNegated: boolean = false
 ): boolean {
     const operator = (filter.operator ?? 'exact') as SupportedPropertyOperator
     const value = filter.value
@@ -79,9 +90,9 @@ export function matchPropertyFilter(
         return overrideValue === undefined || overrideValue === null || overrideValue === ''
     }
 
-    // For every remaining operator, a missing override never matches.
+    // For every remaining operator, a missing override never matches unless the caller opts into HogQL semantics.
     if (overrideValue === undefined || overrideValue === null) {
-        return false
+        return missingMatchesNegated && NEGATED_OPERATORS.has(operator)
     }
 
     // A missing filter value never matches either — without this guard, the
@@ -151,7 +162,6 @@ function matchExact(value: PropertyFilterLeaf['value'], overrideValue: string | 
     return String(value).toLowerCase() === String(overrideValue).toLowerCase()
 }
 
-// Mirrors `is_truthy_or_falsy_property_value` in posthog/queries/base.py.
 function isTruthyOrFalsyValue(v: unknown): boolean {
     if (v === true || v === false) {
         return true

@@ -1,14 +1,20 @@
 import os
 import json
+import base64
+import datetime as dt
 from uuid import uuid4
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import APIBaseTest, ClickhouseTestMixin
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
 
 from parameterized import parameterized
 from rest_framework import status
 
 from posthog.schema import (
+    CachedLogsQueryResponse,
     DateRange,
     FilterLogicalOperator,
     HogQLFilters,
@@ -31,6 +37,7 @@ from posthog.test.persons import create_person
 
 from products.logs.backend.logs_query_runner import LogsQueryRunner
 from products.logs.backend.models import TeamLogsConfig
+from products.logs.backend.presentation.views.api import LogsViewSet
 
 
 class TestAttributeFilters(APIBaseTest):
@@ -602,7 +609,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertEqual(response.status_code, expected_status)
         return response.json() if expected_status == status.HTTP_200_OK else response
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_logs_integration_exact_limit(self):
         # query matches exactly 50 results from the test data
         query_params = {
@@ -617,7 +624,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertFalse(response["hasMore"])
         self.assertEqual(len(queries), 1)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_logs_integration_one_more(self):
         # query matches exactly 51 results from the test data
         query_params = {
@@ -632,7 +639,36 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertTrue(response["hasMore"])
         self.assertEqual(len(queries), 1)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
+    def test_logs_integration_null_limit_uses_the_default(self):
+        query_params = {
+            "dateRange": {"date_from": "2025-12-16 10:32:36.178572Z", "date_to": None},
+            "limit": None,
+            "filterGroup": {"type": "AND", "values": [{"type": "AND", "values": []}]},
+        }
+
+        response = self._make_logs_api_request(query_params)
+        self.assertEqual(len(response["results"]), 51)
+        self.assertFalse(response["hasMore"])
+
+    @parameterized.expand(
+        [
+            ("query_string", "query", "abc"),
+            ("query_negative", "query", -1),
+            ("group_by_string", "group-by", "abc"),
+            ("group_by_zero", "group-by", 0),
+        ]
+    )
+    def test_logs_rejects_a_bad_limit(self, _name: str, action: str, limit: str | int) -> None:
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/logs/{action}",
+            data={"query": {"dateRange": {"date_from": "-1h"}, "limit": limit}},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(response.json()["attr"], "limit")
+
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_logs_slicing(self):
         # should slice the query, only return 100 results first time, then get the rest
         query_params = {
@@ -652,7 +688,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
             ("naive", "2025-12-16T00:00:00"),
         ]
     )
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_live_tail_checkpoint_iso_string(self, _name, checkpoint):
         query_params = {
             "dateRange": {"date_from": "2025-12-16 09:32:36.178572Z", "date_to": None},
@@ -665,7 +701,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         response = self._make_logs_api_request(query_params)
         self.assertGreater(len(response["results"]), 0)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_resource_filters(self):
         query_params = {
             "dateRange": {"date_from": "2025-12-16 09:32:36.178572Z", "date_to": None},
@@ -700,7 +736,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertEqual(len(response["results"]), 1)
         self.assertEqual(len(queries), 2)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_resource_negative_filters(self):
         query_params = {
             "dateRange": {"date_from": "2025-12-16 09:32:36.178572Z", "date_to": None},
@@ -735,8 +771,16 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertEqual(len(response["results"]), 0)
         self.assertEqual(len(queries), 2)
 
-    @freeze_time("2025-12-16T10:33:00Z")
-    def test_multiple_negative_resource_attribute_filters(self):
+    @parameterized.expand(
+        [
+            ("is_not", "envoy"),
+            # The negative path flips each operator to its positive form and excludes what that form
+            # matches, so an operator without a positive complement returns the opposite of the filter.
+            ("not_icontains_multi", ["envoy"]),
+        ]
+    )
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
+    def test_multiple_negative_resource_attribute_filters(self, container_operator, container_value):
         # Two negative resource attribute filters on disjoint values (no log has both an envoy
         # container AND the kube-system namespace). The fix exists so a resource is excluded when
         # it matches ANY of the negative filters, not just when it matches every one. Pre-fix this
@@ -752,8 +796,8 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
                         "values": [
                             {
                                 "key": "k8s.container.name",
-                                "value": "envoy",
-                                "operator": "is_not",
+                                "value": container_value,
+                                "operator": container_operator,
                                 "type": "log_resource_attribute",
                             },
                             {
@@ -775,7 +819,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertGreater(len(results), 0)
         # neither excluded value appears anywhere — proves OR semantics
         for result in results:
-            self.assertNotEqual(result["resource_attributes"].get("k8s.container.name"), "envoy")
+            self.assertNotIn("envoy", result["resource_attributes"].get("k8s.container.name", ""))
             self.assertNotEqual(result["resource_attributes"].get("k8s.namespace.name"), "kube-system")
         # both excluded groups exist in the test data, so the result count must be strictly less than
         # the unfiltered count. Pre-fix this would have returned every log in range (since no resource
@@ -788,6 +832,59 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
             }
         )
         self.assertLess(len(results), len(unfiltered["results"]))
+
+    @time_machine.travel("2025-11-21T00:00:00Z", tick=False)
+    def test_semver_neq_resource_attribute_filter_excludes_only_the_matching_version(self):
+        # The shared fixture holds no semver-shaped resource attribute, so this test inserts its own
+        # resources. The class shares one team and ClickHouse keeps rows between tests, so the rows
+        # sit on 2025-11-20, which is outside the date range of every other test in this class.
+        versions = {"matching": "1.2.3", "other": "2.0.0", "non_semver": "latest", "absent": None}
+        rows = []
+        for body, version in versions.items():
+            resource_attributes = {"service.name": "semver-neq-test-svc"}
+            if version is not None:
+                resource_attributes["service.version"] = version
+            rows.append(
+                {
+                    "uuid": str(uuid4()),
+                    "team_id": self.team.id,
+                    "timestamp": "2025-11-20 10:00:00.000000",
+                    "observed_timestamp": "2025-11-20 10:00:01.000000",
+                    "body": body,
+                    "severity_text": "info",
+                    "severity_number": 9,
+                    "service_name": "semver-neq-test-svc",
+                    "resource_attributes": resource_attributes,
+                    "attributes_map_str": {},
+                }
+            )
+        payload = "\n".join(json.dumps(row) for row in rows)
+        sync_execute(f"INSERT INTO logs FORMAT JSONEachRow\n{payload}")
+
+        response = self._make_logs_api_request(
+            {
+                "dateRange": {"date_from": "2025-11-20T00:00:00Z", "date_to": "2025-11-21T00:00:00Z"},
+                "limit": 10,
+                "filterGroup": {
+                    "type": "AND",
+                    "values": [
+                        {
+                            "type": "AND",
+                            "values": [
+                                {
+                                    "key": "service.version",
+                                    "value": "1.2.3",
+                                    "operator": "semver_neq",
+                                    "type": "log_resource_attribute",
+                                }
+                            ],
+                        }
+                    ],
+                },
+            }
+        )
+
+        self.assertEqual({result["body"] for result in response["results"]}, {"other", "non_semver", "absent"})
 
     def _run_log_attribute_filter(self, operator: PropertyOperator, mode: PropertyGroupsMode) -> list[dict]:
         query = LogsQuery(
@@ -821,7 +918,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         return runner.calculate().results
 
     @parameterized.expand([(PropertyGroupsMode.OPTIMIZED,), (PropertyGroupsMode.DISABLED,)])
-    @freeze_time("2025-12-18T03:00:00Z")
+    @time_machine.travel("2025-12-18T03:00:00Z", tick=False)
     def test_log_attribute_filter_resolves_regardless_of_property_groups_mode(self, mode: PropertyGroupsMode):
         # The seed data has 1000 logs with logtag="F" and 11 without. A log-attribute filter must resolve the
         # type-suffixed key (logtag__str) to its physical Map column for every property-groups mode — otherwise an
@@ -838,7 +935,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertTrue(all(r["attributes"].get("logtag") == "F" for r in exact_results))
         self.assertEqual(len(exact_results), 1000)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_resource_negative_attribute_filters(self):
         query_params = {
             "dateRange": {"date_from": "2025-12-16 09:00:36.178572Z", "date_to": None},
@@ -872,7 +969,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertEqual(len(response["results"]), 99)
         self.assertEqual(len(queries), 2)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_resource_number_filters(self):
         query_params = {
             "dateRange": {"date_from": "-2h", "date_to": "2025-12-16 09:10:36.178572Z"},
@@ -900,7 +997,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertEqual(len(response["results"]), 10)
         self.assertEqual(len(queries), 2)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_trace_and_span_ids_returned_as_hex(self):
         query_params = {
             "dateRange": {"date_from": "2025-12-16 09:01:22.139425Z", "date_to": "2025-12-16 09:01:22.139426Z"},
@@ -961,7 +1058,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_resource_fingerprint_integration(self):
         """Integration test for resource fingerprint queries using actual test data"""
         # First, get logs with a specific resource attribute to identify a resource fingerprint
@@ -1030,7 +1127,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
             "filterGroup": {"type": "AND", "values": [{"type": "AND", "values": []}]},
         }
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_single_day_no_boundary(self):
         """Query entirely within Dec 15 — should only return Dec 15 logs."""
         bodies = self._boundary_bodies(self._boundary_query("2025-12-15 00:00:00Z", "2025-12-16 00:00:00Z"))
@@ -1041,7 +1138,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertNotIn("boundary-log-dec14-noon", bodies)
         self.assertNotIn("boundary-log-dec16-midnight-exact", bodies)
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_cross_midnight_dec15_to_dec16(self):
         """Query spanning 23:59 Dec 15 → 00:01 Dec 16 crosses the day boundary."""
         bodies = self._boundary_bodies(self._boundary_query("2025-12-15 23:59:00Z", "2025-12-16 00:00:012Z"))
@@ -1055,7 +1152,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         # Earlier Dec 15 morning should NOT match (outside timestamp range)
         self.assertNotIn("boundary-log-dec15-morning", bodies)
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_exactly_midnight_from(self):
         """date_from exactly at midnight — toStartOfDay still equals that day."""
         bodies = self._boundary_bodies(self._boundary_query("2025-12-16 00:00:00Z", "2025-12-16 00:00:012Z"))
@@ -1065,7 +1162,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         # Dec 15 logs should NOT appear (time_bucket Dec 15 < toStartOfDay(Dec 16))
         self.assertNotIn("boundary-log-dec15-2359", bodies)
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_exactly_midnight_to(self):
         """date_to exactly at midnight Dec 17 — toStartOfDay(date_to) = Dec 17, so Dec 17 time_bucket included."""
         bodies = self._boundary_bodies(self._boundary_query("2025-12-17 00:00:00Z", "2025-12-17 00:00:00.000002Z"))
@@ -1074,7 +1171,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         # Dec 16 logs should NOT appear
         self.assertNotIn("boundary-log-dec16-midnight-exact", bodies)
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_multi_day_span(self):
         """Query spanning Dec 14 noon → Dec 18 early should include all boundary logs."""
         bodies = self._boundary_bodies(self._boundary_query("2025-12-14 00:00:00Z", "2025-12-19 00:00:00Z"))
@@ -1093,7 +1190,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         }
         self.assertEqual(bodies, expected)
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_narrow_window_around_midnight(self):
         """Very narrow window: last microsecond of Dec 15 → first microsecond of Dec 16.
         Both days' time_buckets must be scanned."""
@@ -1104,7 +1201,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertIn("boundary-log-dec16-midnight-exact", bodies)
         self.assertIn("boundary-log-dec16-midnight-plus1us", bodies)
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_excludes_outside_days(self):
         """Query for Dec 15 only — Dec 14 and Dec 16+ must not appear."""
         bodies = self._boundary_bodies(self._boundary_query("2025-12-15 00:00:00Z", "2025-12-16 00:00:00Z"))
@@ -1113,7 +1210,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertNotIn("boundary-log-dec17-midnight-exact", bodies)
         self.assertNotIn("boundary-log-dec18-early", bodies)
 
-    @freeze_time("2025-12-19T00:00:00Z")
+    @time_machine.travel("2025-12-19T00:00:00Z", tick=False)
     def test_time_bucket_date_to_midday_does_not_leak_next_day(self):
         """date_to in the middle of Dec 17 — Dec 18 logs must NOT appear."""
         bodies = self._boundary_bodies(self._boundary_query("2025-12-17 00:00:00Z", "2025-12-17 15:00:00Z"))
@@ -1122,7 +1219,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertIn("boundary-log-dec17-afternoon", bodies)
         self.assertNotIn("boundary-log-dec18-early", bodies)
 
-    @freeze_time("2025-12-18T12:00:00Z")
+    @time_machine.travel("2025-12-18T12:00:00Z", tick=False)
     def test_relative_date_from_keeps_exact_window(self):
         # "-1d" must mean exactly 24 hours back, not "since midnight yesterday": the count and
         # sparkline runners resolve day-level presets exactly, so a midnight-snapped list would
@@ -1157,7 +1254,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
 
         self.assertEqual(LogsViewSet._normalize_filter_group(input_value), expected)
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_query_with_flat_filter_group(self):
         """The query endpoint normalizes flat filter arrays to nested PropertyGroupFilter."""
         query_params = {
@@ -1177,7 +1274,7 @@ class TestLogsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         for result in response["results"]:
             self.assertIn("efs-csi-node", result["resource_attributes"].get("k8s.pod.name", ""))
 
-    @freeze_time("2025-12-16T10:33:00Z")
+    @time_machine.travel("2025-12-16T10:33:00Z", tick=False)
     def test_query_with_empty_flat_filter_group(self):
         """Empty flat filter array should return results (no filtering)."""
         query_params = {
@@ -1291,6 +1388,7 @@ class TestLogsPersonIdFilter(_LogsScopeFilterTestMixin, ClickhouseTestMixin, API
         [
             ("single_key", ["team_ref"], {"team_ref"}),
             ("multiple_keys", ["team_ref", "account_ref"], {"team_ref", "account_ref"}),
+            ("flattened_json_key", ["attributes.personId"], {"attributes.personId"}),
         ]
     )
     def test_person_id_respects_configured_attribute_keys(
@@ -1307,6 +1405,7 @@ class TestLogsPersonIdFilter(_LogsScopeFilterTestMixin, ClickhouseTestMixin, API
             [
                 self._log_row("person-id-test-cfg", attribute_key="team_ref"),
                 self._log_row("person-id-test-cfg", attribute_key="account_ref"),
+                self._log_row("person-id-test-cfg", attribute_key="attributes.personId"),
             ]
         )
 
@@ -1511,3 +1610,95 @@ class TestLogsSessionIdFilter(_LogsScopeFilterTestMixin, ClickhouseTestMixin, AP
         )
         self.assertEqual(group_by_response.status_code, status.HTTP_200_OK)
         self.assertEqual(group_by_response.json()["total_logs"], 1)
+
+
+class TestLogsQueryCachedResponse(APIBaseTest):
+    def test_cursor_from_cached_string_timestamps(self):
+        rows = [
+            {"uuid": uuid, "timestamp": timestamp}
+            for uuid, timestamp in [
+                ("01", "2026-06-02T08:00:00.300000+00:00"),
+                ("02", "2026-06-02T08:00:00.200000+00:00"),
+                ("03", "2026-06-02T08:00:00.100000+00:00"),
+            ]
+        ]
+        now = dt.datetime.now(dt.UTC)
+        cached = CachedLogsQueryResponse(
+            cache_key="key",
+            is_cached=True,
+            last_refresh=now,
+            next_allowed_client_refresh=now,
+            timezone="UTC",
+            results=rows,
+        )
+        with patch("products.logs.backend.presentation.views.api.LogsQueryRunner.run", return_value=cached):
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/logs/query",
+                {"query": {"limit": 2, "dateRange": {"date_from": "-10m"}}},
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        cursor = json.loads(base64.b64decode(response.json()["nextCursor"]))
+        self.assertEqual(cursor, {"timestamp": "2026-06-02T08:00:00.200000+00:00", "uuid": "02"})
+
+
+_IS_SET_LEAF = {"key": "k", "operator": "is_set", "type": "log_attribute"}
+
+
+class TestFilterAnalyticsProps(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("no_group", None, False),
+            ("empty_group_from_app", {"type": "AND", "values": []}, False),
+            ("empty_nested_group_from_app", {"type": "AND", "values": [{"type": "AND", "values": []}]}, False),
+            ("valueless_filter", {"type": "AND", "values": [{"type": "AND", "values": [_IS_SET_LEAF]}]}, True),
+            ("empty_flat_list_from_mcp", [], False),
+            ("flat_list_from_mcp", [_IS_SET_LEAF], True),
+        ]
+    )
+    def test_has_filter_group_ignores_empty_groups(self, _name, filter_group, expected):
+        props = LogsViewSet._filter_analytics_props({"filterGroup": filter_group})
+        self.assertEqual(props["has_filter_group"], expected)
+
+
+class TestLogsQueryExecutedEvent(APIBaseTest):
+    @parameterized.expand(
+        [
+            ("plain", {"filterGroup": {"type": "AND", "values": []}}, "none", None, "unknown"),
+            ("session_scoped", {"sessionId": "some-session"}, "session", None, "unknown"),
+            ("person_scoped", {"personId": "some-person"}, "person", "initial_load", "initial_load"),
+            ("unrecognised_trigger", {}, "none", "made_up", "unknown"),
+        ]
+    )
+    def test_event_reports_query_scope_and_trigger(self, _name, query_extra, scope, sent_trigger, trigger):
+        now = dt.datetime.now(dt.UTC)
+        empty = CachedLogsQueryResponse(
+            cache_key="key",
+            is_cached=True,
+            last_refresh=now,
+            next_allowed_client_refresh=now,
+            timezone="UTC",
+            results=[],
+        )
+        with (
+            patch("products.logs.backend.presentation.views.api.LogsQueryRunner.run", return_value=empty),
+            patch("products.logs.backend.presentation.views.api.team_has_logs", return_value=True),
+            patch("products.logs.backend.presentation.views.api.report_user_action") as mock_report,
+        ):
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/logs/query",
+                {
+                    "query": {"dateRange": {"date_from": "-10m"}, **query_extra},
+                    **({"trigger": sent_trigger} if sent_trigger else {}),
+                },
+                format="json",
+            )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        event, properties = mock_report.call_args[0][1:3]
+        self.assertEqual(event, "logs query executed")
+        self.assertEqual(
+            {k: properties[k] for k in ("scope", "trigger", "has_filter_group")},
+            {"scope": scope, "trigger": trigger, "has_filter_group": False},
+        )
+        self.assertIsInstance(properties["duration_ms"], int)
+        self.assertGreaterEqual(properties["duration_ms"], 0)

@@ -1,16 +1,17 @@
-import { GetObjectCommand, NoSuchKey, S3Client } from '@aws-sdk/client-s3'
+import { GetObjectCommand, NoSuchKey, S3Client, S3ServiceException } from '@aws-sdk/client-s3'
 import { ClickHouseClient } from '@clickhouse/client'
 import snappy from 'snappy'
 
 import { PostgresRouter, PostgresUse } from '~/common/utils/db/postgres'
 import { logger, serializeError } from '~/common/utils/logger'
 import { ValidRetentionPeriods } from '~/ingestion/pipelines/sessionreplay/shared/constants'
-import { SessionFeatureStore } from '~/ingestion/pipelines/sessionreplay/shared/features/session-feature-store'
 import { createDeletionBlockMetadata } from '~/ingestion/pipelines/sessionreplay/shared/metadata/session-block-metadata'
 import { SessionMetadataStore } from '~/ingestion/pipelines/sessionreplay/shared/metadata/session-metadata-store'
 
+import { blockRefEncoder, decodeBlockRef } from './block-refs'
+import { ClickHouseCredential } from './clickhouse-credential'
 import { RecordingApiMetrics } from './metrics'
-import { KeyStore, RecordingBlock, RecordingDecryptor, SessionKeyDeletedError } from './types'
+import { KeyStore, RecordingBlock, RecordingDecryptor, SessionKey, SessionKeyDeletedError } from './types'
 
 export interface GetBlockParams {
     sessionId: string
@@ -19,12 +20,23 @@ export interface GetBlockParams {
     startByte: number
     endByte: number
     decompress?: boolean
+    // A caller that already read the session key passes it, so the block is decrypted without a second lookup.
+    sessionKey?: SessionKey
+    // The public block route's role cannot list the bucket, so S3 answers a missing key with AccessDenied there.
+    accessDeniedMeansMissing?: boolean
+    // Aborts the S3 request and the body read, so a stalled read cannot hold the caller's byte budget.
+    timeoutMs?: number
 }
 
-export type GetBlockResult =
-    | { ok: true; data: Buffer }
-    | { ok: false; error: 'not_found' }
-    | { ok: false; error: 'deleted'; deletedAt?: number; deletedBy: string }
+export type RecordingDeletedResult = { ok: false; error: 'deleted'; deletedAt?: number; deletedBy: string }
+
+export type GetBlockResult = { ok: true; data: Buffer } | { ok: false; error: 'not_found' } | RecordingDeletedResult
+
+export type BlockAdmission = 'ok' | 'too_large' | 'busy'
+
+export type GetBlockByRefResult = GetBlockResult | { ok: false; error: Exclude<BlockAdmission, 'ok'> }
+
+export type ListedBlock = RecordingBlock & { ref?: string }
 
 export type DeleteRecordingResult =
     | { sessionId: string; ok: true; status: 'deleted'; deletedAt: number; deletedBy: string }
@@ -38,6 +50,13 @@ interface BlockListingRow {
     block_urls: string[]
 }
 
+function deletionOf(sessionKey: SessionKey): RecordingDeletedResult | null {
+    if (sessionKey.sessionState !== 'deleted') {
+        return null
+    }
+    return { ok: false, error: 'deleted', deletedAt: sessionKey.deletedAt, deletedBy: sessionKey.deletedBy ?? '' }
+}
+
 export class RecordingService {
     constructor(
         private s3Client: S3Client,
@@ -46,9 +65,8 @@ export class RecordingService {
         private keyStore: KeyStore,
         private decryptor: RecordingDecryptor,
         private metadataStore?: SessionMetadataStore,
-        private featureStore?: SessionFeatureStore,
         private postgres?: PostgresRouter,
-        private clickhouse?: ClickHouseClient
+        private clickhouse?: { client: ClickHouseClient; credential: ClickHouseCredential }
     ) {}
 
     validateS3Key(key: string): boolean {
@@ -85,7 +103,9 @@ export class RecordingService {
                 range: `bytes=${startByte}-${endByte}`,
             })
 
-            const response = await this.s3Client.send(command)
+            const response = params.timeoutMs
+                ? await this.s3Client.send(command, { abortSignal: AbortSignal.timeout(params.timeoutMs) })
+                : await this.s3Client.send(command)
 
             if (!response.Body) {
                 logger.debug('[RecordingService] S3 returned no body', { key })
@@ -99,11 +119,9 @@ export class RecordingService {
                 bytesReceived: bodyContents.length,
             })
 
-            const { data, sessionState } = await this.decryptor.decryptBlock(
-                sessionId,
-                teamId,
-                Buffer.from(bodyContents)
-            )
+            const { data, sessionState } = params.sessionKey
+                ? this.decryptor.decryptBlockWithKey(sessionId, teamId, Buffer.from(bodyContents), params.sessionKey)
+                : await this.decryptor.decryptBlock(sessionId, teamId, Buffer.from(bodyContents))
 
             logger.debug('[RecordingService] Decrypted block', {
                 sessionId,
@@ -147,6 +165,22 @@ export class RecordingService {
                 return { ok: false, error: 'not_found' }
             }
 
+            // Elsewhere AccessDenied is a real permission fault and stays an error. The separate metric result keeps a public
+            // role fault visible on the dashboard.
+            if (
+                params.accessDeniedMeansMissing &&
+                error instanceof S3ServiceException &&
+                error.name === 'AccessDenied'
+            ) {
+                logger.warn('[RecordingService] S3 denied the read, treating the block as missing', {
+                    key,
+                    teamId,
+                    sessionId,
+                })
+                RecordingApiMetrics.observeGetBlock('access_denied', (performance.now() - startTime) / 1000, 'unknown')
+                return { ok: false, error: 'not_found' }
+            }
+
             if (error instanceof SessionKeyDeletedError) {
                 logger.info('[RecordingService] Session key has been deleted', {
                     teamId,
@@ -163,17 +197,68 @@ export class RecordingService {
         }
     }
 
+    // Reports a deletion the key store recorded before ClickHouse learns of it through Kafka, and names each block of an
+    // encrypted session with a ref the browser can fetch and cache. Cleartext sessions have no key to derive refs from.
+    // Call it only for a session that has blocks; a session without any has no key worth reading yet.
+    async annotateBlocks(
+        sessionId: string,
+        teamId: number,
+        blocks: RecordingBlock[]
+    ): Promise<RecordingDeletedResult | ListedBlock[]> {
+        const sessionKey = await this.keyStore.getKey(sessionId, teamId)
+        const deletion = deletionOf(sessionKey)
+        if (deletion) {
+            return deletion
+        }
+        if (sessionKey.sessionState !== 'ciphertext') {
+            return blocks
+        }
+        const encodeRef = blockRefEncoder(sessionKey.plaintextKey)
+        return blocks.map((block) => ({
+            ...block,
+            ref: encodeRef({ teamId, sessionId, key: block.key, startByte: block.start_byte, endByte: block.end_byte }),
+        }))
+    }
+
+    // `admit` sees the block's size before the S3 read and can refuse it.
+    async getBlockByRef(
+        teamId: number,
+        sessionId: string,
+        ref: string,
+        admit: (bytes: number) => BlockAdmission = () => 'ok',
+        timeoutMs?: number
+    ): Promise<GetBlockByRefResult> {
+        const sessionKey = await this.keyStore.getKey(sessionId, teamId)
+        const deletion = deletionOf(sessionKey)
+        if (deletion) {
+            return deletion
+        }
+        const location =
+            sessionKey.sessionState === 'ciphertext'
+                ? decodeBlockRef(sessionKey.plaintextKey, ref, teamId, sessionId)
+                : null
+        if (!location || !this.validateS3Key(location.key)) {
+            return { ok: false, error: 'not_found' }
+        }
+        const admission = admit(location.endByte - location.startByte + 1)
+        if (admission !== 'ok') {
+            return { ok: false, error: admission }
+        }
+        return this.getBlock({ sessionId, teamId, ...location, sessionKey, accessDeniedMeansMissing: true, timeoutMs })
+    }
+
     async listBlocks(sessionId: string, teamId: number): Promise<RecordingBlock[]> {
         if (!this.clickhouse) {
             throw new Error('ClickHouse client not initialized')
         }
+        const { client, credential } = this.clickhouse
 
         const startTime = performance.now()
 
         logger.debug('[RecordingService] listBlocks request', { teamId, sessionId })
 
         try {
-            const result = await this.clickhouse.query({
+            const result = await client.query({
                 query: `/* team_id:${teamId} query_type:recording_api_list_blocks */ SELECT
                         min(min_first_timestamp) as start_time,
                         groupArrayArray(block_first_timestamps) as block_first_timestamps,
@@ -196,6 +281,7 @@ export class RecordingService {
                     session_id: sessionId,
                 },
                 format: 'JSONEachRow',
+                auth: await credential.auth(),
                 clickhouse_settings: {
                     date_time_output_format: 'iso',
                     log_comment: JSON.stringify({
@@ -321,6 +407,10 @@ export class RecordingService {
 
         await this.propagateDeletion(
             deleted.map((r) => r.sessionId),
+            // A shred that already happened still gets its derived data cleaned up. Cleanup is
+            // best-effort, so without this a failed pass is never retried: the next delete of the
+            // same recording reports already_deleted and skips it.
+            [...deleted, ...alreadyDeleted].map((r) => r.sessionId),
             teamId,
             deletedBy
         )
@@ -353,13 +443,18 @@ export class RecordingService {
      * Failures are non-fatal — the key shred already makes the recording unplayable (410).
      * Stale metadata from failed propagation is harmless but won't be automatically cleaned up.
      */
-    private async propagateDeletion(sessionIds: string[], teamId: number, deletedBy: string): Promise<void> {
-        if (sessionIds.length === 0) {
+    private async propagateDeletion(
+        sessionIds: string[],
+        cleanupSessionIds: string[],
+        teamId: number,
+        deletedBy: string
+    ): Promise<void> {
+        if (sessionIds.length === 0 && cleanupSessionIds.length === 0) {
             return
         }
         const [kafka, postgres, activity] = await Promise.allSettled([
             this.emitDeletionEvents(sessionIds, teamId),
-            this.deletePostgresRecords(sessionIds, teamId),
+            this.deletePostgresRecords(cleanupSessionIds, teamId),
             this.logActivity(sessionIds, teamId, deletedBy),
         ])
         if (kafka.status === 'rejected') {
@@ -386,12 +481,9 @@ export class RecordingService {
     }
 
     private async emitDeletionEvents(sessionIds: string[], teamId: number): Promise<void> {
-        await Promise.all([
-            this.metadataStore?.storeSessionBlocks(
-                sessionIds.map((sessionId) => createDeletionBlockMetadata(sessionId, teamId))
-            ),
-            this.featureStore?.storeDeletionMarkers(sessionIds.map((sessionId) => ({ sessionId, teamId }))),
-        ])
+        await this.metadataStore?.storeSessionBlocks(
+            sessionIds.map((sessionId) => createDeletionBlockMetadata(sessionId, teamId))
+        )
     }
 
     private async deletePostgresRecords(sessionIds: string[], teamId: number): Promise<void> {
@@ -399,7 +491,13 @@ export class RecordingService {
             return
         }
 
-        const tables = ['ee_single_session_summary', 'posthog_exportedrecording', 'posthog_comment'] as const
+        const tables = [
+            'ee_single_session_summary',
+            'posthog_exportedrecording',
+            'posthog_comment',
+            'replay_vision_replayobservation',
+            'posthog_exportedasset',
+        ] as const
         const results = await Promise.allSettled([
             this.postgres.query(
                 PostgresUse.COMMON_WRITE,
@@ -418,6 +516,59 @@ export class RecordingService {
                 `DELETE FROM posthog_comment WHERE team_id = $1 AND scope = 'recording' AND item_id = ANY($2)`,
                 [teamId, sessionIds],
                 'deleteRecordingComments'
+            ),
+            // One statement: the children's foreign keys are NO ACTION, so separate deletes would have to run child-first.
+            // The AsyncDeletion row (deletion_type 5 = Event) queues the observation's $recording_observed event for the ClickHouse sweep, atomically with the delete.
+            this.postgres.query(
+                PostgresUse.COMMON_WRITE,
+                `WITH observations AS (
+                     SELECT id FROM replay_vision_replayobservation
+                     WHERE team_id = $1 AND session_id = ANY($2)
+                 ), queued_events AS (
+                     INSERT INTO posthog_asyncdeletion (deletion_type, team_id, key, created_at)
+                     SELECT 5, $1, id::text, now() FROM observations
+                     ON CONFLICT DO NOTHING
+                 ), deleted_labels AS (
+                     DELETE FROM replay_vision_replayobservationlabel
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 ), deleted_views AS (
+                     DELETE FROM replay_vision_replayobservationview
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 ), deleted_matches AS (
+                     DELETE FROM replay_vision_visionalertmatch
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 ), deleted_media AS (
+                     DELETE FROM replay_vision_replayobservationmedia
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 ), deleted_dismissals AS (
+                     DELETE FROM replay_vision_replayobservationfeeddismissal
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 ), deleted_impressions AS (
+                     DELETE FROM replay_vision_replayobservationfeedimpression
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 ), deleted_ranks AS (
+                     DELETE FROM replay_vision_replayobservationrank
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 ), deleted_feed_entries AS (
+                     DELETE FROM replay_vision_replayhighlightfeedentry
+                     WHERE observation_id IN (SELECT id FROM observations)
+                 )
+                 DELETE FROM replay_vision_replayobservation
+                 WHERE id IN (SELECT id FROM observations)`,
+                [teamId, sessionIds],
+                'deleteReplayVisionObservations'
+            ),
+            // Expired, not deleted: the row is the only pointer to the stored object, which the expiry sweep needs.
+            this.postgres.query(
+                PostgresUse.COMMON_WRITE,
+                // `= ANY` over jsonb so the planner can use exportedasset_session; a subquery cannot.
+                `UPDATE posthog_exportedasset
+                 SET expires_after = now()
+                 WHERE team_id = $1
+                   AND expires_after > now()
+                   AND export_context -> 'session_recording_id' = ANY($2::jsonb[])`,
+                [teamId, sessionIds.map((sessionId) => JSON.stringify(sessionId))],
+                'expireRecordingExports'
             ),
         ])
 

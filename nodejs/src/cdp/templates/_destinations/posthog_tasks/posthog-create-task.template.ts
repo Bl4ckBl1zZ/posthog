@@ -34,11 +34,20 @@ if (not empty(inputs.model) and not empty(inputs.model.model)) {
 }
 
 if (not empty(inputs.repository)) {
-  payload.repository := inputs.repository
+  // Steps saved before the picker allowed several repositories hold one owner/repo string.
+  payload.repositories := typeof(inputs.repository) == 'array' ? inputs.repository : [inputs.repository]
 }
 
 if (not empty(inputs.connectors)) {
   payload.connectors := inputs.connectors
+}
+
+if (not empty(inputs.sandbox_environment)) {
+  payload.sandbox_environment := inputs.sandbox_environment
+}
+
+if (not empty(inputs.channel)) {
+  payload.channel := inputs.channel
 }
 
 if (not empty(inputs.skills)) {
@@ -71,7 +80,12 @@ if (response.status >= 400) {
   throw Error(f'Failed to create task ({response.status}): {apiErrorMessage(response)}')
 }
 
-return response.body
+let task := response.body
+if (not empty(task.run_id)) {
+  // Park the workflow step until the run finishes: the tasks runtime cap plus slack for its wake.
+  task.await := { 'max_wait': '190m', 'label': 'task' }
+}
+return task
 `,
     inputs_schema: [
         {
@@ -80,7 +94,8 @@ return response.body
             label: 'Instructions',
             secret: false,
             required: true,
-            description: 'What the agent should do. Supports variable templating.',
+            description:
+                'What the agent should do. Insert a value with braces, like `{person.properties.email}`. To use a literal brace, type `\\{`.',
         },
         {
             key: 'title',
@@ -101,11 +116,11 @@ return response.body
         {
             key: 'repository',
             type: 'task_repository',
-            label: 'Repository',
+            label: 'Repositories',
             secret: false,
             required: false,
             description:
-                'GitHub repository the agent works in, e.g. your-org/your-repo. Leave empty for no repository.',
+                'GitHub repositories the agent can work in, e.g. your-org/your-repo. Leave empty to give the agent no repository access.',
         },
         {
             key: 'connectors',
@@ -115,6 +130,16 @@ return response.body
             required: false,
             description:
                 'MCP servers the agent can use. Only servers shared with everyone in this project can be selected.',
+        },
+        {
+            key: 'sandbox_environment',
+            type: 'task_sandbox_environment',
+            label: 'Network access',
+            secret: false,
+            required: false,
+            templating: false,
+            description:
+                'Websites the agent can reach. By default it reaches only PostHog and trusted sources such as GitHub, npm and PyPI. Pick a cloud environment shared with the project, with no environment variables, to allow more.',
         },
         {
             key: 'skills',
@@ -147,6 +172,21 @@ return response.body
             default: 5,
             description:
                 'New runs are skipped while this many tasks from this workflow are still running. Protects against a burst of trigger events starting too many agents at once. Daily limits on how many tasks a workflow and project can create also apply.',
+        },
+        {
+            // A space is a Tasks concept the workflow editor has no picker for, so the field is
+            // hidden and set by the clients that know about spaces. The display name rides along
+            // after a pipe, like the Slack channel picker's "C123|#name": the API keeps the id and
+            // the clients read the name back without a second input to keep in step.
+            key: 'channel',
+            type: 'string',
+            label: 'Space',
+            secret: false,
+            required: false,
+            hidden: true,
+            templating: false,
+            description:
+                'Space the created task is filed into, as its id, optionally followed by "|" and the space name. Leave empty to file the task in no space.',
         },
         {
             // Only meaningful on a Slack-triggered workflow; the builder hides it for other

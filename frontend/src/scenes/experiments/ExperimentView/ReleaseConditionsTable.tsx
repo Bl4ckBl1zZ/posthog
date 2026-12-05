@@ -7,7 +7,7 @@ import { FeatureFlagLogicProps, featureFlagLogic } from 'scenes/feature-flags/fe
 import { FeatureFlagReleaseConditions } from 'scenes/feature-flags/FeatureFlagReleaseConditions'
 
 import { groupsModel } from '~/models/groupsModel'
-import { FeatureFlagGroupType } from '~/types'
+import { FeatureFlagFilters, FeatureFlagGroupType } from '~/types'
 
 import { experimentLogic } from '../experimentLogic'
 import { modalsLogic } from '../modalsLogic'
@@ -67,7 +67,8 @@ export function ReleaseConditionsModal(): JSX.Element {
                 <BindLogic logic={featureFlagLogic} props={{ id: experiment.feature_flag?.id ?? null }}>
                     <FeatureFlagReleaseConditions
                         id={`${experiment.feature_flag?.id}`}
-                        filters={featureFlag?.filters ?? []}
+                        // An experiment's flag is always v1: experiments create their own flags and cannot adopt another config version.
+                        filters={(featureFlag?.filters as FeatureFlagFilters | undefined) ?? { groups: [] }}
                         onChange={setFeatureFlagFilters}
                         nonEmptyFeatureFlagVariants={nonEmptyVariants}
                     />
@@ -87,8 +88,17 @@ export function ReleaseConditionsTable(): JSX.Element {
         {
             key: 'key',
             title: '',
-            render: function Key(_, _item, index): JSX.Element {
-                return <div className="font-semibold">{`Set ${index + 1}`}</div>
+            render: function Key(_, item, index): JSX.Element {
+                return (
+                    <div>
+                        <div className="font-semibold">{`Set ${index + 1}`}</div>
+                        {item.description && (
+                            <div className="text-muted text-xs whitespace-pre-wrap wrap-anywhere">
+                                {item.description}
+                            </div>
+                        )}
+                    </div>
+                )
             },
         },
         {
@@ -96,8 +106,8 @@ export function ReleaseConditionsTable(): JSX.Element {
             title: 'Rollout',
             render: function Key(_, item): JSX.Element {
                 const aggregationTargetName =
-                    experiment.filters.aggregation_group_type_index != null
-                        ? aggregationLabel(experiment.filters.aggregation_group_type_index).plural
+                    experiment.feature_flag?.filters?.aggregation_group_type_index != null
+                        ? aggregationLabel(experiment.feature_flag.filters.aggregation_group_type_index).plural
                         : 'users'
 
                 const releaseText = `${item.rollout_percentage ?? 0}% of ${aggregationTargetName}`

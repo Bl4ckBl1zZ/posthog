@@ -5,16 +5,14 @@ import hashlib
 import logging
 from collections.abc import Callable
 from datetime import datetime, timedelta
+from decimal import Decimal
 from time import monotonic
 from uuid import UUID
 
-from django.conf import settings
 from django.core.cache import cache
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
-
-import posthoganalytics
 
 from posthog.dataclasses import frozen
 from posthog.models import Team, User
@@ -28,8 +26,15 @@ from products.notebooks.backend.models import (
     NotebookNodeRun,
     NotebookWidgetInstance,
 )
-from products.notebooks.backend.sql_v2 import SQLV2KernelNotRunning, SQLV2PageError, fetch_sql_v2_page
-from products.notebooks.backend.sql_v2_state import extract_cells
+from products.notebooks.backend.sql_v2 import (
+    DELIVERY_DIRECT,
+    RESULT_CACHE_ROWS,
+    SQLV2KernelNotRunning,
+    SQLV2PageError,
+    fetch_sql_v2_page,
+)
+from products.notebooks.backend.sql_v2_direct import sync_direct_run
+from products.notebooks.backend.sql_v2_state import extract_cells, get_dataframe_owners
 from products.notebooks.backend.temporal.client import start_widget_generation_workflow
 from products.notebooks.backend.util import (
     _create_stable_markdown_node_id,
@@ -38,6 +43,7 @@ from products.notebooks.backend.util import (
     _iter_markdown_component_blocks,
     _parse_markdown_component_props,
 )
+from products.notebooks.backend.widget_analytics import record_reusable_widget_operation
 from products.notebooks.backend.widget_models import MAX_WIDGET_EFFECTIVE_PROMPT_LENGTH, MAX_WIDGET_PROMPT_LENGTH
 
 logger = logging.getLogger(__name__)
@@ -55,7 +61,6 @@ JOB_STALE_AFTER = timedelta(minutes=10)
 GENERATION_CANCELLATION_TTL_SECONDS = 60 * 15
 MAX_SCHEMA_CONTEXT_BYTES = 64 * 1_024
 MAX_INPUT_CONTRACT_BYTES = 512 * 1_024
-NOTEBOOK_GENERATED_WIDGETS_FLAG = "notebook-generated-widgets"
 
 _INPUT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
@@ -128,12 +133,16 @@ class WidgetStatus:
     error_detail: str | None
     artifact_url: str | None
     frame_names: list[str]
+    input_bindings: dict[str, object]
+    input_contract: list[dict[str, object]]
     current_version_id: UUID | None
+    pinned_version_id: UUID | None
     widget_id: UUID | None
     instance_id: UUID | None
     has_versions: bool
     active_job: WidgetJobState | None
     security_review: WidgetSecurityReviewState | None
+    is_reusable: bool
     error_code: str | None = None
     failure_phase: str | None = None
     build_hash: str | None = None
@@ -155,6 +164,7 @@ class WidgetVersionSummary:
     is_current: bool
     security_review: WidgetSecurityReviewState | None
     build_hash: str | None = None
+    generation_cost_usd: Decimal | None = None
 
 
 @frozen
@@ -263,7 +273,7 @@ def normalize_widget_inputs(inputs: list[str]) -> list[str]:
     return normalized
 
 
-def _widget_node_ids(content: object) -> set[str]:
+def widget_node_ids(content: object) -> set[str]:
     node_ids: set[str] = set()
     markdown = _get_markdown_notebook_markdown(content)
     if markdown is not None:
@@ -288,24 +298,13 @@ def _widget_node_ids(content: object) -> set[str]:
 def assert_widget_node_exists(notebook: Notebook, node_id: str) -> None:
     if len(node_id) > MAX_WIDGET_NODE_ID_LENGTH:
         raise WidgetError("This widget identifier is invalid.", "invalid_node_id")
-    if node_id in _widget_node_ids(notebook.content):
+    if node_id in widget_node_ids(notebook.content):
         return
     raise WidgetError("This generated widget is no longer in the notebook.", "node_not_found")
 
 
 def _dataframe_owners(notebook: Notebook) -> dict[str, str]:
-    cells = extract_cells(notebook.content)
-    eligible_cells = [cell for cell in cells if _INPUT_NAME.fullmatch(cell.dataframe_name)]
-    preferred_owners: dict[str, str] = {}
-    for cell_type in ("sql", "python"):
-        for cell in eligible_cells:
-            if cell.cell_type == cell_type:
-                preferred_owners.setdefault(cell.dataframe_name, cell.node_id)
-    owners: dict[str, str] = {}
-    for cell in eligible_cells:
-        if preferred_owners.get(cell.dataframe_name) == cell.node_id:
-            owners.setdefault(cell.dataframe_name, cell.node_id)
-    return owners
+    return get_dataframe_owners(extract_cells(notebook.content))
 
 
 def infer_widget_inputs(notebook: Notebook, node_id: str) -> list[str]:
@@ -335,6 +334,8 @@ def inspect_widget_inputs(
     inputs: list[str],
     authorize_run: Callable[[NotebookNodeRun], None],
     node_id: str | None = None,
+    *,
+    skip_unready: bool = False,
 ) -> WidgetInputInspection:
     normalized_inputs = normalize_widget_inputs(inputs)
     if node_id is not None:
@@ -353,7 +354,7 @@ def inspect_widget_inputs(
     )
     runs = {run.node_id: run for run in run_queryset.defer("envelope")}
     unresolved = [name for name in normalized_inputs if owners[name] not in runs]
-    if unresolved:
+    if unresolved and not skip_unready:
         raise WidgetConflictError(
             f'Run the cell that creates "{unresolved[0]}" before generating this widget.',
             "input_not_ready",
@@ -426,6 +427,7 @@ def _version_input_contract(contract: list[dict[str, object]]) -> list[dict[str,
         {
             "slot": item.get("slot"),
             "sourceName": item.get("sourceName"),
+            "columns": item.get("columns", []),
             "schemaHash": item.get("schemaHash"),
         }
         for item in contract
@@ -454,41 +456,13 @@ def _is_ai_usage_limited(team_api_token: str) -> bool:
     return is_team_over_ai_credit_budget(team_api_token)
 
 
-def is_notebook_widget_enabled(user: User | None) -> bool:
-    if settings.DEBUG or settings.TEST:
-        return True
-    if user is None or not user.distinct_id:
-        return False
-    organization = getattr(user, "organization", None)
-    if organization is None:
-        return bool(
-            posthoganalytics.feature_enabled(
-                NOTEBOOK_GENERATED_WIDGETS_FLAG,
-                user.distinct_id,
-                only_evaluate_locally=False,
-                send_feature_flag_events=False,
-            )
-        )
-    organization_id = str(organization.id)
-    return bool(
-        posthoganalytics.feature_enabled(
-            NOTEBOOK_GENERATED_WIDGETS_FLAG,
-            user.distinct_id,
-            groups={"organization": organization_id},
-            group_properties={"organization": {"id": organization_id}},
-            only_evaluate_locally=False,
-            send_feature_flag_events=False,
-        )
-    )
-
-
 def _display_name(prompt: str) -> str:
     return prompt if len(prompt) <= 80 else f"{prompt[:77].rstrip()}..."
 
 
 def _ensure_widget_instance(*, notebook: Notebook, node_id: str, prompt: str, user_id: int) -> NotebookWidgetInstance:
-    from products.canvas.backend import (  # noqa: PLC0415 — keeps Canvas build imports off notebook startup
-        notebook_integration as canvas_facade,
+    from products.canvas.backend.facade import (  # noqa: PLC0415 — keeps Canvas build imports off notebook startup
+        notebooks as canvas_facade,
     )
     from products.tasks.backend.facade import (  # noqa: PLC0415 — keeps Tasks imports off notebook startup
         api as tasks_facade,
@@ -511,7 +485,6 @@ def _ensure_widget_instance(*, notebook: Notebook, node_id: str, prompt: str, us
             user_id=user_id,
             channel_id=channel_id,
             name=_display_name(prompt),
-            context=prompt,
         )
         widget = GeneratedWidget.objects.for_team(notebook.team_id).create(
             team_id=notebook.team_id,
@@ -647,6 +620,33 @@ def _reconcile_stale_generation_job(job: GeneratedWidgetGenerationJob) -> None:
         job.refresh_from_db()
 
 
+def _improvement_input_contract(
+    instance: NotebookWidgetInstance,
+    base_version: GeneratedWidgetVersion,
+    inspection: WidgetInputInspection,
+) -> list[dict[str, object]]:
+    available = {item.name: item.contract for item in inspection.resolved_inputs}
+    bindings = instance.input_bindings if isinstance(instance.input_bindings, dict) else {}
+    required: list[dict[str, object]] = []
+    for item in base_version.input_contract:
+        slot = str(item["slot"])
+        binding = bindings.get(slot)
+        source = (
+            str(binding["source"])
+            if isinstance(binding, dict) and isinstance(binding.get("source"), str)
+            else str(item.get("sourceName") or slot)
+        )
+        if source not in available:
+            raise WidgetConflictError(
+                f'Run the cell that creates "{source}" before improving this widget.',
+                "input_not_ready",
+            )
+        # Existing source still uses these slots, including schemas supplied by input transformations.
+        required.append({**available[source], **item, "sourceName": source})
+    slots = {item["slot"] for item in required}
+    return required + [item for item in inspection.contract if item["slot"] not in slots]
+
+
 def start_widget_generation(
     *,
     notebook: Notebook,
@@ -658,6 +658,9 @@ def start_widget_generation(
     generation_id: UUID,
     operation: str,
     expected_current_version_id: UUID | None = None,
+    allow_reusable: bool = False,
+    origin: str = "server",
+    input_contract_override: list[dict[str, object]] | None = None,
 ) -> WidgetStatus:
     assert_widget_node_exists(notebook, node_id)
     normalized_prompt = normalize_widget_prompt(prompt, operation)
@@ -717,19 +720,41 @@ def start_widget_generation(
         locked_instance = (
             NotebookWidgetInstance.objects.for_team(notebook.team_id)
             .select_for_update(of=("self", "widget"))
-            .select_related("widget", "widget__current_version")
+            .select_related("widget", "widget__current_version", "widget__pending_version")
             .get(id=instance.id)
         )
         if (
+            locked_instance.widget.publication_status != GeneratedWidget.PublicationStatus.PRIVATE
+            and not allow_reusable
+        ):
+            raise WidgetConflictError(
+                "Open this reusable widget from the widget catalog to change it, or fork it in this notebook.",
+                "reusable_widget_shared",
+            )
+        if (
             GeneratedWidgetGenerationJob.objects.for_team(notebook.team_id)
-            .filter(instance=locked_instance, status__in=GeneratedWidgetGenerationJob.ACTIVE_STATUSES)
+            .filter(widget=locked_instance.widget, status__in=GeneratedWidgetGenerationJob.ACTIVE_STATUSES)
             .exists()
         ):
             raise WidgetConflictError(
                 "This widget is already being generated. Cancel it before starting another version.",
                 "generation_in_progress",
             )
+        if allow_reusable and locked_instance.widget.pending_version_id is not None:
+            raise WidgetConflictError(
+                "Review or discard the pending version before generating another update.",
+                "review_pending",
+            )
         base_version = locked_instance.widget.current_version
+        if allow_reusable and (
+            base_version is None
+            or expected_current_version_id is None
+            or base_version.id != expected_current_version_id
+        ):
+            raise WidgetConflictError(
+                "This reusable widget changed since you opened it. Reload the latest version before updating it.",
+                "generation_conflict",
+            )
         if operation == GeneratedWidgetVersion.Operation.IMPROVE:
             if base_version is None:
                 raise WidgetConflictError("Generate the widget before improving it.", "version_missing")
@@ -749,6 +774,10 @@ def start_widget_generation(
             resolved_operation = GeneratedWidgetVersion.Operation.INITIAL
         elif operation == GeneratedWidgetVersion.Operation.INITIAL:
             resolved_operation = GeneratedWidgetVersion.Operation.REGENERATE
+        input_contract = input_contract_override if input_contract_override is not None else inspection.contract
+        if operation == GeneratedWidgetVersion.Operation.IMPROVE and input_contract_override is None:
+            assert base_version is not None
+            input_contract = _improvement_input_contract(locked_instance, base_version, inspection)
         job = GeneratedWidgetGenerationJob.objects.for_team(notebook.team_id).create(
             idempotency_key=generation_id,
             team_id=notebook.team_id,
@@ -759,9 +788,21 @@ def start_widget_generation(
             prompt=normalized_prompt,
             model=model,
             base_version=base_version,
-            input_contract=inspection.contract,
-            schema_hash=inspection.schema_hash,
+            input_contract=input_contract,
+            schema_hash=_json_hash(input_contract),
         )
+        if allow_reusable:
+            record_reusable_widget_operation(
+                widget=locked_instance.widget,
+                operation="generate",
+                version_id=job.base_version_id,
+                user_id=user_id,
+                origin=origin,
+                notebook_id=notebook.id,
+                node_id=node_id,
+                generation_id=generation_id,
+                generation_operation=resolved_operation,
+            )
         transaction.on_commit(lambda: _dispatch_widget_generation(job.id, notebook.team_id))
     return get_widget_status(notebook=notebook, node_id=node_id)
 
@@ -943,8 +984,8 @@ def heartbeat_widget_generation_job(job_id: UUID, team_id: int) -> None:
 
 
 def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
-    from products.canvas.backend import (  # noqa: PLC0415 — keeps Canvas and object storage off worker registration
-        notebook_integration as canvas_facade,
+    from products.canvas.backend.facade import (  # noqa: PLC0415 — keeps Canvas and object storage off worker registration
+        notebooks as canvas_facade,
     )
     from products.notebooks.backend.widget_generation import (  # noqa: PLC0415 — keeps the model client off Django startup
         WidgetSecurityReviewError,
@@ -953,6 +994,9 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
         WidgetSourceGenerationTimedOut,
         generate_widget_source,
         review_widget_source,
+    )
+    from products.notebooks.backend.widget_generation_cost import (  # noqa: PLC0415 - keeps the model client off Django startup
+        get_widget_generation_cost,
     )
 
     with transaction.atomic():
@@ -1047,6 +1091,7 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
             effective_prompt = _materialize_effective_prompt(job.base_version)
         frames = _bounded_schema_context(job.input_contract)
         frame_names = [str(item.get("slot")) for item in job.input_contract if item.get("slot")]
+        request_ids: list[str | None] = []
         generated = generate_widget_source(
             team_id=job.team_id,
             trace_id=f"notebook-widget-{job.id}",
@@ -1057,6 +1102,7 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
             is_cancelled=is_cancelled,
             base_source=base_source,
             change_prompt=change_prompt,
+            request_ids=request_ids,
         )
         source = generated.source
         title = generated.title or _display_name(effective_prompt)
@@ -1080,6 +1126,7 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
             source=source,
             input_names=frame_names,
             is_cancelled=is_cancelled,
+            request_ids=request_ids,
         )
         # Publication preserves the exact reviewed artifact for inspection. Browser consumers gate execution of
         # every non-clean verdict on explicit trust for this version's immutable build hash.
@@ -1114,7 +1161,8 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
                 job.base_version.canvas_source_version_id if job.base_version is not None else None
             ),
         )
-        with transaction.atomic():
+        generation_cost_usd = get_widget_generation_cost(request_ids)
+        with canvas_facade.notebook_canvas_source_transaction(team_id=job.team_id, prepared=prepared_source):
             locked_job = (
                 GeneratedWidgetGenerationJob.objects.for_team(job.team_id)
                 .select_for_update()
@@ -1132,10 +1180,19 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
                     "This widget changed while the new version was being generated.",
                     "generation_conflict",
                 )
-            publication = canvas_facade.publish_prepared_notebook_canvas_source(
-                team_id=job.team_id,
-                user_id=job.requested_by.id,
-                prepared=prepared_source,
+            is_reusable = widget.publication_status == GeneratedWidget.PublicationStatus.PUBLISHED
+            publication = (
+                canvas_facade.publish_prepared_notebook_canvas_draft(
+                    team_id=job.team_id,
+                    user_id=job.requested_by.id,
+                    prepared=prepared_source,
+                )
+                if is_reusable
+                else canvas_facade.publish_prepared_notebook_canvas_source(
+                    team_id=job.team_id,
+                    user_id=job.requested_by.id,
+                    prepared=prepared_source,
+                )
             )
             prompt_history = (
                 _extend_prompt_history(_prompt_history(job.base_version), job.prompt)
@@ -1153,7 +1210,14 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
                 prompt_history=prompt_history,
                 model=job.model,
                 generator_version=GENERATOR_VERSION,
+                generation_cost_usd=generation_cost_usd,
                 input_contract=_version_input_contract(job.input_contract),
+                demo_data=(
+                    job.base_version.demo_data
+                    if widget.publication_status == GeneratedWidget.PublicationStatus.PUBLISHED
+                    and job.base_version is not None
+                    else {}
+                ),
                 schema_hash=job.schema_hash,
                 security_review_severity=security_review.severity,
                 security_review_summary=security_review.summary,
@@ -1170,11 +1234,23 @@ def run_widget_generation_job(job_id: UUID, team_id: int) -> None:
                 security_reviewed_at=security_reviewed_at,
                 created_by=job.requested_by,
             )
-            widget.current_version = version
-            widget.name = title
-            widget.save(update_fields=["current_version", "name"])
-            instance.pinned_version = version
-            instance.save(update_fields=["pinned_version"])
+            if is_reusable:
+                if widget.pending_version_id is not None:
+                    raise WidgetConflictError(
+                        "Another reusable widget version is already waiting for review.",
+                        "review_pending",
+                    )
+                widget.pending_version = version
+                widget_update_fields = ["pending_version"]
+            else:
+                widget.current_version = version
+                widget_update_fields = ["current_version"]
+                widget.name = title
+                widget_update_fields.append("name")
+            widget.save(update_fields=widget_update_fields)
+            if widget.publication_status == GeneratedWidget.PublicationStatus.PRIVATE and instance.pinned_version_id:
+                instance.pinned_version = version
+                instance.save(update_fields=["pinned_version"])
             locked_job.status = GeneratedWidgetGenerationJob.Status.COMPLETED
             locked_job.phase = "completed"
             locked_job.result_version = version
@@ -1283,14 +1359,14 @@ def _latest_job(instance: NotebookWidgetInstance) -> GeneratedWidgetGenerationJo
 
 
 def get_widget_status(*, notebook: Notebook, node_id: str) -> WidgetStatus:
-    from products.canvas.backend import (  # noqa: PLC0415 — keeps Canvas build imports off notebook startup
-        notebook_integration as canvas_facade,
+    from products.canvas.backend.facade import (  # noqa: PLC0415 — keeps Canvas build imports off notebook startup
+        notebooks as canvas_facade,
     )
 
     assert_widget_node_exists(notebook, node_id)
     instance = (
         NotebookWidgetInstance.objects.for_team(notebook.team_id)
-        .select_related("widget", "widget__current_version", "pinned_version")
+        .select_related("widget", "widget__current_version", "widget__pending_version", "pinned_version")
         .filter(notebook=notebook, node_id=node_id)
         .first()
     )
@@ -1300,12 +1376,16 @@ def get_widget_status(*, notebook: Notebook, node_id: str) -> WidgetStatus:
             error_detail=None,
             artifact_url=None,
             frame_names=[],
+            input_bindings={},
+            input_contract=[],
             current_version_id=None,
+            pinned_version_id=None,
             widget_id=None,
             instance_id=None,
             has_versions=False,
             active_job=None,
             security_review=None,
+            is_reusable=False,
             error_code=None,
             failure_phase=None,
             build_hash=None,
@@ -1339,12 +1419,16 @@ def get_widget_status(*, notebook: Notebook, node_id: str) -> WidgetStatus:
             error_detail=job.error_detail if job and job.status == GeneratedWidgetGenerationJob.Status.FAILED else None,
             artifact_url=None,
             frame_names=[],
+            input_bindings=instance.input_bindings if isinstance(instance.input_bindings, dict) else {},
+            input_contract=[],
             current_version_id=None,
+            pinned_version_id=instance.pinned_version_id,
             widget_id=instance.widget_id,
             instance_id=instance.id,
             has_versions=False,
             active_job=active_job,
             security_review=None,
+            is_reusable=instance.widget.publication_status == GeneratedWidget.PublicationStatus.PUBLISHED,
             error_code=job.error_code if job and job.status == GeneratedWidgetGenerationJob.Status.FAILED else None,
             failure_phase=_job_failure_phase(job),
             build_hash=None,
@@ -1415,12 +1499,16 @@ def get_widget_status(*, notebook: Notebook, node_id: str) -> WidgetStatus:
         error_detail=error_detail,
         artifact_url=artifact_url,
         frame_names=frame_names,
+        input_bindings=instance.input_bindings if isinstance(instance.input_bindings, dict) else {},
+        input_contract=[item for item in current_version.input_contract if isinstance(item, dict)],
         current_version_id=current_version.id,
+        pinned_version_id=instance.pinned_version_id,
         widget_id=instance.widget_id,
         instance_id=instance.id,
         has_versions=True,
         active_job=active_job,
         security_review=_security_review_state(current_version),
+        is_reusable=instance.widget.publication_status == GeneratedWidget.PublicationStatus.PUBLISHED,
         error_code=error_code,
         failure_phase=failure_phase,
         build_hash=build_hash,
@@ -1428,8 +1516,8 @@ def get_widget_status(*, notebook: Notebook, node_id: str) -> WidgetStatus:
 
 
 def list_widget_versions(*, notebook: Notebook, node_id: str, offset: int = 0, limit: int = 25) -> WidgetVersionPage:
-    from products.canvas.backend import (  # noqa: PLC0415 — keeps Canvas build imports off notebook startup
-        notebook_integration as canvas_facade,
+    from products.canvas.backend.facade import (  # noqa: PLC0415 — keeps Canvas build imports off notebook startup
+        notebooks as canvas_facade,
     )
 
     assert_widget_node_exists(notebook, node_id)
@@ -1442,6 +1530,12 @@ def list_widget_versions(*, notebook: Notebook, node_id: str, offset: int = 0, l
     if instance is None:
         return WidgetVersionPage(results=[], count=0, next_offset=None)
     queryset = GeneratedWidgetVersion.objects.for_team(notebook.team_id).filter(widget=instance.widget)
+    pending_version_id = instance.widget.pending_version_id
+    if (
+        instance.widget.publication_status == GeneratedWidget.PublicationStatus.PUBLISHED
+        and pending_version_id is not None
+    ):
+        queryset = queryset.exclude(id=pending_version_id)
     count = queryset.count()
     versions = list(queryset.order_by("-created_at")[offset : offset + limit])
     canvas_versions = canvas_facade.list_notebook_canvas_versions(
@@ -1474,10 +1568,42 @@ def list_widget_versions(*, notebook: Notebook, node_id: str, offset: int = 0, l
                 is_current=version.id == current_id,
                 security_review=_security_review_state(version),
                 build_hash=canvas_version.build_hash if canvas_version is not None else None,
+                generation_cost_usd=version.generation_cost_usd,
             )
         )
     next_offset = offset + limit if offset + limit < count else None
     return WidgetVersionPage(results=results, count=count, next_offset=next_offset)
+
+
+def set_widget_instance_version(
+    *, team_id: int, notebook_id: UUID, node_id: str, version_id: UUID | None
+) -> WidgetStatus:
+    notebook = Notebook.objects.get(team_id=team_id, id=notebook_id, deleted=False)
+    assert_widget_node_exists(notebook, node_id)
+    with transaction.atomic():
+        instance = (
+            NotebookWidgetInstance.objects.for_team(notebook.team_id)
+            .select_for_update()
+            .select_related("widget")
+            .filter(notebook=notebook, node_id=node_id)
+            .first()
+        )
+        if instance is None:
+            raise WidgetError("Generate the widget before choosing a version.", "version_missing")
+        if version_id is not None:
+            versions = GeneratedWidgetVersion.objects.for_team(notebook.team_id).filter(
+                id=version_id, widget_id=instance.widget_id
+            )
+            if instance.widget.pending_version_id is not None:
+                versions = versions.exclude(id=instance.widget.pending_version_id)
+            version = versions.first()
+            if version is None:
+                raise WidgetError("This widget version does not exist.", "version_missing")
+        else:
+            version = None
+        instance.pinned_version = version
+        instance.save(update_fields=["pinned_version"])
+    return get_widget_status(notebook=notebook, node_id=node_id)
 
 
 def _get_instance_and_version(
@@ -1493,11 +1619,12 @@ def _get_instance_and_version(
     if instance is None:
         raise WidgetError("Generate the widget before viewing its source.", "version_missing")
     if version_id is not None:
-        version = (
-            GeneratedWidgetVersion.objects.for_team(notebook.team_id)
-            .filter(id=version_id, widget=instance.widget)
-            .first()
+        versions = GeneratedWidgetVersion.objects.for_team(notebook.team_id).filter(
+            id=version_id, widget=instance.widget
         )
+        if instance.widget.pending_version_id is not None:
+            versions = versions.exclude(id=instance.widget.pending_version_id)
+        version = versions.first()
     else:
         version = instance.pinned_version or instance.widget.current_version
     if version is None:
@@ -1506,8 +1633,8 @@ def _get_instance_and_version(
 
 
 def read_widget_source(*, notebook: Notebook, node_id: str, version_id: UUID | None = None) -> str:
-    from products.canvas.backend import (  # noqa: PLC0415 - keeps Canvas storage imports off notebook startup
-        notebook_integration as canvas_facade,
+    from products.canvas.backend.facade import (  # noqa: PLC0415 - keeps Canvas storage imports off notebook startup
+        notebooks as canvas_facade,
     )
 
     instance, version = _get_instance_and_version(notebook, node_id, version_id)
@@ -1529,11 +1656,16 @@ def revert_widget_version(
     expected_current_version_id: UUID,
     user_id: int,
 ) -> WidgetStatus:
-    from products.canvas.backend import (  # noqa: PLC0415 — keeps Canvas storage imports off notebook startup
-        notebook_integration as canvas_facade,
+    from products.canvas.backend.facade import (  # noqa: PLC0415 — keeps Canvas storage imports off notebook startup
+        notebooks as canvas_facade,
     )
 
     instance, target = _get_instance_and_version(notebook, node_id, version_id)
+    if instance.widget.publication_status != GeneratedWidget.PublicationStatus.PRIVATE:
+        raise WidgetConflictError(
+            "Open this reusable widget from the widget catalog to change it, or fork it in this notebook.",
+            "reusable_widget_shared",
+        )
     current = instance.pinned_version or instance.widget.current_version
     if current is None or current.id != expected_current_version_id:
         raise WidgetConflictError("This widget changed before the version could be restored.", "revert_conflict")
@@ -1564,7 +1696,7 @@ def revert_widget_version(
         raise WidgetError("The selected widget version is no longer available.", "version_missing") from error
     except canvas_facade.NotebookCanvasError as error:
         raise WidgetError("The widget preview could not be updated. Try again.", "build_failed") from error
-    with transaction.atomic():
+    with canvas_facade.notebook_canvas_source_transaction(team_id=notebook.team_id, prepared=prepared_source):
         widget = GeneratedWidget.objects.for_team(notebook.team_id).select_for_update().get(id=instance.widget_id)
         locked_instance = (
             NotebookWidgetInstance.objects.for_team(notebook.team_id).select_for_update().get(id=instance.id)
@@ -1611,8 +1743,9 @@ def revert_widget_version(
         widget.current_version = version
         widget.name = title
         widget.save(update_fields=["current_version", "name"])
-        locked_instance.pinned_version = version
-        locked_instance.save(update_fields=["pinned_version"])
+        if locked_instance.pinned_version_id:
+            locked_instance.pinned_version = version
+            locked_instance.save(update_fields=["pinned_version"])
     return get_widget_status(notebook=notebook, node_id=node_id)
 
 
@@ -1681,6 +1814,15 @@ def _bounded_rows(
     }
 
 
+def widget_source_name(instance: NotebookWidgetInstance, contract_item: dict) -> str:
+    slot = contract_item["slot"]
+    bindings = instance.input_bindings if isinstance(instance.input_bindings, dict) else {}
+    binding = bindings.get(slot)
+    if isinstance(binding, dict) and isinstance(binding.get("source"), str):
+        return binding["source"]
+    return str(contract_item.get("sourceName") or slot)
+
+
 def read_widget_frame(
     *,
     notebook: Notebook,
@@ -1693,14 +1835,16 @@ def read_widget_frame(
     offset: int = 0,
     limit: int = 100,
 ) -> WidgetFrameRead:
-    _instance, version = _get_instance_and_version(notebook, node_id, version_id)
+    instance, version = _get_instance_and_version(notebook, node_id, version_id)
     contract_item = next(
         (item for item in version.input_contract if isinstance(item, dict) and item.get("slot") == frame_name),
         None,
     )
     if contract_item is None:
         raise WidgetError("This dataframe is not available to this widget version.", "frame_not_allowed")
-    source_name = str(contract_item.get("sourceName") or frame_name)
+    source_name = widget_source_name(instance, contract_item)
+    bindings = instance.input_bindings if isinstance(instance.input_bindings, dict) else {}
+    binding = bindings.get(frame_name)
     owners = _dataframe_owners(notebook)
     node_id_for_frame = owners.get(source_name)
     if node_id_for_frame is None:
@@ -1716,7 +1860,7 @@ def read_widget_frame(
     authorize_run(run)
     envelope = run.envelope if isinstance(run.envelope, dict) else {}
     columns = _columns_from_metadata(envelope.get("types"), envelope.get("columns"))
-    expected_schema_hash = contract_item.get("schemaHash")
+    expected_schema_hash = None if isinstance(binding, dict) and binding.get("hog") else contract_item.get("schemaHash")
     if expected_schema_hash and _json_hash({"columns": columns}) != expected_schema_hash:
         raise WidgetConflictError(
             f'The columns in "{source_name}" changed. Generate a new widget version to use the new schema.',
@@ -1728,7 +1872,39 @@ def read_widget_frame(
             f"Widget data is limited to {MAX_FRAME_TOTAL_ROWS:,} rows per dataframe.",
             "frame_row_limit",
         )
+    if limit == 0:
+        return WidgetFrameRead(
+            frame={
+                "sourceNodeId": node_id_for_frame,
+                **_bounded_rows(
+                    name=frame_name,
+                    run_id=run.id,
+                    columns=columns,
+                    candidates=[],
+                    total_row_count=total_row_count,
+                    offset=offset,
+                ),
+            }
+        )
     page_limit = min(max(limit, 1), MAX_FRAME_PAGE_ROWS, MAX_FRAME_TOTAL_ROWS - offset)
+    if envelope.get("delivery") == DELIVERY_DIRECT and envelope.get("has_more"):
+        rows = sync_direct_run(run)
+        if rows is None:
+            raise WidgetConflictError(
+                f'Re-run the cell that creates "{source_name}" to reload its SQL results.',
+                "frame_page_unavailable",
+            )
+        frame = _bounded_rows(
+            name=frame_name,
+            run_id=run.id,
+            columns=columns,
+            candidates=rows[offset : offset + page_limit],
+            total_row_count=len(rows),
+            offset=offset,
+        )
+        # The cached SQL row ceiling cannot prove that the query result is complete.
+        frame["truncated"] = frame["truncated"] or len(rows) >= RESULT_CACHE_ROWS
+        return WidgetFrameRead(frame={**frame, "sourceNodeId": node_id_for_frame})
     first_page = envelope.get("first_page")
     candidates: object
     requested_end = min(offset + page_limit, total_row_count)
@@ -1746,12 +1922,15 @@ def read_widget_frame(
         if isinstance(page, dict) and isinstance(page.get("row_count"), int):
             total_row_count = page["row_count"]
     return WidgetFrameRead(
-        frame=_bounded_rows(
-            name=frame_name,
-            run_id=run.id,
-            columns=columns,
-            candidates=candidates,
-            total_row_count=total_row_count,
-            offset=offset,
-        )
+        frame={
+            "sourceNodeId": node_id_for_frame,
+            **_bounded_rows(
+                name=frame_name,
+                run_id=run.id,
+                columns=columns,
+                candidates=candidates,
+                total_row_count=total_row_count,
+                offset=offset,
+            ),
+        }
     )

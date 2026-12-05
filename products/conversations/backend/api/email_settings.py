@@ -2,9 +2,13 @@
 
 import uuid
 import secrets
+import unicodedata
 from email.utils import formataddr, make_msgid
+from enum import StrEnum
 from hashlib import sha256
+from typing import cast
 
+from django.conf import settings
 from django.core import exceptions, mail
 from django.core.cache import cache
 from django.db import IntegrityError, transaction
@@ -14,21 +18,26 @@ import structlog
 from disposable_email_domains import blocklist as disposable_email_domains_list
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from free_email_domains import whitelist as free_email_domains_list
-from rest_framework import serializers
-from rest_framework.permissions import IsAuthenticated
+from rest_framework import serializers, viewsets
+from rest_framework.decorators import action
+from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from posthog.api.mixins import ResponseDeclaration, ValidatedRequest, validated_request
+from posthog.api.routing import TeamAndOrgViewSetMixin
+from posthog.auth import SessionAuthentication
 from posthog.dataclasses import frozen
 from posthog.email import EmailMessage, is_smtp_email_service_available
-from posthog.models.instance_setting import get_instance_setting
+from posthog.helpers.email_utils import email_domain
 from posthog.models.organization import OrganizationMembership
 from posthog.models.team import Team
 from posthog.models.user import User
 from posthog.rate_limit import EmailForwardingChallengeThrottle, EmailSendTestThrottle, EmailVerifyDomainThrottle
 
 from products.conversations.backend.mailgun import (
+    MailgunDnsRecords,
     MailgunDomainConflict,
     MailgunDomainNotRegistered,
     MailgunError,
@@ -36,10 +45,12 @@ from products.conversations.backend.mailgun import (
     add_domain as mailgun_add_domain,
     delete_domain as mailgun_delete_domain,
     get_domain as mailgun_get_domain,
+    mime_bytes_with_crlf,
     send_mime,
     verify_domain as mailgun_verify_domain,
 )
 from products.conversations.backend.models import (
+    SENDER_NAME_AUTHOR_PLACEHOLDER,
     EmailChannel,
     EmailChannelConnectionStatus,
     EmailChannelKind,
@@ -64,16 +75,50 @@ SHARED_EMAIL_DOMAIN_ERROR = (
     "We can't send support email from {domain}. Sending needs DNS records on a domain you own, "
     "so use an address like support@yourcompany.com."
 )
+MAILGUN_DOMAIN_REGISTERED_ELSEWHERE_ERROR = (
+    "{domain} is already registered with another Mailgun account. If that registration is no longer needed, "
+    "remove it and try again. If you cannot find it, contact Mailgun support."
+)
+MAILGUN_DOMAIN_CONFLICT_ERROR = (
+    "{domain} is already registered with Mailgun, but PostHog could not safely reuse it. Contact PostHog support."
+)
+MAILGUN_DOMAIN_CHECK_FAILED_ERROR = (
+    "PostHog could not check the existing Mailgun registration for {domain}. Try again. "
+    "If it keeps happening, contact PostHog support."
+)
 
 FORWARDING_CHALLENGE_BASE_COOLDOWN_SECONDS = 30
 FORWARDING_CHALLENGE_MAX_COOLDOWN_SECONDS = 60 * 60
 FORWARDING_CHALLENGE_MAX_SEND_ATTEMPTS = 8
 
 
+class MailgunDomainReclaimBlocker(StrEnum):
+    CHANNEL_CREATED = "channel_created"
+    REGISTERED_TO_ANOTHER_ACCOUNT = "registered_to_another_account"
+    REGISTRATION_NOT_RECLAIMABLE = "registration_not_reclaimable"
+    LOOKUP_FAILED = "lookup_failed"
+    REWRITE_FAILED = "rewrite_failed"
+
+
 @frozen
 class ForwardingChallengeRateLimitKeys:
     cooldown: str
     attempts: str
+
+
+@frozen
+class ResolvedEmailConfig:
+    user: User
+    team: Team
+    config: EmailChannel
+
+
+@frozen
+class PendingCustomerEmailSetup:
+    user: User
+    team: Team
+    channel: EmailChannel
+    setup: EmailChannelSetup
 
 
 def _forwarding_challenge_rate_limit_keys(recipient: str) -> ForwardingChallengeRateLimitKeys:
@@ -92,14 +137,6 @@ def _forwarding_challenge_cooldown_seconds(attempt_count: int) -> int:
     )
 
 
-def _get_team_from_request(request: Request) -> tuple[User, Team] | Response:
-    """Extract authenticated user + team from request. Returns Response on failure."""
-    user = request.user
-    if not isinstance(user, User) or user.current_team is None:
-        return Response({"error": "No current team selected"}, status=400)
-    return user, user.current_team
-
-
 def _set_email_enabled(team: Team, *, enabled: bool) -> None:
     """Atomically set email_enabled on the team. Must run inside transaction.atomic()."""
     t = Team.objects.select_for_update().get(id=team.id)
@@ -115,30 +152,59 @@ def _get_config_for_team(config_id: uuid.UUID, team: Team) -> EmailChannel | Non
 
 
 def _is_organization_admin(user: User, team: Team) -> bool:
-    return OrganizationMembership.objects.filter(
-        organization_id=team.organization_id,
-        user=user,
-        level__gte=OrganizationMembership.Level.ADMIN,
-    ).exists()
+    return (
+        OrganizationMembership.objects.with_effective_level()
+        .filter(
+            organization_id=team.organization_id,
+            user=user,
+            resolved_level__gte=OrganizationMembership.Level.ADMIN,
+        )
+        .exists()
+    )
 
 
-def _resolve_config_from_request(request: Request) -> tuple[User, Team, EmailChannel] | Response:
-    """Parse config_id from request body, look up config scoped to team.
-
-    Returns (user, team, config) or a Response on failure.
-    """
-    result = _get_team_from_request(request)
-    if isinstance(result, Response):
-        return result
-    user, team = result
-
-    id_serializer = ConfigIdSerializer(data=request.data)
-    id_serializer.is_valid(raise_exception=True)
-    config = _get_config_for_team(id_serializer.validated_data["config_id"], team)
+def _resolve_config(user: User, team: Team, config_id: uuid.UUID) -> ResolvedEmailConfig | Response:
+    config = _get_config_for_team(config_id, team)
     if not config:
         return Response({"error": "Email config not found"}, status=404)
 
-    return user, team, config
+    return ResolvedEmailConfig(user=user, team=team, config=config)
+
+
+def _resolve_config_from_request(request: Request, user: User, team: Team) -> ResolvedEmailConfig | Response:
+    id_serializer = ConfigIdSerializer(data=request.data)
+    id_serializer.is_valid(raise_exception=True)
+    return _resolve_config(user, team, id_serializer.validated_data["config_id"])
+
+
+def _resolve_pending_customer_email_setup(
+    request: ValidatedRequest, user: User, team: Team
+) -> PendingCustomerEmailSetup | Response:
+    channel = (
+        EmailChannel.objects.select_for_update()
+        .filter(
+            id=request.validated_data["config_id"],
+            team=team,
+            kind=EmailChannelKind.CUSTOMER_COMMUNICATION,
+            owner=user,
+        )
+        .first()
+    )
+    if channel is None:
+        return Response({"error": "Email config not found"}, status=404)
+    if channel.connection_status != EmailChannelConnectionStatus.PENDING_CONFIRMATION:
+        return Response({"error": "This forwarding setup is not pending confirmation."}, status=400)
+
+    setup = EmailChannelSetup.objects.for_team(team.id).select_for_update().filter(channel=channel).first()
+    if setup is None:
+        return Response({"error": "This forwarding setup is no longer available."}, status=400)
+    if setup.expires_at <= timezone.now():
+        setup.delete()
+        channel.connection_status = EmailChannelConnectionStatus.CONFIRMATION_EXPIRED
+        channel.save(update_fields=["connection_status"])
+        return Response({"error": "This forwarding setup expired. Add the email again to restart."}, status=400)
+
+    return PendingCustomerEmailSetup(user=user, team=team, channel=channel, setup=setup)
 
 
 def _config_to_dict(config: EmailChannel, inbound_domain: str | None = None) -> dict[str, object]:
@@ -154,10 +220,12 @@ def _config_to_dict(config: EmailChannel, inbound_domain: str | None = None) -> 
         "owner_id": config.owner_id,
         "from_email": config.from_email,
         "from_name": config.from_name,
+        "sender_name_template": config.sender_name_template,
         "forwarding_address": forwarding_address,
         "domain": config.domain,
         "domain_verified": config.domain_verified,
         "dns_records": config.dns_records,
+        "trusted_relay_sender": config.trusted_relay_sender,
         "is_default": config.is_default,
         "connection_status": config.connection_status,
         "setup_expires_at": setup.expires_at if setup is not None else None,
@@ -221,7 +289,7 @@ def _release_domain_if_unused(team: Team, domain: str) -> None:
         logger.exception("email_connect_release_domain_failed", team_id=team.id, domain=domain)
 
 
-def _try_reclaim_stranded_domain(team: Team, domain: str) -> dict | None:
+def _try_reclaim_stranded_domain(team: Team, domain: str) -> MailgunDnsRecords | MailgunDomainReclaimBlocker:
     """Recover a domain stranded in our Mailgun account with no support config referencing it.
 
     A connect that registered the domain but failed to persist a config, or a
@@ -232,11 +300,11 @@ def _try_reclaim_stranded_domain(team: Team, domain: str) -> dict | None:
     has to prove DNS control. Verified (or disabled) domains are left for
     operators to reconcile.
 
-    Returns fresh DNS records when the domain was reclaimed, None when the
-    conflict stands.
+    Returns fresh DNS records when the domain was reclaimed, or the reason the
+    conflict still stands.
     """
     if EmailChannel.objects.filter(domain=domain, kind=EmailChannelKind.SUPPORT).exists():
-        return None
+        return MailgunDomainReclaimBlocker.CHANNEL_CREATED
 
     # Decision phase (reads only). A lookup/verify failure here must leave the
     # original conflict standing, not delete anything.
@@ -244,7 +312,7 @@ def _try_reclaim_stranded_domain(team: Team, domain: str) -> dict | None:
         mg_domain = mailgun_get_domain(domain)
         if mg_domain is None:
             # Not in our account — the domain is claimed by another Mailgun account.
-            return None
+            return MailgunDomainReclaimBlocker.REGISTERED_TO_ANOTHER_ACCOUNT
 
         state = mg_domain.get("state")
         if state != "unverified":
@@ -253,10 +321,10 @@ def _try_reclaim_stranded_domain(team: Team, domain: str) -> dict | None:
             state = mailgun_verify_domain(domain).get("state")
     except Exception:
         logger.exception("email_connect_reclaim_lookup_failed", team_id=team.id, domain=domain)
-        return None
+        return MailgunDomainReclaimBlocker.LOOKUP_FAILED
 
     if state != "unverified":
-        return None
+        return MailgunDomainReclaimBlocker.REGISTRATION_NOT_RECLAIMABLE
 
     # Re-check immediately before the destructive delete. A concurrent connect for the
     # same brand-new domain may have registered it and be persisting a config since our
@@ -264,7 +332,7 @@ def _try_reclaim_stranded_domain(team: Team, domain: str) -> dict | None:
     # — does not close — that window, but the read-only decision phase above is where
     # most of the latency sits, so the remaining window is small.
     if EmailChannel.objects.filter(domain=domain, kind=EmailChannelKind.SUPPORT).exists():
-        return None
+        return MailgunDomainReclaimBlocker.CHANNEL_CREATED
 
     # Mutation phase. If the delete lands but the re-add fails, the stale registration
     # is already gone, so the next connect registers the now-absent domain cleanly. Emit
@@ -274,9 +342,31 @@ def _try_reclaim_stranded_domain(team: Team, domain: str) -> dict | None:
         dns_records = mailgun_add_domain(domain)
     except Exception:
         logger.exception("email_connect_reclaim_rewrite_failed", team_id=team.id, domain=domain)
-        return None
+        return MailgunDomainReclaimBlocker.REWRITE_FAILED
 
     logger.info("email_connect_reclaimed_stranded_domain", team_id=team.id, domain=domain)
+    return dns_records
+
+
+def _reregister_expired_sibling_domain(team: Team, domain: str) -> MailgunDnsRecords | None:
+    """Register an unverified sibling's domain again when Mailgun no longer has it.
+
+    The Mailgun domain cleanup removes the registration of a setup that never verified, but keeps its
+    channels. A new registration gets new DNS records, so every channel on the domain gets them too.
+    Returns None when the sibling's records still apply. Raises when Mailgun fails, because the
+    sibling's records are no longer valid.
+    """
+    try:
+        if mailgun_get_domain(domain) is not None:
+            return None
+        dns_records = mailgun_add_domain(domain)
+    except MailgunNotConfigured:
+        return None
+
+    EmailChannel.objects.filter(
+        team__organization_id=team.organization_id, domain=domain, kind=EmailChannelKind.SUPPORT
+    ).update(dns_records=dns_records)
+    logger.info("email_connect_reregistered_expired_domain", team_id=team.id, domain=domain)
     return dns_records
 
 
@@ -287,6 +377,17 @@ class EmailChannelKindQuerySerializer(serializers.Serializer):
         required=False,
         help_text="Email channel kind to return. Defaults to support channels.",
     )
+
+
+def _clean_from_name(value: str) -> str:
+    value = value.strip()
+    if not value:
+        raise serializers.ValidationError("Display name cannot be blank.")
+    # The email header policy refuses any value that splitlines() breaks, which includes
+    # U+2028 and U+0085. A stored name like that makes every reply on the channel fail to build.
+    if len(value.splitlines()) > 1 or any(unicodedata.category(c) == "Cc" for c in value):
+        raise serializers.ValidationError("Display name cannot contain line breaks or control characters.")
+    return value
 
 
 class EmailConnectSerializer(serializers.Serializer):
@@ -308,10 +409,7 @@ class EmailConnectSerializer(serializers.Serializer):
         return value.lower()
 
     def validate_from_name(self, value: str) -> str:
-        value = value.strip()
-        if not value:
-            raise serializers.ValidationError("Display name cannot be blank.")
-        return value
+        return _clean_from_name(value)
 
     def validate(self, attrs: dict) -> dict:
         kind = attrs.get("kind", EmailChannelKind.SUPPORT)
@@ -325,6 +423,49 @@ class EmailConnectSerializer(serializers.Serializer):
 
 class ConfigIdSerializer(serializers.Serializer):
     config_id = serializers.UUIDField(help_text="Email channel ID.")
+
+
+class EmailSetTrustedRelaySerializer(ConfigIdSerializer):
+    trusted_relay_sender = serializers.EmailField(
+        allow_blank=True,
+        max_length=254,
+        help_text="Exact sender address of a trusted email relay. Leave blank to disable relay requester recovery.",
+    )
+
+    def validate_trusted_relay_sender(self, value: str) -> str:
+        return value.strip().lower()
+
+
+class EmailSetDisplayNameSerializer(ConfigIdSerializer):
+    from_name = serializers.CharField(max_length=255, help_text="Display name used for outbound email.")
+
+    def validate_from_name(self, value: str) -> str:
+        return _clean_from_name(value)
+
+
+class EmailSetSenderNameTemplateSerializer(ConfigIdSerializer):
+    sender_name_template = serializers.CharField(
+        max_length=255,
+        allow_blank=True,
+        help_text=(
+            "Sender name for replies a person writes. Must contain `{author_first_name}`, "
+            "which becomes the first name of the person who replied, for example "
+            "`{author_first_name} at Acme`. Replies no person wrote use the channel display name. "
+            "Leave blank to use the channel display name for every reply."
+        ),
+    )
+
+    def validate_sender_name_template(self, value: str) -> str:
+        value = value.strip()
+        if not value:
+            return value
+        if SENDER_NAME_AUTHOR_PLACEHOLDER not in value:
+            raise serializers.ValidationError(f"Include {SENDER_NAME_AUTHOR_PLACEHOLDER} in the sender name.")
+        if {"{", "}"} & set(value.replace(SENDER_NAME_AUTHOR_PLACEHOLDER, "")):
+            raise serializers.ValidationError(f"{SENDER_NAME_AUTHOR_PLACEHOLDER} is the only supported placeholder.")
+        if len(value.splitlines()) > 1 or any(unicodedata.category(c) == "Cc" for c in value):
+            raise serializers.ValidationError("Sender name cannot contain line breaks or control characters.")
+        return value
 
 
 class EmailDnsRecordSerializer(serializers.Serializer):
@@ -356,6 +497,11 @@ class EmailChannelConfigSerializer(serializers.Serializer):
     )
     from_email = serializers.EmailField(read_only=True, help_text="Sender and forwarding source email address.")
     from_name = serializers.CharField(read_only=True, help_text="Outbound sender display name.")
+    sender_name_template = serializers.CharField(
+        read_only=True,
+        allow_blank=True,
+        help_text="Sender name for replies a person writes, with `{author_first_name}`. Blank uses the display name.",
+    )
     forwarding_address = serializers.EmailField(
         read_only=True,
         allow_null=True,
@@ -367,6 +513,11 @@ class EmailChannelConfigSerializer(serializers.Serializer):
         read_only=True,
         allow_null=True,
         help_text="DNS records required to verify the sending domain.",
+    )
+    trusted_relay_sender = serializers.EmailField(
+        read_only=True,
+        allow_blank=True,
+        help_text="Exact sender address trusted to supply the customer in X-PostHog-Requester or Reply-To.",
     )
     is_default = serializers.BooleanField(
         read_only=True,
@@ -416,10 +567,50 @@ class EmailSendTestResponseSerializer(EmailChannelOperationResponseSerializer):
     sent_to = serializers.EmailField(read_only=True, help_text="Address that received the test email.")
 
 
-class EmailStatusView(APIView):
-    """Return connected email channels for the current team."""
+class EmailVerifyDomainResponseSerializer(serializers.Serializer):
+    domain_verified = serializers.BooleanField(read_only=True, help_text="Whether Mailgun verified the domain.")
+    dns_records = EmailDnsRecordsSerializer(read_only=True, help_text="DNS records required to verify the domain.")
 
-    permission_classes = [IsAuthenticated]
+
+_SUPPORT_CHANNEL_SETTING_RESPONSES: dict[int, ResponseDeclaration] = {
+    200: EmailChannelOperationResponseSerializer,
+    400: OpenApiResponse(response=EmailChannelErrorSerializer),
+    404: OpenApiResponse(response=EmailChannelErrorSerializer),
+}
+
+
+def _resolve_support_config(
+    request: ValidatedRequest, user: User, team: Team, not_support_error: str
+) -> ResolvedEmailConfig | Response:
+    result = _resolve_config(user, team, request.validated_data["config_id"])
+    if isinstance(result, ResolvedEmailConfig) and result.config.kind != EmailChannelKind.SUPPORT:
+        return Response({"error": not_support_error}, status=400)
+    return result
+
+
+class _SessionOnlyPermission(BasePermission):
+    # "INTERNAL" only rejects scoped tokens, so impersonation JWTs would still pass APIScopePermission
+    # without a web session.
+    message = "Email channel settings are only available in the web app."
+
+    def has_permission(self, request: Request, view: APIView) -> bool:
+        return isinstance(request.successful_authenticator, SessionAuthentication)
+
+
+# The project comes from the URL, never from `user.current_team`: that is the project the user last opened in any
+# tab, so it can differ from the settings page the user is on. The mixin's TeamMemberAccessPermission checks access
+# to the routed project, and IsConversationsAdmin gates on the routed project's organization.
+class EmailChannelViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
+    # Settings-only, session-auth endpoints, not exposed as a public API scope.
+    scope_object = "INTERNAL"
+    permission_classes = [_SessionOnlyPermission]
+
+    def _get_team_from_request(self) -> Team | None:  # type: ignore[override]
+        # Never allow a public project token in query or form params to redirect away from the URL team.
+        return None
+
+    def _user(self) -> User:
+        return cast(User, self.request.user)
 
     @extend_schema(
         tags=["conversations"],
@@ -429,11 +620,10 @@ class EmailStatusView(APIView):
             400: OpenApiResponse(response=EmailChannelErrorSerializer),
         },
     )
-    def get(self, request: Request, *args, **kwargs) -> Response:
-        result = _get_team_from_request(request)
-        if isinstance(result, Response):
-            return result
-        user, team = result
+    @action(detail=False, methods=["get"])
+    def status(self, request: Request, *args, **kwargs) -> Response:
+        """Return connected email channels for the project."""
+        user, team = self._user(), self.team
 
         query_serializer = EmailChannelKindQuerySerializer(data=request.query_params)
         query_serializer.is_valid(raise_exception=True)
@@ -443,13 +633,9 @@ class EmailStatusView(APIView):
             _expire_customer_email_setups(team=team, owner=user)
             configs = configs.filter(owner=user)
         configs = configs.select_related("setup").order_by("created_at")
-        inbound_domain = get_instance_setting("CONVERSATIONS_EMAIL_INBOUND_DOMAIN")
+        inbound_domain = settings.CONVERSATIONS_EMAIL_INBOUND_DOMAIN
 
         return Response({"configs": [_config_to_dict(c, inbound_domain) for c in configs]})
-
-
-class EmailConnectView(APIView):
-    permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["conversations"],
@@ -462,11 +648,10 @@ class EmailConnectView(APIView):
             502: OpenApiResponse(response=EmailChannelErrorSerializer),
         },
     )
-    def post(self, request: Request, *args, **kwargs) -> Response:
-        result = _get_team_from_request(request)
-        if isinstance(result, Response):
-            return result
-        user, team = result
+    @action(detail=False, methods=["post"])
+    def connect(self, request: Request, *args, **kwargs) -> Response:
+        """Connect a support or customer communication email address to the project."""
+        user, team = self._user(), self.team
 
         serializer = EmailConnectSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
@@ -495,8 +680,10 @@ class EmailConnectView(APIView):
             if owner.id != user.id and not is_admin:
                 return Response({"error": "You can only connect your own email address."}, status=403)
 
-        domain = from_email.split("@")[1]
-        inbound_domain = get_instance_setting("CONVERSATIONS_EMAIL_INBOUND_DOMAIN")
+        domain = email_domain(from_email)
+        if domain is None:
+            return Response({"error": "Enter a valid email address, like hello@example.com."}, status=400)
+        inbound_domain = settings.CONVERSATIONS_EMAIL_INBOUND_DOMAIN
         if not inbound_domain:
             return Response(
                 {"error": "Email inbound domain not configured. Set CONVERSATIONS_EMAIL_INBOUND_DOMAIN."},
@@ -504,7 +691,7 @@ class EmailConnectView(APIView):
             )
 
         sibling: EmailChannel | None = None
-        dns_records: dict = {}
+        dns_records: MailgunDnsRecords = {}
         if kind == EmailChannelKind.SUPPORT:
             # A shared provider domain can never pass DNS verification, so Mailgun would reject it
             # later with a message about the domain being claimed by someone else. Customer
@@ -530,6 +717,17 @@ class EmailConnectView(APIView):
             )
             if sibling:
                 dns_records = sibling.dns_records
+                if not sibling.domain_verified:
+                    try:
+                        dns_records = _reregister_expired_sibling_domain(team, domain) or dns_records
+                    except Exception:
+                        logger.exception(
+                            "email_connect_reregister_expired_domain_failed", team_id=team.id, domain=domain
+                        )
+                        return Response(
+                            {"error": "Failed to register domain for sending. Please try again later."},
+                            status=502,
+                        )
             else:
                 try:
                     dns_records = mailgun_add_domain(domain)
@@ -537,19 +735,34 @@ class EmailConnectView(APIView):
                     logger.info("email_connect_mailgun_not_configured", team_id=team.id, domain=domain)
                     return Response({"error": "Mailgun API key not configured"}, status=400)
                 except MailgunDomainConflict as e:
-                    reclaimed = _try_reclaim_stranded_domain(team, domain)
-                    if reclaimed is None:
+                    reclaim_result = _try_reclaim_stranded_domain(team, domain)
+                    if isinstance(reclaim_result, MailgunDomainReclaimBlocker):
                         logger.info(
-                            "email_connect_mailgun_domain_conflict", team_id=team.id, domain=domain, error=str(e)
+                            "email_connect_mailgun_domain_conflict",
+                            team_id=team.id,
+                            domain=domain,
+                            error=str(e),
+                            mailgun_status=e.status_code,
+                            mailgun_message=e.provider_message,
+                            conflict_reason=reclaim_result.value,
                         )
+                        if reclaim_result in {
+                            MailgunDomainReclaimBlocker.LOOKUP_FAILED,
+                            MailgunDomainReclaimBlocker.REWRITE_FAILED,
+                        }:
+                            error_message = MAILGUN_DOMAIN_CHECK_FAILED_ERROR
+                            response_status = 502
+                        elif reclaim_result == MailgunDomainReclaimBlocker.REGISTERED_TO_ANOTHER_ACCOUNT:
+                            error_message = MAILGUN_DOMAIN_REGISTERED_ELSEWHERE_ERROR
+                            response_status = 409
+                        else:
+                            error_message = MAILGUN_DOMAIN_CONFLICT_ERROR
+                            response_status = 409
                         return Response(
-                            {
-                                "error": "This domain cannot be registered for sending. "
-                                "It may already be claimed by another account."
-                            },
-                            status=400,
+                            {"error": error_message.format(domain=domain)},
+                            status=response_status,
                         )
-                    dns_records = reclaimed
+                    dns_records = reclaim_result
                 except Exception:
                     logger.exception("email_connect_mailgun_add_domain_failed", team_id=team.id, domain=domain)
                     return Response(
@@ -650,18 +863,28 @@ class EmailConnectView(APIView):
 
         return Response({"ok": True, "config": _config_to_dict(config, inbound_domain)})
 
-
-class EmailVerifyDomainView(APIView):
-    """Trigger Mailgun DNS verification and update local config."""
-
-    permission_classes = [IsAuthenticated, IsConversationsAdmin]
-    throttle_classes = [EmailVerifyDomainThrottle]
-
-    def post(self, request: Request, *args, **kwargs) -> Response:
-        result = _resolve_config_from_request(request)
+    @extend_schema(
+        tags=["conversations"],
+        request=ConfigIdSerializer,
+        responses={
+            200: EmailVerifyDomainResponseSerializer,
+            400: OpenApiResponse(response=EmailChannelErrorSerializer),
+            404: OpenApiResponse(response=EmailChannelErrorSerializer),
+            502: OpenApiResponse(response=EmailChannelErrorSerializer),
+        },
+    )
+    @action(
+        detail=False,
+        methods=["post"],
+        permission_classes=[_SessionOnlyPermission, IsConversationsAdmin],
+        throttle_classes=[EmailVerifyDomainThrottle],
+    )
+    def verify_domain(self, request: Request, *args, **kwargs) -> Response:
+        """Trigger Mailgun DNS verification and update local config."""
+        result = _resolve_config_from_request(request, self._user(), self.team)
         if isinstance(result, Response):
             return result
-        user, team, config = result
+        user, team, config = result.user, result.team, result.config
 
         try:
             mg_result = mailgun_verify_domain(config.domain)
@@ -691,13 +914,6 @@ class EmailVerifyDomainView(APIView):
 
         return Response({"domain_verified": is_active, "dns_records": dns_records})
 
-
-class EmailSendTestView(APIView):
-    """Send a test email to verify the outbound pipeline works."""
-
-    permission_classes = [IsAuthenticated]
-    throttle_classes = [EmailSendTestThrottle]
-
     @extend_schema(
         request=ConfigIdSerializer,
         responses={
@@ -708,11 +924,13 @@ class EmailSendTestView(APIView):
             502: OpenApiResponse(response=EmailChannelErrorSerializer),
         },
     )
-    def post(self, request: Request, *args, **kwargs) -> Response:
-        result = _resolve_config_from_request(request)
+    @action(detail=False, methods=["post"], throttle_classes=[EmailSendTestThrottle])
+    def send_test(self, request: Request, *args, **kwargs) -> Response:
+        """Send a test email to verify the outbound pipeline works."""
+        result = _resolve_config_from_request(request, self._user(), self.team)
         if isinstance(result, Response):
             return result
-        user, team, config = result
+        user, team, config = result.user, result.team, result.config
 
         if (
             config.kind == EmailChannelKind.CUSTOMER_COMMUNICATION
@@ -723,7 +941,7 @@ class EmailSendTestView(APIView):
         if not config.domain_verified:
             return Response({"error": "Domain not yet verified. Please verify DNS records first."}, status=400)
 
-        inbound_domain = get_instance_setting("CONVERSATIONS_EMAIL_INBOUND_DOMAIN") or config.domain
+        inbound_domain = settings.CONVERSATIONS_EMAIL_INBOUND_DOMAIN or config.domain
         message_id = make_msgid(domain=inbound_domain)
         from_addr = formataddr((config.from_name, config.from_email))
 
@@ -740,7 +958,7 @@ class EmailSendTestView(APIView):
         )
         email_message.attach_alternative(html_body, "text/html")
 
-        mime_bytes = email_message.message().as_bytes(linesep="\r\n")
+        mime_bytes = mime_bytes_with_crlf(email_message)
 
         try:
             send_mime(config.domain, mime_bytes, recipients=[user.email])
@@ -770,29 +988,20 @@ class EmailSendTestView(APIView):
 
         return Response({"ok": True, "sent_to": user.email})
 
-
-class EmailSetDefaultView(APIView):
-    """Make a support channel the team's default send-from identity."""
-
-    permission_classes = [IsAuthenticated, IsConversationsAdmin]
-
-    @extend_schema(
-        request=ConfigIdSerializer,
+    @validated_request(
+        request_serializer=ConfigIdSerializer,
         responses={
             200: EmailChannelOperationResponseSerializer,
             400: OpenApiResponse(response=EmailChannelErrorSerializer),
             404: OpenApiResponse(response=EmailChannelErrorSerializer),
         },
     )
-    def post(self, request: Request, *args, **kwargs) -> Response:
-        result = _get_team_from_request(request)
-        if isinstance(result, Response):
-            return result
-        user, team = result
+    @action(detail=False, methods=["post"], permission_classes=[_SessionOnlyPermission, IsConversationsAdmin])
+    def set_default(self, request: ValidatedRequest, *args, **kwargs) -> Response:
+        """Make a support channel the team's default send-from identity."""
+        user, team = self._user(), self.team
 
-        id_serializer = ConfigIdSerializer(data=request.data)
-        id_serializer.is_valid(raise_exception=True)
-        config_id = id_serializer.validated_data["config_id"]
+        config_id = request.validated_data["config_id"]
 
         with transaction.atomic():
             # Serialize all per-team default changes on the team row (the connect path takes the
@@ -818,14 +1027,93 @@ class EmailSetDefaultView(APIView):
         logger.info("email_channel_set_default", team_id=team.id, config_id=config_id, user_id=user.id)
         return Response({"ok": True})
 
-
-class EmailVerifyForwardingView(APIView):
-    permission_classes = [IsAuthenticated]
-    throttle_classes = [EmailForwardingChallengeThrottle]
-
-    @extend_schema(
+    @validated_request(
         tags=["conversations"],
-        request=ConfigIdSerializer,
+        request_serializer=EmailSetTrustedRelaySerializer,
+        responses=_SUPPORT_CHANNEL_SETTING_RESPONSES,
+    )
+    @action(detail=False, methods=["post"], permission_classes=[_SessionOnlyPermission, IsConversationsAdmin])
+    def set_trusted_relay(self, request: ValidatedRequest, *args, **kwargs) -> Response:
+        """Set the sender trusted to name the customer on relayed support email."""
+        result = _resolve_support_config(
+            request, self._user(), self.team, "Only support email channels can use a trusted relay."
+        )
+        if isinstance(result, Response):
+            return result
+        user, team, config = result.user, result.team, result.config
+
+        trusted_relay_sender: str = request.validated_data["trusted_relay_sender"]
+        config.trusted_relay_sender = trusted_relay_sender
+        config.save(update_fields=["trusted_relay_sender"])
+
+        logger.info(
+            "email_channel_trusted_relay_updated",
+            team_id=team.id,
+            config_id=config.id,
+            enabled=bool(trusted_relay_sender),
+            user_id=user.id,
+        )
+        return Response({"ok": True})
+
+    @validated_request(
+        tags=["conversations"],
+        request_serializer=EmailSetDisplayNameSerializer,
+        responses={
+            200: EmailChannelOperationResponseSerializer,
+            403: OpenApiResponse(response=EmailChannelErrorSerializer),
+            404: OpenApiResponse(response=EmailChannelErrorSerializer),
+        },
+    )
+    @action(detail=False, methods=["post"])
+    def set_display_name(self, request: ValidatedRequest, *args, **kwargs) -> Response:
+        """Change an email channel's sender display name."""
+        user, team = self._user(), self.team
+
+        config = _get_config_for_team(request.validated_data["config_id"], team)
+        is_admin = _is_organization_admin(user, team)
+        if not config:
+            return Response({"error": "Email config not found"}, status=404 if is_admin else 403)
+        if config.kind == EmailChannelKind.SUPPORT and not is_admin:
+            return Response({"error": "Only organization admins can manage support email channels."}, status=403)
+        if config.kind == EmailChannelKind.CUSTOMER_COMMUNICATION and config.owner_id != user.id and not is_admin:
+            return Response({"error": "Email config not found"}, status=403)
+
+        config.from_name = request.validated_data["from_name"]
+        config.save(update_fields=["from_name"])
+
+        logger.info("email_channel_display_name_updated", team_id=team.id, config_id=config.id, user_id=user.id)
+        return Response({"ok": True})
+
+    @validated_request(
+        tags=["conversations"],
+        request_serializer=EmailSetSenderNameTemplateSerializer,
+        responses=_SUPPORT_CHANNEL_SETTING_RESPONSES,
+    )
+    @action(detail=False, methods=["post"], permission_classes=[_SessionOnlyPermission, IsConversationsAdmin])
+    def set_sender_name_template(self, request: ValidatedRequest, *args, **kwargs) -> Response:
+        """Set the sender name template used for replies a person writes."""
+        result = _resolve_support_config(
+            request, self._user(), self.team, "Only support email channels can show the agent's name."
+        )
+        if isinstance(result, Response):
+            return result
+        user, team, config = result.user, result.team, result.config
+
+        config.sender_name_template = request.validated_data["sender_name_template"]
+        config.save(update_fields=["sender_name_template"])
+
+        logger.info(
+            "email_channel_sender_name_template_updated",
+            team_id=team.id,
+            config_id=config.id,
+            enabled=bool(config.sender_name_template),
+            user_id=user.id,
+        )
+        return Response({"ok": True})
+
+    @validated_request(
+        tags=["conversations"],
+        request_serializer=ConfigIdSerializer,
         responses={
             200: EmailChannelOperationResponseSerializer,
             400: OpenApiResponse(response=EmailChannelErrorSerializer),
@@ -835,44 +1123,17 @@ class EmailVerifyForwardingView(APIView):
             503: OpenApiResponse(response=EmailChannelErrorSerializer),
         },
     )
-    def post(self, request: Request, *args, **kwargs) -> Response:
-        result = _get_team_from_request(request)
-        if isinstance(result, Response):
-            return result
-        user, team = result
-
-        id_serializer = ConfigIdSerializer(data=request.data)
-        id_serializer.is_valid(raise_exception=True)
-        config_id = id_serializer.validated_data["config_id"]
-
+    @action(detail=False, methods=["post"], throttle_classes=[EmailForwardingChallengeThrottle])
+    def verify_forwarding(self, request: ValidatedRequest, *args, **kwargs) -> Response:
+        """Send a verification email to confirm forwarding for a pending customer communication channel."""
         with transaction.atomic():
-            config = (
-                EmailChannel.objects.select_for_update()
-                .filter(
-                    id=config_id,
-                    team=team,
-                    kind=EmailChannelKind.CUSTOMER_COMMUNICATION,
-                    owner=user,
-                )
-                .first()
-            )
-            if config is None:
-                return Response({"error": "Email config not found"}, status=404)
-            if config.connection_status != EmailChannelConnectionStatus.PENDING_CONFIRMATION:
-                return Response({"error": "This forwarding setup is not pending confirmation."}, status=400)
+            pending_setup = _resolve_pending_customer_email_setup(request, self._user(), self.team)
+            if isinstance(pending_setup, Response):
+                return pending_setup
 
-            setup = EmailChannelSetup.objects.for_team(team.id).select_for_update().filter(channel=config).first()
-            if setup is None:
-                return Response({"error": "This forwarding setup is no longer available."}, status=400)
-            if setup.expires_at <= timezone.now():
-                setup.delete()
-                config.connection_status = EmailChannelConnectionStatus.CONFIRMATION_EXPIRED
-                config.save(update_fields=["connection_status"])
-                return Response({"error": "This forwarding setup expired. Add the email again to restart."}, status=400)
-
-            setup_id = setup.id
-            channel_id = config.id
-            recipient = config.from_email
+            setup_id = pending_setup.setup.id
+            channel_id = pending_setup.channel.id
+            recipient = pending_setup.channel.from_email
 
         if not is_smtp_email_service_available():
             return Response(
@@ -902,7 +1163,7 @@ class EmailVerifyForwardingView(APIView):
             )
 
         challenge = create_forwarding_challenge(
-            team_id=team.id,
+            team_id=pending_setup.team.id,
             channel_id=channel_id,
             setup_id=setup_id,
         )
@@ -926,7 +1187,7 @@ class EmailVerifyForwardingView(APIView):
             cache.delete(rate_limit_keys.cooldown)
             logger.error(  # noqa: TRY400 - exception details may contain the signed challenge token
                 "customer_email_forwarding_challenge_enqueue_failed",
-                team_id=team.id,
+                team_id=pending_setup.team.id,
                 config_id=str(channel_id),
             )
             return Response({"error": "Could not send the verification email. Try again."}, status=502)
@@ -938,75 +1199,40 @@ class EmailVerifyForwardingView(APIView):
         )
         logger.info(
             "customer_email_forwarding_challenge_enqueued",
-            team_id=team.id,
+            team_id=pending_setup.team.id,
             config_id=str(channel_id),
-            user_id=user.id,
+            user_id=pending_setup.user.id,
         )
         return Response({"ok": True})
 
-
-class EmailConfirmForwardingView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    @extend_schema(
+    @validated_request(
         tags=["conversations"],
-        request=ConfigIdSerializer,
+        request_serializer=ConfigIdSerializer,
         responses={
             200: EmailConfirmForwardingResponseSerializer,
             400: OpenApiResponse(response=EmailChannelErrorSerializer),
             404: OpenApiResponse(response=EmailChannelErrorSerializer),
         },
     )
-    def post(self, request: Request, *args, **kwargs) -> Response:
-        result = _get_team_from_request(request)
-        if isinstance(result, Response):
-            return result
-        user, team = result
-
-        id_serializer = ConfigIdSerializer(data=request.data)
-        id_serializer.is_valid(raise_exception=True)
-        config_id = id_serializer.validated_data["config_id"]
-
+    @action(detail=False, methods=["post"])
+    def confirm_forwarding(self, request: ValidatedRequest, *args, **kwargs) -> Response:
+        """Return the Gmail forwarding confirmation link for a pending customer communication channel."""
         with transaction.atomic():
-            config = (
-                EmailChannel.objects.select_for_update()
-                .filter(
-                    id=config_id,
-                    team=team,
-                    kind=EmailChannelKind.CUSTOMER_COMMUNICATION,
-                    owner=user,
-                )
-                .first()
-            )
-            if config is None:
-                return Response({"error": "Email config not found"}, status=404)
-            if config.connection_status != EmailChannelConnectionStatus.PENDING_CONFIRMATION:
-                return Response({"error": "This forwarding setup is not pending confirmation."}, status=400)
-
-            setup = EmailChannelSetup.objects.for_team(team.id).select_for_update().filter(channel=config).first()
-            if setup is None:
-                return Response({"error": "This forwarding setup is no longer available."}, status=400)
-            if setup.expires_at <= timezone.now():
-                setup.delete()
-                config.connection_status = EmailChannelConnectionStatus.CONFIRMATION_EXPIRED
-                config.save(update_fields=["connection_status"])
-                return Response({"error": "This forwarding setup expired. Add the email again to restart."}, status=400)
-            if not setup.confirmation_action:
+            pending_setup = _resolve_pending_customer_email_setup(request, self._user(), self.team)
+            if isinstance(pending_setup, Response):
+                return pending_setup
+            if not pending_setup.setup.confirmation_action:
                 return Response({"error": "Gmail has not sent a forwarding confirmation yet."}, status=400)
 
-            confirmation_url = setup.confirmation_action
+            confirmation_url = pending_setup.setup.confirmation_action
 
         logger.info(
             "customer_email_forwarding_confirmation_opened",
-            team_id=team.id,
-            config_id=config.id,
-            user_id=user.id,
+            team_id=pending_setup.team.id,
+            config_id=pending_setup.channel.id,
+            user_id=pending_setup.user.id,
         )
         return Response({"ok": True, "confirmation_url": confirmation_url})
-
-
-class EmailDisconnectView(APIView):
-    permission_classes = [IsAuthenticated]
 
     @extend_schema(
         tags=["conversations"],
@@ -1017,11 +1243,10 @@ class EmailDisconnectView(APIView):
             404: OpenApiResponse(response=EmailChannelErrorSerializer),
         },
     )
-    def post(self, request: Request, *args, **kwargs) -> Response:
-        result = _get_team_from_request(request)
-        if isinstance(result, Response):
-            return result
-        user, team = result
+    @action(detail=False, methods=["post"])
+    def disconnect(self, request: Request, *args, **kwargs) -> Response:
+        """Disconnect an email channel from the project."""
+        user, team = self._user(), self.team
 
         id_serializer = ConfigIdSerializer(data=request.data)
         id_serializer.is_valid(raise_exception=True)
@@ -1041,7 +1266,7 @@ class EmailDisconnectView(APIView):
             if config.kind == EmailChannelKind.SUPPORT and not is_admin:
                 return Response({"error": "Only organization admins can manage support email channels."}, status=403)
             if config.kind == EmailChannelKind.CUSTOMER_COMMUNICATION and config.owner_id != user.id and not is_admin:
-                return Response({"error": "Email config not found"}, status=404)
+                return Response({"error": "Email config not found"}, status=403)
 
             domain_to_delete = config.domain
             was_default = config.is_default

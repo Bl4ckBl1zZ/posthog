@@ -1,5 +1,7 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import Literal, Optional, overload
+from typing import TYPE_CHECKING, Literal, Optional, overload
 
 import structlog
 import pydantic_core
@@ -11,12 +13,14 @@ from posthog.schema import (
     DatabaseSchemaQuery,
     DatabaseSchemaQueryResponse,
     DataWarehouseViewLink,
+    HogLanguage,
     HogQLAutocomplete,
     HogQLMetadata,
     HogQLVariable,
     HogQuery,
     HogQueryResponse,
     QuerySchemaRoot,
+    QueryStatus,
 )
 
 from posthog.hogql.autocomplete import get_hogql_autocomplete
@@ -28,20 +32,33 @@ from posthog.hogql.editor_assist_metrics import EDITOR_ASSIST_DURATION_SECONDS
 from posthog.hogql.errors import ExposedHogQLError, ResolutionError
 from posthog.hogql.metadata import get_hogql_metadata
 from posthog.hogql.modifiers import create_default_modifiers_for_team
+from posthog.hogql.timings import HogQLTimings
 
 from posthog.clickhouse.query_tagging import tag_queries
 from posthog.cloud_utils import is_cloud
+from posthog.dataclasses import frozen
 from posthog.event_usage import AnalyticsProps
 from posthog.exceptions import DatabaseSchemaUnavailable
 from posthog.exceptions_capture import capture_exception
-from posthog.hogql_queries.query_runner import CacheMissResponse, ExecutionMode, QueryResponse, get_query_runner_or_none
+from posthog.hogql_queries.query_runner import (
+    CacheMissResponse,
+    ExecutionMode,
+    QueryResponse,
+    QueryRunner,
+    get_query_runner_or_none,
+    unwrapped_source,
+)
 from posthog.models import Team, User
 from posthog.schema_migrations.upgrade import upgrade
 
 from products.access_control.backend.facade.user_access_control import UserAccessControl, UserAccessControlError
 from products.data_tools.backend.models.join import DataWarehouseJoin
+from products.managed_warehouse.backend.facade.query_execution import get_managed_trino_schema
 
 from common.hogvm.python.debugger import color_bytecode
+
+if TYPE_CHECKING:
+    from posthog.hogql.database.database import Database
 
 logger = structlog.get_logger(__name__)
 
@@ -80,6 +97,7 @@ def process_query_dict(
     cache_age_seconds: Optional[int] = ...,
     pagination_cursor: Optional[str] = ...,
     analytics_props: Optional[AnalyticsProps] = ...,
+    query_status: QueryStatus | None = ...,
     allow_raw_results: Literal[False] = ...,
 ) -> dict | BaseModel: ...
 
@@ -102,6 +120,7 @@ def process_query_dict(
     cache_age_seconds: Optional[int] = ...,
     pagination_cursor: Optional[str] = ...,
     analytics_props: Optional[AnalyticsProps] = ...,
+    query_status: QueryStatus | None = None,
     allow_raw_results: bool,
 ) -> dict | BaseModel | RawCachedQueryResponse: ...
 
@@ -123,6 +142,7 @@ def process_query_dict(
     cache_age_seconds: Optional[int] = None,
     pagination_cursor: Optional[str] = None,
     analytics_props: Optional[AnalyticsProps] = None,
+    query_status: QueryStatus | None = None,
     allow_raw_results: bool = False,
 ) -> dict | BaseModel | RawCachedQueryResponse:
     upgraded_query_json = upgrade(query_json)
@@ -155,10 +175,7 @@ def process_query_dict(
 
     tag_queries(query=upgraded_query_json)
 
-    dashboard_filters = DashboardFilter.model_validate(dashboard_filters_json) if dashboard_filters_json else None
-    variables_override = (
-        [HogQLVariable.model_validate(n) for n in variables_override_json.values()] if variables_override_json else None
-    )
+    dashboard_filters, variables_override = _parse_overrides(dashboard_filters_json, variables_override_json)
 
     return process_query_model(
         team,
@@ -176,11 +193,26 @@ def process_query_dict(
         cache_age_seconds=cache_age_seconds,
         pagination_cursor=pagination_cursor,
         analytics_props=analytics_props,
+        query_status=query_status,
         allow_raw_results=allow_raw_results,
     )
 
 
 def process_database_schema_query(
+    team: Team, query: DatabaseSchemaQuery, *, user: Optional[User] = None
+) -> DatabaseSchemaQueryResponse:
+    if query.executionTarget == "managed_trino":
+        try:
+            return get_managed_trino_schema(query, team=team, user=user)
+        except (APIException, ExposedHogQLError, UserAccessControlError):
+            raise
+        except Exception as error:
+            capture_exception(error, {"team_id": team.pk, "query_kind": "DatabaseSchemaQuery"})
+            raise DatabaseSchemaUnavailable() from error
+    return _build_database_schema_query(team, query, user=user)
+
+
+def _build_database_schema_query(
     team: Team, query: DatabaseSchemaQuery, *, user: Optional[User] = None
 ) -> DatabaseSchemaQueryResponse:
     try:
@@ -190,6 +222,7 @@ def process_database_schema_query(
             user=user,
             error_factory=ValidationError,
             modifiers=create_default_modifiers_for_team(team),
+            schema_table_names=set(query.tables) if query.tables else None,
         )
         context = HogQLContext(team_id=team.pk, team=team, database=database, user=user)
         serialized_tables = database.serialize(
@@ -233,6 +266,123 @@ def process_database_schema_query(
     return DatabaseSchemaQueryResponse(tables=serialized_tables, joins=join_models)
 
 
+@frozen
+class PlannedQuery:
+    """A query's runner, configured with the request's filters and overrides, before it runs.
+
+    Planning first lets a caller compute the cache keys of several queries and read their entries in one round trip.
+    """
+
+    query_runner: QueryRunner
+    upgraded_query: dict
+    cache_key: str
+
+
+def plan_query_dict(
+    team: Team,
+    query_json: dict,
+    *,
+    dashboard_filters_json: Optional[dict],
+    variables_override_json: Optional[dict],
+    limit_context: Optional[LimitContext],
+    user: Optional[User],
+    user_access_control: Optional[UserAccessControl],
+    allow_raw_results: bool,
+) -> Optional[PlannedQuery]:
+    """The runner `process_query_dict` would run `query_json` with, configured the same way.
+
+    None when the query doesn't validate or no runner handles it. The caller then goes through `process_query_dict`,
+    which reports the error or handles the query as before.
+    """
+    upgraded_query = upgrade(query_json)
+    try:
+        query = QuerySchemaRoot.model_validate(upgraded_query).root
+    except pydantic_core.ValidationError:
+        return None
+    query_runner, _ = _find_query_runner(
+        query, team, limit_context=limit_context, user=user, user_access_control=user_access_control
+    )
+    if query_runner is None:
+        return None
+    dashboard_filters, variables_override = _parse_overrides(dashboard_filters_json, variables_override_json)
+    _configure_query_runner(
+        query_runner,
+        dashboard_filters=dashboard_filters,
+        variables_override=variables_override,
+        pagination_cursor=None,
+        is_query_service=False,
+        allow_raw_results=allow_raw_results,
+    )
+    # run() applies the user before it builds the key. Some runners are built without the user, so apply it here too.
+    if user is not None:
+        query_runner.set_user(user)
+    return PlannedQuery(
+        query_runner=query_runner, upgraded_query=upgraded_query, cache_key=query_runner.plan_cache_key()
+    )
+
+
+def _parse_overrides(
+    dashboard_filters_json: Optional[dict], variables_override_json: Optional[dict]
+) -> tuple[Optional[DashboardFilter], Optional[list[HogQLVariable]]]:
+    dashboard_filters = DashboardFilter.model_validate(dashboard_filters_json) if dashboard_filters_json else None
+    variables_override = (
+        [HogQLVariable.model_validate(n) for n in variables_override_json.values()] if variables_override_json else None
+    )
+    return dashboard_filters, variables_override
+
+
+def _find_query_runner(
+    query: BaseModel,
+    team: Team,
+    *,
+    limit_context: Optional[LimitContext],
+    user: Optional[User],
+    user_access_control: Optional[UserAccessControl],
+) -> tuple[Optional[QueryRunner], BaseModel]:
+    """The runner `process_query_model` runs `query` with: the query's own, or else that of the first source down its
+    `source` chain that has one. Also returns the query the search stopped at. The runner is None where
+    `process_query_model` handles that query without a runner: editor queries, Hog queries and unsupported kinds.
+    """
+    if isinstance(query, HogQLAutocomplete | HogQLMetadata | DatabaseSchemaQuery):
+        return None, query
+    query_runner = get_query_runner_or_none(
+        query, team, limit_context=limit_context, user=user, user_access_control=user_access_control
+    )
+    if query_runner is None and hasattr(query, "source") and isinstance(query.source, BaseModel):
+        return _find_query_runner(
+            unwrapped_source(query, query.source),
+            team,
+            limit_context=limit_context,
+            user=user,
+            user_access_control=user_access_control,
+        )
+    return query_runner, query
+
+
+def run_planned_query(
+    planned: PlannedQuery,
+    *,
+    execution_mode: ExecutionMode,
+    user: Optional[User],
+    insight_id: Optional[int],
+    dashboard_id: Optional[int],
+    cache_age_seconds: Optional[int],
+    analytics_props: Optional[AnalyticsProps],
+) -> dict | BaseModel | RawCachedQueryResponse:
+    """Run a planned query as `process_query_dict` would have run it."""
+    tag_queries(query=planned.upgraded_query)
+    query_runner = planned.query_runner
+    result = query_runner.run(
+        execution_mode=execution_mode,
+        user=user,
+        insight_id=insight_id,
+        dashboard_id=dashboard_id,
+        cache_age_seconds=cache_age_seconds,
+        analytics_props=analytics_props,
+    )
+    return _with_raw_results(query_runner, result)
+
+
 @overload
 def process_query_model(
     team: Team,
@@ -251,6 +401,7 @@ def process_query_model(
     cache_age_seconds: Optional[int] = ...,
     pagination_cursor: Optional[str] = ...,
     analytics_props: Optional[AnalyticsProps] = ...,
+    query_status: QueryStatus | None = ...,
     allow_raw_results: Literal[False] = ...,
 ) -> dict | BaseModel: ...
 
@@ -273,6 +424,7 @@ def process_query_model(
     cache_age_seconds: Optional[int] = ...,
     pagination_cursor: Optional[str] = ...,
     analytics_props: Optional[AnalyticsProps] = ...,
+    query_status: QueryStatus | None = None,
     allow_raw_results: bool,
 ) -> dict | BaseModel | RawCachedQueryResponse: ...
 
@@ -294,20 +446,35 @@ def process_query_model(
     cache_age_seconds: Optional[int] = None,
     pagination_cursor: Optional[str] = None,
     analytics_props: Optional[AnalyticsProps] = None,
+    query_status: QueryStatus | None = None,
     allow_raw_results: bool = False,
 ) -> dict | BaseModel | RawCachedQueryResponse:
-    result: dict | BaseModel | RawCachedQueryResponse
-
     if isinstance(query, HogQLAutocomplete):
+        timings = HogQLTimings()
         with EDITOR_ASSIST_DURATION_SECONDS.labels(kind="autocomplete").time():
-            _, database = resolve_database_for_connection(
-                team,
-                query.connectionId,
-                user=user,
-                error_factory=ValidationError,
-                modifiers=create_default_modifiers_for_team(team),
-            )
-            return get_hogql_autocomplete(query=query, team=team, database_arg=database, user=user)
+            with timings.measure("editor_assist"):
+                database: Database | None = None
+                # Hog and template languages answer from globals, so building the schema is wasted work.
+                if query.language in (HogLanguage.HOG_QL, HogLanguage.HOG_QL_EXPR):
+                    with timings.measure("database"):
+                        _, database = resolve_database_for_connection(
+                            team,
+                            query.connectionId,
+                            user=user,
+                            error_factory=ValidationError,
+                            modifiers=create_default_modifiers_for_team(team),
+                            # Editor-assist only: query execution never reads cached sources.
+                            use_cached_sources=True,
+                        )
+                with timings.measure("autocomplete"):
+                    autocomplete_response = get_hogql_autocomplete(
+                        query=query, team=team, database_arg=database, user=user
+                    )
+            autocomplete_response.timings = [
+                *(autocomplete_response.timings or []),
+                *timings.to_list(back_out_stack=False),
+            ]
+            return autocomplete_response
 
     if isinstance(query, HogQLMetadata):
         with EDITOR_ASSIST_DURATION_SECONDS.labels(kind="metadata").time():
@@ -317,70 +484,141 @@ def process_query_model(
     if isinstance(query, DatabaseSchemaQuery):
         return process_database_schema_query(team, query, user=user)
 
-    query_runner = get_query_runner_or_none(
+    query_runner, runner_query = _find_query_runner(
         query, team, limit_context=limit_context, user=user, user_access_control=user_access_control
     )
-    if query_runner is None:  # This query doesn't run via query runner
-        if hasattr(query, "source") and isinstance(query.source, BaseModel):
-            result = process_query_model(
-                team,
-                query.source,
-                dashboard_filters=dashboard_filters,
-                variables_override=variables_override,
-                limit_context=limit_context,
-                execution_mode=execution_mode,
-                user=user,
-                user_access_control=user_access_control,
-                query_id=query_id,
-                insight_id=insight_id,
-                dashboard_id=dashboard_id,
-                is_query_service=is_query_service,
-                cache_age_seconds=cache_age_seconds,
-                analytics_props=analytics_props,
-                allow_raw_results=allow_raw_results,
-            )
-        elif execution_mode == ExecutionMode.CACHE_ONLY_NEVER_CALCULATE:
-            # Caching is handled by query runners, so in this case we can only return a cache miss
-            result = CacheMissResponse(cache_key=None)
-        elif isinstance(query, HogQuery):
-            if is_cloud() and (user is None or not user.is_staff):
-                return {"results": "Hog queries currently require staff user privileges."}
-
-            try:
-                hog_result = execute_hog(query.code or "", team=team)
-                bytecode = hog_result.bytecodes.get("root", None)
-                result = HogQueryResponse(
-                    results=hog_result.result,
-                    bytecode=bytecode,
-                    coloredBytecode=color_bytecode(bytecode) if bytecode else None,
-                    stdout="\n".join(hog_result.stdout),
-                )
-            except Exception as e:
-                result = HogQueryResponse(results=f"ERROR: {str(e)}")
-        else:
-            raise ValidationError(f"Unsupported query kind: {query.__class__.__name__}")
-    else:  # Query runner available - it will handle execution as well as caching
-        if dashboard_filters:
-            query_runner.apply_dashboard_filters(dashboard_filters)
-        if variables_override:
-            query_runner.apply_variable_overrides(variables_override)
-        if pagination_cursor:
-            query_runner.apply_pagination_cursor(pagination_cursor)
-        query_runner.is_query_service = is_query_service
-        if allow_raw_results:
-            query_runner.serve_raw_cached_results = True
-
-        result = query_runner.run(
+    if query_runner is not None:  # Query runner available - it will handle execution as well as caching
+        return _run_query_runner(
+            query_runner,
+            dashboard_filters=dashboard_filters,
+            variables_override=variables_override,
             execution_mode=execution_mode,
             user=user,
             query_id=query_id,
             insight_id=insight_id,
             dashboard_id=dashboard_id,
+            is_query_service=is_query_service,
+            cache_age_seconds=cache_age_seconds,
+            # The cursor applies to the query as sent, so a runner found down its source chain runs without it.
+            pagination_cursor=pagination_cursor if runner_query is query else None,
+            analytics_props=analytics_props,
+            query_status=query_status,
+            allow_raw_results=allow_raw_results,
+        )
+
+    # This query doesn't run via query runner
+    if runner_query is not query:
+        return process_query_model(
+            team,
+            runner_query,
+            dashboard_filters=dashboard_filters,
+            variables_override=variables_override,
+            limit_context=limit_context,
+            execution_mode=execution_mode,
+            user=user,
+            user_access_control=user_access_control,
+            query_id=query_id,
+            insight_id=insight_id,
+            dashboard_id=dashboard_id,
+            is_query_service=is_query_service,
             cache_age_seconds=cache_age_seconds,
             analytics_props=analytics_props,
+            query_status=query_status,
+            allow_raw_results=allow_raw_results,
         )
-        raw_results = query_runner.raw_cached_results_bytes
-        if raw_results is not None and isinstance(result, BaseModel):
-            return RawCachedQueryResponse(response=result, raw_results=raw_results)
+    if execution_mode == ExecutionMode.CACHE_ONLY_NEVER_CALCULATE:
+        # Caching is handled by query runners, so in this case we can only return a cache miss
+        return CacheMissResponse(cache_key=None)
+    if isinstance(query, HogQuery):
+        return _run_hog_query(query, team, user)
+    raise ValidationError(f"Unsupported query kind: {query.__class__.__name__}")
 
+
+def _run_hog_query(query: HogQuery, team: Team, user: Optional[User]) -> dict | HogQueryResponse:
+    if is_cloud() and (user is None or not user.is_staff):
+        return {"results": "Hog queries currently require staff user privileges."}
+
+    try:
+        hog_result = execute_hog(query.code or "", team=team)
+        bytecode = hog_result.bytecodes.get("root", None)
+        return HogQueryResponse(
+            results=hog_result.result,
+            bytecode=bytecode,
+            coloredBytecode=color_bytecode(bytecode) if bytecode else None,
+            stdout="\n".join(hog_result.stdout),
+        )
+    except Exception as e:
+        return HogQueryResponse(results=f"ERROR: {str(e)}")
+
+
+def _run_query_runner(
+    query_runner: QueryRunner,
+    *,
+    dashboard_filters: Optional[DashboardFilter],
+    variables_override: Optional[list[HogQLVariable]],
+    execution_mode: ExecutionMode,
+    user: Optional[User],
+    query_id: Optional[str],
+    insight_id: Optional[int],
+    dashboard_id: Optional[int],
+    is_query_service: bool,
+    cache_age_seconds: Optional[int],
+    pagination_cursor: Optional[str],
+    analytics_props: Optional[AnalyticsProps],
+    query_status: QueryStatus | None = None,
+    allow_raw_results: bool,
+) -> dict | BaseModel | RawCachedQueryResponse:
+    _configure_query_runner(
+        query_runner,
+        dashboard_filters=dashboard_filters,
+        variables_override=variables_override,
+        pagination_cursor=pagination_cursor,
+        is_query_service=is_query_service,
+        allow_raw_results=allow_raw_results,
+    )
+
+    # The worker rebuilds the runner, so enqueue-time labels can describe a different access snapshot.
+    labels = query_runner.async_query_status_labels(user) if query_status is not None else None
+    result = query_runner.run(
+        execution_mode=execution_mode,
+        user=user,
+        query_id=query_id,
+        insight_id=insight_id,
+        dashboard_id=dashboard_id,
+        cache_age_seconds=cache_age_seconds,
+        analytics_props=analytics_props,
+    )
+    if query_status is not None and labels is not None:
+        query_status.labels = [*labels, *(["chained"] if "chained" in (query_status.labels or []) else [])]
+    return _with_raw_results(query_runner, result)
+
+
+def _configure_query_runner(
+    query_runner: QueryRunner,
+    *,
+    dashboard_filters: Optional[DashboardFilter],
+    variables_override: Optional[list[HogQLVariable]],
+    pagination_cursor: Optional[str],
+    is_query_service: bool,
+    allow_raw_results: bool,
+) -> None:
+    """Everything that shapes a runner's query and cache key before it runs. Planning a query configures it here too,
+    so a planned key is the key the run reads."""
+    if dashboard_filters:
+        query_runner.apply_dashboard_filters(dashboard_filters)
+        # A tag, so it reaches the async worker, which rebuilds the runner from the query alone.
+        tag_queries(dashboard_all_time=dashboard_filters.date_from == "all")
+    if variables_override:
+        query_runner.apply_variable_overrides(variables_override)
+    if pagination_cursor:
+        query_runner.apply_pagination_cursor(pagination_cursor)
+    query_runner.is_query_service = is_query_service
+    if allow_raw_results:
+        query_runner.serve_raw_cached_results = True
+
+
+def _with_raw_results(query_runner: QueryRunner, result: dict | BaseModel) -> dict | BaseModel | RawCachedQueryResponse:
+    raw_results = query_runner.raw_cached_results_bytes
+    if raw_results is not None and isinstance(result, BaseModel):
+        return RawCachedQueryResponse(response=result, raw_results=raw_results)
     return result

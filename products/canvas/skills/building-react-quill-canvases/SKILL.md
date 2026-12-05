@@ -1,5 +1,8 @@
 ---
 name: building-react-quill-canvases
+metadata:
+  audience: customer
+  feature_flag: today-rail-nav
 description: >
   Author the React + Quill implementation of a PostHog canvas: the single-component contract, the
   allowed imports, Quill (PostHog's design system) component and composition rules, theme-aware
@@ -18,6 +21,7 @@ Start from the working scaffold in [references/starter-scaffold.md](references/s
 on a first build: it already wires the date picker, theme tokens, per-query loading state (every
 card fills in independently as its own data lands), and correct typed-node result reading. Keep
 that wiring; replace the sample metrics and layout.
+Keep its pattern of one component per card with `editable()` params, and follow the "Params" section of the `building-canvases` skill for each card you add.
 
 ## Imports
 
@@ -30,10 +34,9 @@ module, so it needs no `dependencies` entry. The same object exists as the `wind
 (how existing canvases reach it); prefer the import in new code.
 
 Other bare imports, dynamic `import()`, `require()`, `<script>` tags, and remote code fail
-validation. Direct network requests and external images, fonts, media, or frames require an exact
-HTTPS origin in `capabilities.network.origins`. They work only in the **published** canvas — the
-edit-mode preview blocks direct network access regardless of declaration. Stylesheets from declared
-origins are allowed; remote scripts remain blocked, so bundle code with the canvas.
+validation. A canvas can't reach other sites: direct network requests and external stylesheets,
+images, fonts, media, frames, and scripts are blocked, so bundle code and files with the canvas.
+Images from the PostHog media library are the exception (see `building-canvases`).
 
 ## Quill component rules
 
@@ -44,6 +47,10 @@ control or a styled `<div>` standing in for one:
   text field → `Input`/`Textarea`; checkbox → `Checkbox`; label → `Label`.
 - Table → `Table` (`TableHeader` > `TableRow` > `TableHead`, then `TableBody` > `TableRow` > `TableCell`);
   panel → `Card` (`CardHeader` + `CardTitle` + `CardContent`); pill → `Badge`; titles → `Heading`; body → `Text`.
+- A `Table` inside a `Card` needs `<Card size="sm" flush>` around `<Table size="sm" fullWidth>`.
+  Without `flush` the card's padding insets the table, so its header and rows stop meeting the card's edges.
+  `flush` drops the card's section gap, bottom padding, and the `CardContent` inline padding, while the header keeps its own padding and divider.
+  Matching `size="sm"` on both lines the table's edge columns up with the card's title.
 - The only non-Quill tags allowed are plain layout `<div>`s and `recharts` elements.
 - Quill is built on Base UI: compose compound parts (`Select` + `SelectTrigger`/`SelectContent`/`SelectItem`),
   use controlled `value` + `onValueChange`, and swap a part's element with the `render` prop
@@ -55,10 +62,12 @@ control or a styled `<div>` standing in for one:
 
 ## Styling and theme
 
-- Give the canvas's outermost element `h-screen` (`height: 100vh`) so it fills the iframe viewport.
-  Do not use `h-full` there: a published canvas's artifact shell gives its `html`, `body`, and
-  `#root` elements no explicit height, so a percentage root height collapses to content height.
-  Nested elements may use `h-full` once their parent establishes a height.
+- Give the canvas's outermost element `min-h-screen` (`min-height: 100vh`) so it fills the iframe viewport and grows past it as content demands.
+  Do not use `h-screen` there: a fixed viewport height caps a flex column, so tall children shrink and clip instead of scrolling.
+  Do not use `h-full` there either: a published canvas's artifact shell gives its `html`, `body`, and `#root` elements no explicit height, so a percentage root height collapses to content height.
+- The root needs no `overflow-y-auto`: once it grows past the viewport the iframe's own document scrolls.
+- A `min-height` root is not a definite height, so `h-full` on a direct child still collapses to content height.
+  Give an intermediate wrapper an explicit height (`h-[280px]`) when a child must fill a box.
 - Style with Tailwind utilities and Quill components; reserve inline `style` for genuinely dynamic
   runtime values (fixed sizes use arbitrary-value utilities like `h-[280px]`).
 - Write specific interface copy. Never use lorem ipsum or placeholder labels in a finished canvas.
@@ -78,6 +87,12 @@ text-card-foreground`; borders `border-border`. Never a hardcoded hex or light-o
   `platform_token_redeclared`.
 - recharts strokes/fills use token CSS variables (`stroke="var(--primary)"`, grid/axes in
   `var(--border)`/`var(--muted-foreground)`).
+- Some recharts defaults are hardcoded for a light theme and go wrong on a dark canvas. The
+  platform stylesheet corrects them, so do not work around one in canvas code. Pie slice outlines
+  are one: recharts strokes every sector white, and the stylesheet removes the outline. The
+  antialiasing seam between stacked bar segments is another, and so is the default tooltip, which
+  the stylesheet inverts against the page so its text always meets contrast. A bare `<Tooltip />`
+  is the right thing to write.
 - Write Unicode glyphs (curly quotes, ellipsis, arrows, emoji) as literal characters in JSX —
   `\uXXXX` escapes render verbatim in JSX text.
 
@@ -161,8 +176,9 @@ when the window changes — see the `querying-canvas-data` skill for feeding it 
 ## State and actions
 
 Persisting values across reloads (`ph.state`, with user/shared scopes) and writing into PostHog
-from a button (`ph.actions.invoke`, e.g. filing a task or an annotation) have their own API
-contracts, capability declarations, and gesture rules — read the "Runtime memory" and "PostHog
-writes" sections of the `querying-canvas-data` skill before using either. Wire actions to a
+from a button (`ph.actions.invoke`, e.g. filing a task or an annotation, or `ph.tools.call`, e.g.
+changing a feature flag rollout) have their own API contracts, capability declarations, and
+gesture rules — read the "Runtime memory", "PostHog writes" and "PostHog MCP tools" sections of
+the `querying-canvas-data` skill before using them. Wire actions to a
 `Button` `onClick` that disables itself while the call is in flight, and render the returned
 error (they are real PostHog writes, throttled server-side).

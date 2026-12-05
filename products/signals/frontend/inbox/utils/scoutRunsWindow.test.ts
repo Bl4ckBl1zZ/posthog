@@ -6,8 +6,15 @@ import {
     computeScoutRollups,
     deriveRunOutcome,
     formatRunCost,
+    filedOrAddedLabel,
+    groupScoutRuns,
+    liveLaneRun,
     mostRecentEmittedRuns,
+    oldestRun,
     runMatchesFilter,
+    runResponseCoversFleet,
+    runStripEmptyLabel,
+    SCOUT_RUNS_FLEET_COVERAGE_LIMIT,
     dayTimeToWeeklyCron,
     getScoutScheduleMode,
     SCOUT_CUSTOM_CRON_SCHEDULE_MODE,
@@ -15,7 +22,11 @@ import {
     SCOUT_WEEKLY_ON_SCHEDULE_MODE,
     ScoutRunOutcome,
     scoutCronScheduleError,
+    scoutDisplayName,
     scoutReportActivityLabel,
+    scoutRunFailureLine,
+    scoutRunGroupKey,
+    scoutRunReportLabel,
     weeklyCronToDayTime,
 } from './scoutRunsWindow'
 
@@ -24,6 +35,7 @@ const NOW = new Date('2026-06-27T22:00:00Z')
 function makeRun(overrides: Partial<SignalScoutRunSummary> = {}): SignalScoutRunSummary {
     return {
         run_id: 'run-1',
+        total_spend: null,
         skill_name: 'signals-scout-dev-report-probe',
         skill_version: 1,
         status: 'completed',
@@ -32,8 +44,10 @@ function makeRun(overrides: Partial<SignalScoutRunSummary> = {}): SignalScoutRun
         started_at: '2026-06-27T21:00:00Z',
         completed_at: '2026-06-27T21:02:00Z',
         summary: '',
+        summary_lead: '',
         emitted_count: 0,
         emitted_finding_ids: [],
+        sent_message_count: 0,
         emitted_report_ids: [],
         edited_report_ids: [],
         ...overrides,
@@ -41,6 +55,21 @@ function makeRun(overrides: Partial<SignalScoutRunSummary> = {}): SignalScoutRun
 }
 
 describe('scoutRunsWindow report channel', () => {
+    it.each([
+        ['Checkout / daily digest', 'Checkout / daily digest'],
+        ['', 'Daily digest'],
+        [undefined, 'Daily digest'],
+    ])('uses the display name %s with a default for existing scouts', (display_name, expected) => {
+        expect(scoutDisplayName({ skill_name: 'signals-scout-daily-digest', display_name })).toBe(expected)
+    })
+
+    it.each([
+        ['signals-scout-apm', 'APM'],
+        ['signals-scout-mcp-tool-calls', 'MCP tool calls'],
+    ])('keeps acronyms in the default name for %s', (skill_name, expected) => {
+        expect(scoutDisplayName({ skill_name, display_name: '' })).toBe(expected)
+    })
+
     // The report channel (emit_report/edit_report) is invisible to emitted_count, so a report-authoring
     // run used to read as "quiet / 0 signals emitted". These lock in that report activity counts as output.
     describe('deriveRunOutcome', () => {
@@ -59,14 +88,34 @@ describe('scoutRunsWindow report channel', () => {
     })
 
     describe('formatRunCost', () => {
-        // A cheap run still cost something, and "$0.00" is exactly the number this readout exists
-        // to replace, so anything under a cent gets the digits to show it.
         it.each<[number, string]>([
-            [4.0327, '$4.03'],
-            [0.0042, '$0.0042'],
-            [0, '$0.00'],
+            [4.0327, '403 credits'],
+            [0.0042, '0 credits'],
+            [0.0075, '1 credit'],
+            [0.015, '2 credits'],
+            [0, '0 credits'],
+            [0.01, '1 credit'],
+            [12.34, '1,234 credits'],
+            [0.000001, '0 credits'],
         ])('%s → %s', (cost, expected) => {
             expect(formatRunCost(cost)).toEqual(expected)
+        })
+    })
+
+    describe('runStripEmptyLabel', () => {
+        it.each([
+            [{ loadedOnce: false, coversFleet: true }, '…'],
+            [{ loadedOnce: true, coversFleet: true }, 'No runs yet'],
+            // A fleet the response stops short of leaves this scout unread, so "No runs yet" would
+            // report lost history as a scout that never worked.
+            [{ loadedOnce: true, coversFleet: false }, 'History unavailable'],
+        ])('reads %j as %s', (state, expected) => {
+            expect(runStripEmptyLabel(state)).toBe(expected)
+        })
+
+        it('treats a fleet past the covered count as uncovered', () => {
+            expect(runResponseCoversFleet(SCOUT_RUNS_FLEET_COVERAGE_LIMIT)).toBe(true)
+            expect(runResponseCoversFleet(SCOUT_RUNS_FLEET_COVERAGE_LIMIT + 1)).toBe(false)
         })
     })
 
@@ -81,6 +130,20 @@ describe('scoutRunsWindow report channel', () => {
             const run = makeRun()
             expect(runMatchesFilter(run, 'quiet')).toBe(true)
             expect(runMatchesFilter(run, 'emitted')).toBe(false)
+        })
+    })
+
+    describe('oldestRun', () => {
+        it.each([
+            ['the earliest created_at', [makeRun({ run_id: 'a', created_at: '2026-06-27T20:00:00Z' })], 'a'],
+            ['the smaller run_id on a shared created_at', [makeRun({ run_id: 'a' }), makeRun({ run_id: 'c' })], 'a'],
+        ])('picks %s', (_, extra, expected) => {
+            const runs = [makeRun({ run_id: 'b' }), ...extra]
+            expect(oldestRun(runs)?.run_id).toBe(expected)
+        })
+
+        it('returns null for no runs', () => {
+            expect(oldestRun([])).toBeNull()
         })
     })
 
@@ -101,19 +164,170 @@ describe('scoutRunsWindow report channel', () => {
         })
     })
 
+    // The row tags read in the report channel's words, and a report both filed and later edited is
+    // one report — the header strip derives it the same way, so the two must not disagree.
+    describe('scoutRunReportLabel', () => {
+        it.each<[string, Partial<SignalScoutRunSummary>, string | null]>([
+            ['filed only', { emitted_report_ids: ['r-1'] }, `Filed ${pluralize(1, 'report')}`],
+            ['added to only', { edited_report_ids: ['r-1', 'r-2'] }, `Added to ${pluralize(2, 'report')}`],
+            [
+                'filed one and added to another',
+                { emitted_report_ids: ['r-1'], edited_report_ids: ['r-2'] },
+                'Filed 1 · added to 1',
+            ],
+            [
+                'filed then edited the same report counts once',
+                { emitted_report_ids: ['r-1'], edited_report_ids: ['r-1'] },
+                `Filed ${pluralize(1, 'report')}`,
+            ],
+            ['no report activity', {}, null],
+        ])('%s', (_name, overrides, expected) => {
+            expect(scoutRunReportLabel(makeRun(overrides))).toEqual(expected)
+        })
+
+        // The header strip shares this label, and hands it the rollup's deduped id sets rather
+        // than one run's arrays.
+        it('takes id sets, and drops a filed report from the added-to count', () => {
+            expect(filedOrAddedLabel(new Set(['r-1']), new Set(['r-1', 'r-2']))).toEqual('Filed 1 · added to 1')
+        })
+    })
+
+    describe('scoutRunFailureLine', () => {
+        // The close-out is agent prose, so its first line can open with any markdown marker. Each
+        // has to go before the sentence split, or the split stops on the marker's own punctuation.
+        it.each<[string, string, string]>([
+            ['a heading', '## Stopped mid-plan\nEligibility is healthy. More.', 'Stopped mid-plan'],
+            ['a bullet', '- Stopped mid-plan. More.', 'Stopped mid-plan.'],
+            ['an ordered item', '1. Stopped mid-plan. More.', 'Stopped mid-plan.'],
+            ['an ordered item in brackets', '1) Stopped mid-plan. More.', 'Stopped mid-plan.'],
+            ['a decimal that is not a marker', '1.5s of runtime. More.', '1.5s of runtime.'],
+        ])('takes the first sentence of a close-out opening with %s', (_name, summary, expected) => {
+            expect(scoutRunFailureLine(makeRun({ status: 'failed', summary }), NOW)).toBe(expected)
+        })
+
+        // The serializer sends the first line of the task's error message as `failure_reason`, so a
+        // failure that never got to its close-out still says what went wrong.
+        it.each<[string, Partial<SignalScoutRunSummary>, string]>([
+            [
+                'the recorded reason when the run wrote no close-out',
+                {
+                    summary: '',
+                    error: 'ToolError: the sandbox closed the connection\n  at step 3',
+                    failure_reason: 'ToolError: the sandbox closed the connection',
+                },
+                'ToolError: the sandbox closed the connection',
+            ],
+            [
+                'the close-out ahead of the reason',
+                {
+                    summary: 'Stopped mid-plan. More.',
+                    error: 'ToolError: the sandbox closed the connection',
+                    failure_reason: 'ToolError: the sandbox closed the connection',
+                },
+                'Stopped mid-plan.',
+            ],
+        ])('takes %s', (_name, overrides, expected) => {
+            expect(scoutRunFailureLine(makeRun({ status: 'failed', ...overrides }), NOW)).toBe(expected)
+        })
+
+        // A run killed at the deadline records no message, so the serializer derives a placeholder
+        // reason with a null `error`. The elapsed time says more than the placeholder does.
+        it('names the duration when the run never wrote a close-out', () => {
+            const run = makeRun({
+                status: 'failed',
+                summary: '',
+                error: null,
+                failure_reason: 'failed (no error message recorded)',
+                started_at: '2026-06-27T21:00:00Z',
+                completed_at: '2026-06-27T21:00:37Z',
+            })
+            expect(scoutRunFailureLine(run, NOW)).toBe('Ended after 37s without a close-out.')
+        })
+    })
+
+    // A scout's history is mostly quiet, so a flat list buries the failures anyone opened it for.
+    describe('groupScoutRuns', () => {
+        const quiet = (id: string): SignalScoutRunSummary => makeRun({ run_id: id })
+        const failed = (id: string): SignalScoutRunSummary => makeRun({ run_id: id, status: 'failed' })
+        const filed = (id: string): SignalScoutRunSummary => makeRun({ run_id: id, emitted_report_ids: ['r-1'] })
+
+        it('folds a run of quiet runs into one group and keeps them in order', () => {
+            const groups = groupScoutRuns([quiet('a'), quiet('b'), quiet('c')])
+            expect(groups).toHaveLength(1)
+            expect(groups[0]).toMatchObject({ kind: 'quiet' })
+            expect(groups[0].kind === 'quiet' && groups[0].runs.map((run) => run.run_id)).toEqual(['a', 'b', 'c'])
+        })
+
+        it('folds consecutive failures into one group', () => {
+            const groups = groupScoutRuns([failed('a'), failed('b'), failed('c')])
+            expect(groups).toHaveLength(1)
+            expect(groups[0].kind === 'failed' && groups[0].runs).toHaveLength(3)
+        })
+
+        it('never merges across a productive run, so a group only spans what it says it does', () => {
+            const groups = groupScoutRuns([quiet('a'), filed('b'), quiet('c'), failed('d'), quiet('e')])
+            expect(groups.map((group) => group.kind)).toEqual(['quiet', 'run', 'quiet', 'failed', 'quiet'])
+        })
+
+        it('never merges a failure into a quiet group', () => {
+            const groups = groupScoutRuns([quiet('a'), failed('b')])
+            expect(groups.map((group) => group.kind)).toEqual(['quiet', 'failed'])
+        })
+
+        it('keeps a lone quiet run as a group of one, so the list does not switch grammar', () => {
+            const groups = groupScoutRuns([quiet('a')])
+            expect(groups[0].kind === 'quiet' && groups[0].runs).toHaveLength(1)
+        })
+
+        // The detail view polls and prepends, so a group's key has to survive a newer run joining
+        // it. Otherwise React remounts the group and the reader's open rows close.
+        it('keys a folded group the same way once a newer run joins it', () => {
+            const [before] = groupScoutRuns([quiet('b'), quiet('c')])
+            const [after] = groupScoutRuns([quiet('a'), quiet('b'), quiet('c')])
+            expect(scoutRunGroupKey(after)).toEqual(scoutRunGroupKey(before))
+        })
+    })
+
     describe('computeScoutRollups', () => {
         it('dedupes report ids across runs into the authored/edited sets', () => {
             const skill = 'signals-scout-dev-report-probe'
             const runs = [
-                makeRun({ run_id: 'run-1', skill_name: skill, emitted_report_ids: ['r-1'] }),
+                makeRun({ run_id: 'run-1', skill_name: skill, emitted_report_ids: ['r-1'], sent_message_count: 2 }),
                 // The same report is edited by a later run — must not double-count, and stays distinct
                 // from the authored set.
-                makeRun({ run_id: 'run-2', skill_name: skill, edited_report_ids: ['r-1'] }),
+                makeRun({ run_id: 'run-2', skill_name: skill, edited_report_ids: ['r-1'], sent_message_count: 1 }),
                 makeRun({ run_id: 'run-3', skill_name: skill, edited_report_ids: ['r-2'] }),
             ]
             const rollup = computeScoutRollups(runs).get(skill)!
             expect([...rollup.authoredReportIds]).toEqual(['r-1'])
             expect([...rollup.editedReportIds].sort()).toEqual(['r-1', 'r-2'])
+            // Messages are sends, not distinct reports, so every run's count adds up.
+            expect(rollup.sentMessageCount).toEqual(3)
+        })
+    })
+
+    describe('liveLaneRun', () => {
+        const running = { status: 'in_progress' as const, completed_at: null }
+        it.each([
+            ['a running run', [makeRun(running)], 'run-1'],
+            ['a queued run', [makeRun({ status: 'queued', completed_at: null })], 'run-1'],
+            ['a finished run', [makeRun()], null],
+            ['a private trial run', [makeRun({ ...running, metadata: { scout_trial: { version: 1 } } })], null],
+            [
+                'a run past the stale cutoff',
+                [makeRun({ ...running, created_at: '2026-06-27T20:00:00Z', started_at: '2026-06-27T20:00:00Z' })],
+                null,
+            ],
+            [
+                'the newest of two live runs',
+                [
+                    makeRun({ ...running, run_id: 'run-old', created_at: '2026-06-27T21:00:00Z' }),
+                    makeRun({ ...running, run_id: 'run-new', created_at: '2026-06-27T21:30:00Z' }),
+                ],
+                'run-new',
+            ],
+        ])('returns %s', (_name, runs, expected) => {
+            expect(liveLaneRun(runs, NOW)?.run_id ?? null).toEqual(expected)
         })
     })
 

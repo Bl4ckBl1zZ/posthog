@@ -20,7 +20,7 @@ import {
     HogFunctionTypeType,
 } from '../types'
 import { CdpConsumerBase, CdpConsumerBaseDeps } from './cdp-base.consumer'
-import { counterParseError } from './metrics'
+import { parseBatch } from './message-parsing'
 
 // Filter source / trigger type each kind of warehouse row matches against.
 const TRIGGER_TYPE_BY_TABLE_TYPE = {
@@ -30,7 +30,8 @@ const TRIGGER_TYPE_BY_TABLE_TYPE = {
 
 type WarehouseTableType = keyof typeof TRIGGER_TYPE_BY_TABLE_TYPE
 
-const WAREHOUSE_TRIGGER_TYPES = new Set<string>(Object.values(TRIGGER_TYPE_BY_TABLE_TYPE))
+const WAREHOUSE_HOG_FLOW_TRIGGER_TYPES = Object.values(TRIGGER_TYPE_BY_TABLE_TYPE)
+const WAREHOUSE_TRIGGER_TYPES = new Set<string>(WAREHOUSE_HOG_FLOW_TRIGGER_TYPES)
 
 export class CdpDatawarehouseEventsConsumer extends CdpConsumerBase {
     protected name = 'CdpDatawarehouseEventsConsumer'
@@ -54,29 +55,8 @@ export class CdpDatawarehouseEventsConsumer extends CdpConsumerBase {
             groupId: 'cdp-data-warehouse-events-consumer',
             topic: 'cdp_data_warehouse_source_table',
         })
-        this.hogFunctionPipeline = new HogFunctionInvocationPipeline(config, {
-            hogFunctionManager: this.hogFunctionManager,
-            hogInputsService: this.hogInputsService,
-            hogWatcher: this.hogWatcher,
-            hogWatcherMirror: this.hogWatcherMirror,
-            hogMasker: this.hogMasker,
-            hogFunctionMonitoringService: this.hogFunctionMonitoringService,
-            cdpUsageReporter: this.cdpUsageReporter,
-            quotaLimiting: deps.quotaLimiting,
-            redis: this.redis,
-            valkeyShadow: this.valkeyShadow,
-        })
-        this.hogFlowPipeline = new HogFlowInvocationPipeline(config, {
-            hogFlowManager: this.hogFlowManager,
-            hogFlowExecutor: this.hogFlowExecutor,
-            hogWatcher: this.hogWatcher,
-            hogWatcherMirror: this.hogWatcherMirror,
-            hogMasker: this.hogMasker,
-            hogFunctionMonitoringService: this.hogFunctionMonitoringService,
-            quotaLimiting: deps.quotaLimiting,
-            redis: this.redis,
-            valkeyShadow: this.valkeyShadow,
-        })
+        this.hogFunctionPipeline = this.createHogFunctionInvocationPipeline(config)
+        this.hogFlowPipeline = this.createHogFlowInvocationPipeline(config)
     }
 
     public async processBatch(
@@ -89,8 +69,8 @@ export class CdpDatawarehouseEventsConsumer extends CdpConsumerBase {
         // Warehouse rows carry no `$groups` property — group enrichment is a no-op here, so we skip the
         // call entirely to avoid the per-batch group-types lookup.
 
-        const [hogInvocations, hogflowInvocations] = await Promise.all([
-            this.hogFunctionPipeline.buildInvocations(invocationGlobals, {
+        const [hogInvocations, hogflowInvocations] = await this.buildAllOrRelease([
+            this.hogFunctionPipeline.buildInvocationsWithRelease(invocationGlobals, {
                 hogTypes: this.hogTypes,
                 filterFn: (fn) => WAREHOUSE_TRIGGER_TYPES.has(fn.filters?.source ?? 'events'),
                 // Destinations pick their tables in `filters.data_warehouse`, which never reaches the
@@ -104,7 +84,8 @@ export class CdpDatawarehouseEventsConsumer extends CdpConsumerBase {
             // consumer knows it's serving warehouse rows, so it filters flows to only those whose
             // trigger matches the row's kind and $source_table property. The executor then just
             // evaluates filter bytecode on the matched flows.
-            this.hogFlowPipeline.buildInvocations(invocationGlobals, {
+            this.hogFlowPipeline.buildInvocationsWithRelease(invocationGlobals, {
+                triggerTypes: WAREHOUSE_HOG_FLOW_TRIGGER_TYPES,
                 eligibilityFn: (flow, globals) =>
                     (flow.trigger.type === 'data-warehouse-table' || flow.trigger.type === 'data-warehouse-view') &&
                     flow.trigger.type === triggerTypeOf(globals) &&
@@ -148,35 +129,18 @@ export class CdpDatawarehouseEventsConsumer extends CdpConsumerBase {
 
     @instrumented('cdpConsumer.handleEachBatch.parseKafkaMessages')
     public async _parseKafkaBatch(messages: Message[]): Promise<HogFunctionInvocationGlobals[]> {
-        const events: HogFunctionInvocationGlobals[] = []
-
-        await Promise.all(
-            messages.map(async (message) => {
-                try {
-                    const kafkaEvent = parseJSON(message.value!.toString()) as unknown
-                    const event = CdpDataWarehouseEventSchema.parse(kafkaEvent)
-
-                    const [teamHogFunctions, teamHogFlows, team] = await Promise.all([
-                        this.hogFunctionManager.getHogFunctionsForTeam(event.team_id, this.hogTypes),
-                        this.hogFlowManager.getHogFlowsForTeam(event.team_id),
-                        this.deps.teamManager.getTeam(event.team_id),
-                    ])
-
-                    if ((!teamHogFunctions.length && !teamHogFlows.length) || !team) {
-                        return
-                    }
-
-                    events.push(
-                        convertDataWarehouseEventToHogFunctionInvocationGlobals(event, team, this.config.SITE_URL)
-                    )
-                } catch (e) {
-                    logger.error('Error parsing message', e)
-                    counterParseError.labels({ error: e.message }).inc()
+        return await parseBatch(messages, {
+            errorLog: 'Error parsing message',
+            parse: (message) => {
+                const event = CdpDataWarehouseEventSchema.parse(parseJSON(message.value!.toString()))
+                return {
+                    teamId: event.team_id,
+                    toGlobals: (team) =>
+                        convertDataWarehouseEventToHogFunctionInvocationGlobals(event, team, this.config.SITE_URL),
                 }
-            })
-        )
-
-        return events
+            },
+            loadTeam: (teamId) => this.loadTeamWithHogFunctionsOrFlows(teamId, this.hogTypes),
+        })
     }
 
     public override async start(): Promise<void> {

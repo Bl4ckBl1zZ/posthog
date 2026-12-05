@@ -3,6 +3,7 @@ import { PluginEvent } from '~/plugin-scaffold'
 
 import { CostModelSource } from './costs/cost-model-matching'
 import type { ModelCost, ModelCostRow } from './costs/providers/types'
+import { aiCacheExclusiveFallbackCounter, aiCostTotalOutcomeCounter } from './metrics'
 import { normalizeTraceProperties, processAiEvent } from './process-ai-event'
 
 jest.mock('~/common/utils/logger', () => ({
@@ -17,6 +18,62 @@ type MockModelRow = { model: string; cost: ModelCost }
 
 const costsByModel: Record<string, MockModelRow> = {
     testing_model: { model: 'testing_model', cost: { prompt_token: 0.1, completion_token: 0.1 } },
+    'openai/text-embedding-3-small': {
+        model: 'openai/text-embedding-3-small',
+        cost: { prompt_token: 0.00000002, completion_token: 0 },
+    },
+    long_context_model: {
+        model: 'long_context_model',
+        cost: {
+            prompt_token: 1,
+            completion_token: 2,
+            cache_read_token: 0.5,
+            cache_write_token: 1.5,
+            long_context_threshold: 100,
+            long_context_prompt_token: 10,
+            long_context_completion_token: 20,
+            long_context_cache_read_token: 5,
+        },
+    },
+    long_context_full_model: {
+        model: 'long_context_full_model',
+        cost: {
+            prompt_token: 1,
+            completion_token: 2,
+            cache_read_token: 0.5,
+            cache_write_token: 1.5,
+            cache_write_1h_token: 2,
+            long_context_threshold: 100,
+            long_context_prompt_token: 10,
+            long_context_completion_token: 20,
+            long_context_cache_read_token: 5,
+            long_context_cache_write_token: 15,
+        },
+    },
+    long_context_prompt_only_model: {
+        model: 'long_context_prompt_only_model',
+        cost: {
+            prompt_token: 1,
+            completion_token: 2,
+            cache_read_token: 0.5,
+            long_context_threshold: 100,
+            long_context_prompt_token: 10,
+        },
+    },
+    long_context_completion_only_model: {
+        model: 'long_context_completion_only_model',
+        cost: { prompt_token: 1, completion_token: 2, long_context_threshold: 100, long_context_completion_token: 20 },
+    },
+    long_context_zero_threshold_model: {
+        model: 'long_context_zero_threshold_model',
+        cost: {
+            prompt_token: 1,
+            completion_token: 2,
+            long_context_threshold: 0,
+            long_context_prompt_token: 10,
+            long_context_completion_token: 20,
+        },
+    },
     'openai/gpt-4': { model: 'openai/gpt-4', cost: { prompt_token: 0.2, completion_token: 0.2 } },
     'openai/gpt-4-0125-preview': {
         model: 'openai/gpt-4-0125-preview',
@@ -44,7 +101,12 @@ const costsByModel: Record<string, MockModelRow> = {
     },
     'google/gemini-2.5-pro-preview': {
         model: 'google/gemini-2.5-pro-preview',
-        cost: { prompt_token: 0.00000125, completion_token: 0.00001, cache_read_token: 3.1e-7 },
+        cost: {
+            prompt_token: 0.00000125,
+            completion_token: 0.00001,
+            cache_read_token: 3.1e-7,
+            cache_write_token: 3.75e-7,
+        },
     },
     'gemini-2.5-pro-preview:large': {
         model: 'gemini-2.5-pro-preview:large',
@@ -101,6 +163,15 @@ const costsByModel: Record<string, MockModelRow> = {
             image_output: 0.00003,
         },
     },
+    'google/gemini-3.1-flash-lite': {
+        model: 'google/gemini-3.1-flash-lite',
+        cost: {
+            prompt_token: 2.5e-7,
+            completion_token: 0.0000015,
+            image: 2.5e-7,
+            cache_read_token: 2.5e-8,
+        },
+    },
     'google/gemini-3-flash-preview': {
         model: 'google/gemini-3-flash-preview',
         cost: {
@@ -120,6 +191,7 @@ jest.mock('./costs/providers', () => {
         'openai/gpt-4-0125-preview': 'openai',
         'openai/gpt-4o-mini': 'openai',
         'openai/gpt-4.1': 'openai',
+        'openai/text-embedding-3-small': 'openai',
         'openai/openai-primary': 'openai',
         'anthropic/anthropic-primary': 'anthropic',
         'anthropic/claude-sonnet-4': 'anthropic',
@@ -134,12 +206,13 @@ jest.mock('./costs/providers', () => {
         'openai/gpt-4o-audio-preview': 'openai',
         'openai/gpt-audio-mini': 'openai',
         'google/gemini-2.5-flash-image': 'google-ai-studio',
+        'google/gemini-3.1-flash-lite': 'google-ai-studio',
         'google/gemini-3-flash-preview': 'google-ai-studio',
     }
 
     let cachedMocks:
         | {
-              openRouterCostsByModel: Record<string, ModelCostRow>
+              gatewayCostsByModel: Record<string, ModelCostRow>
               manualCostsByModel: Record<string, ModelCostRow>
           }
         | undefined
@@ -149,7 +222,7 @@ jest.mock('./costs/providers', () => {
             return cachedMocks
         }
 
-        const openRouterCostsByModel: Record<string, ModelCostRow> = {}
+        const gatewayCostsByModel: Record<string, ModelCostRow> = {}
 
         for (const [model, row] of Object.entries(costsByModel)) {
             if (excludedFromOpenRouter.has(model)) {
@@ -161,7 +234,7 @@ jest.mock('./costs/providers', () => {
 
             const costRecord = providerKey ? { default: row.cost, [providerKey]: row.cost } : { default: row.cost }
 
-            openRouterCostsByModel[normalizedKey] = {
+            gatewayCostsByModel[normalizedKey] = {
                 model: row.model,
                 cost: costRecord,
             }
@@ -178,7 +251,7 @@ jest.mock('./costs/providers', () => {
         }
 
         cachedMocks = {
-            openRouterCostsByModel,
+            gatewayCostsByModel,
             manualCostsByModel,
         }
 
@@ -186,8 +259,8 @@ jest.mock('./costs/providers', () => {
     }
 
     return {
-        get openRouterCostsByModel() {
-            return buildMocks().openRouterCostsByModel
+        get gatewayCostsByModel() {
+            return buildMocks().gatewayCostsByModel
         },
         get manualCostsByModel() {
             return buildMocks().manualCostsByModel
@@ -364,6 +437,29 @@ describe('processAiEvent()', () => {
         })
     })
 
+    describe('tool usage', () => {
+        it('flags a tool called in $ai_output_choices that is missing from $ai_tools', () => {
+            event.properties = {
+                ...event.properties,
+                $ai_tools: [{ type: 'function', function: { name: 'get_weather' } }],
+                $ai_output_choices: JSON.stringify([
+                    {
+                        role: 'assistant',
+                        tool_calls: [
+                            { id: 'a', type: 'function', function: { name: 'get_weather', arguments: '{}' } },
+                            { id: 'b', type: 'function', function: { name: 'send_email', arguments: '{}' } },
+                        ],
+                    },
+                ]),
+            }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_tools_called).toBe('get_weather,send_email')
+            expect(result.properties!.$ai_tools_unknown).toBe('send_email')
+        })
+    })
+
     describe('model matching', () => {
         it('matches exact model names', () => {
             const result = processAiEvent(event)
@@ -484,6 +580,120 @@ describe('processAiEvent()', () => {
             expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.0003, 7)
             expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.00155, 7)
         })
+
+        it('bills Gemini Interactions cached audio at the audio cache rate', () => {
+            event.properties!.$ai_model = 'gemini-3-flash-preview'
+            event.properties!.$ai_provider = 'gemini'
+            event.properties!.$ai_input_tokens = 1000
+            event.properties!.$ai_output_tokens = 100
+            event.properties!.$ai_cache_read_input_tokens = 50
+            event.properties!.$ai_usage = {
+                input_tokens_by_modality: [
+                    { modality: 'audio', tokens: 750 },
+                    { modality: 'text', tokens: 250 },
+                ],
+                output_tokens_by_modality: [{ modality: 'text', tokens: 100 }],
+                cached_tokens_by_modality: [{ modality: 'audio', tokens: 50 }],
+            }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties).toMatchObject({
+                $ai_audio_input_tokens: 750,
+                $ai_text_input_tokens: 250,
+                $ai_text_output_tokens: 100,
+                $ai_cache_read_audio_tokens: 50,
+            })
+            expect(result.properties!.$ai_usage).toBeUndefined()
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(0.0011825, 8)
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.0003, 8)
+            expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.0014825, 8)
+        })
+
+        it('bills Gemini Interactions image output at the image rate', () => {
+            event.properties!.$ai_model = 'gemini-2.5-flash-image'
+            event.properties!.$ai_provider = 'google'
+            event.properties!.$ai_input_tokens = 600
+            event.properties!.$ai_output_tokens = 1300
+            event.properties!.$ai_usage = {
+                input_tokens_by_modality: [
+                    { modality: 'text', tokens: 200 },
+                    { modality: 'image', tokens: 400 },
+                ],
+                output_tokens_by_modality: [
+                    { modality: 'text', tokens: 10 },
+                    { modality: 'image', tokens: 1290 },
+                ],
+            }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties).toMatchObject({
+                $ai_text_input_tokens: 200,
+                $ai_image_input_tokens: 400,
+                $ai_text_output_tokens: 10,
+                $ai_image_output_tokens: 1290,
+            })
+            expect(result.properties!.$ai_usage).toBeUndefined()
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(0.00018, 7)
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.038725, 7)
+            expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.038905, 7)
+        })
+
+        it('bills Gemini Interactions cached image input once at the cache-read rate', () => {
+            event.properties!.$ai_model = 'gemini-3.1-flash-lite'
+            event.properties!.$ai_provider = 'google'
+            event.properties!.$ai_input_tokens = 100
+            event.properties!.$ai_output_tokens = 0
+            event.properties!.$ai_cache_read_input_tokens = 100
+            event.properties!.$ai_usage = {
+                input_tokens_by_modality: [{ modality: 'image', tokens: 100 }],
+                cached_tokens_by_modality: [{ modality: 'image', tokens: 100 }],
+            }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties).toMatchObject({
+                $ai_image_input_tokens: 100,
+                $ai_cache_read_image_tokens: 100,
+            })
+            expect(result.properties!.$ai_usage).toBeUndefined()
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(0.0000025, 12)
+            expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.0000025, 12)
+        })
+
+        it('ignores invalid object-form Gemini text tokens before costing image output', () => {
+            event.properties!.$ai_model = 'gemini-2.5-flash-image'
+            event.properties!.$ai_provider = 'google'
+            event.properties!.$ai_input_tokens = 600
+            event.properties!.$ai_output_tokens = 1300
+            event.properties!.$ai_usage = {
+                candidatesTokensDetails: { textTokens: -5, imageTokens: 1290 },
+            }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_text_output_tokens).toBeUndefined()
+            expect(result.properties!.$ai_image_output_tokens).toBe(1290)
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.038725, 6)
+        })
+
+        it('does not bill a negative Interactions text token count', () => {
+            event.properties!.$ai_model = 'gemini-3-flash-preview'
+            event.properties!.$ai_provider = 'gemini'
+            event.properties!.$ai_input_tokens = 0
+            event.properties!.$ai_output_tokens = 10
+            event.properties!.$ai_usage = {
+                output_tokens_by_modality: [{ modality: 'text', tokens: -5 }],
+            }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_text_output_tokens).toBeUndefined()
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.00003, 8)
+            expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.00003, 8)
+            expect(result.properties!.$ai_usage).toBeUndefined()
+        })
     })
 
     describe('cost calculation', () => {
@@ -509,6 +719,23 @@ describe('processAiEvent()', () => {
             expect(result.properties!.$ai_output_cost_usd).toBe(expected)
         })
 
+        it('prices a generated row whose completion rate is 0', () => {
+            event.properties = {
+                $ai_model: 'text-embedding-3-small',
+                $ai_provider: 'openai',
+                $ai_input_tokens: 1000,
+                $ai_output_tokens: 0,
+            }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_model_cost_used).toBe('openai/text-embedding-3-small')
+            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.Gateway)
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(0.00002, 10)
+            expect(result.properties!.$ai_output_cost_usd).toBe(0)
+            expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.00002, 10)
+        })
+
         // The properties are named here rather than read from the token count
         // lists, so narrowing either list to the plain input/output counts fails
         // these. Iterating the lists themselves would only drop the case. Neither
@@ -526,6 +753,85 @@ describe('processAiEvent()', () => {
                 expect(result.properties!.$ai_total_cost_usd).toBeDefined()
             }
         )
+
+        it.each(['image', 'audio'] as const)(
+            'keeps orphan cached %s usage unknown without inventing parent counts',
+            async (modality) => {
+                aiCostTotalOutcomeCounter.reset()
+                delete event.properties!.$ai_input_tokens
+                delete event.properties!.$ai_output_tokens
+                event.properties![`$ai_cache_read_${modality}_tokens`] = '100'
+
+                const result = processAiEvent(event)
+
+                expect(result.properties!.$ai_input_cost_usd).toBeUndefined()
+                expect(result.properties!.$ai_total_cost_usd).toBeUndefined()
+                expect(result.properties!.$ai_output_cost_usd).toBeUndefined()
+                expect(result.properties![`$ai_${modality}_input_tokens`]).toBeUndefined()
+                expect(result.properties!.$ai_cache_read_input_tokens).toBeUndefined()
+                expect((await aiCostTotalOutcomeCounter.get()).values).toEqual([
+                    { labels: { outcome: 'unknown' }, value: 1 },
+                ])
+            }
+        )
+
+        it.each(['image', 'audio'] as const)('preserves explicit zero cached %s usage', async (modality) => {
+            aiCostTotalOutcomeCounter.reset()
+            delete event.properties!.$ai_input_tokens
+            delete event.properties!.$ai_output_tokens
+            event.properties![`$ai_cache_read_${modality}_tokens`] = '0'
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_input_cost_usd).toBe(0)
+            expect(result.properties!.$ai_total_cost_usd).toBe(0)
+            expect(result.properties!.$ai_output_cost_usd).toBeUndefined()
+            expect((await aiCostTotalOutcomeCounter.get()).values).toEqual([{ labels: { outcome: 'zero' }, value: 1 }])
+        })
+
+        it.each(['image', 'audio'] as const)(
+            'ignores unusable parent counts when cached %s usage is the only valid report',
+            (modality) => {
+                event.properties!.$ai_input_tokens = 'invalid'
+                event.properties![`$ai_${modality}_input_tokens`] = NaN
+                event.properties!.$ai_cache_read_input_tokens = Infinity
+                event.properties![`$ai_cache_read_${modality}_tokens`] = 100
+                delete event.properties!.$ai_output_tokens
+
+                const result = processAiEvent(event)
+
+                expect(result.properties!.$ai_input_cost_usd).toBeUndefined()
+                expect(result.properties!.$ai_total_cost_usd).toBeUndefined()
+            }
+        )
+
+        it.each([
+            { properties: { $ai_input_tokens: 100 }, costProperty: '$ai_input_cost_usd', expected: 20 },
+            { properties: { $ai_output_tokens: 50 }, costProperty: '$ai_output_cost_usd', expected: 10 },
+            { properties: { $ai_input_cost_usd: 3 }, costProperty: '$ai_input_cost_usd', expected: 3 },
+            {
+                properties: { $ai_model: 'model-with-request-only', $ai_provider: 'custom' },
+                costProperty: '$ai_request_cost_usd',
+                expected: 0.002,
+            },
+            {
+                properties: { $ai_model: 'perplexity/sonar-pro', $ai_provider: 'perplexity', $ai_web_search_count: 3 },
+                costProperty: '$ai_web_search_cost_usd',
+                expected: 0.015,
+            },
+        ])('preserves known $costProperty alongside orphan cached images', ({ properties, costProperty, expected }) => {
+            delete event.properties!.$ai_input_tokens
+            delete event.properties!.$ai_output_tokens
+            Object.assign(event.properties!, properties, { $ai_cache_read_image_tokens: 100 })
+
+            const result = processAiEvent(event)
+
+            expect(result.properties![costProperty]).toBeCloseTo(expected)
+            expect(result.properties!.$ai_total_cost_usd).toBeGreaterThan(0)
+            if (costProperty !== '$ai_input_cost_usd') {
+                expect(result.properties!.$ai_input_cost_usd).toBeUndefined()
+            }
+        })
 
         // Each side is a rate times its own counts, so one reported side must
         // not fabricate a $0 for the other. Interrupted streams commonly report
@@ -737,7 +1043,8 @@ describe('processAiEvent()', () => {
 
             // Should use openai/openai-primary from primaryCostsList (0.7 per token)
             expect(result.properties!.$ai_model_cost_used).toBe('openai/openai-primary')
-            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.OpenRouter)
+            // A literal, so renaming the persisted enum value fails here.
+            expect(result.properties!.$ai_cost_model_source).toBe('openrouter')
             expect(result.properties!.$ai_cost_model_provider).toBe('openai')
             expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(70, 2)
             expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(35, 2)
@@ -775,7 +1082,7 @@ describe('processAiEvent()', () => {
 
             // Based on the matching logic, with provider=openai, it would match openai/gpt-4 first from primaryCostsList
             expect(result.properties!.$ai_model_cost_used).toBe('openai/gpt-4')
-            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.OpenRouter)
+            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.Gateway)
             expect(result.properties!.$ai_cost_model_provider).toBe('openai')
         })
 
@@ -812,7 +1119,7 @@ describe('processAiEvent()', () => {
             const result = processAiEvent(event)
 
             expect(result.properties!.$ai_model_cost_used).toBe('anthropic/anthropic-primary')
-            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.OpenRouter)
+            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.Gateway)
             expect(result.properties!.$ai_cost_model_provider).toBe('anthropic')
         })
     })
@@ -1055,26 +1362,36 @@ describe('processAiEvent()', () => {
             const result = processAiEvent(event)
 
             // Should fall through to model-based calculation, not crash or use 0
-            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.OpenRouter)
+            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.Gateway)
             expect(result.properties!.$ai_input_cost_usd).toBeGreaterThan(0)
             expect(result.properties!.$ai_output_cost_usd).toBeGreaterThan(0)
         })
 
-        it('handles custom pricing with cache read tokens for OpenAI', () => {
-            event.properties!.$ai_provider = 'openai'
-            event.properties!.$ai_input_token_price = 0.001
-            event.properties!.$ai_output_token_price = 0.002
-            event.properties!.$ai_cache_read_token_price = 0.0005
-            event.properties!.$ai_input_tokens = 100
-            event.properties!.$ai_cache_read_input_tokens = 40
-            event.properties!.$ai_output_tokens = 50
+        it.each([
+            { provider: 'openai', model: 'gpt-4o', writeRate: 0.00125, expectedInputCost: 0.085 },
+            { provider: 'google', model: 'gemini-2.5-flash', writeRate: 0.00125, expectedInputCost: 0.085 },
+            { provider: 'google', model: 'gemini-2.5-flash', writeRate: 0, expectedInputCost: 0.06 },
+        ])(
+            'handles custom cache pricing for $provider at write rate $writeRate',
+            ({ provider, model, writeRate, expectedInputCost }) => {
+                event.properties!.$ai_provider = provider
+                event.properties!.$ai_model = model
+                event.properties!.$ai_input_token_price = 0.001
+                event.properties!.$ai_output_token_price = 0.002
+                event.properties!.$ai_cache_read_token_price = 0.0005
+                event.properties!.$ai_cache_write_token_price = writeRate
+                event.properties!.$ai_input_tokens = 100
+                event.properties!.$ai_cache_read_input_tokens = 40
+                event.properties!.$ai_cache_creation_input_tokens = 20
+                event.properties!.$ai_output_tokens = 50
 
-            const result = processAiEvent(event)
+                const result = processAiEvent(event)
 
-            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(0.08, 6)
-            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.1, 6)
-            expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.18, 6)
-        })
+                expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(expectedInputCost, 6)
+                expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.1, 6)
+                expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(expectedInputCost + 0.1, 6)
+            }
+        )
 
         it('handles custom pricing with cache tokens for Anthropic', () => {
             event.properties!.$ai_provider = 'anthropic'
@@ -1207,7 +1524,7 @@ describe('processAiEvent()', () => {
             const result = processAiEvent(event)
 
             expect(result.properties!.$ai_model_cost_used).toBe('openai/gpt-4')
-            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.OpenRouter)
+            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.Gateway)
             expect(result.properties!.$ai_cost_model_provider).toBe('openai')
         })
 
@@ -1230,15 +1547,41 @@ describe('processAiEvent()', () => {
             const result = processAiEvent(event)
 
             expect(result.properties!.$ai_model_cost_used).toBe('openai/gpt-4')
-            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.OpenRouter)
+            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.Gateway)
             expect(result.properties!.$ai_cost_model_provider).toBe('openai')
             expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(20, 6)
             expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(10, 6)
         })
 
-        // Every optional price OpenAI events consume is garbage at once, so dropping
-        // the coercion on any single one puts it back in front of js-big-decimal. The
-        // cache-write rates only apply to Anthropic events, covered separately below.
+        // Reasoning tokens make the output-cost path inspect the model as well.
+        it.each<{ description: string; properties: Record<string, unknown> }>([
+            { description: 'numeric model', properties: { $ai_model: 4 } },
+            { description: 'boolean model', properties: { $ai_model: true } },
+            { description: 'array model', properties: { $ai_model: ['gpt-4'] } },
+            { description: 'object model', properties: { $ai_model: { name: 'gpt-4' } } },
+            { description: 'numeric provider', properties: { $ai_provider: 1 } },
+            {
+                description: 'object framework',
+                properties: { $ai_provider: 'anthropic', $ai_framework: { name: 'vercel' } },
+            },
+        ])('keeps custom pricing when the event carries a $description', ({ properties }) => {
+            Object.assign(event.properties!, properties)
+            event.properties!.$ai_input_token_price = 0.001
+            event.properties!.$ai_output_token_price = 0.002
+            event.properties!.$ai_input_tokens = 100
+            event.properties!.$ai_output_tokens = 50
+            event.properties!.$ai_reasoning_tokens = 10
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(0.1, 6)
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(0.1, 6)
+            expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.2, 6)
+            expect(result.properties!.$ai_cost_model_source).toBe(CostModelSource.Custom)
+        })
+
+        // Several optional prices are invalid at once, so dropping the coercion on
+        // any single one puts it back in front of js-big-decimal.
         it('ignores unusable optional prices and keeps custom pricing', () => {
             event.properties!.$ai_provider = 'openai'
             event.properties!.$ai_input_token_price = 0.001
@@ -1263,8 +1606,8 @@ describe('processAiEvent()', () => {
             expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.18, 6)
         })
 
-        // Only the Anthropic path consumes the cache-write rates, and only when the
-        // 5m/1h breakdown is present does it consume both of them.
+        // Only the Anthropic TTL path consumes the 1-hour cache-write rate, and only
+        // when both TTL counts are present.
         it('ignores unusable cache write prices on an Anthropic event', () => {
             event.properties!.$ai_model = 'claude-sonnet-4'
             event.properties!.$ai_provider = 'anthropic'
@@ -1878,11 +2221,17 @@ describe('processAiEvent()', () => {
     })
 
     describe('gemini cache handling', () => {
-        it('handles cache read tokens with correct cost calculation for gemini-2.5-pro-preview', () => {
-            event.properties!.$ai_provider = 'gemini'
+        it.each([
+            { provider: 'gemini', cacheWriteTokens: 0 },
+            { provider: 'gemini', cacheWriteTokens: 300 },
+            { provider: 'vertex', cacheWriteTokens: 300 },
+            { provider: 'openrouter', cacheWriteTokens: 300 },
+        ])('prices cache reads and $cacheWriteTokens writes for $provider', ({ provider, cacheWriteTokens }) => {
+            event.properties!.$ai_provider = provider
             event.properties!.$ai_model = 'gemini-2.5-pro-preview'
             event.properties!.$ai_input_tokens = 1000
             event.properties!.$ai_cache_read_input_tokens = 400
+            event.properties!.$ai_cache_creation_input_tokens = cacheWriteTokens
             event.properties!.$ai_output_tokens = 50
 
             const result = processAiEvent(event)
@@ -2275,6 +2624,172 @@ describe('processAiEvent()', () => {
             expect(result.properties!.$ai_total_cost_usd).toBeCloseTo(0.00515, 6)
         })
     })
+
+    describe('long context pricing', () => {
+        // Base rates: prompt 1, completion 2, cache read 0.5, cache write 1.5. Above 100
+        // context tokens: prompt 10, completion 20, cache read 5, no long cache write rate.
+        it.each([
+            ['inclusive input below threshold', { $ai_provider: 'openai', $ai_input_tokens: 50 }, 50, 20],
+            ['inclusive input at threshold', { $ai_provider: 'openai', $ai_input_tokens: 100 }, 100, 20],
+            ['inclusive input above threshold', { $ai_provider: 'openai', $ai_input_tokens: 101 }, 1010, 200],
+            [
+                'inclusive cache is not added on top of input',
+                { $ai_provider: 'openai', $ai_input_tokens: 100, $ai_cache_read_input_tokens: 60 },
+                40 + 30,
+                20,
+            ],
+            [
+                'inclusive cache above threshold',
+                { $ai_provider: 'openai', $ai_input_tokens: 101, $ai_cache_read_input_tokens: 60 },
+                41 * 10 + 60 * 5,
+                200,
+            ],
+            [
+                'exclusive cache at threshold',
+                {
+                    $ai_provider: 'anthropic',
+                    $ai_input_tokens: 60,
+                    $ai_cache_read_input_tokens: 30,
+                    $ai_cache_creation_input_tokens: 10,
+                },
+                60 + 30 * 0.5 + 10 * 1.5,
+                20,
+            ],
+            [
+                'exclusive cache pushes context above threshold, cache write keeps its base rate',
+                {
+                    $ai_provider: 'anthropic',
+                    $ai_input_tokens: 60,
+                    $ai_cache_read_input_tokens: 30,
+                    $ai_cache_creation_input_tokens: 11,
+                },
+                60 * 10 + 30 * 5 + 11 * 1.5,
+                200,
+            ],
+            [
+                'explicit exclusive flag adds cache to input',
+                {
+                    $ai_provider: 'openai',
+                    $ai_input_tokens: 60,
+                    $ai_cache_read_input_tokens: 41,
+                    $ai_cache_reporting_exclusive: true,
+                },
+                60 * 10 + 41 * 5,
+                200,
+            ],
+        ])('%s', (_name, properties, expectedInput, expectedOutput) => {
+            event.properties = { $ai_model: 'long_context_model', $ai_output_tokens: 10, ...properties }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(expectedInput, 6)
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(expectedOutput, 6)
+        })
+
+        it('prices an output-only event at base rates', () => {
+            event.properties = { $ai_model: 'long_context_model', $ai_provider: 'anthropic', $ai_output_tokens: 10 }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_input_cost_usd).toBeUndefined()
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(20, 6)
+        })
+
+        it('prices an input-only event above threshold at long rates', () => {
+            event.properties = { $ai_model: 'long_context_model', $ai_provider: 'openai', $ai_input_tokens: 101 }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(1010, 6)
+            expect(result.properties!.$ai_output_cost_usd).toBeUndefined()
+        })
+
+        // Full row: base 1h write 2, long cache write 15, no long 1h rate.
+        it.each([
+            [
+                'anthropic 5m+1h breakdown counts toward context and 1h bills at 2x long prompt',
+                'long_context_full_model',
+                {
+                    $ai_provider: 'anthropic',
+                    $ai_input_tokens: 60,
+                    $ai_cache_read_input_tokens: 20,
+                    $ai_cache_creation_5m_input_tokens: 10,
+                    $ai_cache_creation_1h_input_tokens: 11,
+                },
+                60 * 10 + 20 * 5 + 10 * 15 + 11 * 20,
+                200,
+            ],
+            [
+                'anthropic 1h write below threshold keeps the row 1h rate',
+                'long_context_full_model',
+                {
+                    $ai_provider: 'anthropic',
+                    $ai_input_tokens: 50,
+                    $ai_cache_creation_5m_input_tokens: 0,
+                    $ai_cache_creation_1h_input_tokens: 10,
+                },
+                50 + 10 * 2,
+                20,
+            ],
+            [
+                'non-anthropic exclusive cache write counts toward context',
+                'long_context_full_model',
+                {
+                    $ai_provider: 'openai',
+                    $ai_input_tokens: 60,
+                    $ai_cache_read_input_tokens: 20,
+                    $ai_cache_creation_input_tokens: 21,
+                    $ai_cache_reporting_exclusive: true,
+                },
+                60 * 10 + 20 * 5 + 21 * 15,
+                200,
+            ],
+            [
+                'missing long completion and cache read rates fall back to base',
+                'long_context_prompt_only_model',
+                { $ai_provider: 'openai', $ai_input_tokens: 101, $ai_cache_read_input_tokens: 41 },
+                60 * 10 + 41 * 0.5,
+                20,
+            ],
+            [
+                'missing long prompt rate falls back to base',
+                'long_context_completion_only_model',
+                { $ai_provider: 'openai', $ai_input_tokens: 101 },
+                101,
+                200,
+            ],
+            [
+                'zero threshold never applies long rates',
+                'long_context_zero_threshold_model',
+                { $ai_provider: 'openai', $ai_input_tokens: 101 },
+                101,
+                20,
+            ],
+        ])('%s', (_name, model, properties, expectedInput, expectedOutput) => {
+            event.properties = { $ai_model: model, $ai_output_tokens: 10, ...properties }
+
+            const result = processAiEvent(event)
+
+            expect(result.properties!.$ai_input_cost_usd).toBeCloseTo(expectedInput, 6)
+            expect(result.properties!.$ai_output_cost_usd).toBeCloseTo(expectedOutput, 6)
+        })
+
+        it('counts an inferred exclusive fallback once per event', async () => {
+            aiCacheExclusiveFallbackCounter.reset()
+            event.properties = {
+                $ai_model: 'long_context_model',
+                $ai_provider: 'openai',
+                $ai_input_tokens: 10,
+                $ai_cache_read_input_tokens: 20,
+                $ai_output_tokens: 10,
+            }
+
+            processAiEvent(event)
+
+            const data = await aiCacheExclusiveFallbackCounter.get()
+            expect(data.values.find((v) => v.labels.prior === 'inclusive')?.value).toBe(1)
+        })
+    })
 })
 
 describe('normalizeTraceProperties()', () => {
@@ -2534,6 +3049,29 @@ describe('processAiEvent() trace normalization', () => {
         const result = processAiEvent(event)
         expect(result.properties!.$ai_trace_id).toBe('999')
         // Should not have cost fields added
+        expect(result.properties!.$ai_total_cost_usd).toBeUndefined()
+    })
+
+    it('normalizes trace properties on an unlisted $ai_* event without adding costs', () => {
+        const event: PluginEvent = {
+            event: '$ai_custom_step',
+            properties: {
+                $ai_trace_id: 123,
+                $ai_parent_id: 456,
+                $ai_model: 'gpt-4',
+                $ai_input_tokens: 10,
+            },
+            ip: '',
+            site_url: '',
+            team_id: 0,
+            now: '',
+            distinct_id: '',
+            uuid: '',
+            timestamp: '',
+        }
+        const result = processAiEvent(event)
+        expect(result.properties!.$ai_trace_id).toBe('123')
+        expect(result.properties!.$ai_parent_id).toBe('456')
         expect(result.properties!.$ai_total_cost_usd).toBeUndefined()
     })
 

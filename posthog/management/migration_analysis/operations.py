@@ -3,10 +3,17 @@
 import re
 from typing import Any, Optional
 
-from django.db import models
+from django.db import migrations, models
+from django.db.migrations.state import ProjectState
 
+from posthog.management.migration_analysis.alter_field_sql import AlterFieldSql
+from posthog.management.migration_analysis.live_catalog import LiveColumnDependents
 from posthog.management.migration_analysis.models import OperationRisk
-from posthog.management.migration_analysis.utils import VolatileFunctionDetector, check_drop_properly_staged
+from posthog.management.migration_analysis.utils import (
+    check_drop_properly_staged,
+    sql_run_at_migration_time,
+    state_before_migration,
+)
 
 # Base URL for migration safety documentation
 SAFE_MIGRATIONS_DOCS_URL = (
@@ -55,6 +62,31 @@ class OperationAnalyzer:
     operation_type: str
     default_score: int = 2
 
+    def _state_before(self, migration) -> Optional[ProjectState]:
+        return state_before_migration(migration)
+
+    def _state_before_operation(self, op, migration) -> Optional[ProjectState]:
+        """Django state just before this operation runs, or None when it cannot be rebuilt.
+
+        Returns None for an operation nested in another operation, because its state is not the
+        state of the migration's own operation list.
+        """
+        if migration is None:
+            return None
+        index = next((i for i, top_level_op in enumerate(migration.operations) if top_level_op is op), None)
+        if index is None:
+            return None
+        state = self._state_before(migration)
+        if state is None:
+            return None
+        state = state.clone()
+        try:
+            for earlier_op in migration.operations[:index]:
+                earlier_op.state_forwards(migration.app_label, state)
+        except Exception:
+            return None
+        return state
+
     def analyze(self, op) -> OperationRisk:
         """Override in subclasses to provide specific analysis logic"""
         return OperationRisk(
@@ -85,11 +117,24 @@ class AddFieldAnalyzer(OperationAnalyzer):
         if field.null:
             return self._analyze_nullable_field(op)
 
-        has_default = field.default != models.NOT_PROVIDED
+        has_default = field.has_db_default() or field.default != models.NOT_PROVIDED
         if not has_default:
             return self._risk_not_null_no_default(op)
 
-        return self._analyze_not_null_with_default(op, field)
+        if field.unique or field.primary_key:
+            return self._risk_unique_with_default(op)
+
+        # Django puts db_default in the ADD COLUMN and leaves the Python default out of the SQL.
+        if field.has_db_default() and not isinstance(field._db_default_expression, models.Value):
+            return self._risk_function_db_default(op, field)
+
+        if field.db_index:
+            return self._risk_indexed_with_default(op)
+
+        if field.has_db_default():
+            return self._risk_constant_db_default(op)
+
+        return self._risk_python_only_default(op, field)
 
     def _analyze_nullable_field(self, op) -> OperationRisk:
         """Nullable fields require brief lock but no table rewrite."""
@@ -98,9 +143,11 @@ class AddFieldAnalyzer(OperationAnalyzer):
             score=1,
             reason="Adding nullable field requires brief lock",
             details={"model": op.model_name, "field": op.name},
-            guidance="""This operation acquires a brief lock but doesn't rewrite the table.
+            guidance=f"""This operation doesn't rewrite the table, but it needs an ACCESS EXCLUSIVE lock.
 
-Deployment uses lock timeouts with automatic retries, so lock contention will cause retries rather than connection pile-up.""",
+While the lock request waits behind running queries, every new query on the table waits behind it, until `lock_timeout` cancels the request. Each deploy retry repeats that wait. On a busy table this queues traffic.
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#altering-hot-tables)""",
         )
 
     def _risk_not_null_no_default(self, op) -> OperationRisk:
@@ -118,45 +165,67 @@ Deployment uses lock timeouts with automatic retries, so lock contention will ca
 [See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#adding-not-null-columns)""",
         )
 
-    def _analyze_not_null_with_default(self, op, field) -> OperationRisk:
-        """Analyze NOT NULL field with default value."""
-        if not callable(field.default):
-            return self._risk_constant_default(op)
-
-        return self._analyze_callable_default(op, field)
-
-    def _risk_constant_default(self, op) -> OperationRisk:
-        """Constant defaults are safe in PostgreSQL 11+."""
+    def _risk_unique_with_default(self, op) -> OperationRisk:
         return OperationRisk(
             type=self.operation_type,
-            score=1,
-            reason="Adding NOT NULL field with constant default (safe in PG11+)",
+            score=5,
+            reason="Adding unique NOT NULL field with a default fails on a table with 2+ rows",
             details={"model": op.model_name, "field": op.name},
+            guidance=f"""Every existing row gets the same default value, so the unique index fails as soon as the table has two rows. The index is also built without CONCURRENTLY, which blocks writes. Deploy in 3 phases:
+1. Add column as nullable, deploy
+2. Backfill a distinct value for every row
+3. Add the unique index concurrently and the NOT NULL constraint, deploy
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#adding-not-null-columns)""",
         )
 
-    def _analyze_callable_default(self, op, field) -> OperationRisk:
-        """Analyze callable defaults (functions)."""
-        default_name = getattr(field.default, "__name__", str(field.default))
+    def _risk_indexed_with_default(self, op) -> OperationRisk:
+        return OperationRisk(
+            type=self.operation_type,
+            score=3,
+            reason="Adding indexed field builds the index without CONCURRENTLY, which blocks writes to the table",
+            details={"model": op.model_name, "field": op.name},
+            guidance=f"""Django creates the db_index index in the same migration with a plain CREATE INDEX. On a large table that blocks writes until the build finishes. Add the field with db_index=False, then add the index with `SafeAddIndexConcurrently` in a later migration.
 
-        if VolatileFunctionDetector.is_volatile(default_name):
-            return OperationRisk(
-                type=self.operation_type,
-                score=5,
-                reason=f"Adding NOT NULL field with volatile default ({default_name}) rewrites entire table",
-                details={"model": op.model_name, "field": op.name, "default": default_name},
-                guidance=f"""Volatile defaults (like `uuid4()`, `now()`, `random()`) require a table rewrite. Deploy in 3 phases:
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#adding-indexes)""",
+        )
+
+    def _risk_function_db_default(self, op, field) -> OperationRisk:
+        return OperationRisk(
+            type=self.operation_type,
+            score=5,
+            reason="Adding NOT NULL field with a database function as db_default: Postgres evaluates it per row if it is volatile",
+            details={"model": op.model_name, "field": op.name, "db_default": str(field.db_default)},
+            guidance=f"""Postgres keeps the table as it is only for a non-volatile default. A volatile function (`gen_random_uuid()`, `random()`, `clock_timestamp()`) rewrites the whole table under an ACCESS EXCLUSIVE lock. A stable one such as `now()` does not. If the function is volatile, deploy in 3 phases:
 1. Add column as nullable, deploy
 2. Backfill data for all rows
 3. Add NOT NULL constraint, deploy
 
 [See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#adding-not-null-columns)""",
-            )
+        )
 
+    def _risk_constant_db_default(self, op) -> OperationRisk:
+        """A constant db_default stays on the column, and Postgres 11+ stores it without a rewrite."""
         return OperationRisk(
             type=self.operation_type,
-            score=2,
-            reason=f"Adding NOT NULL field with callable default ({default_name}) - verify it's stable",
+            score=1,
+            reason="Adding NOT NULL field with constant db_default (safe in PG11+)",
+            details={"model": op.model_name, "field": op.name},
+        )
+
+    def _risk_python_only_default(self, op, field) -> OperationRisk:
+        """Django adds the column with the Python default as its DEFAULT, then drops that DEFAULT."""
+        default_name = getattr(field.default, "__name__", repr(field.default))
+        return OperationRisk(
+            type=self.operation_type,
+            score=3,
+            reason="Adding NOT NULL field with a Python-only default: inserts from pods on the old release fail",
             details={"model": op.model_name, "field": op.name, "default": default_name},
+            guidance=f"""Django sets `default=` only for the ADD COLUMN, then drops the column default. Pods still on the old release leave the new column out of their INSERTs, Postgres fills it with NULL, and the NOT NULL constraint rejects the row until the deploy finishes.
+
+Add a constant `db_default=` beside `default=`, so the column keeps its default. A callable such as `uuid4` or `timezone.now` has no constant form: add the column as nullable, backfill it, then add NOT NULL.
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#adding-not-null-columns)""",
         )
 
 
@@ -170,10 +239,15 @@ class RemoveFieldAnalyzer(OperationAnalyzer):
             score=5,
             reason="Dropping column breaks backwards compatibility and can't rollback",
             details={"model": op.model_name, "field": op.name},
-            guidance=f"""Multi-phase column drop:
-1. Remove field from Django model (keeps column in DB)
-2. Wait at least one full deployment cycle
-3. Optionally drop column with RemoveField
+            guidance=f"""Django names every model field in every SELECT it writes, so this drops the column in the same deploy that stops the code asking for it. Pods still on the old release fail every query against the table.
+
+Consider leaving the column in place. An unused column costs little and keeps its data.
+
+To retire the field, take it out of the ORM first and leave the column:
+- `deprecate_field(...)` from `posthog.migration_helpers` keeps the field on the model and writes no migration. Not for a foreign key: with no migration there is nowhere to drop the constraint
+- `untrack_field(...)` from `posthog.migration_helpers` replaces this RemoveField with a state-only migration. A foreign key needs this one, with `DropForeignKey(...)` beside it
+
+To drop the column for real, use `untrack_field(...)` here, then `RunSQL ... DROP COLUMN IF EXISTS` in a following migration. This analyzer validates that shape on its own.
 
 [See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#dropping-columns)""",
         )
@@ -202,33 +276,91 @@ class AlterFieldAnalyzer(OperationAnalyzer):
     operation_type = "AlterField"
     default_score = 3
 
-    def analyze(self, op) -> OperationRisk:
-        field = op.field
-        field_type = field.__class__.__name__
-
-        # Check for specific dangerous alterations
-        # Note: We can't easily compare old vs new field without loading the old migration state,
-        # so we look for markers that suggest dangerous changes
-
-        # Setting NOT NULL on existing column is very dangerous
-        if not field.null and hasattr(field, "_null_changed"):
+    def analyze(self, op, migration=None, loader=None) -> OperationRisk:
+        details = {"model": op.model_name, "field": op.name, "field_type": op.field.__class__.__name__}
+        sql = self._emitted_sql(op, migration)
+        if sql is None:
             return OperationRisk(
                 type=self.operation_type,
-                score=5,
-                reason="Setting NOT NULL on existing column requires full table scan and locks table",
-                details={"model": op.model_name, "field": op.name},
+                score=3,
+                reason="Field alteration may cause table locks or data loss (check if changing type or constraints)",
+                details=details,
             )
 
-        # Changing to a more restrictive max_length could be dangerous
-        # (would need validation), but we can't detect this without old state
+        if not sql.statements:
+            return OperationRisk(
+                type=self.operation_type,
+                score=0,
+                reason="Field alteration runs no SQL",
+                details=details,
+            )
 
-        # Default case: needs review
+        risky_part = sql.first_risky_part()
+        if risky_part is not None:
+            return OperationRisk(
+                type=self.operation_type,
+                score=3,
+                reason=sql.risk_reason(risky_part),
+                details={**details, "sql": sql.statements},
+            )
+
+        if sql.changes_column_type() and self._unapplied_sql_names_table(sql.table, migration, loader):
+            return OperationRisk(
+                type=self.operation_type,
+                score=3,
+                reason=f"Column type change ({sql.old_type} to {sql.new_type}) needs no rewrite, but raw SQL in a migration that is not applied yet names {sql.table}, or the analyzer could not list those migrations. An index, constraint or view it creates is in neither the model state nor the live database",
+                details={**details, "sql": sql.statements},
+            )
+
+        # Model state misses indexes that raw SQL created, so a type change also checks the live catalog.
+        if sql.changes_column_type() and LiveColumnDependents.may_exist(migration.app_label, sql.table, sql.column):
+            return OperationRisk(
+                type=self.operation_type,
+                score=3,
+                reason=f"Column type change ({sql.old_type} to {sql.new_type}) needs no rewrite, but the live database has an index, constraint or view on the column, or the analyzer could not check it. Postgres rebuilds an expression or partial index on the column",
+                details={**details, "sql": sql.statements},
+            )
+
         return OperationRisk(
             type=self.operation_type,
-            score=3,
-            reason="Field alteration may cause table locks or data loss (check if changing type or constraints)",
-            details={"model": op.model_name, "field": op.name, "field_type": field_type},
+            score=1,
+            reason="Field alteration changes only the catalog (no rewrite, no scan)",
+            details={**details, "sql": sql.statements},
+            guidance=f"""DROP NOT NULL, DROP DEFAULT, and a longer varchar or varchar to text change only the catalog. They still need a brief ACCESS EXCLUSIVE lock.
+
+While the lock request waits behind running queries, every new query on the table waits behind it, until `lock_timeout` cancels the request. On a busy table this queues traffic.
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#altering-hot-tables)""",
         )
+
+    def _unapplied_sql_names_table(self, table: str, migration, loader) -> bool:
+        """True when a RunSQL in this migration, or in another migration of the run that is not applied yet, names the table.
+
+        The live catalog only has the base branch's schema, so raw SQL earlier in the same PR is invisible
+        to it. Without a loader only this migration is checked. A loader that cannot list its applied
+        migrations returns True.
+        """
+        pending = [migration]
+        if loader is not None:
+            applied = getattr(loader, "applied_migrations", None)
+            if not isinstance(applied, dict):
+                return True
+            pending.extend(loader.graph.nodes[key] for key in loader.graph.nodes if key not in applied)
+        table = table.lower()
+        operations = [op for pending_migration in pending for op in pending_migration.operations]
+        while operations:
+            op = operations.pop()
+            operations.extend(getattr(op, "database_operations", None) or [])
+            if isinstance(op, migrations.RunSQL) and table in str(op.sql).lower():
+                return True
+        return False
+
+    def _emitted_sql(self, op, migration) -> Optional[AlterFieldSql]:
+        """The SQL this AlterField runs, rebuilt from the state the migration leaves it in."""
+        state = self._state_before_operation(op, migration)
+        if state is None:
+            return None
+        return AlterFieldSql.collect(state, migration.app_label, op)
 
 
 class RenameFieldAnalyzer(OperationAnalyzer):
@@ -418,6 +550,25 @@ Use RunSQL wrapped in SeparateDatabaseAndState:
         )
 
 
+class ExtensionAnalyzer(OperationAnalyzer):
+    """Analyzer for `CREATE EXTENSION` operations. CREATE EXTENSION takes an
+    `AccessExclusiveLock` only on `pg_extension` itself (not on user tables),
+    is idempotent with `IF NOT EXISTS`, and Django's wrappers emit that form.
+    Safe under live workloads."""
+
+    default_score = 0
+
+    def analyze(self, op) -> OperationRisk:
+        op_type = op.__class__.__name__
+        ext_name = getattr(op, "name", None) or op_type.replace("Extension", "").lower()
+        return OperationRisk(
+            type=op_type,
+            score=0,
+            reason=f"Postgres extension creation is safe ({ext_name})",
+            details={"extension": ext_name},
+        )
+
+
 class AddConstraintAnalyzer(OperationAnalyzer):
     operation_type = "AddConstraint"
     default_score = 3
@@ -472,7 +623,18 @@ class RunSQLAnalyzer(OperationAnalyzer):
         sql_original = str(op.sql)
         sql_without_comments = re.sub(r"--[^\n]*", "", sql_original)  # Remove -- comments
         sql_without_comments = re.sub(r"#[^\n]*", "", sql_without_comments)  # Remove # comments
-        sql = sql_without_comments.upper()
+        sql = sql_run_at_migration_time(sql_without_comments).upper()
+
+        # CREATE EXTENSION takes a lock only on pg_extension, not on user tables.
+        # Django's typed wrappers (TrigramExtension etc.) emit IF NOT EXISTS, so
+        # safe under live load.
+        if re.search(r"\bCREATE\s+EXTENSION\b", sql):
+            return OperationRisk(
+                type=self.operation_type,
+                score=0,
+                reason="CREATE EXTENSION is safe (locks pg_extension only, not user tables)",
+                details={"sql": sql},
+            )
 
         # Check for CONCURRENTLY operations first (these are safe)
         # This must come before DROP check to avoid flagging DROP INDEX CONCURRENTLY as dangerous
@@ -484,7 +646,7 @@ class RunSQLAnalyzer(OperationAnalyzer):
                         score=1,
                         reason="CREATE INDEX CONCURRENTLY is safe (non-blocking)",
                         details={"sql": sql},
-                        guidance="Also prefix with `SET lock_timeout = 0;` so the deploy lock_timeout can't cancel the build and leave an invalid index that defeats IF NOT EXISTS on retry.",
+                        guidance="Prefer `SafeAddIndexConcurrently` (or the raw-SQL `CreateIndexConcurrently`) from posthog.migration_helpers. IF NOT EXISTS matches by name, not validity, so this raw form skips past an `indisvalid = false` leftover from an interrupted build and never rebuilds it; the helpers detect and rebuild it. If you keep the raw form, also prefix with `SET lock_timeout = 0; SET statement_timeout = 0;` so neither the deploy lock_timeout nor a configured statement_timeout can cancel the build in the first place.",
                     )
                 return OperationRisk(
                     type=self.operation_type,
@@ -678,14 +840,16 @@ Safe pattern requires:
                             score=2,
                             reason="DROP TABLE IF EXISTS - properly staged (prior state removal found)",
                             details={"sql": sql, "table": table_name},
-                            guidance=f"""✅ **Validated staged drop:** Found prior SeparateDatabaseAndState that removed model from state.
+                            guidance=f"""⚠️ **Staged, but hand-written:** Found prior SeparateDatabaseAndState that removed model from state, so the staging is valid. Drop the table with `SafeDropTable` from posthog.migration_helpers instead of this raw DROP.
+
+A raw `DROP TABLE` takes ACCESS EXCLUSIVE on the dropped table and on every table its foreign keys reference, one relation at a time. That order crosses the order of a live multi-table read, and the deadlock detector kills the read rather than the migration. A short `lock_timeout` does not change which session Postgres picks. `SafeDropTable` takes all of the locks up front under a budget derived from `deadlock_timeout`, so the migration loses the race instead.
 
 Remaining checklist:
 - Ensure all code references removed (API, models, imports)
 - Waited at least one full deployment cycle since state removal
 - No other models reference this table via foreign keys
 
-[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#dropping-tables)""",
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#drop-table-lock-order)""",
                         )
 
                 # Not properly staged or can't validate
@@ -869,6 +1033,64 @@ class RemoveIndexAnalyzer(OperationAnalyzer):
         )
 
 
+class RemoveConstraintAnalyzer(OperationAnalyzer):
+    """A constraint drop is a catalog change and scans nothing, like DropColumnConstraints.
+
+    A check constraint scores with that helper. Code on the old release can still rely on a unique
+    constraint while the deploy rolls out, for example an upsert whose ON CONFLICT needs the
+    unique index, so a unique constraint, or one the analyzer cannot resolve, needs review.
+    """
+
+    operation_type = "RemoveConstraint"
+    default_score = 2
+
+    def analyze(self, op, migration=None) -> OperationRisk:
+        constraint = self._removed_constraint(op, migration)
+        details = {"model": op.model_name, "constraint": op.name}
+        guidance = "Code still on the old release may rely on the constraint, for example an upsert whose ON CONFLICT needs the unique index. Remove that reliance one deploy before the constraint."
+        if isinstance(constraint, models.CheckConstraint):
+            return OperationRisk(
+                type=self.operation_type,
+                score=1,
+                reason="Removing a check constraint is a catalog change (brief lock, no table scan)",
+                details=details,
+                guidance=guidance,
+            )
+
+        return OperationRisk(
+            type=self.operation_type,
+            score=2,
+            reason="Removing a unique or unresolved constraint can break old-release code that relies on it during the deploy",
+            details=details,
+            guidance=guidance,
+        )
+
+    def _removed_constraint(self, op, migration) -> Optional[models.BaseConstraint]:
+        state = self._state_before_operation(op, migration)
+        if state is None:
+            return None
+        model_state = state.models.get((migration.app_label, op.model_name_lower))
+        if model_state is None:
+            return None
+        return next(
+            (constraint for constraint in model_state.options.get("constraints", []) if constraint.name == op.name),
+            None,
+        )
+
+
+class RenameIndexAnalyzer(OperationAnalyzer):
+    operation_type = "RenameIndex"
+    default_score = 0
+
+    def analyze(self, op) -> OperationRisk:
+        return OperationRisk(
+            type=self.operation_type,
+            score=0,
+            reason="Renaming an index is metadata-only (no rebuild, no scan)",
+            details={"model": op.model_name, "old": op.old_name, "new": op.new_name},
+        )
+
+
 class RemoveIndexConcurrentlyAnalyzer(OperationAnalyzer):
     """Analyzer for RemoveIndexConcurrently.
 
@@ -906,8 +1128,9 @@ Use RunSQL wrapped in SeparateDatabaseAndState:
 class _SafeConcurrentIndexAnalyzer(OperationAnalyzer):
     """Base for the PostHog concurrent-index helpers.
 
-    All four (the raw-SQL CreateIndexConcurrently / DropIndexConcurrently and
-    the state-aware SafeAddIndexConcurrently / SafeRemoveIndexConcurrently)
+    All of them (the raw-SQL CreateIndexConcurrently / DropIndexConcurrently and
+    the state-aware SafeAddIndexConcurrently / SafeRemoveIndexConcurrently /
+    DropFieldIndexesConcurrently)
     encode the guarantees ConcurrentIndexIdempotencyPolicy enforces - timeout
     disabling, invalid-leftover recovery, and skip-if-already-applied - so they
     are safe by construction. Scoring them SAFE (vs the default "unknown
@@ -940,12 +1163,84 @@ class DropIndexConcurrentlyAnalyzer(_SafeConcurrentIndexAnalyzer):
     operation_type = "DropIndexConcurrently"
 
 
+class DropFieldIndexesConcurrentlyAnalyzer(_SafeConcurrentIndexAnalyzer):
+    operation_type = "DropFieldIndexesConcurrently"
+
+    def analyze(self, op) -> OperationRisk:
+        # The op takes a field, and derives the index names from it only when the migration applies.
+        return OperationRisk(
+            type=self.operation_type,
+            score=self.default_score,
+            reason=self.safe_reason,
+            details={"model": op.model_name, "field": op.name},
+        )
+
+
 class SafeAddIndexConcurrentlyAnalyzer(_SafeConcurrentIndexAnalyzer):
     operation_type = "SafeAddIndexConcurrently"
 
 
 class SafeRemoveIndexConcurrentlyAnalyzer(_SafeConcurrentIndexAnalyzer):
     operation_type = "SafeRemoveIndexConcurrently"
+
+
+class DropForeignKeyAnalyzer(OperationAnalyzer):
+    """The constraint drop that rides along with a state-only removal of a column or table.
+
+    Dropping a foreign key is a catalog change and scans nothing, so it scores with `ADD
+    CONSTRAINT ... NOT VALID` rather than with the operations that rewrite a table. Its locks
+    are the risk, and the op takes them in a bounded, parent-first phase of its own. What the
+    op cannot control is the rest of its transaction, so LockPhaseTransactionPolicy
+    checks that at migration level.
+    """
+
+    operation_type = "DropForeignKey"
+    default_score = 1
+
+    def analyze(self, op) -> OperationRisk:
+        return OperationRisk(
+            type=self.operation_type,
+            score=1,
+            reason="DROP CONSTRAINT on a foreign key is a catalog change (parent-first bounded lock phase, no table scan)",
+            details={
+                "table": getattr(op, "table", None),
+                "columns": getattr(op, "columns", None),
+                "to_table": getattr(op, "to_table", None),
+            },
+            guidance=f"""Required beside a state-only removal of the column or table this foreign key sits on. Django stops cascading into a relation it cannot see, and the deferred constraint then fails the parent delete at COMMIT.
+
+The transaction holds the parent locks until COMMIT. Keep this op alone in its migration, next to state-only operations at most, and pass every key on the table to one op with `column=[...]`.
+
+Irreversible. Add the constraint back with `AddForeignKeyNotValid` in a new migration rather than by unapplying this one.
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#dropping-columns)""",
+        )
+
+
+class DropColumnConstraintsAnalyzer(OperationAnalyzer):
+    """The check and unique rules that go with a retiring column.
+
+    Every drop is a catalog change on one table, taken under one bounded lock phase, so it
+    scores with DropForeignKey. LockPhaseTransactionPolicy checks the rest of the transaction.
+    """
+
+    operation_type = "DropColumnConstraints"
+    default_score = 1
+
+    def analyze(self, op) -> OperationRisk:
+        return OperationRisk(
+            type=self.operation_type,
+            score=1,
+            reason="DROP CONSTRAINT and DROP INDEX for retiring columns are catalog changes (bounded lock phase, no table scan)",
+            details={"table": getattr(op, "table", None), "columns": getattr(op, "columns", None)},
+            guidance=f"""Finds every check and unique rule on the columns in the catalog, so it also drops rules no migration file names any more. Run it before the release that stops writing the columns, because a check that requires them then rejects every insert.
+
+The transaction holds the table lock until COMMIT. Keep this op alone in its migration, next to state-only operations at most.
+
+Irreversible. Add a rule back in a new migration rather than by unapplying this one.
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#dropping-columns)""",
+        )
 
 
 class AddConstraintNotValidAnalyzer(OperationAnalyzer):
@@ -1013,4 +1308,47 @@ class SeparateDatabaseAndStateAnalyzer(OperationAnalyzer):
             score=0,
             reason=f"Wrapper operation - see nested operations for risk: {', '.join(db_op_types)}",
             details={"database_operations": ", ".join(db_op_types)},
+        )
+
+
+class SafeDropTableAnalyzer(OperationAnalyzer):
+    """The drop-table helper that takes its locks up front (posthog/migration_helpers/safe_drop_table.py).
+
+    Scores with the staged `DROP TABLE IF EXISTS` the RunSQL analyzer already recognizes,
+    because it is the same drop. What it adds is lock ordering, so a live read is never
+    the deadlock victim, not a weaker guarantee about the rows.
+    """
+
+    operation_type = "SafeDropTable"
+
+    def analyze(self, op, migration=None, loader=None) -> OperationRisk:
+        tables = [table.lower() for table in op.tables]
+        staged = (
+            migration
+            and loader
+            and all(check_drop_properly_staged("table", table, migration, loader) for table in tables)
+        )
+        if staged:
+            return OperationRisk(
+                type=self.operation_type,
+                score=2,
+                reason="SafeDropTable - properly staged (prior state removal found)",
+                details={"tables": tables},
+                guidance=f"""✅ **Validated staged drop:** Found prior SeparateDatabaseAndState that removed each model from state.
+
+Remaining checklist is the one for any staged drop: all code references removed, one full deployment cycle waited since the state removal, and no other table referencing these.
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#dropping-tables)""",
+            )
+
+        return OperationRisk(
+            type=self.operation_type,
+            score=5,
+            reason="SafeDropTable - no prior state removal found",
+            details={"tables": tables},
+            guidance=f"""❌ **Missing state removal:** Could not find prior SeparateDatabaseAndState that removed this model.
+
+SafeDropTable handles the lock order, not the staging. The model still has to leave Django state a full deployment cycle earlier, with a DropForeignKey for each key into a hot parent.
+
+[See the migration safety guide]({SAFE_MIGRATIONS_DOCS_URL}#dropping-tables)""",
         )

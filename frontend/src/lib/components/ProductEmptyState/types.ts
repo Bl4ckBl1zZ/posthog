@@ -1,6 +1,7 @@
 import type { LogicWrapper } from 'kea'
-import type { ComponentType, CSSProperties, ReactNode } from 'react'
+import type { ComponentType, ReactNode } from 'react'
 
+import type { HoggiePngProps } from 'lib/brand/hoggies'
 import type { RestrictionScope } from 'lib/components/RestrictedArea'
 import type { FeatureFlagKey, TeamMembershipLevel } from 'lib/constants'
 
@@ -113,14 +114,16 @@ export interface ProductEmptyStateConfig {
     /** Dark-mode accent override; falls back to `accentColor` */
     accentColorDark?: string
     /** A `pngHoggie(...)`-wrapped hedgehog, rendered above the product name */
-    hedgehog?: ComponentType<{ className?: string; style?: CSSProperties }>
+    hedgehog?: ComponentType<Pick<HoggiePngProps, 'className' | 'style' | 'loading'>>
     /**
      * Where the hedgehog sits: `above` (default) is a small illustration above the
      * product name; `beside` renders it large next to the text and install command,
-     * for wide scene-setting illustrations.
+     * for wide scene-setting illustrations. `beside` needs a wide scene to work in,
+     * so on a narrower one it falls back to `above` rather than squeezing the copy.
      */
     hedgehogPlacement?: 'above' | 'beside'
     text: ProductEmptyStateTextByMode
+    WaitingForData?: ComponentType<{ onDocs: () => void }>
     /**
      * Install-command CTA. Omit for creation-first products (use `primaryAction`) or self-hosted-only flows.
      * One wizard covers every mode; pass a `ProductEmptyStateWizardByMode` map to show it in some only.
@@ -139,14 +142,24 @@ export interface ProductEmptyStateConfig {
      * Takes precedence over `primaryAction`. With `wizard` also set, the terminal card
      * stays the hero and this renders under the "or" divider.
      */
-    PrimaryAction?: ComponentType
+    PrimaryAction?: ComponentType<{ mode: ProductEmptyStateMode; preview: boolean }>
+    /** Product-specific installation options below the primary setup action. */
+    SetupActions?: ComponentType<{ mode: ProductEmptyStateMode; preview: boolean }>
+    FooterActions?: ComponentType<{ children: ReactNode }>
+    /**
+     * A card that frames the call to action (the terminal card or primary action), passed as
+     * `children`, together with the product's other install routes. The card labels its own
+     * content, so the hint does not render when it is set.
+     */
+    SetupCard?: ComponentType<{ mode: ProductEmptyStateMode; preview: boolean; children: ReactNode }>
     docsUrl?: string
     /** Target of the small "Or configure manually" link; falls back to `docsUrl` */
     manualSetupUrl?: string
-    /** Rendered as "<previewLabel>" with a pulsing live dot, above the preview */
-    previewLabel: string
+    /** Rendered as "<previewLabel>" with a pulsing live dot, above the preview. Omit for a preview that labels itself. */
+    previewLabel?: string
+    previewClassName?: string
     /** Self-animating signature preview populated with realistic fake data */
-    Preview: ComponentType<{ mode: ProductEmptyStateMode }>
+    Preview: ComponentType<{ mode: ProductEmptyStateMode; preview: boolean }>
     /** Product-specific live status line (e.g. a "listening for events" indicator), rendered under the command block */
     statusIndicator?: ReactNode
     /**
@@ -155,11 +168,28 @@ export interface ProductEmptyStateConfig {
      * has nothing to reveal and the primary action is the only next step.
      */
     skippable?: boolean
+    /**
+     * Overrides applied while a feature flag is on, to roll out a change to this screen (a new
+     * wizard subcommand, a different call to action) without a second config. Each field
+     * replaces the base value, so `primaryAction: undefined` removes the action. `text` merges
+     * per mode, so a field left out keeps its base value. When several flags are on, later
+     * entries win.
+     */
+    featureFlagOverrides?: Partial<Record<FeatureFlagKey, ProductEmptyStateOverride>>
+}
+
+/** Per-mode text fields to replace; fields left out keep the base value. */
+export type ProductEmptyStateTextOverride = Partial<Record<ProductEmptyStateMode, Partial<ProductEmptyStateText>>>
+
+export type ProductEmptyStateOverride = Partial<
+    Omit<ProductEmptyStateConfig, 'productKey' | 'text' | 'featureFlagOverrides'>
+> & {
+    text?: ProductEmptyStateTextOverride
 }
 
 /**
  * Declared on a scene's `SceneExport` to opt into the app-shell empty-state gate.
- * Both fields live in the scene's lazy chunk, so heavy assets (hedgehog PNGs,
+ * These fields live in the scene's lazy chunk, so heavy assets (hedgehog PNGs,
  * preview widgets) never enter the eager graph.
  */
 export interface SceneProductEmptyState {
@@ -176,6 +206,7 @@ export interface SceneProductEmptyState {
      * roll the empty state out gradually.
      */
     featureFlag?: FeatureFlagKey
+    bypassFeatureFlag?: FeatureFlagKey
     /**
      * Only gate these surfaces, for a scene module that serves more than one. Omit to gate
      * every scene the module serves.
@@ -187,6 +218,12 @@ export interface SceneProductEmptyState {
      * a person may well configure before a first workflow exists.
      */
     scenes?: GatedScene[]
+    /**
+     * Rendered under the product header whenever the gate is up (setup screen or its spinner).
+     * The gate replaces the scene, so tab bars declared inside the scene never appear. Put
+     * sibling-tab nav here so those surfaces stay reachable before the product has data.
+     */
+    SceneNav?: ComponentType
 }
 
 /**
@@ -194,4 +231,4 @@ export interface SceneProductEmptyState {
  * `tab` route param the gate covers, including `undefined` for the URL that carries no tab
  * segment - `/workflows` and `/workflows/workflows` are the same tab.
  */
-export type GatedScene = string | { scene: string; tabs: (string | undefined)[] }
+export type GatedScene = string | { scene: string; tabs: (string | undefined)[]; tabSource?: 'path' | 'search' }

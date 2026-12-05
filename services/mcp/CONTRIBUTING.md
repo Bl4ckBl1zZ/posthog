@@ -184,6 +184,88 @@ This runs:
 1. `build:ui-apps` - Builds React components to single HTML
 2. `tsup` - Builds npm package (CJS + ESM)
 
+## Product instruction sections
+
+A product owns the text of its sections of the server instructions in `products/<name>/mcp/instructions/`.
+Its own team reviews edits there, and a merged edit deploys like any other MCP change.
+
+To change a section:
+
+1. Edit the `.md` file. Keep its `{placeholders}`, because `src/lib/instructions-formatter.ts` fills them per client.
+2. From `services/mcp`, run `pnpm test tests/unit/instructions-formatter-snapshot.test.ts -u` and commit the snapshot diff. It shows the exact text agents will read.
+3. If a budget test in that file or in `tests/unit/execute-sql-description.test.ts` fails, shorten the text. Clients drop or cut text past those limits, so do not raise the budget.
+4. Measure the effect with the evals that cover the behavior, for example `hogli evals eval_typed_runner_misses --trials 3` for query routing. The eval harness serves the MCP from your checkout.
+
+A new section, or a change to where or when a section appears, is a change to the formatter.
+Agree it in `#team-context-and-mcp` first, as `AGENTS.md` describes.
+
+## Combining query tools
+
+A query wrapper file, such as `products/product_analytics/mcp/query-wrappers.yaml`, can define a tool that runs several query kinds.
+Give it `combines` instead of `schema_ref`, and list enabled query wrappers from any product:
+
+```yaml
+query-analytics:
+  combines: [query-trends, query-funnel, query-web-overview]
+  enabled: true
+  scopes: [query:read]
+  annotations: { readOnly: true, destructive: false, idempotent: true }
+  description_file: ./prompts/query-analytics.md
+  ui_resource_uri: ui://posthog/query-results.html
+```
+
+The tool takes `query`, keyed on `kind`, and runs it the way the wrapper for that kind does.
+A call through it skips the gates of the wrappers it combines, so the generator holds it to theirs:
+
+- It needs every scope of those wrappers. The generator adds any you leave out.
+- A wrapper behind a `feature_flag` or `feature_entitlement` can only be combined by a tool with the same gate.
+- It needs a `description` or `description_file`, since that is all an agent reads to choose it.
+- Each kind can come from one wrapper only. The actors wrappers all run `InsightActorsQuery`, so combine at most one of them.
+
+The combined wrappers stay registered.
+To compare layouts, put the combined tool behind a boolean `feature_flag`, and set `hidden_when_flag_on` to that flag on each wrapper it replaces.
+
+## Client support
+
+The server follows the MCP spec, and that spec is the contract for every client.
+Per-client code lives in `src/lib/client-detection.ts` (`MCPClientProfile`).
+Client shares come from MCP analytics: the harness breakdown on PostHog's own MCP traffic, with PostHog's own surfaces (PostHog Code, PostHog AI, the CLI, the Wizard, Slack) left out of the "third-party" denominator.
+
+### Support tiers
+
+| Tier                  | Entry rule                                              | What it gets                                                                                                                                                            | Clients                                                                                                 |
+| --------------------- | ------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
+| 1: actively supported | At least 5% of monthly third-party MCP users            | A smoke test before each MCP release (connect, one `exec` call, one UI app where the client renders apps), an owner for client-specific bugs, and its own harness label | Claude Code, Codex, Cursor (local and cloud agents), Claude.ai and Claude Desktop, Cowork, ChatGPT      |
+| 2: best effort        | At least 0.1% of monthly third-party MCP users or calls | Reported bugs get fixed and the client gets its own harness label, but no dedicated tests and no new client-specific branches                                           | opencode, Amp, Antigravity, Devin, Grok, Gemini CLI, VS Code and Copilot, Notion, Linear, Lovable, Kiro |
+| 3: unsupported        | Everything else                                         | The spec-compliant default behavior                                                                                                                                     | All other clients                                                                                       |
+
+A client moves up a tier when it meets the entry rule for two consecutive months, or when a partnership or launch needs it.
+It moves down after two consecutive months under half of its tier's threshold.
+When a client reaches tier 2, add it to the harness resolver in `products/mcp_analytics/backend/mcp_harness.py`, so the dashboard names it instead of counting it as "Other".
+
+### Client-specific behavior
+
+A new per-client branch needs a measured breakage first, and a capability or header to detect the client by.
+Prefer, in order: a capability the client declares in `initialize` (for example the MCP Apps extension), a header the client sends (`x-anthropic-client`, `x-posthog-mcp-consumer`), then the User-Agent.
+Matching `clientInfo.name` is the last resort.
+Every branch needs a test and a comment that names the breakage it works around.
+Remove a branch once the client no longer needs it.
+
+### Execution modes and per-client decisions
+
+| Behavior                                                     | Where                                                    | Decision                                                                                                                                                         |
+| ------------------------------------------------------------ | -------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `cli` (single `exec`) vs `tools` (one MCP tool per tool)     | `resolveMode` in `src/hono/request-state-resolver.ts`    | Keep both. `cli` is the default. Cursor defaults to `tools` unless the `mcp-cursor-exec-mode` flag is on. An explicit mode takes precedence over either default. |
+| Read-only mode (`?readonly=`, `x-posthog-read-only`)         | Tool filtering                                           | Keep. It is a customer-facing safety switch.                                                                                                                     |
+| SSE endpoint redirect                                        | `/sse`                                                   | Keep, but plan a sunset. New installs use Streamable HTTP.                                                                                                       |
+| Drop `structuredContent` when a formatted table is available | `prefersFormattedText()`                                 | Default to text. Cursor, Claude Artifacts, and non-Anthropic render-ui hosts keep structured results. Apps can also read their data from `_meta`.                |
+| `render-ui` tool                                             | `isRenderUiHost()`                                       | Detect by the declared MCP Apps capability. The name and vendor fallbacks only cover hosts that do not declare it yet.                                           |
+| UI apps inline on the `exec` response                        | `isInlineExecUiHost()`, PostHog Code consumer            | Keep.                                                                                                                                                            |
+| Environment context on the `exec` description                | `isClaudeChatHost()`                                     | Keep while Claude web and desktop do not show `instructions` to the model.                                                                                       |
+| No `instructions` payload for Codex                          | `supportsInstructions` capability override               | Keep, and re-test on each Codex release, because it depends on client behavior.                                                                                  |
+| Legacy handshake only (Antigravity)                          | `isLegacyDialectOnly()`                                  | Keep until the client completes the stateless dialect, then remove the entry.                                                                                    |
+| No `learn` for `consumer=plugin` and PostHog Code            | `getExecLearnCapabilities` in `src/hono/instructions.ts` | Keep. Those surfaces bundle their own skills. Eligible clients get the `learn` command in `cli` mode or the `learn` tool in `tools` mode.                        |
+
 ## UI Apps Architecture
 
 The visualization system is designed to be extractable to a standalone `@posthog/query-visualizer` package:
@@ -207,6 +289,18 @@ The visualization system is designed to be extractable to a standalone `@posthog
 **Other**:
 
 - **PostHogLink** - "View in PostHog" button
+- **PostHogLogo** - Logo mark shared by the app resolution states
+- **AppErrorState** / **AppLoadingState** - The states an app shows before, or instead of, content
+
+### Stories
+
+Storybook compiles these stories from the `common/storybook` workspace, which cannot resolve this package's own dependencies.
+A story may therefore only import components that never reach `@modelcontextprotocol/ext-apps`.
+The visualizers and the resolution states above are safe; `AppWrapper` and `useToolResult` are not.
+Keep presentational components in their own module rather than importing them from an SDK-coupled one.
+
+The Storybook dev server resolves the SDK anyway, so it renders such a story happily and only the production build fails.
+Verify with `pnpm --filter=@posthog/storybook build` rather than `start`.
 
 ### Theming
 
@@ -284,9 +378,18 @@ Convention defaults (derived from the app key and product directory):
 
 Override any field explicitly when the convention doesn't match
 (e.g. `click_prop: onEntityClick`, `detail_args: "{ entityId: item.id }"`).
-`detail_args` must match the target tool's actual parameter names —
-mismatching them (e.g. passing `flagId` to a tool that expects `id`) silently
-drops the argument instead of failing.
+`generate:ui-apps` checks `detail_tool` and the top-level keys of `detail_args`
+against the tool's input schema snapshot in `tests/unit/__snapshots__/tool-schemas/`.
+Generation fails for a tool without a snapshot, unknown argument names, and missing
+required arguments. For example, passing `flagId` to a tool that requires `id` reports
+both the unknown key and the missing argument, with the app and tool names.
+
+`detail_args` must be an object literal with explicit keys; spreads and computed keys
+are rejected because their names cannot be checked statically. The expression is
+parsed, not executed, so dynamic values and nested fields are still validated by the
+tool at call time. After adding a tool or changing its input schema, run
+`pnpm test tests/unit/tool-schema-snapshots.test.ts -u` to refresh the snapshot, then
+regenerate the UI apps.
 
 **Link tools to apps** with `ui_app`:
 
@@ -321,6 +424,9 @@ For apps that need fully custom logic (like `debug.tsx` or `query-results.tsx`):
          view_prop: data
    ```
 
+   A view that opens links also names `link_prop`, the prop that receives the host's link opener.
+   A view that calls server tools names `app_prop`, the prop that receives the host app.
+
 2. **Create the entry point** manually at `src/ui-apps/apps/my-custom-app.tsx`.
    This file will NOT be overwritten by the generator.
 
@@ -335,6 +441,8 @@ For apps that need fully custom logic (like `debug.tsx` or `query-results.tsx`):
    ```typescript
    export default () => withUiApp('my-custom-app', { name: 'my-tool', schema, handler })
    ```
+
+   When the app is the whole answer, set `renderedNote` on the tool. `render-ui` appends it to its result, so the model knows what the app already shows and keeps its reply short.
 
 ## Deployment
 
@@ -361,6 +469,7 @@ The HTML import only works with wrangler's Text rule. If you see this error duri
 ### UI not rendering in Claude Desktop
 
 1. Verify the tunnel is running (`cloudflared tunnel --url ...`)
+   - If OAuth metadata or the `WWW-Authenticate` challenge names `localhost` instead of the tunnel host, set `MCP_TRUST_FORWARDED_HOST=true` in `.env` (see `.env.example`)
 2. Check Claude Desktop config has correct URL
 3. Restart Claude Desktop after config changes
 4. Verify tool has `_meta.ui.resourceUri` set

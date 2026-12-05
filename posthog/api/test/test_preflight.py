@@ -1,22 +1,78 @@
 import os
 from datetime import datetime
-from typing import cast
+from functools import partial
+from typing import Literal, cast
 
 import pytest
 from posthog.test.base import APIBaseTest, QueryMatchingTest, snapshot_postgres_queries
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from django.conf import settings
-from django.test import override_settings
+from django.test import SimpleTestCase, override_settings
 from django.utils import timezone
 
 from parameterized import parameterized
 from rest_framework import status
 
+from posthog.credentials_service.client import CredentialsServiceClient
+from posthog.credentials_service.errors import (
+    CredentialsServiceFailure,
+    CredentialsServiceUnreachableError,
+    SecretInRecoveryError,
+    SecretMissingError,
+)
+from posthog.credentials_service.instance_settings import get_many_or_instance_settings
+from posthog.credentials_service.settings_fallback import get_many_or_settings
 from posthog.helpers.dev_login import is_dev_login_allowed
-from posthog.models.instance_setting import set_instance_setting
+from posthog.models.integration import SlackIntegration
 from posthog.models.organization import Organization
 from posthog.models.organization_invite import OrganizationInvite
+from posthog.views import _preflight_oauth_client_id
+
+
+class TestPreflightCredentials(SimpleTestCase):
+    @parameterized.expand(
+        [
+            (f"{key}_{name}", key, result, expected)
+            for key in ("HUBSPOT_APP_CLIENT_ID", "SALESFORCE_CONSUMER_KEY", "SLACK_APP_CLIENT_ID")
+            for name, result, expected in (
+                ("service_value", "service-id", "service-id"),
+                ("missing", SecretMissingError(key), "old-id"),
+                ("unreachable", CredentialsServiceUnreachableError("service unavailable"), "old-id"),
+                ("recovery", SecretInRecoveryError(key), "old-id"),
+            )
+        ]
+    )
+    def test_public_client_id(
+        self,
+        _name: str,
+        key: Literal["HUBSPOT_APP_CLIENT_ID", "SALESFORCE_CONSUMER_KEY", "SLACK_APP_CLIENT_ID"],
+        result: str | CredentialsServiceFailure,
+        expected: str,
+    ) -> None:
+        client = Mock(spec=CredentialsServiceClient)
+        if isinstance(result, CredentialsServiceFailure):
+            client.get.side_effect = result
+            client.get_many.side_effect = result
+        else:
+            client.get.return_value = result
+            client.get_many.return_value = {key: result}
+
+        with (
+            self.settings(
+                HUBSPOT_APP_CLIENT_ID="old-id", SALESFORCE_CONSUMER_KEY="old-id", SLACK_APP_CLIENT_ID="old-id"
+            ),
+            patch.dict(os.environ, {key: ""}),
+            patch("posthog.credentials_service.instance_settings.credentials_service_enabled", return_value=True),
+            patch("posthog.views.get_many_or_settings", side_effect=partial(get_many_or_settings, client=client)),
+            patch(
+                "posthog.models.integration.slack.get_many_or_instance_settings",
+                side_effect=partial(get_many_or_instance_settings, client=client),
+            ),
+        ):
+            actual = (
+                SlackIntegration.slack_client_id() if key == "SLACK_APP_CLIENT_ID" else _preflight_oauth_client_id(key)
+            )
+            assert actual == expected
 
 
 class TestPreflight(APIBaseTest, QueryMatchingTest):
@@ -36,6 +92,7 @@ class TestPreflight(APIBaseTest, QueryMatchingTest):
             "db": True,
             "initiated": True,
             "cloud": False,
+            "batch_exports_enabled": True,
             "is_test": True,
             "data_warehouse_integrations": {"hubspot": {"client_id": ""}, "salesforce": {"client_id": ""}},
             "demo": False,
@@ -47,6 +104,7 @@ class TestPreflight(APIBaseTest, QueryMatchingTest):
                 "google-oauth2": False,
                 "github": False,
                 "gitlab": False,
+                "chatgpt": False,
             },
             "can_create_org": False,
             "email_service_available": False,
@@ -54,6 +112,7 @@ class TestPreflight(APIBaseTest, QueryMatchingTest):
             "object_storage": False,
             "public_egress_ip_addresses": [],
             "wizard_cloud_run_available": False,
+            "replay_vision_self_hosted": False,
             **options,
         }
 
@@ -68,11 +127,14 @@ class TestPreflight(APIBaseTest, QueryMatchingTest):
             "instance_preferences": {"debug_queries": True, "disable_paid_fs": False},
             "object_storage": False,
             "buffer_conversion_seconds": 60,
-            "ai_gateway_url": settings.AI_GATEWAY_PUBLIC_URL or None,
+            "cohort_csv_upload_max_bytes": 20 * 1024 * 1024,
             # we calculate this here because otherwise it is non-deterministic when running locally
             # it can be overridden in tests by passing in options
             "openai_available": bool(os.environ.get("OPENAI_API_KEY")),
             "anthropic_available": bool(os.environ.get("ANTHROPIC_API_KEY")),
+            "webmcp_available": False,
+            "cimd_verification_token_issuer_url": "",
+            "experiment_exposure_event_cutoff": None,
             "is_test": True,
             **options,
         }
@@ -138,8 +200,7 @@ class TestPreflight(APIBaseTest, QueryMatchingTest):
 
     @pytest.mark.ee
     def test_cloud_preflight_request_unauthenticated(self):
-        set_instance_setting("EMAIL_HOST", "localhost")
-        set_instance_setting("SLACK_APP_CLIENT_ID", "slack-client-id")
+        self.enterContext(override_settings(EMAIL_HOST="localhost", SLACK_APP_CLIENT_ID="slack-client-id"))
 
         self.client.logout()  # make sure it works anonymously
 
@@ -200,13 +261,13 @@ class TestPreflight(APIBaseTest, QueryMatchingTest):
     def test_cloud_preflight_limited_db_queries(self):
         with self.is_cloud(True):
             # :IMPORTANT: This code is hit _every_ web request on cloud so avoid ever increasing db load.
-            with self.assertNumQueries(5):  # session, user, team, organization and slack instance setting.
+            with self.assertNumQueries(3):  # session, user with organization, team.
                 response = self.client.get("/_preflight/")
                 assert response.status_code == status.HTTP_200_OK
 
     @pytest.mark.ee
     def test_cloud_preflight_request_with_social_auth_providers(self):
-        set_instance_setting("EMAIL_HOST", "localhost")
+        self.enterContext(override_settings(EMAIL_HOST="localhost"))
 
         with self.is_cloud(True):
             with self.settings(
@@ -235,6 +296,7 @@ class TestPreflight(APIBaseTest, QueryMatchingTest):
                             "google-oauth2": True,
                             "github": False,
                             "gitlab": False,
+                            "chatgpt": False,
                         },
                         "email_service_available": True,
                         "object_storage": True,

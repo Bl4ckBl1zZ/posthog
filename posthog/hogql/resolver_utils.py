@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import difflib
-from collections.abc import Generator
+import dataclasses
+from collections.abc import Callable, Generator, Iterable
 from typing import Optional, cast
 
 from pydantic import BaseModel
@@ -10,6 +11,7 @@ from posthog.hogql import ast
 from posthog.hogql.context import HogQLContext
 from posthog.hogql.database.models import (
     BooleanDatabaseField,
+    CTETable,
     DatabaseField,
     DateDatabaseField,
     DateTimeDatabaseField,
@@ -26,8 +28,11 @@ from posthog.hogql.database.models import (
     UnknownDatabaseField,
     UUIDDatabaseField,
 )
-from posthog.hogql.errors import QueryError, ResolutionError, SyntaxError
-from posthog.hogql.escape_sql import escape_hogql_identifier
+from posthog.hogql.errors import AmbiguousFieldError, QueryError, ResolutionError, SyntaxError
+from posthog.hogql.escape_sql import backquote_clickhouse_identifier, escape_hogql_identifier, quote_hogql_identifier
+
+# Bounds the message for wide warehouse tables. A longer list stops helping the reader pick a column.
+MAX_LISTED_FIELD_NAMES = 30
 
 
 def lookup_field_by_name(
@@ -37,14 +42,11 @@ def lookup_field_by_name(
 
     if isinstance(scope, ast.SelectSetQueryType):
         field: Optional[ast.Type] = None
-        field_sources: list[str] = []
-        for index, select_type in enumerate(scope.types, start=1):
+        for select_type in scope.types:
             new_field = lookup_field_by_name(select_type, name, context)
             if new_field:
                 if field:
-                    field_sources.append(_select_set_type_source_name(index))
-                    raise _ambiguous_field_resolution_error(name, field_sources)
-                field_sources.append(_select_set_type_source_name(index))
+                    raise AmbiguousFieldError(name, [], "Qualify the field in the SELECT that uses it.")
                 field = new_field
         return field
 
@@ -58,10 +60,17 @@ def lookup_field_by_name(
         tables_with_field = [table for _, table in named_tables] + anonymous_tables
 
         if len(tables_with_field) > 1:
-            field_sources = [
-                _table_source_name(table, context, alias=table_alias) for table_alias, table in named_tables
-            ] + [_anonymous_table_source_name(table, index) for index, table in enumerate(anonymous_tables, start=1)]
-            raise _ambiguous_field_resolution_error(name, field_sources)
+            source_aliases = [
+                alias
+                for alias, _ in named_tables
+                if not scope.implicit_table_aliases or alias not in scope.implicit_table_aliases
+            ]
+            hint = (
+                "Give unnamed sources an alias, then use a qualified field name."
+                if len(source_aliases) < len(tables_with_field)
+                else "Use a qualified field name."
+            )
+            raise AmbiguousFieldError(name, source_aliases, hint)
         elif len(tables_with_field) == 1:
             return tables_with_field[0].get_child(name, context)
 
@@ -71,84 +80,103 @@ def lookup_field_by_name(
         return None
 
 
-def _ambiguous_field_resolution_error(name: str, field_sources: list[str]) -> ResolutionError:
-    source_names = ", ".join(f"{source}.{name}" for source in field_sources)
-    return ResolutionError(
-        f"Ambiguous query. Found multiple sources for field: {name} ({source_names}). Use a qualified field name."
-    )
+def qualified_field_suggestion(source: str, name: str) -> str:
+    try:
+        from posthog.hogql.parser import parse_expr  # noqa: PLC0415 -- the parser imports the AST
+
+        candidate = f"{quote_hogql_identifier(source)}.{quote_hogql_identifier(name)}"
+        parsed = parse_expr(candidate)
+        if isinstance(parsed, ast.Field) and parsed.chain == [source, name]:
+            return candidate
+    except Exception:
+        # Formatting is best effort. A parser failure must not hide the original query error.
+        pass
+    return f"{backquote_clickhouse_identifier(source)}.{backquote_clickhouse_identifier(name)}"
 
 
-def _table_source_name(table: ast.TableOrSelectType, context: HogQLContext, *, alias: str | None = None) -> str:
-    if alias:
-        return alias
-
-    if isinstance(
-        table,
-        ast.TableAliasType
-        | ast.ColumnAliasedTableType
-        | ast.SelectViewType
-        | ast.CTETableAliasType
-        | ast.SelectQueryAliasType,
-    ):
-        return table.alias
-    if isinstance(table, ast.CTETableType):
-        return table.name
-
-    if isinstance(table, ast.TableType | ast.LazyTableType):
-        try:
-            return table.resolve_database_table(context).to_printed_hogql()
-        except Exception:
-            return "source"
-
-    return "source"
-
-
-def _anonymous_table_source_name(_table: ast.SelectQueryType | ast.SelectSetQueryType, index: int) -> str:
-    return f"anonymous source {index}"
-
-
-def _select_set_type_source_name(index: int) -> str:
-    return f"query source {index}"
-
-
-def _names_on_table_type(table_type: ast.Type, context: HogQLContext) -> set[str]:
+def _names_on_table_type(
+    table_type: ast.Type, context: HogQLContext, table_names: Callable[[Table], Iterable[str]]
+) -> list[str]:
+    if isinstance(table_type, ast.ColumnAliasedTableType):
+        return list(table_type.alias_to_original)
+    if isinstance(table_type, ast.SelectQueryAliasType):
+        return _names_on_table_type(table_type.select_query_type, context, table_names)
     if isinstance(table_type, ast.BaseTableType):
         try:
-            table = table_type.resolve_database_table(context)
+            return list(table_names(table_type.resolve_database_table(context)))
         except Exception:
-            return set()
-        return set(table.fields.keys())
+            return []
     if isinstance(table_type, (ast.SelectQueryType, ast.SelectSetQueryType)):
-        return set(getattr(table_type, "columns", {}).keys())
-    return set()
+        return list(getattr(table_type, "columns", {}).keys())
+    return []
+
+
+def _collect_field_names(
+    scope: ast.SelectQueryType | ast.SelectSetQueryType,
+    context: HogQLContext,
+    table_names: Callable[[Table], Iterable[str]],
+) -> list[str]:
+    if isinstance(scope, ast.SelectSetQueryType):
+        names = [name for inner in scope.types for name in _collect_field_names(inner, context, table_names)]
+    else:
+        names = list(scope.aliases.keys())
+        for table_type in [*scope.tables.values(), *scope.anonymous_tables]:
+            names.extend(_names_on_table_type(table_type, context, table_names))
+        if scope.parent is not None:
+            names.extend(_collect_field_names(scope.parent, context, table_names))
+    return list(dict.fromkeys(names))
 
 
 def collect_available_field_names(
     scope: ast.SelectQueryType | ast.SelectSetQueryType, context: HogQLContext
 ) -> set[str]:
-    """Gather field names visible in a scope (aliases + joined-table fields)
-    for use in 'did you mean' suggestions when resolution fails.
+    """Every field name visible in a scope, for 'did you mean' suggestions when resolution fails."""
+    return set(_collect_field_names(scope, context, lambda table: table.fields.keys()))
 
-    Returns a flat set — callers don't need to know whether a name comes from
-    an alias, a named table, or an anonymous subquery.
+
+def collect_selectable_field_names(
+    scope: ast.SelectQueryType | ast.SelectSetQueryType, context: HogQLContext
+) -> list[str]:
+    """Names a query in `scope` can select, in declaration order: aliases first, then the columns
+    `SELECT *` would return, including explicitly joined tables. Implicit join fields,
+    internal sub-tables and hidden fields are left out."""
+    return _collect_field_names(scope, context, lambda table: table.get_asterisk().keys())
+
+
+def _has_one_json_properties_field(scope: ast.SelectQueryType | ast.SelectSetQueryType, context: HogQLContext) -> bool:
+    try:
+        field = lookup_field_by_name(scope, "properties", context)
+        return field is not None and isinstance(field.resolve_constant_type(context), ast.StringJSONType)
+    except Exception:
+        return False
+
+
+def available_fields_suffix(
+    scope: ast.SelectQueryType | ast.SelectSetQueryType, node: ast.Field, context: HogQLContext
+) -> str:
+    """Name the fields `scope` does have, for an unresolved field with no close match.
+
+    Without the list a caller can only guess again. The property hint is worded as a condition because
+    a mistyped column read as `properties.x` returns NULL, not an error.
     """
-    names: set[str] = set()
-
-    if isinstance(scope, ast.SelectSetQueryType):
-        for inner in scope.types:
-            names.update(collect_available_field_names(inner, context))
-        return names
-
-    names.update(scope.aliases.keys())
-    for table_type in scope.tables.values():
-        names.update(_names_on_table_type(table_type, context))
-    for anon in scope.anonymous_tables:
-        names.update(_names_on_table_type(anon, context))
-
-    if scope.parent is not None:
-        names.update(collect_available_field_names(scope.parent, context))
-
-    return names
+    names = collect_selectable_field_names(scope, context)
+    if not names:
+        return ""
+    listed = ", ".join(names[:MAX_LISTED_FIELD_NAMES])
+    remaining = len(names) - MAX_LISTED_FIELD_NAMES
+    more = f", and {remaining} more" if remaining > 0 else ""
+    name = str(node.chain[0])
+    property_hint = (
+        f" If {name} is a custom property, read it as properties.{quote_hogql_identifier(name)}."
+        if len(node.chain) == 1 and _has_one_json_properties_field(scope, context)
+        else ""
+    )
+    join_hint = (
+        " If a field name exists in multiple tables, qualify it with the table name or alias."
+        if isinstance(scope, ast.SelectQueryType) and len(scope.tables) + len(scope.anonymous_tables) > 1
+        else ""
+    )
+    return f". Available fields: {listed}{more}.{property_hint}{join_hint}"
 
 
 def suggest_field_names(
@@ -166,6 +194,17 @@ def suggest_field_names(
     if not candidates:
         return []
     return difflib.get_close_matches(name, candidates, n=limit, cutoff=0.6)
+
+
+def zero_argument_function_call(name: str) -> Optional[str]:
+    """`name()` when `name` is a function that can be called with no arguments, such as `today`."""
+    # Imported here because `ast` imports this module and the functions package imports the parser
+    from posthog.hogql.functions.mapping import find_hogql_aggregation, find_hogql_function, find_hogql_posthog_function
+
+    meta = find_hogql_function(name) or find_hogql_aggregation(name) or find_hogql_posthog_function(name)
+    if meta is None or meta.min_args != 0:
+        return None
+    return f"{name}()"
 
 
 def suggested_field_fix(node: ast.Field, suggestion: str) -> Optional[str]:
@@ -213,19 +252,48 @@ def lookup_table_by_name(
     return None
 
 
+def lookup_table_by_nested_name(
+    scope: ast.SelectQueryType, node: ast.Field
+) -> Optional[tuple[ast.TableOrSelectType, int]]:
+    """Match a qualifier that spells a nested table's name, like `models.a` in `models.a.event`.
+
+    `FROM models.a` puts the table in scope as `models__a`, so the qualifier spans several chain
+    segments, or one backquoted segment holding dots. Returns the table and the number of chain
+    segments the qualifier used. The longest match wins, and at least one segment must remain.
+    """
+    if not scope.tables:
+        return None
+    # No qualifier can be deeper than the deepest nested name in scope, so a long chain stops early
+    # instead of rebuilding every prefix.
+    deepest_name = max(table_alias.count("__") + 1 for table_alias in scope.tables)
+    match: Optional[tuple[ast.TableOrSelectType, int]] = None
+    parts: list[str] = []
+    for consumed, segment in enumerate(node.chain[:-1], start=1):
+        parts.extend(str(segment).split("."))
+        if len(parts) > deepest_name:
+            break
+        if len(parts) < 2:
+            continue
+        table = scope.tables.get("__".join(parts))
+        if table is not None:
+            match = table, consumed
+    return match
+
+
+def table_folds_identifier_case(table: Table, alias: Optional[str] = None) -> bool:
+    """Whether the resolver matches a qualifier to `table` in any case. An explicit `alias` keeps the user's exact
+    spelling, so only an alias that re-spells the table's own name counts."""
+    if not getattr(table, "case_insensitive_identifiers", False):
+        return False
+    return alias is None or (table.name is not None and table.name.lower() == alias.lower())
+
+
 def _folds_identifier_case(table_type: ast.TableOrSelectType) -> bool:
     if isinstance(table_type, ast.TableType):
-        return getattr(table_type.table, "case_insensitive_identifiers", False)
+        return table_folds_identifier_case(table_type.table)
     # A table referenced with different casing than discovery registers as an implicit alias.
-    # Fold only that re-spelling; an explicit alias keeps the user's exact name.
-    if isinstance(table_type, ast.TableAliasType):
-        inner = table_type.table_type
-        return (
-            isinstance(inner, ast.TableType)
-            and getattr(inner.table, "case_insensitive_identifiers", False)
-            and inner.table.name is not None
-            and inner.table.name.lower() == table_type.alias.lower()
-        )
+    if isinstance(table_type, ast.TableAliasType) and isinstance(table_type.table_type, ast.TableType):
+        return table_folds_identifier_case(table_type.table_type.table, table_type.alias)
     return False
 
 
@@ -241,7 +309,7 @@ def get_long_table_name(select: ast.SelectQueryType, type: ast.Type) -> str:
         case ast.TableType():
             return select.get_alias_for_table_type(type) or ""
         case ast.LazyTableType(table=table):
-            return table.to_printed_hogql()
+            return select.get_alias_for_table_type(type) or table.to_printed_hogql()
         case (
             ast.TableAliasType(alias=alias)
             | ast.ColumnAliasedTableType(alias=alias)
@@ -312,6 +380,14 @@ def extract_select_queries(select: ast.SelectSetQuery | ast.SelectQuery) -> Gene
         yield from extract_select_queries(select.initial_select_query)
         for select_query in select.subsequent_select_queries:
             yield from extract_select_queries(select_query.select_query)
+
+
+def projecting_select_type(table_type: ast.TableOrSelectType) -> ast.SelectQueryType | ast.SelectSetQueryType | None:
+    if isinstance(table_type, ast.CTETableAliasType):
+        table_type = table_type.cte_table_type
+    if isinstance(table_type, (ast.SelectQueryAliasType, ast.CTETableType)):
+        table_type = table_type.select_query_type
+    return table_type if isinstance(table_type, (ast.SelectQueryType, ast.SelectSetQueryType)) else None
 
 
 def _collect_table_types(
@@ -391,6 +467,22 @@ def _constant_type_to_database_field(name: str, const_type: ast.ConstantType) ->
         return UnknownDatabaseField(name=name, nullable=nullable)
 
 
+def _cte_property_alias_source(
+    name: str,
+    alias: ast.FieldAliasType,
+    fields: dict[str, FieldOrTable],
+    context: HogQLContext,
+) -> FieldOrTable:
+    if alias.cte_source_field is not None:
+        return alias.cte_source_field
+    _recursively_resolve_column(name, alias.type, fields, context)
+    source = fields[name]
+    if isinstance(source, DatabaseField):
+        # Retyping another column clears the CTE table cache. On rebuild, lazy joins may have replaced this field.
+        alias.cte_source_field = source
+    return source
+
+
 def _recursively_resolve_column(
     name: str,
     column: ast.Type,
@@ -398,7 +490,20 @@ def _recursively_resolve_column(
     context: HogQLContext,
 ) -> None:
     if isinstance(column, ast.FieldAliasType):
-        return _recursively_resolve_column(name, column.type, fields, context)
+        constant_type = column.constant_type
+        if not isinstance(column.type, ast.PropertyType):
+            if constant_type is None:
+                return _recursively_resolve_column(name, column.type, fields, context)
+            fields[name] = _constant_type_to_database_field(name, constant_type)
+            return
+
+        source = _cte_property_alias_source(name, column, fields, context)
+        if constant_type is None:
+            fields[name] = source
+            return
+        if isinstance(source, DatabaseField):
+            constant_type = dataclasses.replace(constant_type, nullable=source.is_nullable())
+        fields[name] = _constant_type_to_database_field(name, constant_type)
     elif isinstance(column, ast.FieldType):
         db_field = column.resolve_database_field(context)
         if db_field:
@@ -476,4 +581,4 @@ def _build_cte_database_table(
     for name, column in columns.items():
         _recursively_resolve_column(name, column, fields, context)
 
-    return Table(fields=fields)
+    return CTETable(fields=fields)

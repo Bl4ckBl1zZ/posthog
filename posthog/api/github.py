@@ -3,7 +3,6 @@ from hashlib import sha256
 from typing import Any
 
 from django.conf import settings
-from django.db.models import Q
 
 import requests
 import structlog
@@ -26,10 +25,8 @@ from posthog.api.secret_revocation import (
     revoke_leaked_secret,
 )
 from posthog.egress.github.transport import github_request
-from posthog.models import Team
-from posthog.models.utils import mask_key_value
+from posthog.egress.limiter.policies import Priority
 from posthog.redis import get_client
-from posthog.tasks.email import send_feature_flags_secure_api_key_exposed
 from posthog.utils import get_instance_region
 
 logger = structlog.get_logger(__name__)
@@ -96,7 +93,14 @@ def verify_github_signature(payload: str, kid: str, sig: str) -> None:
     if pem is None:
         try:
             # Unauthenticated endpoint, so there is no installation whose budget this draws from.
-            resp = github_request("GET", GITHUB_KEYS_URI, source="secret_scanning", installation_id=None, timeout=10)
+            resp = github_request(
+                "GET",
+                GITHUB_KEYS_URI,
+                source="secret_scanning",
+                installation_id=None,
+                timeout=10,
+                priority=Priority.CRITICAL,
+            )
             resp.raise_for_status()
             data = resp.json()
         except Exception:
@@ -260,17 +264,7 @@ class SecretAlert(APIView):
                 more_info = f"This key was detected by GitHub at {item['url']}."
                 revocation = revoke_leaked_secret(token, CANONICAL_PROJECT_SECRET_API_KEY, more_info)
                 local_found = revocation.found
-                key_kind = "project_secret_api_key" if revocation.found else None
-
-                if not revocation.found:
-                    try:
-                        team = Team.objects.get(Q(secret_api_token=token) | Q(secret_api_token_backup=token))
-                        local_found = True
-                        key_kind = "team_secret_token"
-                        send_feature_flags_secure_api_key_exposed(team.id, mask_key_value(token), more_info)
-
-                    except Team.DoesNotExist:
-                        pass
+                key_kind = revocation.key_type
 
                 pending_events.append(
                     {

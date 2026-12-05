@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 from uuid import UUID
 
@@ -21,41 +22,134 @@ import structlog
 import posthoganalytics
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema_field
+from pydantic import ValidationError as PydanticValidationError
 from rest_framework import serializers
-from rest_framework.exceptions import PermissionDenied
 from rest_framework.fields import empty
 
 from posthog.api.shared import UserBasicSerializer
 from posthog.event_usage import groups
-from posthog.models.integration import Integration
+from posthog.exceptions import InsufficientScope
 from posthog.models.team.team import Team
-from posthog.permissions import get_authenticator_scopes
-from posthog.temporal.oauth import SCOUT_GRANTABLE_WRITE_SCOPES
+from posthog.models.user import User
+from posthog.permissions import get_authenticator_scopes, scopes_missing_after_legacy_fallback
+from posthog.slack.formatting import channel_id_from_target
+from posthog.temporal.oauth import SCOUT_DEFAULT_WRITE_SCOPES, SCOUT_GRANTABLE_WRITE_SCOPES
 
-from products.signals.backend.artefact_schemas import ActionabilityChoice, Priority
-from products.signals.backend.models import SignalScoutConfig, SignalScoutEmission
+from products.signals.backend.activity_summary.search import MAX_MEMBER_ACTIVITY_OBJECTS, MAX_MEMBERS_WITH_ACTIVITY
+from products.signals.backend.artefact_schemas import (
+    MAX_PULL_REQUESTS_PER_WRITE,
+    MAX_REPORT_LINK_REASON_LENGTH,
+    MAX_REPORT_LINKS_PER_WRITE,
+    MAX_SOURCE_ISSUES_PER_WRITE,
+    ActionabilityChoice,
+    Priority,
+)
+from products.signals.backend.background_pilot import OPT_OUT_DISABLED, capture_background_scout_opted_out
+from products.signals.backend.enums import SIGNAL_SOURCE_PRODUCT_VALUES, ReportLinkKind, ToolPreset
+from products.signals.backend.models import (
+    DEFAULT_SCOUT_REPORT_ACTIONS_PER_DAY,
+    SignalReport,
+    SignalReportCheck,
+    SignalReportMonitoringResult,
+    SignalScoutConfig,
+    SignalScoutEmission,
+    SignalScoutMessage,
+    SignalScoutMessageDelivery,
+    SignalScratchpadRevision,
+    scout_lists_reports_in_inbox,
+)
+from products.signals.backend.presentation.scout_suggestion_serializers import ScoutOrigin
 from products.signals.backend.report_charts import MAX_REPORT_CHARTS
-from products.signals.backend.report_prompts import MAX_SUGGESTED_PROMPT_LENGTH, MAX_SUGGESTED_PROMPTS
+from products.signals.backend.report_check_final_agents import MonitoringScoutResult
+from products.signals.backend.report_discussions import (
+    DEFAULT_DISCUSSIONS_LIMIT,
+    DEFAULT_DISCUSSIONS_SINCE,
+    MAX_DISCUSSIONS_LIMIT,
+    DiscussionSource,
+    ReportInvolvement,
+)
+from products.signals.backend.report_metrics import MAX_LIVE_METRIC_QUERY_POINTS, MAX_REPORT_METRICS
+from products.signals.backend.report_prompts import (
+    MAX_SUGGESTED_PROMPT_LENGTH,
+    MAX_SUGGESTED_PROMPT_REQUEST_LENGTH,
+    MAX_SUGGESTED_PROMPTS,
+    MAX_SUGGESTED_PROMPTS_PER_REQUEST,
+)
+from products.signals.backend.report_scout_notes import MAX_REPORT_NOTE_TEXT_LENGTH
 from products.signals.backend.scout_harness.config_registry import CRON_SCHEDULE_MAX_LENGTH, cron_schedule_error
 from products.signals.backend.scout_harness.derived_metadata import DERIVED_FLAG_KEYS, DERIVED_METADATA_KEY
 from products.signals.backend.scout_harness.fleet_sync import SYNC_SURFACES
+from products.signals.backend.scout_harness.lazy_seed import (
+    canonical_skill_names,
+    canonical_structured_output_schema_for,
+)
+from products.signals.backend.scout_harness.limits import MAX_RUN_NOTE_CHARS
+from products.signals.backend.scout_harness.message_routes import (
+    MAX_MESSAGE_BODY_LENGTH,
+    MAX_MESSAGE_ROUTES,
+    MAX_MESSAGE_TITLE_LENGTH,
+    MAX_ROUTE_KEY_LENGTH,
+    MAX_ROUTE_TARGETS,
+    MAX_ROUTE_WHEN_LENGTH,
+    MESSAGE_TARGET_SLACK_CHANNEL,
+    MESSAGE_TARGET_SLACK_DM,
+    ROUTE_KEY_RE,
+    SLACK_CHANNEL_TARGET_RE,
+    ScoutMessageCap,
+    resolve_scout_message_cap,
+)
 from products.signals.backend.scout_harness.model_selection import scout_model_config_enabled, scout_model_pin_catalog
 from products.signals.backend.scout_harness.note_targets import PIPELINE_AUDIENCES
-from products.signals.backend.scout_harness.skill_loader import SIGNALS_SCOUT_SKILL_PREFIX
-from products.signals.backend.scout_harness.slack_delivery import MAX_SCOUT_SLACK_DM_TARGETS
+from products.signals.backend.scout_harness.precheck import (
+    PRECHECK_MAX_QUERY_LENGTH,
+    PRECHECK_MAX_ROWS,
+    PRECHECK_TIMEOUT_S,
+    EffectivePrecheck,
+    parse_precheck_query,
+    resolve_effective_precheck,
+)
+from products.signals.backend.scout_harness.skill_loader import reserved_scout_name_error
+from products.signals.backend.scout_harness.slack_delivery import (
+    MAX_SCOUT_SLACK_DM_TARGETS,
+    find_project_slack_integration,
+)
+from products.signals.backend.scout_harness.spend_limits import (
+    ScoutSpendLimitState,
+    has_spend_limit,
+    scout_spend_limit_enabled,
+    spend_limit_states,
+)
 from products.signals.backend.scout_harness.tags import slugify_tag
+from products.signals.backend.scout_harness.team_limits import team_config_layers_for_team
+from products.signals.backend.scout_harness.tool_catalogue import SCOUT_RUN_CONTEXT_TOOLS, get_scout_tool_catalogue
+from products.signals.backend.scout_harness.tools.checks import MAX_CHECK_EXPLANATION_LENGTH
 from products.signals.backend.scout_harness.tools.emit import (
     MAX_FINDING_ID_LENGTH,
     MAX_TAG_LENGTH,
     MAX_TAGS_PER_FINDING,
 )
+from products.signals.backend.scout_harness.tools.lighthouse import (
+    DEFAULT_FORM_FACTOR,
+    FORM_FACTORS,
+    MAX_AUDITS_PER_RUN,
+)
+from products.signals.backend.scout_harness.tools.messages import (
+    MAX_DEDUPE_KEY_LENGTH,
+    MAX_MESSAGES_LIST_LIMIT,
+    SendMessageOutcome,
+)
 from products.signals.backend.scout_harness.tools.notes import MAX_NOTE_CONTENT_LENGTH, MAX_NOTES_LIST_LIMIT
 from products.signals.backend.scout_harness.tools.report import (
     MAX_EVIDENCE_DESCRIPTION_LENGTH,
+    MAX_IDEMPOTENCY_KEY_LENGTH,
     MAX_REPORT_SIGNALS,
     MAX_REPORT_SUMMARY_LENGTH,
     MAX_REPORT_TITLE_LENGTH,
     MAX_SUGGESTED_REVIEWERS,
+)
+from products.signals.backend.scout_harness.tools.report_quality import (
+    ReportQualityHintField,
+    ReportQualityHintSeverity,
 )
 from products.signals.backend.scout_harness.tools.runs import (
     DEFAULT_FINDINGS_WINDOW_HOURS,
@@ -64,7 +158,10 @@ from products.signals.backend.scout_harness.tools.runs import (
     MAX_FINDINGS_WINDOW_HOURS,
     MAX_RUNS_PER_SCOUT,
     MAX_RUNS_PER_SCOUT_MAX_AGE_DAYS,
+    RUN_SUMMARY_LEAD_CHARS,
     STALENESS_INTERVAL_MULTIPLE,
+    RunStatusFilter,
+    run_summary_lead,
 )
 from products.signals.backend.scout_harness.tools.scratchpad import MAX_SCRATCHPAD_CONTENT_LENGTH
 from products.signals.backend.scout_harness.tools.structured_output import (
@@ -73,15 +170,28 @@ from products.signals.backend.scout_harness.tools.structured_output import (
     StructuredOutputSchemaError,
     validate_structured_output_schema,
 )
-from products.signals.backend.serializers import ReportChartSerializer
+from products.signals.backend.scout_report_actions import (
+    MAX_SCOUT_REPORT_ACTIONS_PER_DAY,
+    SCOUT_GRANTABLE_REPORT_ACTIONS,
+)
+from products.signals.backend.serializers import (
+    ReportChartSerializer,
+    ReportMetricWriteSerializer,
+    ReviewerProposalSerializer,
+    SignalReportCheckWriteSerializer,
+)
+from products.signals.backend.source_issues import parse_source_issue_url
+from products.signals.backend.spend_billing import scout_skill_spend_exempt
 from products.skills.backend.api.skill_serializers import (
     MAX_SKILL_FILE_COUNT,
     SPEC_DESCRIPTION_MAX_LENGTH,
     LLMSkillFileInputSerializer,
+    validate_new_skill_name_value,
     validate_skill_body_size,
     validate_skill_name_value,
 )
 from products.skills.backend.models.skills import LLMSkill
+from products.tasks.backend.facade import api as tasks_facade
 
 logger = structlog.get_logger(__name__)
 
@@ -100,9 +210,23 @@ logger = structlog.get_logger(__name__)
             "model": {"type": "string"},
             "runtime_adapter": {"type": "string"},
             "reasoning_effort": {"type": "string"},
+            "service_tier": {"type": "string"},
             "network_access": {"type": "string"},
             "write_scopes": {"type": "array", "items": {"type": "string"}},
+            "report_actions": {"type": "array", "items": {"type": "string"}},
+            "report_action_starts": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "at": {"type": "string"},
+                        "report_id": {"type": "string"},
+                        "action": {"type": "string"},
+                    },
+                },
+            },
             "triggered_by": {"type": "string"},
+            "run_note": {"type": "string"},
             # Closed and fully required, unlike the parent: the region is written whole or not at
             # all, so every flag is present whenever the object is. Leaving it open would generate
             # a `[key: string]: boolean` index signature that the optional named flags cannot
@@ -119,7 +243,7 @@ logger = structlog.get_logger(__name__)
     }
 )
 class RunMetadataField(serializers.DictField):
-    """The run row's whole `metadata` column: runner-stamped keys at the top level plus the nested
+    """The run row's public `metadata`: runner-stamped keys at the top level plus the nested
     `derived` map of harness-computed booleans.
 
     The known keys are spelled out so generated TypeScript and MCP consumers get real types
@@ -138,6 +262,10 @@ class RunMetadataField(serializers.DictField):
         data = super().to_representation(value)
         if isinstance(data, dict):
             data.pop("structured_output_schema", None)
+            if not self.context.get("may_read_reports", False) and (
+                data.get("triggered_by") in ("check", "monitoring") or data.get("check_id") is not None
+            ):
+                data.pop("run_note", None)
         return data
 
 
@@ -147,6 +275,11 @@ class SignalScoutRunSummarySerializer(serializers.Serializer):
     Status and timestamps flow from the linked `tasks.TaskRun`.
     """
 
+    total_spend = serializers.FloatField(
+        read_only=True,
+        allow_null=True,
+        help_text="Accounted customer spend in USD cents, including fractional cents. May be partial; null for untracked runs.",
+    )
     run_id = serializers.CharField(help_text="UUID of the bridge row.")
     skill_name = serializers.CharField(
         help_text="Canonical skill name the run executed (e.g. `signals-scout-general`)."
@@ -191,6 +324,12 @@ class SignalScoutRunSummarySerializer(serializers.Serializer):
         help_text=(
             "One-paragraph close-out the scout wrote at end-of-run. Empty string for "
             "runs that errored before close-out. The dedupe key for non-emitting runs."
+        ),
+    )
+    summary_lead = serializers.SerializerMethodField(
+        help_text=(
+            f"The start of `summary` on one line, at most {RUN_SUMMARY_LEAD_CHARS} characters, ending in `…` "
+            "when the summary is longer. Read the whole summary with the run detail."
         ),
     )
     error = serializers.CharField(
@@ -242,6 +381,15 @@ class SignalScoutRunSummarySerializer(serializers.Serializer):
             "edited no report."
         ),
     )
+    # Defaulted because saved private trial runs predate the field and are served from their snapshot.
+    sent_message_count = serializers.IntegerField(
+        read_only=True,
+        default=0,
+        help_text=(
+            "Messages this run sent through its scout's message routes. Queued, dry-run and dropped "
+            "messages are not counted."
+        ),
+    )
     metadata = RunMetadataField(
         help_text=(
             "Scout-owned per-run context, in two regions. Top-level keys are stamped by the runner "
@@ -257,10 +405,14 @@ class SignalScoutRunSummarySerializer(serializers.Serializer):
             "`reasoning_effort` (routing overrode the agent-server default), `network_access` "
             "(`full` when the scout's config lifted the trusted-domain network restriction for "
             "this run), `write_scopes` (the extra write access the run's token carried, when the "
-            "scout was granted any), and `triggered_by` (`manual` or `workflow` when the run was fired off-schedule; "
+            "scout was granted any), `report_actions` (the report actions the run could start, when the "
+            "scout was granted any), `report_action_starts` (each report action the run started, with "
+            "`at`, `report_id`, and `action`), and `triggered_by` (`manual` or `workflow` when the run was fired off-schedule; "
             "absent means the run came from the coordinator's schedule). The nested `derived` object is the harness's "
             "own map of boolean run dimensions, computed server-side at finalize: `has_emit_report`, "
-            "`has_edit_report`, `has_self_improvement`, `has_chart`, and `has_self_validation`. Use "
+            "`has_edit_report`, `has_self_improvement`, `has_chart`, `has_self_validation`, "
+            "`has_structured_output`, and `has_not_in_use_closeout` (the run wrote a `not-in-use:` "
+            "scratchpad entry and produced no report, finding, or structured output). Use "
             "`derived` to answer 'what kind of run was this?' instead of parsing the `summary` prose. "
             "Note the flags describe the reports the run authored as they stand now, so charts "
             "attached to someone else's report via an edit are not counted. A missing `derived` "
@@ -269,11 +421,18 @@ class SignalScoutRunSummarySerializer(serializers.Serializer):
         ),
     )
 
+    @extend_schema_field(OpenApiTypes.STR)
+    def get_summary_lead(self, obj: dict[str, Any]) -> str:
+        return run_summary_lead(obj.get("summary"))
+
 
 class SignalScoutRunDetailSerializer(SignalScoutRunSummarySerializer):
     """Full `SignalScoutRun` projection used by `get-run`. Same shape as the summary
-    today; kept distinct so future detail-only extensions (linked Signal rows,
-    LLMA token-cost join) can land here without bloating the list response."""
+    minus `summary_lead`, which only shortens a list row; kept distinct so future detail-only
+    extensions (linked Signal rows, LLMA token-cost join) can land here without bloating the
+    list response."""
+
+    summary_lead = None  # type: ignore[assignment]
 
 
 class SignalScoutEmissionSerializer(serializers.ModelSerializer):
@@ -291,16 +450,6 @@ class SignalScoutEmissionSerializer(serializers.ModelSerializer):
     )
     description = serializers.CharField(
         help_text="The emitted finding prose — the signal's `description` as surfaced to the inbox.",
-    )
-    weight = serializers.FloatField(
-        min_value=0.0,
-        max_value=1.0,
-        help_text="Agent's weight for the signal in [0, 1]. Drives ranking in the inbox.",
-    )
-    confidence = serializers.FloatField(
-        min_value=0.0,
-        max_value=1.0,
-        help_text="Agent's confidence the finding is real in [0, 1].",
     )
     severity = serializers.ChoiceField(
         choices=[(p.value, p.value) for p in Priority],
@@ -323,8 +472,6 @@ class SignalScoutEmissionSerializer(serializers.ModelSerializer):
             "run_id",
             "finding_id",
             "description",
-            "weight",
-            "confidence",
             "severity",
             "tags",
             "source_id",
@@ -381,38 +528,6 @@ class ScoutRunIdsBatchRequestSerializer(serializers.Serializer):
             "UUIDs of the `SignalScoutRun` rows to resolve in one batch. Run ids belonging to another "
             "team are silently ignored (they contribute no rows) rather than failing the whole request. "
             f"Capped at {SCOUT_RUNS_BATCH_LIMIT} ids per call."
-        ),
-    )
-
-
-class ScoutRunTokenCostSerializer(serializers.Serializer):
-    """What one scout run spent on model calls."""
-
-    run_id = serializers.CharField(help_text="UUID of the `SignalScoutRun` this cost belongs to.")
-    token_cost_usd = serializers.FloatField(
-        allow_null=True,
-        help_text=(
-            "Model spend attributed to the run in US dollars, summed from its `$ai_generation` events. "
-            "Null when no generation is attributed to the run — it failed before its first model call, "
-            "or its events haven't landed yet. A run still in progress reports what it has spent so far."
-        ),
-    )
-
-
-class ScoutRunTokenCostsSerializer(serializers.Serializer):
-    """Model spend for a batch of scout runs."""
-
-    costs = ScoutRunTokenCostSerializer(
-        many=True,
-        help_text=(
-            "One entry per requested run that exists on this project. Runs from another project, and "
-            "ids that match no run, are absent."
-        ),
-    )
-    available = serializers.BooleanField(
-        help_text=(
-            "False when this deployment has no internal AI observability project to read the "
-            "generations from, so `costs` is empty and every cost is unknown rather than zero."
         ),
     )
 
@@ -517,6 +632,474 @@ class RecordStructuredOutputResponseSerializer(serializers.Serializer):
     )
 
 
+class SendScoutMessageRequestSerializer(serializers.Serializer):
+    """Request body for `scout-send-message`: one message on an owner-set route."""
+
+    route = serializers.CharField(
+        max_length=MAX_ROUTE_KEY_LENGTH,
+        help_text=(
+            "Key of the route to send on, from the scout config's `output_destinations.messages`. The route "
+            "decides who receives the message; the scout never names a recipient."
+        ),
+    )
+    report_id = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=64,
+        help_text=(
+            "Id of the report this message is about. Required unless the scout is on a dry run. The report "
+            "must belong to this project and must have been written or edited by this run."
+        ),
+    )
+    title = serializers.CharField(
+        max_length=MAX_MESSAGE_TITLE_LENGTH,
+        trim_whitespace=True,
+        help_text=f"Short plain-text title. At most {MAX_MESSAGE_TITLE_LENGTH} characters.",
+    )
+    body = serializers.CharField(
+        max_length=MAX_MESSAGE_BODY_LENGTH,
+        trim_whitespace=True,
+        help_text=(
+            f"Markdown body with the links the reader needs. At most {MAX_MESSAGE_BODY_LENGTH} characters. A link "
+            "whose label looks like an address on another host is shown as the bare URL."
+        ),
+    )
+    dedupe_key = serializers.CharField(
+        max_length=MAX_DEDUPE_KEY_LENGTH,
+        trim_whitespace=True,
+        help_text=(
+            "Stable id for the subject of the message, for example `pr-12345`. A message whose route and key were "
+            "sent in the last 30 days is refused as a duplicate. A second call in the same run with the same route "
+            "and key replaces the queued message."
+        ),
+    )
+
+
+class SendScoutMessageResponseSerializer(serializers.Serializer):
+    """Outcome of a `scout-send-message` call."""
+
+    outcome = serializers.ChoiceField(
+        choices=SendMessageOutcome.choices,
+        help_text=(
+            "`queued`: saved and sent when the run ends. `replaced`: this run already queued a message on this "
+            "route and key, and it now holds this content. `duplicate`: the route and key were sent in the last "
+            "30 days, so nothing was queued. `over_cap`: the scout reached its message limit, so nothing was "
+            "queued. `dry_run`: recorded for review and never sent."
+        ),
+    )
+    message_id = serializers.UUIDField(
+        allow_null=True, help_text="Id of the queued message, or null when nothing was queued."
+    )
+    recent_dedupe_keys = serializers.ListField(
+        child=serializers.CharField(),
+        help_text="On `duplicate`: the keys recently sent on this route, newest first. Empty otherwise.",
+    )
+
+
+class ScoutMessagesQuerySerializer(serializers.Serializer):
+    """Query parameters for `scout-messages-list`."""
+
+    skill_name = serializers.CharField(
+        required=False, max_length=200, help_text="Return only the messages of this scout, by its skill name."
+    )
+    route = serializers.CharField(
+        required=False,
+        max_length=MAX_ROUTE_KEY_LENGTH,
+        help_text="Return only the messages on this route key, from the scout config's `output_destinations.messages`.",
+    )
+    status = serializers.ChoiceField(
+        required=False,
+        choices=SignalScoutMessage.Status.choices,
+        help_text=(
+            "Return only the messages with this status. `queued`: waiting for its run to end. `sent`: posted. "
+            "`dry_run`: recorded by a scout with `emit` off and never posted. `dropped`: not sent; see `drop_reason`."
+        ),
+    )
+    run_id = serializers.UUIDField(required=False, help_text="Return only the messages of this scout run.")
+    report_id = serializers.UUIDField(required=False, help_text="Return only the messages about this report.")
+    date_from = serializers.DateTimeField(
+        required=False, help_text="ISO-8601 inclusive lower bound on `created_at`. Omit to skip the lower bound."
+    )
+    date_to = serializers.DateTimeField(
+        required=False,
+        help_text=(
+            "ISO-8601 exclusive upper bound on `created_at`. Pass the `created_at` of the oldest message from the "
+            "prior page to walk back past the result cap."
+        ),
+    )
+    text = serializers.CharField(
+        required=False,
+        max_length=200,
+        help_text=(
+            "Return only the messages whose title or body contains this text, case-insensitively. Refused with a "
+            "403 when the caller cannot read inbox reports."
+        ),
+    )
+    limit = serializers.IntegerField(
+        required=False,
+        min_value=1,
+        max_value=MAX_MESSAGES_LIST_LIMIT,
+        help_text=f"Max messages to return (default 50, hard cap {MAX_MESSAGES_LIST_LIMIT}).",
+    )
+
+
+class ScoutMessageDeliverySerializer(serializers.Serializer):
+    """One Slack recipient of a sent scout message."""
+
+    target_type = serializers.ChoiceField(
+        choices=SignalScoutMessageDelivery.TargetType.choices,
+        help_text="`slack_dm` for a direct message to a member, `slack_channel` for a channel post.",
+    )
+    target_id = serializers.CharField(help_text="The Slack member or channel id the message was sent to.")
+    status = serializers.ChoiceField(
+        choices=SignalScoutMessageDelivery.Status.choices,
+        help_text="`pending`: waiting for the delivery task. `sent`: posted. `failed`: the post failed for good.",
+    )
+    error_code = serializers.CharField(
+        allow_null=True, help_text="Why the post failed, for example a Slack error code. Null unless `failed`."
+    )
+    updated_at = serializers.DateTimeField(help_text="When the delivery last changed status.")
+
+
+class ScoutMessageSerializer(serializers.Serializer):
+    """A `SignalScoutMessage` with its deliveries, as `scout-messages-list` returns it."""
+
+    message_id = serializers.UUIDField(help_text="Id of the message.")
+    run_id = serializers.UUIDField(help_text="Id of the scout run that asked to send it.")
+    skill_name = serializers.CharField(help_text="Skill name of the scout that asked to send it.")
+    report_id = serializers.UUIDField(
+        allow_null=True, help_text="Id of the report the message is about. Null on a dry run, which writes no report."
+    )
+    route = serializers.CharField(help_text="Key of the route the message was sent on.")
+    dedupe_key = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "The scout's stable id for the subject of the message. Null when the caller cannot read inbox reports, "
+            "since the scout writes it and it can name the report's subject."
+        ),
+    )
+    title = serializers.CharField(
+        allow_null=True,
+        help_text="Plain-text title. Null when the caller cannot read inbox reports, since it describes a report.",
+    )
+    body = serializers.CharField(
+        allow_null=True,
+        help_text="Markdown body. Null when the caller cannot read inbox reports, since it describes a report.",
+    )
+    status = serializers.ChoiceField(
+        choices=SignalScoutMessage.Status.choices,
+        help_text=(
+            "`queued`: waiting for its run to end. `sent`: posted. `dry_run`: recorded by a scout with `emit` off "
+            "and never posted. `dropped`: not sent; see `drop_reason`."
+        ),
+    )
+    drop_reason = serializers.ChoiceField(
+        choices=SignalScoutMessage.DropReason.choices,
+        allow_null=True,
+        help_text=(
+            "Why a `dropped` message was not sent. `flag_off`: messaging was turned off. `emit_off`: the owner "
+            "turned `emit` off after it was queued. `route_removed`: the route is gone. `report_missing` / "
+            "`report_hidden`: the report is gone or not shown in the inbox. `no_slack_integration`: the Slack "
+            "integration is gone. `duplicate`: another run sent the same route and key. `expired`: left queued too "
+            "long. `over_cap`: the scout's cap was spent at send time. Null otherwise."
+        ),
+    )
+    created_at = serializers.DateTimeField(help_text="When the scout asked to send the message.")
+    sent_at = serializers.DateTimeField(allow_null=True, help_text="When the message was sent. Null unless `sent`.")
+    deliveries = ScoutMessageDeliverySerializer(
+        many=True, help_text="One entry per Slack recipient of a sent message. Empty for any other status."
+    )
+
+    def to_representation(self, instance: Any) -> dict[str, Any]:
+        data = super().to_representation(instance)
+        if not self.context.get("may_read_reports", False):
+            data["title"] = None
+            data["body"] = None
+            data["dedupe_key"] = None
+        return data
+
+
+class LighthouseAuditRequestSerializer(serializers.Serializer):
+    """Request body for `scout-lighthouse-audit`: one page, one device profile."""
+
+    url = serializers.URLField(
+        max_length=2000,
+        help_text=(
+            "The page to audit. Must be an https url on an allowed host — public PostHog pages only. "
+            "Pages behind a login cannot be audited: the browser signs in to nothing, so it would "
+            "measure the login screen and report its numbers as the page's. A url that redirects off the "
+            "allowed hosts is rejected for the same reason."
+        ),
+    )
+    form_factor = serializers.ChoiceField(
+        choices=[(value, value) for value in FORM_FACTORS],
+        default=DEFAULT_FORM_FACTOR,
+        help_text=(
+            "Which device profile to emulate. Desktop and mobile produce different numbers, so audit "
+            "the one whose field data you are explaining."
+        ),
+    )
+
+
+class LcpElementSerializer(serializers.Serializer):
+    """The element the browser chose as the Largest Contentful Paint."""
+
+    selector = serializers.CharField(allow_null=True, help_text="CSS selector for the element.")
+    snippet = serializers.CharField(allow_null=True, help_text="The element's opening tag, truncated by Lighthouse.")
+    node_label = serializers.CharField(allow_null=True, help_text="Human-readable label, usually the alt or text.")
+
+
+class LcpPhaseSerializer(serializers.Serializer):
+    """One phase of the LCP timeline, which is where the time actually went."""
+
+    phase = serializers.CharField(
+        help_text=(
+            "Lighthouse's own label for this subpart of the LCP, e.g. 'Time to first byte' or "
+            "'Element render delay'. Passed through verbatim, so the exact wording follows the "
+            "Lighthouse version."
+        )
+    )
+    timing_ms = serializers.FloatField(allow_null=True, help_text="Milliseconds spent in this phase.")
+    percent = serializers.CharField(
+        allow_null=True,
+        help_text="This subpart's share of the total LCP, e.g. '62%'.",
+    )
+
+
+class AuditOpportunitySerializer(serializers.Serializer):
+    """A failing check or a savings estimate from the audit."""
+
+    audit_id = serializers.CharField(help_text="Lighthouse audit id, for example `prioritize-lcp-image`.")
+    title = serializers.CharField(help_text="Lighthouse's own title for the check.")
+    savings_ms = serializers.FloatField(
+        allow_null=True,
+        help_text="Estimated milliseconds this would save. Null for a pass/fail check with no estimate.",
+    )
+
+
+class LighthouseAuditResponseSerializer(serializers.Serializer):
+    """The audit, reduced to what a web vitals finding cites.
+
+    The full Lighthouse report runs to a few hundred KB of detail no finding ever quotes, so the
+    response carries the metrics, the LCP element and its phase breakdown, and the ranked
+    opportunities, and drops the rest.
+    """
+
+    requested_url = serializers.CharField(help_text="The url that was audited.")
+    final_url = serializers.CharField(allow_null=True, help_text="Where the browser ended up after redirects.")
+    form_factor = serializers.CharField(help_text="The device profile the audit emulated.")
+    lighthouse_version = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "The Lighthouse version that produced this report. Audit ids move between major "
+            "versions, so cite it when an expected field came back empty."
+        ),
+    )
+    performance_score = serializers.IntegerField(
+        allow_null=True, help_text="Lighthouse performance score out of 100 for this run."
+    )
+    metrics = serializers.DictField(
+        child=serializers.FloatField(),
+        help_text=(
+            "Lab metrics from this run: `lcp_ms`, `fcp_ms`, `cls`, `tbt_ms`, `speed_index_ms`, `tti_ms`. "
+            "One throttled cold load, not a p75 over real users — use it to explain a field finding, "
+            "never to replace one."
+        ),
+    )
+    lcp_element = LcpElementSerializer(
+        allow_null=True,
+        help_text="The element the browser chose as the LCP, or null when Lighthouse could not name one.",
+    )
+    lcp_phases = LcpPhaseSerializer(
+        many=True, help_text="Where the LCP time went, phase by phase. Empty when the report omits the breakdown."
+    )
+    lcp_checks_failed = AuditOpportunitySerializer(
+        many=True, help_text="LCP-specific checks this page failed, such as an unprioritized or lazy-loaded hero image."
+    )
+    opportunities = AuditOpportunitySerializer(
+        many=True, help_text="Ranked savings estimates across the whole page, largest first."
+    )
+    audits_remaining = serializers.IntegerField(
+        help_text=f"How many audits this run may still spend. Each run gets {MAX_AUDITS_PER_RUN}."
+    )
+
+
+class SubmitMonitoringResultRequestSerializer(serializers.Serializer):
+    evidence_status = serializers.ChoiceField(
+        choices=SignalReportMonitoringResult.EvidenceStatus.choices,
+        help_text="Whether the fixed-window evidence is sufficient, insufficient, unsupported, or errored.",
+    )
+    evidence_reason = serializers.CharField(
+        min_length=1,
+        max_length=2000,
+        help_text="Explain why the evidence supports this qualification. Must not be blank.",
+    )
+    expectation_matches = serializers.BooleanField(
+        allow_null=True,
+        help_text="Whether the authored expectation holds: a boolean for sufficient evidence, null for unsupported or errored evidence.",
+    )
+    explanation = serializers.CharField(
+        min_length=1,
+        max_length=16000,
+        help_text="Explain the conclusion using evidence from the assignment's fixed window.",
+    )
+    evidence_refs = serializers.ListField(
+        child=serializers.CharField(min_length=1),
+        max_length=50,
+        help_text="Evidence references supporting the conclusion, or an empty list when none are available.",
+    )
+
+    def validate(self, attrs: dict[str, object]) -> dict[str, object]:
+        try:
+            MonitoringScoutResult.model_validate(self.initial_data)
+        except PydanticValidationError as error:
+            details: dict[str, list[str]] = {}
+            for issue in error.errors(include_url=False):
+                field = str(issue["loc"][0]) if issue["loc"] else "non_field_errors"
+                details.setdefault(field, []).append(issue["msg"])
+            raise serializers.ValidationError(details) from error
+        return attrs
+
+
+class SubmitMonitoringResultResponseSerializer(serializers.Serializer):
+    accepted = serializers.BooleanField(help_text="True when the result is stored, including an identical retry.")
+    result_id = serializers.UUIDField(help_text="The immutable Monitoring result's identifier.")
+    outcome = serializers.ChoiceField(
+        choices=SignalReportCheck.Outcome.choices,
+        help_text="The recorded verdict; this does not change the report's status.",
+    )
+
+
+class RecordCheckResultRequestSerializer(serializers.Serializer):
+    """Request body for `scout-check-record-result`: the verdict on one dispatched report check."""
+
+    check_id = serializers.UUIDField(help_text="The check this run was dispatched to answer, as given in the run note.")
+    outcome = serializers.ChoiceField(
+        choices=SignalReportCheck.Outcome.choices,
+        help_text=(
+            "`passed` when the evidence meets the check's stated bar and the expectation holds, `failed` when "
+            "the evidence meets the bar and the expectation does not hold. `inconclusive` when your tools "
+            "worked but the evidence cannot settle the question; give a `reason`. `errored` only when a tool, "
+            "query, or model call failed. Reserve `failed` for a conclusion, not a suspicion."
+        ),
+    )
+    reason = serializers.ChoiceField(
+        choices=SignalReportCheck.InconclusiveReason.choices,
+        required=False,
+        allow_null=True,
+        help_text=(
+            "Required with `inconclusive`, and refused with any other outcome. `awaiting_data`: the data can "
+            "still arrive (a rollout lag, a soak not complete, too few samples so far). `unmeasurable`: the data "
+            "the check needs is not captured. `needs_manual_verification`: only a person or another environment "
+            "can verify it. `no_fix_to_measure`: nothing was changed to fix the claim, so no window after a fix "
+            "exists. A report resolved without a pull request still has a window that starts when it resolved."
+        ),
+    )
+    explanation = serializers.CharField(
+        max_length=MAX_CHECK_EXPLANATION_LENGTH,
+        help_text=(
+            "One or two sentences on what you looked at and what it showed. This is what a person reads on "
+            "the report, so write it for them, with the numbers or entities you checked."
+        ),
+    )
+    observed_value = serializers.FloatField(
+        required=False,
+        allow_null=True,
+        help_text="The number you measured, when the check came down to one. Leave it out otherwise.",
+    )
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        is_inconclusive = attrs["outcome"] == SignalReportCheck.Outcome.INCONCLUSIVE
+        if is_inconclusive and not attrs.get("reason"):
+            raise serializers.ValidationError({"reason": "An `inconclusive` outcome needs a reason."})
+        if not is_inconclusive and attrs.get("reason"):
+            raise serializers.ValidationError({"reason": "Only an `inconclusive` outcome takes a reason."})
+        return attrs
+
+
+class RecordCheckResultResponseSerializer(serializers.Serializer):
+    """Outcome of an accepted `scout-check-record-result` call."""
+
+    check_id = serializers.UUIDField(help_text="The check that was closed.")
+    outcome = serializers.CharField(help_text="The verdict that was recorded.")
+    check_status = serializers.CharField(
+        help_text=(
+            "The check's status after the verdict. `active` means a recurring check re-armed for its next "
+            "run; anything else is terminal."
+        )
+    )
+    runs_remaining = serializers.IntegerField(help_text="Evaluations the check still owes after this one.")
+
+
+class CreateReportCheckRequestSerializer(SignalReportCheckWriteSerializer):
+    """Request body for `scout-report-check-create`: one forward-looking check on a report.
+
+    The REST body plus the report it attaches to. Subclassed rather than restated so the schedule
+    bounds a scout writes under are the ones the endpoint enforces, with no second copy to drift.
+    """
+
+    report_id = serializers.UUIDField(help_text="The report the check attaches to.")
+
+
+class CancelReportCheckRequestSerializer(serializers.Serializer):
+    """Request body for `scout-report-check-cancel`."""
+
+    check_id = serializers.UUIDField(help_text="The check to stop. Its recorded results stay on the report.")
+
+
+class ListReportChecksQuerySerializer(serializers.Serializer):
+    """Query for `scout-report-check-list`."""
+
+    report_id = serializers.UUIDField(help_text="The report whose checks to list.")
+
+
+class ScoutCheckSummarySerializer(serializers.Serializer):
+    """One check as a scout run reads it back."""
+
+    check_id = serializers.UUIDField(help_text="The check.")
+    report_id = serializers.UUIDField(help_text="The report it is attached to.")
+    title = serializers.CharField(help_text="The expectation the check states.")
+    kind = serializers.CharField(help_text="`metric_threshold` (the coordinator measures it) or `agent` (a run does).")
+    status = serializers.CharField(
+        help_text=(
+            "`pending` while the check waits for the report to resolve, `active` while it still runs; "
+            "every other value is terminal."
+        )
+    )
+    next_run_at = serializers.DateTimeField(help_text="When the check next runs. Provisional while it is `pending`.")
+    last_outcome = serializers.CharField(
+        allow_null=True, help_text="Verdict of the most recent run; null before the first."
+    )
+    last_outcome_reason = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "Why the most recent run was `inconclusive`: `awaiting_data`, `unmeasurable`, "
+            "`needs_manual_verification`, or `no_fix_to_measure`. Null on any other outcome."
+        ),
+    )
+    run_state = serializers.CharField(
+        help_text=(
+            "Where the check is in its run cycle. `waiting_on_report`: pending, no fix to measure yet. "
+            "`paused`: active, but its report is suppressed or its horizon passed, so nothing runs it. "
+            "`scheduled`: active, not due yet. `due`: due now, so a run on the check's scout may record the verdict. "
+            "`queued`: a run was dispatched and has not started. `running`: the dispatched run started and has "
+            "time left. `stale`: the dispatched run recorded nothing in its window, so the coordinator dispatches "
+            "again. Any other value is the terminal status."
+        )
+    )
+    waiting_on_run = serializers.BooleanField(
+        help_text="True while an `agent` check waits on a dispatched run to record its verdict."
+    )
+    dispatched_run_id = serializers.UUIDField(
+        allow_null=True,
+        help_text="The scout run the coordinator dispatched for the check, once it started. Null while queued.",
+    )
+    dispatched_at = serializers.DateTimeField(
+        allow_null=True, help_text="When the coordinator last dispatched a run for the check. Null when no run waits."
+    )
+
+
 class FleetFindingsSummarySerializer(serializers.Serializer):
     """Fleet-wide tally of recent scout output — legacy `emit_signal` findings plus reports
     authored/edited via the report channel. Backs the "Scout findings" callout so it renders
@@ -592,6 +1175,7 @@ class ScoutFleetSyncQuerySerializer(serializers.Serializer):
             "Which surface asked for the materialization, recorded on the "
             "`signals_scout_fleet_synced` analytics event so a fleet a person's tab-open "
             "delivered is separable from one the coordinator was going to deliver anyway. "
+            "The onboarding surface creates new configs disabled until the user activates them. "
             "Omitted means unknown."
         ),
     )
@@ -600,6 +1184,14 @@ class ScoutFleetSyncQuerySerializer(serializers.Serializer):
 class RecentRunsPerScoutQuerySerializer(serializers.Serializer):
     """Query parameters for the `recent-per-scout` action."""
 
+    skill_name = serializers.CharField(
+        required=False,
+        max_length=255,
+        help_text=(
+            "Return only this scout's runs. Omit to cover every configured scout. A single-scout "
+            "page passes it so it does not wait on the probes of the rest of the fleet."
+        ),
+    )
     per_scout_limit = serializers.IntegerField(
         required=False,
         min_value=1,
@@ -638,7 +1230,15 @@ class SearchRecentRunsQuerySerializer(serializers.Serializer):
         help_text=(
             "ISO-8601 exclusive upper bound on `created_at`. Pass to walk back past the result "
             "cap on subsequent calls (cursor-style: set to the `created_at` of the oldest run "
-            "from the prior page)."
+            "from the prior page, and `before_id` to its `run_id`)."
+        ),
+    )
+    before_id = serializers.UUIDField(
+        required=False,
+        help_text=(
+            "The `run_id` of the oldest run from the prior page. Requires `date_to`. With it, runs created "
+            "at exactly `date_to` are kept when their id sorts below this one, so runs that share a "
+            "timestamp at a page boundary are not skipped."
         ),
     )
     text = serializers.CharField(
@@ -649,8 +1249,24 @@ class SearchRecentRunsQuerySerializer(serializers.Serializer):
         required=False,
         allow_null=True,
         help_text=(
-            "Filter by emit outcome. `true` returns only runs that emitted at least one finding "
-            "(`emitted_count > 0`); `false` returns only runs that emitted nothing. Omit for both."
+            "Filter by output. `true` returns only runs that emitted at least one finding, authored a report, "
+            "or edited a report; `false` returns only runs that did none of those. Omit for both."
+        ),
+    )
+    touched_report = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "`true` returns only runs that authored or edited an inbox report; `false` returns only runs that "
+            "did neither. Omit for both."
+        ),
+    )
+    status = serializers.ChoiceField(
+        required=False,
+        choices=RunStatusFilter.choices,
+        help_text=(
+            "Keep runs in one state: `completed`, `failed` (failed or cancelled), `running`, or `queued` "
+            "(queued or not started). Omit for every state."
         ),
     )
     skill_name = serializers.CharField(
@@ -666,6 +1282,13 @@ class SearchRecentRunsQuerySerializer(serializers.Serializer):
         min_value=1,
         help_text="Exact-match filter on the skill version. Pair with `skill_name` to pin one version; omit for all.",
     )
+    exclude_skill_name = serializers.CharField(
+        required=False,
+        help_text=(
+            "Leave out the runs of this scout skill (e.g. your own `skill_name`), before `limit` applies. "
+            "Use it on a fleet-wide `text` search, so your own runs don't fill the page."
+        ),
+    )
     limit = serializers.IntegerField(
         required=False,
         min_value=1,
@@ -673,8 +1296,58 @@ class SearchRecentRunsQuerySerializer(serializers.Serializer):
         help_text="Max rows to return (default 20, hard cap 100).",
     )
 
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if attrs.get("before_id") is not None and attrs.get("date_to") is None:
+            raise serializers.ValidationError({"before_id": "Pass `date_to` with `before_id`."})
+        return attrs
+
 
 # --- Memory ---------------------------------------------------------------
+
+
+class ScratchpadRevisionSerializer(serializers.Serializer):
+    """The state a scratchpad entry held before one write replaced or deleted it."""
+
+    content = serializers.CharField(help_text="The entry's content before the change.")
+    expires_at = serializers.CharField(
+        allow_null=True, help_text="The entry's ISO-8601 expiry before the change, or null if it was durable."
+    )
+    change = serializers.ChoiceField(
+        choices=SignalScratchpadRevision.Change.choices,
+        help_text=(
+            "`overwrite` when a `remember` or the daily report-pointer sweep replaced this state, "
+            "`forget` when a delete removed it."
+        ),
+    )
+    changed_at = serializers.CharField(help_text="ISO-8601 time of the change.")
+    changed_by_run_id = serializers.CharField(
+        allow_null=True, help_text="Scout run that made the change, or null when a pipeline stage or a person did."
+    )
+    changed_by_skill = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "Who made the change: the skill name of the scout run, the report-pipeline stage "
+            "(`pipeline:report-research`, `pipeline:implementation`), or `system:report-pointer-sweep` when the "
+            "daily sweep expired a `report:` pointer to a deleted report. Null when a person deleted the entry."
+        ),
+    )
+    changed_by_run_url = serializers.CharField(
+        allow_null=True, help_text="Relative Tasks UI deep-link to the run that made the change, or null."
+    )
+
+
+class ScratchpadRevivedExpirySerializer(serializers.Serializer):
+    """The expiry a `remember` overruled when it wrote onto an expired entry."""
+
+    expires_at = serializers.CharField(help_text="ISO-8601 expiry the entry had before this write replaced it.")
+    set_by_skill = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "Who set that expiry: a scout skill name, a `pipeline:*` stage, or `system:report-pointer-sweep`. "
+            "Null when the entry was created with the expiry or no saved version shows who set it."
+        ),
+    )
+    set_at = serializers.CharField(allow_null=True, help_text="ISO-8601 time the expiry was set, or null.")
 
 
 class ScratchpadEntrySerializer(serializers.Serializer):
@@ -685,7 +1358,21 @@ class ScratchpadEntrySerializer(serializers.Serializer):
         allow_blank=True,
         help_text=(
             "Prose content for prompt injection. Blank when the search projected it out "
-            "(`keys_only=true`); truncated to a preview when `content_max_chars` was set."
+            "(`keys_only=true`); truncated to a preview when `content_max_chars` was set, and starting at "
+            "`content_offset` when one was passed."
+        ),
+    )
+    content_total_length = serializers.IntegerField(
+        allow_null=True,
+        required=False,
+        help_text="Length of the whole entry body in characters, on a search that returns bodies. Null otherwise.",
+    )
+    content_next_offset = serializers.IntegerField(
+        allow_null=True,
+        required=False,
+        help_text=(
+            "Where the rest of the body starts, in characters, when `content` stops before its end. Pass it as "
+            "`content_offset` with the same `key` to read on. Null when `content` reaches the end of the body."
         ),
     )
     created_at = serializers.CharField(allow_null=True, help_text="ISO-8601 creation timestamp.")
@@ -713,6 +1400,53 @@ class ScratchpadEntrySerializer(serializers.Serializer):
         required=False,
         help_text="Relative Tasks UI deep-link to the run that created this entry, or null if the run linkage isn't captured.",
     )
+    revisions = ScratchpadRevisionSerializer(
+        many=True,
+        allow_null=True,
+        required=False,
+        help_text=(
+            "Earlier versions of this entry, newest first, when the search set `include_revisions`; null otherwise. "
+            "For a key that was deleted, the entry has blank `content` and null `created_at`, and the newest "
+            "revision is the deleted state."
+        ),
+    )
+    expired = serializers.BooleanField(
+        required=False,
+        help_text=(
+            "True when an exact `key` search found the entry but its `expires_at` has passed. `content` is blank. "
+            "Another writer or a time limit retired the entry on purpose, so read it with `include_expired=true` "
+            "and weigh why before you rebuild it. The body stays readable until the janitor deletes the entry."
+        ),
+    )
+    last_changed_by_skill = serializers.CharField(
+        allow_null=True,
+        required=False,
+        help_text=(
+            "Exact `key` searches only. Who last changed the entry after its creator wrote it: a scout skill name, "
+            "a `pipeline:*` stage, or `system:report-pointer-sweep`. When `expired` is true, it names who set the "
+            "expiry. Null when no saved version shows a writer, and on every other search."
+        ),
+    )
+    last_changed_at = serializers.CharField(
+        allow_null=True,
+        required=False,
+        help_text=(
+            "Exact `key` searches only. ISO-8601 time of the change `last_changed_by_skill` describes, or null when "
+            "no saved version records one."
+        ),
+    )
+    revived_expiry = ScratchpadRevivedExpirySerializer(
+        allow_null=True,
+        required=False,
+        help_text=(
+            "Set on a `remember` response when the write landed on an entry whose `expires_at` had passed. The write "
+            "succeeded and replaced that expiry. Null otherwise."
+        ),
+    )
+
+
+# pg_trgm pads a word where a literal separator bounds it, so `ai_` still yields the trigram "AI ".
+TRIGRAM_INDEXABLE_TEXT = re.compile(r"[^\W_]{3}|(?<=[\W_])[^\W_]{2}|[^\W_]{2}(?=[\W_])")
 
 
 class SearchMemoryQuerySerializer(serializers.Serializer):
@@ -721,14 +1455,35 @@ class SearchMemoryQuerySerializer(serializers.Serializer):
     text = serializers.CharField(
         required=False,
         allow_blank=True,
-        help_text="ILIKE substring match against `content`. Omit to return the most recent entries.",
+        help_text=(
+            "ILIKE substring match against `content` and `key`. Must contain 3 letters or digits in a row, "
+            "or 2 next to a symbol such as `ai_` or `pr:`. Omit to return the most recent entries."
+        ),
     )
     key = serializers.CharField(
         required=False,
         help_text=(
             "Exact key match — returns the single entry with this key, or nothing. Use this to "
             "re-read a known entry; `text` searches key *and* content, so it can push the row you "
-            "asked for past the limit."
+            "asked for past the limit. An entry hidden only by its expiry comes back with `expired=true` "
+            "and a blank `content`, and every entry it returns carries `last_changed_by_skill` / `last_changed_at`."
+        ),
+    )
+    key_prefix = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        help_text=(
+            "Return only the entries whose key starts with this prefix, case-sensitive, with `%` and `_` "
+            "matched literally. Use it to read one family of keys, such as `followup:<skill-name>:`; unlike "
+            "`text`, it ignores what entry bodies say. Combines with every other filter."
+        ),
+    )
+    skill_name = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        help_text=(
+            "Return only the entries this writer created, matched against `created_by_skill` "
+            "(a scout skill name or a `pipeline:*` identity). Omit to return entries from every writer."
         ),
     )
     date_from = serializers.DateTimeField(
@@ -767,12 +1522,46 @@ class SearchMemoryQuerySerializer(serializers.Serializer):
             "full body. Ignored when `keys_only=true`."
         ),
     )
+    content_offset = serializers.IntegerField(
+        required=False,
+        min_value=0,
+        max_value=MAX_SCRATCHPAD_CONTENT_LENGTH,
+        help_text=(
+            "Start each entry's `content` at this character. Use it with `key` to read a long entry in parts: "
+            "pass the `content_next_offset` of the previous read. Combines with `content_max_chars`. "
+            "Earlier versions from `include_revisions` are not paged."
+        ),
+    )
+    include_revisions = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text=(
+            "With `key`, also return the entry's earlier versions, newest first: what each `remember` that changed "
+            "it replaced, and what a `forget` deleted, with who changed it and when. Versions are kept for two "
+            "weeks, at most 10 per key. Works for a deleted key too. To restore one, `remember` its content."
+        ),
+    )
     limit = serializers.IntegerField(
         required=False,
         min_value=1,
         max_value=1000,
         help_text="Max rows to return (default 20, hard cap 1000).",
     )
+
+    def validate_text(self, value: str) -> str:
+        # The trigram indexes extract nothing from a term without an indexable word, so Postgres
+        # reads and upper-cases every body the team holds to answer it.
+        if value and not TRIGRAM_INDEXABLE_TEXT.search(value):
+            raise serializers.ValidationError(
+                "Use 3 letters or digits in a row, or 2 next to a symbol such as `ai_`, for example a whole word or identifier. "
+                "To read one known entry, pass `key` instead."
+            )
+        return value
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if attrs.get("include_revisions") and not attrs.get("key"):
+            raise serializers.ValidationError({"include_revisions": "Pass `key` to read one entry's revisions."})
+        return attrs
 
 
 @extend_schema_field(OpenApiTypes.STR)
@@ -815,21 +1604,35 @@ class _BestEffortUUIDField(serializers.UUIDField):
             return None
 
 
+@extend_schema_field(OpenApiTypes.STR)
+class _PreconditionDateTimeField(serializers.DateTimeField):
+    """A `DateTimeField` that presents as a plain string and rejects a value it cannot parse.
+
+    The plain string keeps the generated MCP client from refusing the value before the request is
+    sent, for the reason `_BestEffortDateTimeField` gives. Unlike that field, an unparseable value
+    fails the request. A precondition dropped as best-effort turns a guarded write into an
+    unguarded one, which is the overwrite the caller asked to prevent.
+    """
+
+
 class RememberRequestSerializer(serializers.Serializer):
     """Request body for `remember`."""
 
     key = serializers.CharField(
         max_length=300,
         help_text=(
-            "Agent-chosen semantic key, unique per team; re-using a key overwrites the entry in place. "
-            "Key off the *stable identity* of what you're tracking — never embed a date, timestamp, or run "
-            "id (that mints a new row every run and breaks dedupe). For run state/cursors, use one fixed key "
-            "and keep the timestamp in `content`."
+            "Short stable ID for what you're tracking, e.g. `noise:<fingerprint>`; max 300 chars, the note "
+            "goes in `content`. Unique per team; re-using a key overwrites the entry. Never embed a date, "
+            "timestamp, or run id (that mints a new row every run). For run state, use one fixed key and keep "
+            "the timestamp in `content`."
         ),
     )
     content = serializers.CharField(
         max_length=MAX_SCRATCHPAD_CONTENT_LENGTH,
-        help_text="Prose to write. Read verbatim into future prompts.",
+        help_text=(
+            "Markdown to write. Future prompts read it verbatim and people read it directly, so structured "
+            "Markdown (headings, bullets, inline code for ids) is easier to skim than a wall of prose."
+        ),
     )
     run_id = _BestEffortUUIDField(
         required=False,
@@ -839,7 +1642,7 @@ class RememberRequestSerializer(serializers.Serializer):
             "Best-effort — a `run_id` that is unparseable, or that isn't a run on this project, is "
             "dropped rather than rejected, so the memory write is never lost. Omit it and the "
             "lineage still lands: a write from a scout sandbox is attributed to that sandbox's own "
-            "run."
+            "run. A report-pipeline caller is attributed by its stage and does not pass one."
         ),
     )
     expires_at = _BestEffortDateTimeField(
@@ -855,12 +1658,34 @@ class RememberRequestSerializer(serializers.Serializer):
         ),
     )
 
+    if_updated_at = _PreconditionDateTimeField(
+        required=False,
+        error_messages={
+            "invalid": "`if_updated_at` must be the `updated_at` value that `scout-scratchpad-search` returned, sent back unchanged."
+        },
+        help_text=(
+            "Optional precondition: the `updated_at` you read for this key from `scout-scratchpad-search`, "
+            "sent back unchanged. The write happens only when the stored entry still has this `updated_at`. "
+            "When the entry changed since you read it, or no entry has this key, nothing is written and the "
+            "call returns 409 with the entry's current `updated_at`. Read the entry again and decide. "
+            "Omit it to overwrite unconditionally. A value that can't be parsed is rejected, not dropped."
+        ),
+    )
+
     def validate_expires_at(self, value: datetime | None) -> datetime | None:
         # A past expiry would make the row invisible the moment it lands. Drop it rather than
         # rejecting the whole write — the content is the memory worth keeping, the expiry is not.
         if value is not None and value <= timezone.now():
             return None
         return value
+
+
+class RememberConflictSerializer(serializers.Serializer):
+    detail = serializers.CharField(help_text="Why nothing was written.")
+    updated_at = serializers.CharField(
+        allow_null=True,
+        help_text="The stored entry's current ISO-8601 `updated_at`, or null when no entry has this key.",
+    )
 
 
 class ForgetRequestSerializer(serializers.Serializer):
@@ -886,7 +1711,7 @@ class ScoutNoteSerializer(serializers.Serializer):
     skill_name = serializers.CharField(
         allow_blank=True,
         help_text=(
-            "Who the note is addressed to: a scout skill (`signals-scout-*`), a pipeline audience "
+            "Who the note is addressed to: a configured scout's skill name, a pipeline audience "
             "(`pipeline:*`, e.g. `pipeline:report-research`), or blank for a general note every scout sees."
         ),
     )
@@ -909,17 +1734,14 @@ class ScoutNoteSerializer(serializers.Serializer):
     # `SignalScoutNote.Origin`.
     origin = serializers.CharField(
         help_text=(
-            "Where the note came from. `human` for one left directly through this API. "
-            "`report_dismissal` for one forwarded from the note someone typed when they dismissed, "
-            "snoozed, or restored one or more inbox reports: one reviewer's verdict on the reports "
-            "its content names, so weigh it as evidence about those reports rather than as "
-            "fleet-level steering. `report_discussion` for the question someone asked when they "
-            "opened a discussion on a report: context to weigh, neither a verdict on the report nor "
-            "a directive. `report_feedback` for the note someone left when rating a report useful or "
-            "not: one reader's rating of the named report, context to weigh rather than a directive. "
-            "`report_reviewer_correction` for a suggested reviewer someone added or removed on a "
-            "report: evidence about who owns that surface, and a prompt to revisit the routing "
-            "memory it corrects, rather than a directive."
+            "Where the note came from. `human`: left directly through this API. `report_note`: left "
+            "through this API with `report_id` set, about the report its content names. "
+            "`report_dismissal`: the note someone typed when they dismissed, snoozed, or restored one "
+            "or more inbox reports. `report_discussion`: the question someone asked when they opened a "
+            "discussion on a report. `report_feedback`: the note someone left when they rated a report "
+            "useful or not. `report_reviewer_correction`: someone added or removed a suggested reviewer "
+            "on a report, or a person or their agent claimed a report. The `scout-notes-list` tool "
+            "description says how a scout reads each origin."
         ),
     )
 
@@ -931,7 +1753,7 @@ class ScoutNotesQuerySerializer(serializers.Serializer):
         required=False,
         help_text=(
             "Return the notes addressed to this target plus the general (blank-target) notes for "
-            "the whole fleet. Pass a scout skill (`signals-scout-*`) or a pipeline audience "
+            "the whole fleet. Pass a configured scout's skill name or a pipeline audience "
             "(`pipeline:report-research`). Omit to browse every note on the project."
         ),
     )
@@ -947,6 +1769,14 @@ class ScoutNotesQuerySerializer(serializers.Serializer):
         required=False,
         default=False,
         help_text="Include notes whose `expires_at` has passed. Off by default so time-boxed steering retires itself.",
+    )
+    only_without_expiry = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text=(
+            "Return only the standing notes, which have no `expires_at`. Pair it with `date_from` to "
+            "re-read the standing notes of a recent window that the newest-first cap would hide."
+        ),
     )
     date_from = serializers.DateTimeField(
         required=False,
@@ -965,6 +1795,15 @@ class ScoutNotesQuerySerializer(serializers.Serializer):
         help_text=(
             "Truncate each note's `content` to the first N characters (a preview). Omit for the "
             "full body — use this on wide scans so stacked notes can't dominate your context."
+        ),
+    )
+    text = serializers.CharField(
+        required=False,
+        max_length=200,
+        help_text=(
+            "Return only the notes whose content contains this text, case-insensitively. Pass an "
+            "entity (an error id, a flag key, a page path, an event name) to find the notes about "
+            "it, including older ones the newest-first cap would hide."
         ),
     )
     limit = serializers.IntegerField(
@@ -991,12 +1830,24 @@ class ScoutNoteCreateRequestSerializer(serializers.Serializer):
         allow_blank=True,
         max_length=200,
         help_text=(
-            "Address the note to one scout by its skill name (`signals-scout-*`, exact match against "
-            "an existing scout skill on the project — check `scout-config-list` for the roster), or to "
+            "Address the note to one scout by its skill name (exact match against a configured "
+            "scout on the project — check `scout-config-list` for the roster), or to "
             "one stage of the report pipeline by its reserved audience "
-            f"({_PIPELINE_AUDIENCE_LIST}). Use a pipeline audience for guidance about how "
-            "reports get researched rather than about what the scouts watch, so it reaches that stage "
-            "and no scout. Omit or leave blank for a general note every scout sees."
+            f"({_PIPELINE_AUDIENCE_LIST}); any other `pipeline:*` value is rejected. Use a pipeline "
+            "audience for guidance about how reports get researched, judged, and routed rather than "
+            "about what the scouts watch, so it reaches that stage and no scout. Omit or leave blank "
+            "for a general note every scout sees."
+        ),
+    )
+    report_id = serializers.UUIDField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "Optional id of the inbox report this note is about. The note then names the report so a "
+            "scout can fetch it, and the report's activity log records that the note was left. "
+            "Requires edit access to inbox reports, and the report must belong to this project. "
+            "The report reference shares the note's character budget, so `content` is capped at "
+            f"{MAX_REPORT_NOTE_TEXT_LENGTH} characters when this is set."
         ),
     )
     expires_at = _BestEffortDateTimeField(
@@ -1016,6 +1867,18 @@ class ScoutNoteCreateRequestSerializer(serializers.Serializer):
         if value is not None and value <= timezone.now():
             return None
         return value
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        if attrs.get("report_id") and len(attrs.get("content", "")) > MAX_REPORT_NOTE_TEXT_LENGTH:
+            raise serializers.ValidationError(
+                {
+                    "content": (
+                        "A note about a report also stores a reference to it, so content is limited "
+                        f"to {MAX_REPORT_NOTE_TEXT_LENGTH} characters when report_id is set."
+                    )
+                }
+            )
+        return attrs
 
 
 # --- Emit -----------------------------------------------------------------
@@ -1049,11 +1912,6 @@ class EmitFindingRequestSerializer(serializers.Serializer):
     description = serializers.CharField(
         max_length=MAX_FINDING_DESCRIPTION_LENGTH,
         help_text="Canonical evidence-bundle prose. Becomes the signal's `description`.",
-    )
-    confidence = serializers.FloatField(
-        min_value=0.0,
-        max_value=1.0,
-        help_text="Agent's confidence the finding is real in [0, 1]. Persisted in `extra`.",
     )
     evidence = serializers.ListField(
         child=EvidenceEntrySerializer(),
@@ -1142,10 +2000,9 @@ class ReportEvidenceSerializer(serializers.Serializer):
 class SuggestedReviewerSerializer(serializers.Serializer):
     """One suggested reviewer — identified by `github_login`, `user_uuid`, or both.
 
-    The server canonicalizes each entry to a lowercased GitHub login: a `user_uuid` is resolved to the
-    org member's linked GitHub login (and wins over a supplied `github_login` when both are given). A
-    `user_uuid` that isn't an org member of this team with a linked GitHub identity is rejected — so a
-    reviewer is never silently dropped."""
+    A reviewer is a PostHog user, so a `user_uuid` only has to name an org member of this team: a
+    member with no linked GitHub account routes the report like anyone else. A `user_uuid` that
+    isn't an org member of this team is rejected — so a reviewer is never silently dropped."""
 
     github_login = serializers.CharField(
         required=False,
@@ -1160,9 +2017,9 @@ class SuggestedReviewerSerializer(serializers.Serializer):
     user_uuid = serializers.UUIDField(
         required=False,
         help_text=(
-            "PostHog user UUID (e.g. from `scout-members-list`, or an entity's `created_by`). "
-            "Resolved server-side to the member's linked GitHub login — use this when you know the PostHog "
-            "user but not their GitHub handle. Must be a concrete UUID; the `@me` alias is not valid here."
+            "PostHog user UUID (e.g. from `scout-members-list`, or an entity's `created_by`). Use "
+            "this when you know the PostHog user, whether or not they have a GitHub handle — every "
+            "member is routable this way. Must be a concrete UUID; the `@me` alias is not valid here."
         ),
     )
 
@@ -1186,8 +2043,76 @@ class SuggestedReviewerSerializer(serializers.Serializer):
         return attrs
 
 
+class ReportLinkWriteSerializer(serializers.Serializer):
+    """One typed, directed link to write on the report being emitted or edited."""
+
+    kind = serializers.ChoiceField(
+        choices=ReportLinkKind.choices,
+        help_text=(
+            "How this report relates to `report_id`. `depends_on` for work that cannot land "
+            "until the other report's fix does, `part_of` for one piece of a larger report, "
+            "`follow_up_of` for work the other report left behind, `duplicate_of` for the same "
+            "problem filed twice, and `recurrence_of` for a problem a resolved report already covered."
+        ),
+    )
+    report_id = serializers.CharField(help_text="Id of the report to link to. Must be another report in this project.")
+    reason = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=MAX_REPORT_LINK_REASON_LENGTH,
+        help_text="Optional one-line note on why the reports are linked this way.",
+    )
+
+
+_REPORT_METRICS_WRITE_HELP = (
+    "Mark one metric `primary` for the key observation and the rest `supporting`, for users, "
+    "sessions, occurrences, conversion, latency, or revenue. Every metric needs a live `query`: an "
+    "InsightVizNode wrapping one bounded TrendsQuery built only from EventsNode or ActionsNode "
+    f"sources, with at most {MAX_LIVE_METRIC_QUERY_POINTS} estimated longitudinal points. An "
+    "affected-users metric counts distinct people through one series with `math: dau`; never sum "
+    "its buckets. A `value`/`value_at` snapshot is only an optional cached fallback, and a metric "
+    "without a query is invalid."
+)
+
+_SUGGESTED_PROMPTS_BOUNDS_HELP = (
+    f"The report stores at most {MAX_SUGGESTED_PROMPTS} unique prompts of up to {MAX_SUGGESTED_PROMPT_LENGTH} "
+    "characters each. A prompt past those bounds is left out, not cut, and the rest of the report is "
+    "stored. `quality_hints` says which bound left a prompt out."
+)
+
+
+class SourceIssueWriteSerializer(serializers.Serializer):
+    """One external issue the report is about."""
+
+    url = serializers.CharField(
+        max_length=500,
+        help_text=(
+            "The issue's URL, `https://github.com/<owner>/<repo>/issues/<number>`. Only GitHub issues are "
+            "accepted today. Pull request URLs are rejected."
+        ),
+    )
+
+    def validate_url(self, value: str) -> str:
+        if parse_source_issue_url(value) is None:
+            raise serializers.ValidationError(
+                "Not a GitHub issue URL. Use https://github.com/<owner>/<repo>/issues/<number>."
+            )
+        return value
+
+
+_SOURCE_ISSUES_HELP = (
+    "The GitHub issues this report is about, when the finding came from an issue tracker. Pass the "
+    "issue whenever the report is about one, so the report links back to it: a GitHub issue signal "
+    "for the same issue then joins this report instead of opening a second one. When the project "
+    "turned on GitHub issue comments, the issue gets one comment that links the report once its "
+    "GitHub source ingests the issue. At most "
+    f"{MAX_SOURCE_ISSUES_PER_WRITE} per call."
+)
+
+
 class EmitReportRequestSerializer(serializers.Serializer):
-    """Request body for `emit-report`. Run attribution is taken from the URL path."""
+    """Request body for the scout `emit-report` action and the inbox report `create` action. A scout run is
+    taken from the URL path; a person is the authenticated caller."""
 
     title = serializers.CharField(
         max_length=MAX_REPORT_TITLE_LENGTH,
@@ -1219,7 +2144,10 @@ class EmitReportRequestSerializer(serializers.Serializer):
         help_text=(
             "The scout's actionability call: `immediately_actionable` -> the report surfaces READY; "
             "`requires_human_input` -> PENDING_INPUT; `not_actionable` -> suppressed. A safety-judge "
-            "failure suppresses the report regardless."
+            "failure suppresses the report regardless. A root cause you have not found is not human "
+            "input: a report that names the evidence, the code surface, or a reproducible failure "
+            "path is `immediately_actionable`, because investigating it is the action. Reserve "
+            "`requires_human_input` for a report blocked on a decision only a person can make."
         ),
     )
     already_addressed = serializers.BooleanField(
@@ -1228,18 +2156,19 @@ class EmitReportRequestSerializer(serializers.Serializer):
         help_text=(
             "Whether the issue is already being handled — fixed in recent changes, or with a fix in "
             "flight (an open PR, a recently active branch, an assigned / in-progress issue or agent "
-            "task). Gates autostart, so a wrong `false` opens a duplicate PR. Tracked separately."
+            "task). Gates autostart of a scout report, so a wrong `false` opens a duplicate PR. Tracked separately."
         ),
     )
     repository = serializers.CharField(
         required=False,
         allow_null=True,
         help_text=(
-            "Optional repo for opening a draft PR, by autostart or by a person from the inbox. Pass "
-            "`owner/repo` whenever you can say where a fix would land. Omit the field when you can't, "
-            "which triggers free-form selection across the team's repos (the slow path on a many-repo "
-            "team). Keep the `NO_REPO` sentinel for the rare report where nothing under version control "
-            "could change, since a skill body, a config file, or a doc still lives in a repo."
+            "Optional repo for opening a draft PR, by autostart of a scout report or by a person from the inbox. Pass "
+            "`owner/repo` whenever you can say where a fix would land. Nothing selects a repository for you: "
+            "omit the field when you can't tell, and the report records no repository unless its text links "
+            "exactly one connected repo, so it cannot autostart a draft PR. Keep the `NO_REPO` sentinel for "
+            "the rare report where nothing under version control could change, since a skill body, a config "
+            "file, or a doc still lives in a repo."
         ),
     )
     priority = serializers.ChoiceField(
@@ -1261,7 +2190,8 @@ class EmitReportRequestSerializer(serializers.Serializer):
             "Optional reviewers to route the report to (each a `github_login` and/or `user_uuid`). This is "
             "the primary way a report reaches a human — the inbox floats a reviewer's own reports to the top "
             "of their inbox even when no PR is involved — so set it whenever you can name a plausible owner. "
-            "It also gates autostart: a PR opens only if at least one reviewer clears their autonomy threshold."
+            "On a scout report it also gates autostart: a PR opens only if at least one reviewer clears their "
+            "autonomy threshold. A report a person files never autostarts."
         ),
     )
     charts = serializers.ListField(
@@ -1271,37 +2201,131 @@ class EmitReportRequestSerializer(serializers.Serializer):
         help_text=(
             "Optional charts to attach to the report — the inbox renders them inline, so a metric move "
             "is something the reader sees rather than a number they take on trust. Attach one whenever "
-            "the finding rests on a trend, a spike, or a comparison you already queried."
+            "the finding rests on a trend, a spike, or a comparison you already queried. Reference a "
+            "chart from `summary` as `[label](chart:<chart_id>)` to place it in the body; an "
+            "unreferenced chart renders below the summary."
         ),
+    )
+    metrics = serializers.ListField(
+        required=False,
+        child=ReportMetricWriteSerializer(),
+        max_length=MAX_REPORT_METRICS,
+        help_text=(f"Optional typed impact measurements, at most {MAX_REPORT_METRICS}. " + _REPORT_METRICS_WRITE_HELP),
     )
     suggested_prompts = serializers.ListField(
         required=False,
-        child=serializers.CharField(max_length=MAX_SUGGESTED_PROMPT_LENGTH),
-        max_length=MAX_SUGGESTED_PROMPTS,
+        child=serializers.CharField(max_length=MAX_SUGGESTED_PROMPT_REQUEST_LENGTH),
+        max_length=MAX_SUGGESTED_PROMPTS_PER_REQUEST,
         help_text=(
             "Optional follow-up prompts to offer above the report's `Ask AI` box: questions to ask, or "
             "next-step actions to request (e.g. carrying out the report's recommendation). The reader "
             "clicks one to fill the box with it, then sends or edits it. Write the prompts your own "
-            "research left open, phrased as the reader would send them."
+            "research left open, phrased as the reader would send them. " + _SUGGESTED_PROMPTS_BOUNDS_HELP
         ),
     )
+    links = serializers.ListField(
+        required=False,
+        child=ReportLinkWriteSerializer(),
+        max_length=MAX_REPORT_LINKS_PER_WRITE,
+        help_text=(
+            "Typed, directed links from the new report to reports that already exist. Send them here, "
+            "not in a later `edit-report` call, because autostart reads them when the report is created: "
+            "a `duplicate_of` link to a report that already has a pull request, or a `depends_on` link to "
+            "a report with no pull request yet, stops a second draft PR. Only the new report gets a row, "
+            "so link from the side the sentence starts at. Links of the same kind must stay acyclic and "
+            "every report must be in this project."
+        ),
+    )
+    source_issues = serializers.ListField(
+        required=False,
+        child=SourceIssueWriteSerializer(),
+        max_length=MAX_SOURCE_ISSUES_PER_WRITE,
+        help_text=_SOURCE_ISSUES_HELP,
+    )
+    tags = serializers.ListField(
+        required=False,
+        child=serializers.CharField(),
+        max_length=SignalReport.MAX_TAGS,
+        help_text=(
+            f"Optional slug tags that group the report with related ones, at most {SignalReport.MAX_TAGS}. "
+            "Write lowercase kebab-case slugs that name the category of the report (`cost-spike`, "
+            "`tracking-gap`), not the specific entity. Reuse a slug the project already uses before you "
+            "coin a new one. Near-miss formats are normalized to slugs, and a tag that is empty or "
+            f"longer than {SignalReport.MAX_TAG_LENGTH} characters after normalization is rejected."
+        ),
+    )
+    idempotency_key = serializers.CharField(
+        required=False,
+        allow_null=True,
+        max_length=MAX_IDEMPOTENCY_KEY_LENGTH,
+        help_text=(
+            "Optional name for this emission, unique within a scout's run or within a person's own reports. "
+            "Reuse it verbatim to retry a call "
+            "whose outcome you don't know (a timeout, a dropped connection): the retry returns the "
+            "report the first call authored, with `idempotent_replay` true, instead of a second report. "
+            "Omit it and the report's own content is the key, which covers a retry of the identical "
+            "call — pass one when a retry might reword the report."
+        ),
+    )
+
+    def validate(self, attrs: dict) -> dict:
+        if attrs.get("priority") and not attrs.get("priority_explanation"):
+            raise serializers.ValidationError(
+                {
+                    "priority_explanation": (
+                        "Required when `priority` is set. Add a 2-3 sentence justification for the priority, "
+                        "or omit `priority`."
+                    )
+                }
+            )
+        return attrs
+
+
+class ReportQualityHintSerializer(serializers.Serializer):
+    check_id = serializers.CharField(help_text="Stable id of the quality check, e.g. `literal_newline_escapes`.")
+    severity = serializers.ChoiceField(
+        choices=ReportQualityHintSeverity.choices,
+        help_text="`repair`: the text was fixed before it was stored. `hint`: the text was stored as sent.",
+    )
+    field = serializers.ChoiceField(choices=ReportQualityHintField.choices, help_text="The field the check matched.")
+    message = serializers.CharField(help_text="What the check found and what to do next time.")
+
+
+QUALITY_HINTS_HELP_TEXT = (
+    "Quality checks the title, summary, or suggested prompts matched. A `repair` hint means what was stored "
+    "differs from what you sent: escape the JSON one time only next time, and keep suggested prompts within "
+    "their bounds. A `hint` means the text was stored as sent: "
+    "correct it with edit_report if the hint applies. Empty when no check matched."
+)
 
 
 class EmitReportResponseSerializer(serializers.Serializer):
     report_id = serializers.CharField(
         allow_null=True,
-        help_text="The authored report's id (null only when a preflight gate skipped the call). Returned even when suppressed, so you can edit/dedup against it.",
+        help_text=(
+            "The authored report's id (null only when a preflight gate skipped the call). Returned even when "
+            "suppressed, so you can edit/dedup against it. With `source_issue_already_reported`, the id of the "
+            "open report that already names the issue: edit that report."
+        ),
     )
     report_status = serializers.CharField(
         allow_null=True,
-        help_text="Birth status: `ready` | `pending_input` | `suppressed`, or null when gate-skipped.",
+        help_text=(
+            "Birth status: `ready` | `pending_input` | `suppressed`, or null when gate-skipped. With "
+            "`source_issue_already_reported`, the current status of the open report."
+        ),
     )
     emitted = serializers.BooleanField(
         help_text="True when the report actually surfaced in the inbox (READY or PENDING_INPUT).",
     )
     skipped_reason = serializers.CharField(
         allow_null=True,
-        help_text="`scout_config_missing` | `scout_emit_disabled` | `ai_processing_not_approved` | `source_disabled` | null when not gate-skipped.",
+        help_text=(
+            "`scout_config_missing` | `scout_emit_disabled` | `ai_processing_not_approved` | `source_disabled` "
+            "| `source_issue_already_reported` | null when a report was authored. "
+            "`source_issue_already_reported` means an open report already names one of your `source_issues`, so "
+            "no report was created: add your findings to the report in `report_id` with edit-report."
+        ),
     )
     safety_explanation = serializers.CharField(
         allow_null=True,
@@ -1315,11 +2339,28 @@ class EmitReportResponseSerializer(serializers.Serializer):
             "or the skip isn't something the scout can act on."
         ),
     )
+    idempotent_replay = serializers.BooleanField(
+        help_text=(
+            "True when this call authored nothing because the emission had already landed — the fields "
+            "above describe that first report. Expected on a retry; treat the report as filed and don't "
+            "send it again."
+        ),
+    )
+    quality_hints = serializers.ListField(child=ReportQualityHintSerializer(), help_text=QUALITY_HINTS_HELP_TEXT)
 
 
-class EditReportRequestSerializer(serializers.Serializer):
+class EditReportRequestSerializer(ReviewerProposalSerializer):
     """Request body for `edit-report`. Can target ANY of the team's inbox reports, not just scout-authored ones."""
 
+    reviewer_outcome_reason = serializers.CharField(
+        required=False,
+        max_length=500,
+        help_text=(
+            "Why no suitable owner exists, with `reviewer_outcome: no_suitable_owner`. Required to clear a "
+            "report that already has suggested reviewers: without it the current reviewers stay and the "
+            "response carries a warning. The reason is recorded in the report's work log."
+        ),
+    )
     report_id = serializers.CharField(help_text="Id of the report to edit (must belong to this project).")
     title = serializers.CharField(
         required=False,
@@ -1346,7 +2387,18 @@ class EditReportRequestSerializer(serializers.Serializer):
         required=False,
         allow_null=True,
         max_length=MAX_NOTE_CONTENT_LENGTH,
-        help_text="Optional free-form note to append to the report's work log (attributed to this scout).",
+        help_text=(
+            "Optional free-form note to append to the report's work log, attributed to this scout. "
+            "Prefer it over rewriting a report you did not author: a note is additive and keeps the audit trail."
+        ),
+    )
+    corroboration_only = serializers.BooleanField(
+        required=False,
+        help_text=(
+            "Set only when `append_note` confirms the finding with no new information. The first four "
+            "confirmations stay in the work log as entries; later ones only raise the report's "
+            "corroboration count. Other notes always stay in the work log."
+        ),
     )
     append_evidence = serializers.ListField(
         required=False,
@@ -1370,7 +2422,21 @@ class EditReportRequestSerializer(serializers.Serializer):
             "Optional reviewers to set on the report (each a `github_login` and/or `user_uuid`), replacing "
             "any existing list. Use this to route a report that surfaced with no reviewer — it re-runs "
             "autostart, so a report that was missing a qualifying reviewer can now open a draft PR. An "
-            "empty list is a no-op (existing reviewers are left untouched, never cleared)."
+            "empty list clears automatic reviewers when correction rules are enabled. Pins, exclusions, and confirmed lists are preserved. "
+            "Pass expected_reviewers from the report reviewer_assignment.state read before selection."
+        ),
+    )
+    repository = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "Optional repository to point the report at, as `owner/repo` — the fix for a report that "
+            "surfaced against the wrong codebase, so you correct it in place instead of filing a "
+            "duplicate. It replaces the report's current target and re-runs autostart, so a report "
+            "that had no repository to open a PR against can now open a draft PR. Omit the field to "
+            "leave the target as it is, and pass the `NO_REPO` sentinel for a report where nothing "
+            "under version control could change. The response's `repository` reads the target back from "
+            "the report, and the call fails when the target you named did not land."
         ),
     )
     charts = serializers.ListField(
@@ -1380,24 +2446,160 @@ class EditReportRequestSerializer(serializers.Serializer):
         max_length=MAX_REPORT_CHARTS,
         help_text=(
             "The full set of charts the report should show. Replaces the report's charts rather than "
-            "adding to them, the way `summary` replaces the summary — so send every chart you want "
-            "kept. Omit the field (or send null) to leave the report's existing charts untouched, and "
-            "send an empty list to take them all down."
+            "adding to them, the way `summary` replaces the summary — so read the report first and send "
+            "every chart you want kept. Omit the field (or send null) to leave the report's existing "
+            "charts untouched, and send an empty list to take them all down."
+        ),
+    )
+    metrics = serializers.ListField(
+        required=False,
+        allow_null=True,
+        child=ReportMetricWriteSerializer(),
+        max_length=MAX_REPORT_METRICS,
+        help_text=(
+            f"The report's full impact-metric set, at most {MAX_REPORT_METRICS}. Omit it or send null to "
+            "keep the current set, send an empty list to clear it, or send the complete replacement. "
+            + _REPORT_METRICS_WRITE_HELP
         ),
     )
     suggested_prompts = serializers.ListField(
         required=False,
         allow_null=True,
-        child=serializers.CharField(max_length=MAX_SUGGESTED_PROMPT_LENGTH),
-        max_length=MAX_SUGGESTED_PROMPTS,
+        child=serializers.CharField(max_length=MAX_SUGGESTED_PROMPT_REQUEST_LENGTH),
+        max_length=MAX_SUGGESTED_PROMPTS_PER_REQUEST,
         help_text=(
             "The full set of follow-up prompts (questions or next-step actions) the report should "
             "offer above its `Ask AI` box. Replaces the report's prompts rather than adding to them, "
             "so send every one you want kept. Omit the field (or send null) to leave them untouched, "
             "and send an empty list to take them down, which is what you want once a rewrite has "
-            "left them pointing at the old report."
+            "left them pointing at the old report. " + _SUGGESTED_PROMPTS_BOUNDS_HELP + " When every prompt you "
+            "send is left out, the stored prompts stay as they were."
         ),
     )
+    links = serializers.ListField(
+        required=False,
+        child=ReportLinkWriteSerializer(),
+        max_length=MAX_REPORT_LINKS_PER_WRITE,
+        help_text=(
+            "Typed, directed links from this report to others, recording how the work relates. Use "
+            "`depends_on` when you split one finding into a stack and the second report's fix cannot "
+            "land until the first one's does, so the order is recorded rather than left to a reader "
+            "of the diffs. Additive: links join what the report already has rather than replacing "
+            "them, and only this report gets a row, so link from the side the sentence starts at. "
+            "Links of the same kind must stay acyclic and every report must be in this project."
+        ),
+    )
+    source_issues = serializers.ListField(
+        required=False,
+        child=SourceIssueWriteSerializer(),
+        max_length=MAX_SOURCE_ISSUES_PER_WRITE,
+        help_text=(
+            f"{_SOURCE_ISSUES_HELP} Additive: issues join the ones the report already names, and an issue "
+            "it already names is skipped. Only a newly added issue gets a comment."
+        ),
+    )
+    pull_requests = serializers.ListField(
+        required=False,
+        child=serializers.URLField(max_length=2048),
+        max_length=MAX_PULL_REQUESTS_PER_WRITE,
+        help_text=(
+            "GitHub pull request URLs (`https://github.com/<owner>/<repo>/pull/<number>`) that fix what this "
+            "report describes, when you found a fix that a person or another agent already opened. A linked "
+            "pull request is the report's implementation: the report resolves on its own when every linked "
+            "pull request is closed or merged and at least one merged, and a merged pull request resolves it at "
+            "once. Additive: a pull request the report already links is skipped. Linking does not claim the "
+            "report and does not change the pull request itself (no labels, reviewers, or ready-for-review). "
+            "Link only a pull request whose diff targets this report's cause. The edit refuses a pull request "
+            "outside the report's repository, one GitHub cannot read, and one closed without merging. "
+            f"At most {MAX_PULL_REQUESTS_PER_WRITE} per call."
+        ),
+    )
+    tags = serializers.ListField(
+        required=False,
+        allow_null=True,
+        child=serializers.CharField(),
+        max_length=SignalReport.MAX_TAGS,
+        help_text=(
+            f"The report's full set of slug tags, at most {SignalReport.MAX_TAGS}. Replaces the report's "
+            "tags rather than adding to them, so send every tag you want kept. Omit the field (or send "
+            "null) to leave them untouched, and send an empty list to remove them. Reuse a slug the "
+            "project already uses before you coin a new one."
+        ),
+    )
+    supersedes_implementation = serializers.BooleanField(
+        required=False,
+        help_text=(
+            "Set this only when your rewrite changes what the fix should be: a different root cause, "
+            "a different file or layer, a materially wider or narrower scope. More evidence for the "
+            "same fix is not a reason, because the report's open pull request already implements it: "
+            "put that in `append_note`. "
+            "Setting it true records a replacement decision for a ready report. Policy and eligibility "
+            "checks gate the replacement. The existing pull request closes only after a successful, "
+            "verified replacement. Technical failures retry automatically; policy blocks wait for a new "
+            "edit or research trigger. Only honored alongside a `title` or `summary` that actually changes, "
+            "and only within the first four content revisions, including revisions that did not request replacement. "
+            "When the flag is not applied, `warnings` says why."
+        ),
+    )
+    actionability = serializers.ChoiceField(
+        required=False,
+        allow_null=True,
+        choices=[(c.value, c.value) for c in ActionabilityChoice],
+        help_text=(
+            "Optional new actionability call, for when new evidence changed your judgment. Replaces the "
+            "report's actionability decision and re-runs autostart: `immediately_actionable` can open a "
+            "draft PR, `requires_human_input` and `not_actionable` stop autostart from opening one. The "
+            "report's inbox status does not change. Send it with `actionability_explanation`, and with "
+            "`already_addressed` when the issue is handled, since the three replace the decision as one unit."
+        ),
+    )
+    actionability_explanation = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text="2-3 sentence evidence-grounded justification for `actionability`. Required when you set it.",
+    )
+    already_addressed = serializers.BooleanField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "Whether the issue is already handled: fixed, or with a fix in flight. Part of the actionability "
+            "decision, so it requires `actionability` and `actionability_explanation` too; omitted means false. "
+            "Set it when a fix lands or starts, so autostart does not open a duplicate PR."
+        ),
+    )
+    priority = serializers.ChoiceField(
+        required=False,
+        allow_null=True,
+        choices=[(p.value, p.value) for p in Priority],
+        help_text=(
+            "Optional new priority (`P0`-`P4`), for when the issue escalated or eased. Replaces the report's "
+            "priority and re-runs autostart, which needs a priority to open a draft PR. Requires "
+            "`priority_explanation`."
+        ),
+    )
+    priority_explanation = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text="2-3 sentence justification for `priority`. Required when `priority` is set.",
+    )
+
+    def validate(self, attrs: dict) -> dict:
+        """Reject a body field this serializer does not declare.
+
+        The tool definition the scout reads and this endpoint deploy separately, so a scout can send a
+        field a running backend does not know yet. DRF drops an undeclared key without a word, which
+        turns a correction the caller asked for into a call that reports success and changes nothing.
+        Failing the whole edit says so, and costs the caller a retry rather than a wrong report.
+        """
+        unknown = sorted(set(self.initial_data) - set(self.fields))
+        if unknown:
+            raise serializers.ValidationError(f"unknown fields: {', '.join(unknown)}")
+        return attrs
+
+
+class EditReportWarningSerializer(serializers.Serializer):
+    field = serializers.CharField(help_text="The request field the edit did not apply.")
+    message = serializers.CharField(help_text="Why the field was not applied. The rest of the edit landed.")
 
 
 class EditReportResponseSerializer(serializers.Serializer):
@@ -1406,11 +2608,37 @@ class EditReportResponseSerializer(serializers.Serializer):
         child=serializers.CharField(),
         help_text="Which presentation fields changed (e.g. `title`, `summary`); empty if only a note was appended.",
     )
-    note_appended = serializers.BooleanField(help_text="Whether a note artefact was appended.")
+    note_appended = serializers.BooleanField(
+        help_text=(
+            "Whether the edit included a note. True for a collapsed corroboration too, where the "
+            "report's count moves and no work-log entry is written. Read `corroboration_collapsed` "
+            "to tell the two apart."
+        ),
+    )
     evidence_appended = serializers.IntegerField(
         help_text="How many observations this edit added to the report's evidence rail; 0 if none."
     )
+    links_appended = serializers.IntegerField(
+        help_text="How many typed report-to-report links this edit wrote; 0 if none."
+    )
+    source_issues_appended = serializers.IntegerField(
+        help_text="How many source issues this edit added that the report did not name yet; 0 if none."
+    )
+    pull_requests_linked = serializers.IntegerField(
+        help_text="How many pull requests this edit linked that the report did not link yet; 0 if none."
+    )
     reviewers_set = serializers.BooleanField(help_text="Whether the report's suggested reviewers were replaced.")
+    repository_set = serializers.BooleanField(
+        help_text="Whether the report's repository was replaced (true for a cleared target too)."
+    )
+    repository = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "The repository the report points at now, read back from the report rather than echoed "
+            "from the request; null when the report has no target. Compare it with the `repository` "
+            "you sent to confirm the correction landed."
+        ),
+    )
     charts_set = serializers.IntegerField(
         allow_null=True,
         help_text=(
@@ -1419,12 +2647,60 @@ class EditReportResponseSerializer(serializers.Serializer):
             "report's charts down."
         ),
     )
+    metrics_set = serializers.IntegerField(
+        allow_null=True,
+        help_text=(
+            "How many impact metrics the report now shows, or null when untouched/unchanged. "
+            "0 means the edit removed every metric."
+        ),
+    )
     suggested_prompts_set = serializers.IntegerField(
         allow_null=True,
         help_text=(
             "How many prompts the report now suggests, or null if the edit left them as they were "
             "(the field omitted, or a re-send of what was already stored). 0 means the edit took the "
             "report's suggested prompts down."
+        ),
+    )
+    tags_set = serializers.IntegerField(
+        allow_null=True,
+        help_text=(
+            "How many tags the report now carries, or null if the edit left them as they were "
+            "(the field omitted, or a re-send of what was already stored). 0 means the edit removed "
+            "the report's tags."
+        ),
+    )
+    is_content_revision = serializers.BooleanField(
+        help_text=(
+            "Whether this edit actually rewrote the report's title or summary. False for a note, a "
+            "reviewer change, or a re-send of the text the report already had."
+        ),
+    )
+    content_revision_count = serializers.IntegerField(
+        help_text="How many times a scout has rewritten this report's title or summary, counting this edit.",
+    )
+    supersedes_implementation = serializers.BooleanField(
+        help_text=(
+            "Whether the edit recorded that the report's pull request should be replaced. False when "
+            "you did not ask for it, when the edit changed no content, or when the report has already been rewritten too many times."
+        ),
+    )
+    decision_fields_set = serializers.ListField(
+        child=serializers.CharField(),
+        help_text=(
+            "Which work decisions the edit replaced (`actionability`, `priority`). Empty when you set "
+            "none, or re-sent the decisions the report already held."
+        ),
+    )
+    warnings = serializers.ListField(
+        child=EditReportWarningSerializer(),
+        help_text="Request fields the edit did not apply, each with the reason. Empty when every field applied.",
+    )
+    quality_hints = serializers.ListField(child=ReportQualityHintSerializer(), help_text=QUALITY_HINTS_HELP_TEXT)
+    corroboration_collapsed = serializers.BooleanField(
+        help_text=(
+            "Whether your note raised the report's corroboration count instead of landing as its own "
+            "entry. Only notes marked corroboration_only can collapse; free-form notes remain in the work log."
         ),
     )
 
@@ -1501,7 +2777,7 @@ class SignalSourceConfigsBucketsSerializer(serializers.Serializer):
 
 
 class EmitEligibilitySerializer(serializers.Serializer):
-    """`inventory.emit_eligibility` — whether scout findings can reach the inbox for this team."""
+    """`inventory.emit_eligibility` — whether the calling scout's findings and reports can reach the inbox."""
 
     ai_processing_approved = serializers.BooleanField(
         help_text="Whether the organization has approved AI data processing (an org-level gate on all scout emits).",
@@ -1509,24 +2785,41 @@ class EmitEligibilitySerializer(serializers.Serializer):
     source_enabled = serializers.BooleanField(
         help_text="Whether the `signals_scout` signal source is enabled for this team.",
     )
+    scout_emit_enabled = serializers.BooleanField(
+        allow_null=True,
+        help_text=(
+            "Whether the calling scout's own config can write, as opposed to running in dry-run "
+            "(`emit=false`), where it investigates but everything it writes is discarded. Null when the "
+            "read is not from a scout run, so no single scout's config applies."
+        ),
+    )
     can_emit = serializers.BooleanField(
         help_text=(
-            "True only when both team/org-level gates pass, so scout findings (signal and report "
-            "channels alike) actually reach the inbox. When False, every emit is silently dropped — "
-            "quick-close instead of doing throwaway investigation. Does not account for a scout's "
-            "own dry-run `emit` toggle, which is per-config, not team-wide."
+            "True only when every gate passes, so this scout's findings and reports (both channels) "
+            "actually reach the inbox. When False, every write is dropped or refused — quick-close "
+            "instead of doing throwaway investigation. Read this one value: it accounts for the "
+            "calling scout's own dry-run posture as well as the team-wide gates, and it is the same "
+            "gate `emit-report` and `edit-report` apply at write time."
+        ),
+    )
+    blocking_reason = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "Which gate blocks the write: `scout_emit_disabled`, `scout_config_missing`, "
+            "`ai_processing_not_approved`, or `source_disabled`. Null when `can_emit` is True. Matches "
+            "the `skipped_reason` `emit-report` returns for the same block."
         ),
     )
     remediation = serializers.CharField(
         allow_null=True,
-        help_text="One-line next step to unblock emits when `can_emit` is False; null when emits can flow.",
+        help_text="One-line next step to unblock writes when `can_emit` is False; null when writes can flow.",
     )
 
 
 class ScoutFleetEntrySerializer(serializers.Serializer):
     """One scout in either bucket of `inventory.scout_fleet`."""
 
-    skill_name = serializers.CharField(help_text="The `signals-scout-*` skill this config schedules.")
+    skill_name = serializers.CharField(help_text="The skill this config schedules as a scout.")
     run_interval_minutes = serializers.IntegerField(
         help_text="Minutes between runs when no cron schedule is set (default 1440, every 24 hours).",
     )
@@ -1742,6 +3035,16 @@ class ReviewerCorrectionEntrySerializer(serializers.Serializer):
     )
     after = serializers.ListField(
         child=serializers.CharField(), help_text="GitHub logins on the report after the human edit (lowercased)."
+    )
+    removal_reason = serializers.CharField(
+        allow_null=True,
+        required=False,
+        help_text="Why the editor removed reviewers: wrong_area, already_covered, unavailable, or other.",
+    )
+    removal_reason_reviewers = serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        help_text="The removed identities that `removal_reason` applies to.",
     )
     at = serializers.CharField(allow_null=True, help_text="ISO-8601 timestamp of the edit.")
 
@@ -2110,16 +3413,55 @@ class ProjectProfileInventorySerializer(serializers.Serializer):
 class ProjectProfilePayloadSerializer(serializers.Serializer):
     """Top-level `payload` shape on a `SignalProjectProfile` row.
 
-    v1 carries `inventory` only. Phase 7 will add `deltas`, `activity_notes`, and
-    `narrative` slots — they're absent (not null) in v1 responses.
+    Carries `inventory` only.
     """
 
     inventory = ProjectProfileInventorySerializer(help_text="Deterministic snapshot of what's true about the project.")
 
 
+class ProjectProfileSummarySerializer(serializers.Serializer):
+    """The compact envelope returned ahead of the verbose `payload`.
+
+    Both sections are repeated from `payload.inventory`. They lead the response because a
+    client that truncates a long tool result keeps the prefix, and these are the two things a
+    scout has to know before it does anything: whether its output can reach the inbox at all,
+    and what is already there. Read `summary` rather than digging for the same keys inside
+    `payload.inventory`, because it is the same data and it is guaranteed to be in the part you
+    received.
+    """
+
+    emit_eligibility = EmitEligibilitySerializer(
+        allow_null=True,
+        help_text=(
+            "The delivery gate: whether scout findings can reach the inbox for this team, with a "
+            "one-line `remediation` when they cannot. Check `can_emit` before investigating "
+            "anything, because when it is False every emit is silently dropped. Null only for a stored "
+            "profile built before this section existed, which the caller should treat as unknown "
+            "rather than as permission to emit."
+        ),
+    )
+    existing_inbox_reports = ExistingInboxReportsSerializer(
+        allow_null=True,
+        help_text=(
+            "Counts of reports already in the inbox, grouped by status, which is what a new finding "
+            "would be deduped against. Null for a stored profile built before this section existed."
+        ),
+    )
+
+
 class ProjectProfileQuerySerializer(serializers.Serializer):
     """Query parameters for the `current` action on `SignalProjectProfileViewSet`."""
 
+    summary_only = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text=(
+            "When true, respond with the cache metadata and the `summary` envelope only, and omit "
+            "`payload` entirely. Use it when you need the emit gate and the inbox counts but not "
+            "the full inventory. The full profile runs to tens of kilobytes, which a client can "
+            "truncate. Costs nothing extra: the profile is read or built the same way either way."
+        ),
+    )
     force_refresh = serializers.BooleanField(
         required=False,
         default=False,
@@ -2132,25 +3474,53 @@ class ProjectProfileQuerySerializer(serializers.Serializer):
             "one extra `build_inventory` per simultaneous request."
         ),
     )
+    run_id = serializers.UUIDField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "The run whose scout's write posture `emit_eligibility` should answer for. A scout "
+            "sandbox never needs this: its token is bound to the task that dispatched the run, and "
+            "that binding is what the endpoint reads, so it wins over any value passed here. Pass it "
+            "to inspect one scout's effective eligibility from outside a run — a run id from another "
+            "project is ignored."
+        ),
+    )
 
 
 class ProjectProfileSerializer(serializers.Serializer):
     """Wire shape for the project profile returned by `signals-scout-harness-project-profile-list`.
 
     Read this once at the start of a run (after `skill-get`) to orient on the team. Cache
-    is per-team with a soft TTL (`PROFILE_TTL`); the response always reflects either the
-    latest cached profile or a freshly-built one if the cache was stale or the caller passed
-    `force_refresh=true`.
+    is per-team with a soft TTL (`PROFILE_TTL`). The internal scout token gets a fresh
+    profile, built on a stale cache or `force_refresh=true`. Other callers get the newest
+    stored profile, with `stale=true` when it is past `expires_at`.
+
+    `summary` leads the response and `payload` trails it: the inventory runs to tens of
+    kilobytes, so a client that truncates a long tool result would otherwise cut off the emit
+    gate the scout has to read before doing any work.
     """
 
+    summary = ProjectProfileSummarySerializer(
+        help_text=(
+            "Compact envelope repeating the emit gate and the inbox report counts from "
+            "`payload.inventory`. Declared first so it survives a truncated response."
+        ),
+    )
     profile_id = serializers.CharField(help_text="UUID of the `SignalProjectProfile` row.")
     computed_at = serializers.CharField(help_text="ISO-8601 timestamp the profile was built.")
     expires_at = serializers.CharField(help_text="ISO-8601 timestamp after which the profile is considered stale.")
+    stale = serializers.BooleanField(
+        help_text=(
+            "True when the profile is past `expires_at`. Only read-only callers get a stale profile. "
+            "Read `computed_at` to see how old it is, and verify a detail live when its age matters."
+        ),
+    )
     source_version = serializers.CharField(
         help_text="Schema version of the inventory builder. Bumps invalidate older cached rows.",
     )
     payload = ProjectProfilePayloadSerializer(
-        help_text="Structured profile content. v1 has `inventory` only.",
+        required=False,
+        help_text="Structured profile content. v1 has `inventory` only. Omitted when `summary_only=true`.",
     )
 
 
@@ -2161,6 +3531,15 @@ class ProjectProfileSerializer(serializers.Serializer):
 SLACK_MEMBER_TARGET_RE = r"^[UW][A-Z0-9]{4,}\s*(\|.*)?$"
 SLACK_MEMBER_TARGET_ERROR = (
     "Expected a Slack member ID starting with U or W, e.g. `U0123ABC456` or `U0123ABC456|@name`."
+)
+
+
+_SCOUT_SLACK_THREAD_REPORTS_HELP = (
+    "When true, post a report as a thread: a short lead in the channel and the rest split "
+    "into replies at the summary's section labels, which can be Markdown headings or bold "
+    "labels. Keeps a long summary from being clipped at Slack's section limit. On by "
+    "default; set it false to post a single message, which can truncate a long summary. "
+    "It does not change how findings post."
 )
 
 
@@ -2207,13 +3586,8 @@ class SignalScoutSlackDestinationSerializer(serializers.Serializer):
 
     thread_reports = serializers.BooleanField(
         required=False,
-        default=False,
-        help_text=(
-            "When true, post a report as a thread: a short lead in the channel and the rest split "
-            "into replies at the summary's section labels, which can be Markdown headings or bold "
-            "labels. Keeps a long summary from being clipped at Slack's section limit. Off by "
-            "default, and it does not change how findings post."
-        ),
+        default=True,
+        help_text=_SCOUT_SLACK_THREAD_REPORTS_HELP,
     )
 
     def validate_users(self, value: list[str] | None) -> list[str] | None:
@@ -2222,7 +3596,7 @@ class SignalScoutSlackDestinationSerializer(serializers.Serializer):
         deduped: list[str] = []
         seen_ids: set[str] = set()
         for target in value:
-            member_id = target.split("|", 1)[0].strip()
+            member_id = channel_id_from_target(target)
             if not re.fullmatch(r"[UW][A-Z0-9]{4,}", member_id):
                 raise serializers.ValidationError(
                     f"{target!r} is not a Slack member target. Expected a member ID starting with U or W, "
@@ -2240,6 +3614,13 @@ class SignalScoutSlackDestinationSerializer(serializers.Serializer):
         return attrs
 
 
+class SignalScoutSlackDestinationUpdateSerializer(SignalScoutSlackDestinationSerializer):
+    thread_reports = serializers.BooleanField(
+        required=False,
+        help_text=_SCOUT_SLACK_THREAD_REPORTS_HELP,
+    )
+
+
 class SignalScoutWebhookDestinationSerializer(serializers.Serializer):
     hog_function_id = serializers.CharField(
         help_text=(
@@ -2247,6 +3628,54 @@ class SignalScoutWebhookDestinationSerializer(serializers.Serializer):
             "provisioned it, so it can find that destination again to update or remove it."
         )
     )
+
+
+# Help text here is kept short on purpose: every scout config tool embeds this schema, and the MCP
+# catalog caps each tool's input schema size.
+class SignalScoutMessageTargetSerializer(serializers.Serializer):
+    type = serializers.ChoiceField(choices=SignalScoutMessageDelivery.TargetType.choices)
+    user = serializers.CharField(required=False, max_length=255, help_text="Slack member ID, for `slack_dm`.")
+    channel = serializers.CharField(
+        required=False, max_length=255, help_text="Slack channel ID, for `slack_channel`. Never a shared channel."
+    )
+
+    def validate(self, attrs: dict) -> dict:
+        # DRF skips required fields on a partial update, nested ones included, so check them here.
+        if "type" not in attrs:
+            raise serializers.ValidationError({"type": "This field is required."})
+        if attrs["type"] == MESSAGE_TARGET_SLACK_DM:
+            if not attrs.get("user") or attrs.get("channel"):
+                raise serializers.ValidationError("A `slack_dm` target needs `user` and no `channel`.")
+            if not re.match(SLACK_MEMBER_TARGET_RE, attrs["user"]):
+                raise serializers.ValidationError({"user": SLACK_MEMBER_TARGET_ERROR})
+            return {"type": MESSAGE_TARGET_SLACK_DM, "user": attrs["user"]}
+        if not attrs.get("channel") or attrs.get("user"):
+            raise serializers.ValidationError("A `slack_channel` target needs `channel` and no `user`.")
+        if not re.match(SLACK_CHANNEL_TARGET_RE, attrs["channel"]):
+            raise serializers.ValidationError(
+                {"channel": "Expected a Slack channel ID such as `C0456DEF789` or `C0456DEF789|#name`."}
+            )
+        return {"type": MESSAGE_TARGET_SLACK_CHANNEL, "channel": attrs["channel"]}
+
+
+class SignalScoutMessageRouteSerializer(serializers.Serializer):
+    key = serializers.RegexField(
+        ROUTE_KEY_RE,
+        max_length=MAX_ROUTE_KEY_LENGTH,
+        error_messages={"invalid": "Route keys are lowercase kebab-case slugs, e.g. `outside-team-change`."},
+        help_text="Slug the scout names to send on this route.",
+    )
+    when = serializers.CharField(
+        max_length=MAX_ROUTE_WHEN_LENGTH, help_text="When the scout should send, shown in its run prompt."
+    )
+    to = serializers.ListField(child=SignalScoutMessageTargetSerializer(), min_length=1, max_length=MAX_ROUTE_TARGETS)
+
+    def validate(self, attrs: dict) -> dict:
+        # DRF skips required fields on a partial update, nested ones included, so check them here.
+        missing = [field for field in ("key", "when", "to") if field not in attrs]
+        if missing:
+            raise serializers.ValidationError(dict.fromkeys(missing, "This field is required."))
+        return attrs
 
 
 class SignalScoutOutputDestinationsSerializer(serializers.Serializer):
@@ -2264,26 +3693,74 @@ class SignalScoutOutputDestinationsSerializer(serializers.Serializer):
             "reference lives here so the owning product can manage the destination's lifecycle."
         ),
     )
+    inbox = serializers.BooleanField(
+        required=False,
+        help_text=(
+            "Whether this scout's reports appear in the shared inbox. Defaults to true. Set false to "
+            "keep the reports this scout authors out of the inbox and its Slack notifications, for "
+            "example for a digest scout read in Slack. Reports this scout only edits are not affected. "
+            "An update that omits this key keeps the stored value."
+        ),
+    )
+
+    def to_representation(self, instance: Any) -> dict[str, Any]:
+        data = super().to_representation(instance)
+        # Configs stored before the key existed carry no `inbox`, and they list their reports.
+        data["inbox"] = scout_lists_reports_in_inbox(instance)
+        return data
+
+
+class SignalScoutRoutedOutputDestinationsSerializer(SignalScoutOutputDestinationsSerializer):
+    """Output destinations plus message routes. Only the config create and update paths take routes, so the
+    scout and source-product create tools keep their schemas small."""
+
+    messages = serializers.ListField(
+        child=SignalScoutMessageRouteSerializer(),
+        required=False,
+        max_length=MAX_MESSAGE_ROUTES,
+        help_text="Routes the scout may message on, through `slack.integration_id`. Omit to keep, `[]` to clear.",
+    )
+
+    def validate_messages(self, value: list[dict]) -> list[dict]:
+        keys = [route["key"] for route in value]
+        duplicates = sorted({key for key in keys if keys.count(key) > 1})
+        if duplicates:
+            raise serializers.ValidationError(f"Route keys must be unique within a scout: {', '.join(duplicates)}.")
+        return value
+
+
+class SignalScoutOutputDestinationsUpdateSerializer(SignalScoutRoutedOutputDestinationsSerializer):
+    slack = SignalScoutSlackDestinationUpdateSerializer(
+        required=False,
+        allow_null=True,
+        help_text="Slack destination for each emitted scout finding or report. Null or omitted disables Slack delivery.",
+    )
 
 
 def _validate_output_destinations(value: dict, context: dict) -> dict:
     # The webhook reference is a pointer the owning product manages, not a channel Signals delivers
     # to, so it carries none of the Slack checks below and survives a write that clears Slack.
     webhook = value.get("webhook") or None
+    # Absent means "not supplied", which the update path reads to keep a stored opt-out.
+    inbox = {"inbox": value["inbox"]} if "inbox" in value else {}
+    # Kept when supplied, `[]` included: a second validation pass (the upsert path) reads an absent key
+    # as "keep the stored routes", so dropping an explicit clear here would restore them. The update
+    # path fills in the stored routes before this runs when the key is absent.
+    messages = {"messages": value["messages"]} if "messages" in value else {}
     slack = value.get("slack")
     if slack is None:
-        return {"webhook": webhook} if webhook else {}
+        if value.get("messages"):
+            raise serializers.ValidationError(
+                {"messages": "Message routes need a Slack integration. Set `slack.integration_id` too."}
+            )
+        return {**({"webhook": webhook} if webhook else {}), **inbox, **messages}
 
     project_id = context.get("project_id")
     if not isinstance(project_id, int):
         raise RuntimeError("Scout config output destination validation requires project_id in its context")
 
     integration_id = slack["integration_id"]
-    integration = Integration.objects.filter(
-        id=integration_id,
-        team__project_id=project_id,
-        kind=Integration.IntegrationKind.SLACK,
-    ).first()
+    integration = find_project_slack_integration(integration_id=integration_id, project_id=project_id)
     if integration is None:
         raise serializers.ValidationError(
             {"slack": {"integration_id": "No Slack integration with this ID exists on this project."}}
@@ -2296,14 +3773,14 @@ def _validate_output_destinations(value: dict, context: dict) -> dict:
     key_scopes = get_authenticator_scopes(getattr(request, "successful_authenticator", None))
     if key_scopes is not None and "*" not in key_scopes:
         if not any(scope in key_scopes for scope in ("integration:read", "integration:write")):
-            raise PermissionDenied("API key missing required scope 'integration:read'")
+            raise InsufficientScope(["integration:read"])
         # Delivery pushes report titles/summaries to the channel — content the report API gates
-        # behind `task` scope — so a scoped key without it must not be able to route that content
+        # behind `inbox` scope — so a scoped key without it must not be able to route that content
         # out via a destination.
-        if not any(scope in key_scopes for scope in ("task:read", "task:write")):
-            raise PermissionDenied("API key missing required scope 'task:read'")
+        if scopes_missing_after_legacy_fallback(request, context.get("view"), key_scopes, ["inbox:read"]):
+            raise InsufficientScope(["inbox:read"])
 
-    return {"slack": slack, **({"webhook": webhook} if webhook else {})}
+    return {"slack": slack, **({"webhook": webhook} if webhook else {}), **inbox, **messages}
 
 
 _SCOUT_TAGS_HELP_TEXT = (
@@ -2372,17 +3849,53 @@ class SignalScoutConfigListQuerySerializer(serializers.Serializer):
         ),
     )
 
+    search = serializers.CharField(
+        required=False,
+        help_text=(
+            "Case-insensitive substring filter over a scout's display name and its skill name. A "
+            "scout matches on either, so a person who knows the label and a caller who knows the "
+            "identifier both find it. Omit for the whole fleet."
+        ),
+    )
+
+    source_product = serializers.CharField(
+        required=False,
+        help_text=(
+            "Returns only the scouts another product stood up for one of its own objects, e.g. `slack` for "
+            "Slack channel scouts or `replay_vision` for Replay Vision scanner scouts. Omit for the whole fleet."
+        ),
+    )
+
+    def validate_source_product(self, value: str) -> str:
+        if value not in SIGNAL_SOURCE_PRODUCT_VALUES:
+            raise serializers.ValidationError(f"`{value}` is not a source product.")
+        return value
+
     def validate_tags(self, value: str) -> list[str]:
         tags = sorted({slug for raw in value.split(",") if (slug := slugify_tag(raw))})
         if not tags:
             raise serializers.ValidationError("No usable tags in the filter once normalized to lowercase slugs.")
         return tags
 
+    def validate_search(self, value: str) -> str:
+        return value.strip()
+
 
 @extend_schema_field(OpenApiTypes.OBJECT)
 class StructuredOutputSchemaField(serializers.JSONField):
     """A JSON Schema (draft 2020-12) as a JSON object. Free-form at the OpenAPI layer —
     it's a schema-about-data, so its own shape is only bounded by JSON Schema itself."""
+
+
+_LIFECYCLE_LOCKED_HELP = (
+    "Opt-in guard on this scout's lifecycle. Off by default, so anyone with scout write access "
+    "may pause, resume, switch the scout to dry run, or delete it. On, only the person the "
+    "scout's runs act as or a project admin may do any of those, or change this flag. Use it on "
+    "a scout whose output people depend on: `signal_scout:write` is a project-wide scope held by "
+    "people and by unattended agents alike, and a resume has to pass the project's enabled-scout "
+    "maximum that a pause does not, so a bulk pause is not undone in one step. The lock never "
+    "stops an automatic pause, such as the inactivity sweep or the repeated-failure breaker."
+)
 
 
 _STRUCTURED_OUTPUT_SCHEMA_HELP = (
@@ -2401,6 +3914,18 @@ _STRUCTURED_OUTPUT_SCHEMA_HELP = (
 )
 
 
+def _refuse_clearing_shipped_schema(skill_name: str) -> None:
+    """A null schema is what the canonical reconcile reads as "never seeded", so a clear on a
+    canonical scout that ships one would be undone on the next coordinator tick and the channel
+    would come back on. Send people to the two switches that stick instead."""
+    if skill_name in canonical_skill_names() and canonical_structured_output_schema_for(skill_name):
+        raise serializers.ValidationError(
+            "This scout ships its structured output schema, so clearing it does not stick. To stop it "
+            "recording, turn on the dry-run setting or disable the scout. To change what it records, "
+            "set a schema of your own instead."
+        )
+
+
 def _validate_structured_output_schema(value: dict | None) -> dict | None:
     if value is None:
         return None
@@ -2410,12 +3935,55 @@ def _validate_structured_output_schema(value: dict | None) -> dict | None:
         raise serializers.ValidationError(str(exc))
 
 
+_SCOUT_CUSTOM_IMAGE_HELP = (
+    "ID of a project-shared custom sandbox image this scout's runs start from. Null uses the project's "
+    "default scout image, or the standard image when no default is set. Only the scout's author or a "
+    "project admin can change it. Setting an image requires skill-authoring authorization (the "
+    "`llm_skill:write` scope and skill editor access), since the image can supply agent instructions. An image that is missing or not ready at run time falls back to the "
+    "standard image."
+)
+
+
 _SCOUT_MODEL_HELP = (
     "Optional model id this scout's runs are pinned to, e.g. `claude-opus-4-5`. Must be one of the "
     "platform's agent models; an invalid id is rejected with the available ones listed. Null keeps "
     "the default model, chosen by the platform. Early access: the pin can only be set on projects "
     "enrolled in the scout model preview, and only takes effect there. Set null to clear it."
 )
+
+
+_PRECHECK_QUERY_HELP = (
+    "Optional HogQL `SELECT` a scheduled run evaluates before it starts. When it returns no rows, or "
+    "one row with one false value (`false`, `0`, null or empty), the run is skipped: no sandbox, no "
+    "model call, and no run row. Any other result starts the run, and the scout reads the rows. A "
+    "query error also starts the run. Use `{since}` (the start of the last run that ran, or when the "
+    "scout was created) and `{now}` to look only at what is new, e.g. `SELECT count() FROM events "
+    "WHERE event = '$exception' AND timestamp > {since}`. To run at least once a week however quiet "
+    "it is, add `OR {since} < {now} - INTERVAL 7 DAY` to the condition. Only scheduled runs evaluate "
+    "it: a manual or workflow run always starts. `{interval_minutes}` is the gap between two "
+    "scheduled runs, so a backstop can follow the schedule: `{since} < {now} - "
+    "toIntervalMinute(greatest(1440, 2 * {interval_minutes}))` runs at least daily and never more "
+    "often than every two intervals. "
+    f"The query stops after {PRECHECK_TIMEOUT_S} seconds and reads at most {PRECHECK_MAX_ROWS} rows. "
+    "Try a query with `scout-config-precheck-test` before you save it. Null or blank uses the default "
+    "pre-check the scout's skill ships, if any. To turn every pre-check off, set `precheck_disabled`."
+)
+
+_PRECHECK_DISABLED_HELP = (
+    "True turns off the pre-check, both `precheck_query` and the default the skill ships, so every "
+    "scheduled run starts. False (the default) uses `precheck_query`, or the skill default when that is null."
+)
+
+
+def _validate_precheck_query(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    query = value.strip()
+    try:
+        parse_precheck_query(query)
+    except Exception as exc:
+        raise serializers.ValidationError(f"The pre-check query is not a valid HogQL SELECT: {exc}")
+    return query
 
 
 def _validate_scout_model(value: str | None, context: dict, current: str | None = None) -> str | None:
@@ -2467,18 +4035,112 @@ def _normalize_mcp_gateway_server_ids(value: list[UUID]) -> list[str]:
     return [str(server_id) for server_id in value]
 
 
+# Matches the cap on a task's repositories: a scout's sandbox provisions through the same clone
+# path, and every extra repo is another clone on every run.
+MAX_SCOUT_REPOSITORIES = 10
+
+_REPOSITORIES_HELP = (
+    "GitHub repositories this scout clones into its sandbox, each in `organization/repo` format. "
+    "Set them for a scout that reads code, so it can search the tree and run the project's own "
+    "tests instead of reading files one API call at a time. Empty (the default) leaves the sandbox "
+    "without a checkout. The scout's GitHub access stays read-only either way, so a repository "
+    f"listed here is never writable from a run. At most {MAX_SCOUT_REPOSITORIES}, each reachable "
+    "through the project's GitHub connection. Applies from the scout's next run."
+)
+
+
+def _scout_repositories_field(*, read_only: bool = False) -> serializers.ListField:
+    return serializers.ListField(
+        child=serializers.CharField(max_length=255),
+        read_only=read_only,
+        required=False,
+        max_length=MAX_SCOUT_REPOSITORIES,
+        help_text=_REPOSITORIES_HELP,
+    )
+
+
+# Serializer context key a caller sets after running `assert_scout_repositories_reachable` itself,
+# so validation does not run it a second time. The config PATCH does this before it takes the row
+# lock, because the check can call GitHub.
+REPOSITORIES_REACHABILITY_CHECKED_CONTEXT_KEY = "scout_repositories_reachability_checked"
+
+
+def _normalize_scout_repositories(value: list[str]) -> list[str]:
+    repositories: list[str] = []
+    for repository in value:
+        normalized = repository.strip().lower()
+        parts = normalized.split("/")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise serializers.ValidationError(f"'{repository}' must be in the format organization/repo.")
+        if normalized in repositories:
+            raise serializers.ValidationError(f"'{normalized}' is listed twice.")
+        repositories.append(normalized)
+    return repositories
+
+
+def assert_scout_repositories_reachable(team: Team, repositories: list[str]) -> None:
+    """Refuse any pinned repository the scout's runs could not clone.
+
+    Checked against the installation a read-only sandbox token is minted from, which is the
+    credential a scout run clones with. Anything else would accept a pin that only fails once the
+    scout is already running. A team with no reachable GitHub connection can only pin nothing.
+    May refresh the GitHub repository cache over the network, so keep it out of any transaction.
+    """
+    # Scout configs live on the canonical team and a run mints from that team's installation, so a
+    # request that came in on a child environment is checked against the parent.
+    team_id = team.parent_team_id or team.id
+    integration_id = tasks_facade.readonly_github_integration_id(team_id)
+    if integration_id is None:
+        raise serializers.ValidationError("Connect GitHub to this project before pinning repositories to a scout.")
+    inaccessible = tasks_facade.inaccessible_repositories_via_integration(team_id, integration_id, repositories)
+    if inaccessible:
+        raise serializers.ValidationError(
+            f"Not reachable through this project's GitHub connection: {', '.join(inaccessible)}. "
+            "Check the spelling, or add the repository to the project's GitHub installation."
+        )
+
+
+def validate_scout_repositories(value: list[str], context: dict, *, current: list[str] | None = None) -> list[str]:
+    """Normalize pinned repositories and check they are reachable, unless nothing changed.
+
+    A whole-config resend carries the stored list back unchanged, and a settings save or an MCP
+    update does that on every write, so an unchanged list skips the GitHub-backed check.
+    """
+    repositories = _normalize_scout_repositories(value)
+    if not repositories or context.get(REPOSITORIES_REACHABILITY_CHECKED_CONTEXT_KEY):
+        return repositories
+    if current is not None and repositories == [repository.lower() for repository in current]:
+        return repositories
+    get_team = context.get("get_team")
+    # Some create paths pass a `team` object instead of the routed `get_team` lambda.
+    team = get_team() if callable(get_team) else context.get("team")
+    if not isinstance(team, Team):
+        raise RuntimeError("Scout config repository validation requires team in its context")
+    assert_scout_repositories_reachable(team, repositories)
+    return repositories
+
+
 # Sorted so the help text, the error message, and the picker all name the scopes in one order.
 GRANTABLE_WRITE_SCOPES: list[str] = sorted(SCOUT_GRANTABLE_WRITE_SCOPES)
 
 _WRITE_SCOPES_HELP = (
-    "Extra write access granted to this one scout, as scope strings. The grantable set is "
-    f"{', '.join(f'`{scope}`' for scope in GRANTABLE_WRITE_SCOPES)}. Empty (the default) means the "
-    "scout reads the project and writes only what every scout may write: notebooks, its findings, "
-    "and its own memory. Each scope is project-wide and object-level, so a scout holding "
-    "`dashboard:write` can update or delete any dashboard in the project, not only ones it made. "
+    "Write access granted to this one scout, as scope strings. The grantable set is "
+    f"{', '.join(f'`{scope}`' for scope in GRANTABLE_WRITE_SCOPES)}. A new scout starts with "
+    f"{', '.join(f'`{scope}`' for scope in sorted(SCOUT_DEFAULT_WRITE_SCOPES))} when this field is "
+    "omitted. Empty means the scout reads the project and writes only its findings and its own "
+    "memory. Each scope is project-wide, so a scout holding "
+    "`dashboard:write` can change any dashboard in the project, not only ones it made. "
+    "`ticket:write` lets the scout update tickets, manage saved views, and add private notes. "
+    "Scouts cannot send public replies, compose emails, change existing notes, or change customer "
+    "identity fields. Ticket changes can start workflows that message customers. "
+    "`event_definition:write` lets the scout change the tags on event definitions and nothing else. "
+    "`account_note:write` lets the scout write and retag notes on Customer analytics accounts. Its "
+    "notes are always tagged `scout` and with its skill name, and the account notes API refuses its "
+    "deletes. Account notes are also notebooks, so `notebook:write` can still edit or trash one. "
     "Grant only what this scout maintains. Only the person the scout's runs act as (whoever "
     "authored it) or a project admin can set it, and a scoped API key must itself carry each scope "
-    "it grants. A dry run (`emit=false`) never holds the grant. Applies from the scout's next run."
+    "it grants. A dry run (`emit=false`) never holds the grant, and a run that acts as a project "
+    "member other than the author holds only the default scopes. Applies from the scout's next run."
 )
 
 
@@ -2511,21 +4173,186 @@ def _validate_write_scopes(value: list[str]) -> list[str]:
     return sorted(set(value))
 
 
-class ScoutOrigin(models.TextChoices):
-    CANONICAL = "canonical", "canonical"
-    CUSTOM = "custom", "custom"
+GRANTABLE_REPORT_ACTIONS: list[str] = sorted(kind.value for kind in SCOUT_GRANTABLE_REPORT_ACTIONS)
+
+_REPORT_ACTIONS_HELP = (
+    "Report actions this scout may start on inbox reports, from "
+    f"{' and '.join(f'`{kind}`' for kind in GRANTABLE_REPORT_ACTIONS)}. Empty by default. A scout "
+    "cannot send its own message with an action. Each action starts an agent run with "
+    "the full access of the person the scout's runs act as, so only that person can add one. A project "
+    "admin can remove one. A scoped API key needs `inbox:write` and `task:write`. A dry run never holds "
+    "the grant. Applies from the scout's next run."
+)
+
+
+def _report_actions_field(*, read_only: bool = False) -> serializers.ListField:
+    return serializers.ListField(
+        child=serializers.CharField(),
+        read_only=read_only,
+        required=False,
+        max_length=len(GRANTABLE_REPORT_ACTIONS),
+        help_text=_REPORT_ACTIONS_HELP,
+    )
+
+
+def _validate_report_actions(value: list[str]) -> list[str]:
+    ungrantable = sorted(set(value) - SCOUT_GRANTABLE_REPORT_ACTIONS)
+    if ungrantable:
+        raise serializers.ValidationError(
+            f"Not grantable to a scout: {', '.join(ungrantable)}. "
+            f"Grantable report actions are {', '.join(GRANTABLE_REPORT_ACTIONS)}."
+        )
+    return sorted(set(value))
+
+
+def _max_report_actions_per_day_field(*, read_only: bool = False) -> serializers.IntegerField:
+    return serializers.IntegerField(
+        read_only=read_only,
+        required=False,
+        min_value=0,
+        max_value=MAX_SCOUT_REPORT_ACTIONS_PER_DAY,
+        help_text=(
+            "Report actions this scout may start per rolling 24 hours, across all its runs. "
+            f"Defaults to {DEFAULT_SCOUT_REPORT_ACTIONS_PER_DAY}. Only the person the scout's runs act as can "
+            "raise it. A project admin can lower it."
+        ),
+    )
+
+
+_MAX_MESSAGES_PER_DAY_HELP = (
+    "Messages this scout may send in any 24 hours. Null uses the project default, 0 stops sending. "
+    "At most the project ceiling. Changing it needs skill editor access."
+)
+
+
+_SPEND_LIMIT_USD_HELP = (
+    "The most this scout may spend in its window, in USD. Null means no limit. The limit is soft: it is "
+    "checked before each run starts, so one run can take the scout over it. Set it together with "
+    "`spend_limit_window`, or set both to null."
+)
+_SPEND_LIMIT_WINDOW_HELP = (
+    "The rolling window `spend_limit_usd` covers: `day` (the last 24 hours), `week` (the last 7 days), or "
+    "`month` (the last 30 days). Set it together with `spend_limit_usd`, or set both to null."
+)
+
+
+def _spend_limit_usd_field(*, read_only: bool = False) -> serializers.DecimalField:
+    return serializers.DecimalField(
+        max_digits=10,
+        decimal_places=2,
+        min_value=Decimal("0.01"),
+        coerce_to_string=False,
+        allow_null=True,
+        required=False,
+        read_only=read_only,
+        help_text=_SPEND_LIMIT_USD_HELP,
+    )
+
+
+def _spend_limit_window_field(*, read_only: bool = False) -> serializers.ChoiceField:
+    return serializers.ChoiceField(
+        choices=SignalScoutConfig.SpendLimitWindow.choices,
+        allow_null=True,
+        required=False,
+        read_only=read_only,
+        help_text=_SPEND_LIMIT_WINDOW_HELP,
+    )
+
+
+def _message_cap_layers(context: dict[str, Any], team_id: int) -> list[dict]:
+    # The layers come from the flag payload, so a list of configs reads it once rather than once per row.
+    cache: dict[int, list[dict]] = context.setdefault("_message_cap_layers_by_team", {})
+    if team_id not in cache:
+        cache[team_id] = team_config_layers_for_team(team_id)
+    return cache[team_id]
+
+
+def _allowed_mcp_tools_field(*, read_only: bool = False) -> serializers.ListField:
+    return serializers.ListField(
+        child=serializers.CharField(),
+        required=False,
+        read_only=read_only,
+        allow_null=True,
+        help_text=(
+            "Exact MCP tool names selected for this scout, excluding its built-in run context tools. "
+            "Null means no tool restriction; an empty list selects no additional tools. "
+            "Write access is derived from selected write tools. Clearing to null preserves the last write scopes. "
+            "Send this field or tool_preset, never both. Requires the scouts-tool-access feature flag."
+        ),
+    )
+
+
+def validate_allowed_mcp_tools(value: list[str] | None) -> list[str] | None:
+    if value is None:
+        return None
+    holdable = {
+        entry.definition.name
+        for entry in get_scout_tool_catalogue().tools
+        if entry.holdable and entry.definition.name not in SCOUT_RUN_CONTEXT_TOOLS
+    }
+    rejected = sorted(set(value) - holdable)
+    if rejected:
+        raise serializers.ValidationError(
+            f"Cannot select these scout tools: {', '.join(rejected)}. "
+            "Choose holdable tools from the catalogue, excluding built-in run context tools."
+        )
+    return sorted(set(value))
+
+
+class ScoutRole(models.TextChoices):
+    SPECIALIST = "specialist", "specialist"
+    OPERATIONAL = "operational", "operational"
+
+
+class ScoutRunBilling(models.TextChoices):
+    INCLUDED = "included", "included"
+    BILLED = "billed", "billed"
+
+
+class ScoutPrecheckQuerySource(models.TextChoices):
+    CONFIG = "config", "config"
+    SKILL_DEFAULT = "skill_default", "skill_default"
+    OFF = "off", "off"
+
+
+class ScoutDeprecationPhase(models.TextChoices):
+    ANNOUNCED = "announced", "announced"
+    RETIRED = "retired", "retired"
+
+
+class ScoutDeprecationSerializer(serializers.Serializer):
+    """What PostHog has said about retiring this scout, for the chip and the banner to render."""
+
+    phase = serializers.ChoiceField(
+        choices=ScoutDeprecationPhase.choices,
+        help_text=(
+            "How far the retirement has got: `announced` while the scout still runs, `retired` "
+            "once its sunset has passed. A retired scout is paused and does not run again."
+        ),
+    )
+    reason = serializers.CharField(
+        help_text="Why PostHog is retiring the scout, written to be shown to a person as-is."
+    )
+    superseded_by = serializers.CharField(
+        allow_blank=True,
+        help_text="Skill name of the scout that takes over, or blank when nothing replaces it.",
+    )
+    sunset_at = serializers.DateTimeField(
+        allow_null=True,
+        help_text="When the scout stops running. Null means the next fleet reconcile retires it.",
+    )
 
 
 class SignalScoutConfigSerializer(serializers.ModelSerializer):
     """Read shape for a per-(team, skill) scout config.
 
-    One row per `signals-scout-*` skill on the team. The coordinator auto-creates a row
+    One row per scout skill on the team. The coordinator auto-creates a row
     when it discovers a scout skill; this serializer lets agents tune the row.
     """
 
     skill_name = serializers.CharField(
         read_only=True,
-        help_text="The `signals-scout-*` skill this config controls. Set at creation, not editable.",
+        help_text="The skill this config controls as a scout. Set at creation, not editable.",
     )
     description = serializers.SerializerMethodField(
         help_text=(
@@ -2541,6 +4368,32 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
             "(seeded from `products/signals/skills/`), or `custom` for one a team hand-authored "
             "on this project. Use it to badge built-in vs custom scouts instead of a hardcoded "
             "name list. Defaults to `custom` if the skill is not currently present on the team."
+        ),
+    )
+    scout_role = serializers.SerializerMethodField(
+        help_text=(
+            "What this scout is to the harness: `specialist` for one that watches a product "
+            "surface, or `operational` for one PostHog ships to watch the self-driving system "
+            "itself. An operational scout is exempt from the inactivity sweep and from the "
+            "enabled-scout cap, and is not a scout a project should delete. Always `specialist` "
+            "for a custom scout."
+        ),
+    )
+    run_billing = serializers.SerializerMethodField(
+        help_text=(
+            "Whether this scout's runs cost the project credits: `included` for a scout PostHog runs "
+            "at no charge, or `billed` for one whose runs are charged. A scout is `included` when it is "
+            "a PostHog system scout, such as an operational one, and the project has not edited it. "
+            "Editing an `included` scout makes it `billed`, like a custom scout. Pausing an `included` "
+            "scout saves the project nothing, so do not pause one to cut cost."
+        ),
+    )
+    deprecation = serializers.SerializerMethodField(
+        help_text=(
+            "Set when PostHog is retiring this scout, and null otherwise. Carries the phase, the "
+            "reason to show, what replaces the scout, and when it stops running. Only a canonical "
+            "scout the project has not edited is ever marked: a project's own copy keeps running "
+            "and reads as null."
         ),
     )
     owners = serializers.SerializerMethodField(
@@ -2578,8 +4431,18 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
         help_text=(
             "Why the system paused (or warned) this scout: `no_output` (it emitted nothing over the "
             "evaluation window), `ignored` (no person engaged with its reports — no view, rating, "
-            "note, dismissal, or resolution), or `repeated_failures` (consecutive failed runs). Null "
-            "unless `status` is `pending_pause` or `paused_by_system`."
+            "note, dismissal, or resolution), `repeated_failures` (consecutive failed runs), `retired` "
+            "(PostHog retired the scout), or `background_removed` (the background lane stopped "
+            "managing the scout). Null unless `status` is `pending_pause` or `paused_by_system`."
+        ),
+    )
+    managed_by = serializers.ChoiceField(
+        choices=SignalScoutConfig.ManagedBy.choices,
+        read_only=True,
+        help_text=(
+            "Who controls this scout now. `team`: a person set it up or has changed it. "
+            "`background`: PostHog runs it in the background and no person has edited it yet. Any "
+            "edit through this API changes `background` to `team`."
         ),
     )
     emit = serializers.BooleanField(
@@ -2610,7 +4473,7 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
         allow_null=True,
         help_text="Id of the owning object in `source_product`, e.g. a Replay Vision scanner id.",
     )
-    output_destinations = SignalScoutOutputDestinationsSerializer(
+    output_destinations = SignalScoutRoutedOutputDestinationsSerializer(
         read_only=True,
         help_text="Destinations that receive each finding or report this scout emits. Empty when none is configured.",
     )
@@ -2634,10 +4497,52 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
         allow_null=True,
         help_text=_SCOUT_MODEL_HELP,
     )
+    custom_image_id = serializers.UUIDField(read_only=True, allow_null=True, help_text=_SCOUT_CUSTOM_IMAGE_HELP)
+    precheck_query = serializers.CharField(read_only=True, allow_null=True, help_text=_PRECHECK_QUERY_HELP)
+    precheck_disabled = serializers.BooleanField(read_only=True, help_text=_PRECHECK_DISABLED_HELP)
+    effective_precheck_query = serializers.SerializerMethodField(
+        help_text=(
+            "The pre-check query the next scheduled run uses: `precheck_query`, or the default the "
+            "scout's skill ships. Null when no pre-check runs."
+        ),
+    )
+    precheck_query_source = serializers.SerializerMethodField(
+        help_text=(
+            "Where `effective_precheck_query` comes from: `config` (this scout's `precheck_query`), "
+            "`skill_default` (the default its skill ships), or `off` (no pre-check runs). `skill_default` "
+            "with a null `effective_precheck_query` means the scout runs a built-in check in code."
+        ),
+    )
     last_run_at = serializers.DateTimeField(
         read_only=True,
         allow_null=True,
         help_text="When the coordinator last dispatched this scout. Null if it has never run.",
+    )
+    last_precheck_at = serializers.DateTimeField(
+        read_only=True,
+        allow_null=True,
+        help_text=(
+            "When a scheduled run last evaluated this scout's pre-check. A skipped run writes no run "
+            "row, so this stays recent while `last_run_at` ages. Null if no pre-check has run."
+        ),
+    )
+    last_precheck_outcome = serializers.ChoiceField(
+        choices=SignalScoutConfig.PrecheckOutcome.choices,
+        read_only=True,
+        allow_null=True,
+        help_text=(
+            "The outcome of the latest scheduled pre-check: `run` (the query found something new), "
+            "`skip` (nothing new, so the run did not start), or `error` (the query failed and the run "
+            "started). Null if no pre-check has run."
+        ),
+    )
+    last_precheck_row_count = serializers.IntegerField(
+        read_only=True,
+        allow_null=True,
+        help_text=(
+            f"How many rows the latest scheduled pre-check returned, at most {PRECHECK_MAX_ROWS}. "
+            "Null if no pre-check has run."
+        ),
     )
     consecutive_failure_count = serializers.IntegerField(
         read_only=True,
@@ -2648,6 +4553,14 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
             "about once a day; a successful retry resumes it, and so does setting `enabled=true`."
         ),
     )
+    status_changed_by = serializers.SerializerMethodField(
+        help_text=(
+            "Who last moved `status`, when a person did it through this API. Null for a system "
+            "transition such as an automatic pause, for a row whose status never changed, and for "
+            "a caller that may not read member identities. Pair it with `status` to say who turned "
+            "a scout off, instead of only when it went off."
+        ),
+    )
     status_changed_at = serializers.DateTimeField(
         read_only=True,
         allow_null=True,
@@ -2656,6 +4569,15 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
             "(an `ignored` warning pauses about a week later unless someone engages with the scout's "
             "reports — opening one counts; a `no_output` warning only flags the scout); for the "
             "paused statuses it is when the scout was paused. Null if the status never changed."
+        ),
+    )
+    updated_at = serializers.DateTimeField(
+        read_only=True,
+        help_text=(
+            "When this config last changed: an edit through this API, or a status change the system "
+            "made such as an automatic pause. A scheduled run does not bump it — the coordinator "
+            "stamps `last_run_at` with a direct write — so this reads as when the scout was last "
+            "tuned rather than when it last ran."
         ),
     )
     auto_pause_exempt = serializers.BooleanField(
@@ -2681,7 +4603,56 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
         help_text=_SCOUT_TAGS_HELP_TEXT,
     )
     mcp_gateway_server_ids = _mcp_gateway_server_ids_field(read_only=True)
+    # Writable-shaped for the same reason as `tags`: a read-only array serializes as
+    # `readonly string[]`, which a client cannot hand straight back to the patch call.
+    repositories = _scout_repositories_field()
     write_scopes = _write_scopes_field(read_only=True)
+    report_actions = _report_actions_field(read_only=True)
+    max_report_actions_per_day = _max_report_actions_per_day_field(read_only=True)
+    max_messages_per_day = serializers.IntegerField(
+        read_only=True, allow_null=True, help_text=_MAX_MESSAGES_PER_DAY_HELP
+    )
+    message_cap = serializers.SerializerMethodField(
+        help_text=(
+            "The message limit this scout's runs apply in any 24 hours: `max_messages_per_day`, or the project "
+            "default when it is null, capped at the project's ceiling."
+        ),
+    )
+    message_cap_default = serializers.SerializerMethodField(
+        help_text="The project default message limit, which applies while `max_messages_per_day` is null."
+    )
+    message_cap_ceiling = serializers.SerializerMethodField(
+        help_text="The highest `max_messages_per_day` this project allows."
+    )
+    spend_limit_usd = _spend_limit_usd_field(read_only=True)
+    spend_limit_window = _spend_limit_window_field(read_only=True)
+    spend_in_window_usd = serializers.SerializerMethodField(
+        help_text=(
+            "What this scout spent in its current spend limit window, in USD. Null when no limit is set, "
+            "or when spend limits are not available on this project."
+        )
+    )
+    spend_limit_reached = serializers.SerializerMethodField(
+        help_text=(
+            "Whether this scout is at or over its spend limit. While it is, no new run starts, whether "
+            "scheduled, from Run now, or from a workflow. The scout stays enabled and runs again when "
+            "earlier spend leaves the window, or when the limit is raised or removed."
+        )
+    )
+    spend_limit_resumes_at = serializers.SerializerMethodField(
+        help_text=(
+            "The earliest time this scout's spend in its window drops below its limit if it spends nothing "
+            "more, so runs can start again. An estimate, because a run in progress can still add cost. Null "
+            "when the scout is under its limit, has none, or spend limits are not available on this project."
+        )
+    )
+    lifecycle_locked = serializers.BooleanField(read_only=True, help_text=_LIFECYCLE_LOCKED_HELP)
+    allowed_mcp_tools = _allowed_mcp_tools_field(read_only=True)
+    tool_preset = serializers.CharField(
+        read_only=True,
+        allow_null=True,
+        help_text="Preset used to select the saved tool list, custom for an explicit list, or null when unrestricted.",
+    )
 
     @extend_schema_field(OpenApiTypes.STR)
     def get_description(self, obj: SignalScoutConfig) -> str:
@@ -2696,6 +4667,97 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
         # the skill row is absent — a config with no skill row isn't a canonical scout.
         info = (self.context.get("skill_info") or {}).get(obj.skill_name)
         return info.origin if info else "custom"
+
+    @extend_schema_field(serializers.ChoiceField(choices=ScoutRole.choices))
+    def get_scout_role(self, obj: SignalScoutConfig) -> str:
+        # Same single-query `skill_info` map as `get_description`.
+        info = (self.context.get("skill_info") or {}).get(obj.skill_name)
+        return info.role if info else "specialist"
+
+    @extend_schema_field(serializers.ChoiceField(choices=ScoutRunBilling.choices))
+    def get_run_billing(self, obj: SignalScoutConfig) -> str:
+        # The runner's own check, so the label cannot disagree with the charge. Only system scout
+        # names reach the database, so a list costs a few queries at most.
+        exempt = scout_skill_spend_exempt(obj.team_id, obj.skill_name, None)
+        return ScoutRunBilling.INCLUDED.value if exempt else ScoutRunBilling.BILLED.value
+
+    def _message_cap(self, obj: SignalScoutConfig) -> ScoutMessageCap:
+        return resolve_scout_message_cap(obj.max_messages_per_day, _message_cap_layers(self.context, obj.team_id))
+
+    @extend_schema_field(OpenApiTypes.INT)
+    def get_message_cap(self, obj: SignalScoutConfig) -> int:
+        return self._message_cap(obj).limit
+
+    @extend_schema_field(OpenApiTypes.INT)
+    def get_message_cap_default(self, obj: SignalScoutConfig) -> int:
+        return self._message_cap(obj).default
+
+    @extend_schema_field(OpenApiTypes.INT)
+    def get_message_cap_ceiling(self, obj: SignalScoutConfig) -> int:
+        return self._message_cap(obj).ceiling
+
+    def _spend_limit_state(self, obj: SignalScoutConfig) -> ScoutSpendLimitState | None:
+        if not has_spend_limit(obj):
+            return None
+        # A list reads the spend of every row with a limit in one query, on the first row that needs it.
+        # A row with no state is cached too. With the flag off no row has one, and the batch must not be read again per row.
+        cache: dict[Any, ScoutSpendLimitState | None] = self.context.setdefault("_spend_limit_states", {})
+        if obj.pk not in cache:
+            batch = [obj]
+            if isinstance(self.parent, serializers.ListSerializer) and self.parent.instance is not None:
+                batch += [row for row in self.parent.instance if row.pk != obj.pk and row.pk not in cache]
+            states = spend_limit_states(batch, include_resumes_at=True)
+            cache.update({row.pk: states.get(row.pk) for row in batch})
+        return cache.get(obj.pk)
+
+    @extend_schema_field(serializers.FloatField(allow_null=True))
+    def get_spend_in_window_usd(self, obj: SignalScoutConfig) -> float | None:
+        state = self._spend_limit_state(obj)
+        return round(float(state.spend_in_window_usd), 4) if state else None
+
+    @extend_schema_field(OpenApiTypes.BOOL)
+    def get_spend_limit_reached(self, obj: SignalScoutConfig) -> bool:
+        state = self._spend_limit_state(obj)
+        return state.reached if state else False
+
+    @extend_schema_field(serializers.DateTimeField(allow_null=True))
+    def get_spend_limit_resumes_at(self, obj: SignalScoutConfig) -> datetime | None:
+        state = self._spend_limit_state(obj)
+        return state.resumes_at if state else None
+
+    def _effective_precheck(self, obj: SignalScoutConfig) -> EffectivePrecheck:
+        # Two fields read it, and the skill default reads the flag payload, so resolve it once per row.
+        cache: dict[Any, EffectivePrecheck] = self.context.setdefault("_effective_precheck_by_config", {})
+        if obj.pk not in cache:
+            cache[obj.pk] = resolve_effective_precheck(
+                obj, is_canonical=self.get_scout_origin(obj) == ScoutOrigin.CANONICAL.value
+            )
+        return cache[obj.pk]
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_effective_precheck_query(self, obj: SignalScoutConfig) -> str | None:
+        return self._effective_precheck(obj).query
+
+    @extend_schema_field(serializers.ChoiceField(choices=ScoutPrecheckQuerySource.choices))
+    def get_precheck_query_source(self, obj: SignalScoutConfig) -> str:
+        return self._effective_precheck(obj).source
+
+    @extend_schema_field(ScoutDeprecationSerializer(allow_null=True))
+    def get_deprecation(self, obj: SignalScoutConfig) -> dict[str, Any] | None:
+        # Same single-query `skill_info` map as `get_description`. The marker is read off the
+        # project's own skill row rather than from disk, so a scout the project forked — whose row
+        # the sync stops writing — never reads as retiring.
+        info = (self.context.get("skill_info") or {}).get(obj.skill_name)
+        return info.deprecation if info else None
+
+    @extend_schema_field(UserBasicSerializer(allow_null=True))
+    def get_status_changed_by(self, obj: SignalScoutConfig) -> dict[str, Any] | None:
+        # Member PII, so it rides the same gate `owners` does: a scout sandbox token reads the
+        # roster through `scout-members-list`, and never learns who switched a scout off here.
+        if not self.context.get("may_read_member_identities", False):
+            return None
+        actor = obj.status_changed_by
+        return dict(UserBasicSerializer(actor).data) if actor else None
 
     @extend_schema_field(UserBasicSerializer(many=True))
     def get_owners(self, obj: SignalScoutConfig) -> list[dict[str, Any]]:
@@ -2712,11 +4774,16 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
             "id",
             "skill_name",
             "description",
+            "display_name",
             "scout_origin",
+            "scout_role",
+            "run_billing",
+            "deprecation",
             "owners",
             "enabled",
             "status",
             "pause_reason",
+            "managed_by",
             "emit",
             "run_interval_minutes",
             "run_cron_schedule",
@@ -2724,18 +4791,43 @@ class SignalScoutConfigSerializer(serializers.ModelSerializer):
             "structured_output_schema",
             "network_access",
             "model",
+            "custom_image_id",
             "mcp_gateway_server_ids",
+            "repositories",
             "write_scopes",
+            "report_actions",
+            "max_report_actions_per_day",
+            "max_messages_per_day",
+            "message_cap",
+            "message_cap_default",
+            "message_cap_ceiling",
+            "spend_limit_usd",
+            "spend_limit_window",
+            "spend_in_window_usd",
+            "spend_limit_reached",
+            "spend_limit_resumes_at",
+            "lifecycle_locked",
+            "allowed_mcp_tools",
+            "tool_preset",
+            "precheck_query",
+            "precheck_disabled",
+            "effective_precheck_query",
+            "precheck_query_source",
+            "last_precheck_at",
+            "last_precheck_outcome",
+            "last_precheck_row_count",
             "last_run_at",
             "consecutive_failure_count",
             "status_changed_at",
+            "status_changed_by",
             "auto_pause_exempt",
             "tags",
             "source_product",
             "source_id",
             "created_at",
+            "updated_at",
         ]
-        read_only_fields = ["id", "created_at"]
+        read_only_fields = ["id", "created_at", "updated_at"]
 
 
 def _validate_run_cron_schedule(value: str) -> str:
@@ -2783,9 +4875,146 @@ def _capture_auto_pause_reverted(
         )
 
 
-class SignalScoutConfigUpdateSerializer(serializers.ModelSerializer):
-    """Editable schedule, enablement, and emit posture for one scout config."""
+class _ScoutConfigCapabilityFieldsMixin(serializers.Serializer):
+    """What a scout may use, declared once for the create and the update body.
 
+    Both paths write the same config columns, so a field that differed between them would let a
+    scout be created with a capability its settings form could not show or edit.
+    """
+
+    model = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        max_length=200,
+        help_text=_SCOUT_MODEL_HELP,
+    )
+    custom_image_id = serializers.UUIDField(required=False, allow_null=True, help_text=_SCOUT_CUSTOM_IMAGE_HELP)
+    tags = _scout_tags_field()
+    structured_output_schema = StructuredOutputSchemaField(
+        required=False,
+        allow_null=True,
+        help_text=_STRUCTURED_OUTPUT_SCHEMA_HELP,
+    )
+    mcp_gateway_server_ids = _mcp_gateway_server_ids_field()
+    repositories = _scout_repositories_field()
+    write_scopes = _write_scopes_field()
+    report_actions = _report_actions_field()
+    max_report_actions_per_day = _max_report_actions_per_day_field()
+    max_messages_per_day = serializers.IntegerField(
+        required=False, allow_null=True, min_value=0, max_value=32767, help_text=_MAX_MESSAGES_PER_DAY_HELP
+    )
+    lifecycle_locked = serializers.BooleanField(required=False, help_text=_LIFECYCLE_LOCKED_HELP)
+    allowed_mcp_tools = _allowed_mcp_tools_field()
+    tool_preset = serializers.ChoiceField(
+        choices=ToolPreset.choices,
+        required=False,
+        help_text=(
+            "Expand this named preset into a saved tool list. Later preset changes do not alter the saved list. "
+            "Send this field or allowed_mcp_tools, never both. Requires the scouts-tool-access feature flag."
+        ),
+    )
+    precheck_query = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        trim_whitespace=False,
+        max_length=PRECHECK_MAX_QUERY_LENGTH,
+        help_text=_PRECHECK_QUERY_HELP,
+    )
+
+    def validate_allowed_mcp_tools(self, value: list[str] | None) -> list[str] | None:
+        return validate_allowed_mcp_tools(value)
+
+    def validate_tool_preset(self, value: str) -> str:
+        preset = next(preset for preset in get_scout_tool_catalogue().tool_presets if preset.name == value)
+        validate_allowed_mcp_tools(list(preset.tools))
+        return value
+
+    def validate(self, attrs: dict) -> dict:
+        if "allowed_mcp_tools" in attrs and "tool_preset" in attrs:
+            raise serializers.ValidationError("Send either tool_preset or allowed_mcp_tools, not both.")
+        return super().validate(attrs)
+
+    def validate_run_cron_schedule(self, value: str | None) -> str | None:
+        return _validate_run_cron_schedule(value) if value is not None else None
+
+    def validate_tags(self, value: list[str]) -> list[str]:
+        return _validate_scout_tags(value)
+
+    def validate_model(self, value: str | None) -> str | None:
+        return _validate_scout_model(value, self.context, current=self.instance.model if self.instance else None)
+
+    def validate_structured_output_schema(self, value: dict | None) -> dict | None:
+        if (
+            value is None
+            and isinstance(self.instance, SignalScoutConfig)
+            and self.instance.structured_output_schema is not None
+        ):
+            _refuse_clearing_shipped_schema(self.instance.skill_name)
+        return _validate_structured_output_schema(value)
+
+    def validate_mcp_gateway_server_ids(self, value: list[UUID]) -> list[str]:
+        return _normalize_mcp_gateway_server_ids(value)
+
+    def validate_repositories(self, value: list[str]) -> list[str]:
+        current = self.instance.repositories if isinstance(self.instance, SignalScoutConfig) else None
+        return validate_scout_repositories(value, self.context, current=current)
+
+    def validate_report_actions(self, value: list[str]) -> list[str]:
+        return _validate_report_actions(value)
+
+    def validate_write_scopes(self, value: list[str]) -> list[str]:
+        return _validate_write_scopes(value)
+
+    def validate_max_messages_per_day(self, value: int | None) -> int | None:
+        if value is None:
+            return value
+        if isinstance(self.instance, SignalScoutConfig):
+            # A stored value above a since-lowered ceiling is clamped at run time, so resending it must not block other edits.
+            if value == self.instance.max_messages_per_day:
+                return value
+            team_id = self.instance.team_id
+        else:
+            get_team = self.context.get("get_team")
+            # Some create paths pass a `team` object instead of the routed `get_team` lambda.
+            team = get_team() if callable(get_team) else self.context["team"]
+            team_id = team.parent_team_id or team.id
+        ceiling = resolve_scout_message_cap(value, _message_cap_layers(self.context, team_id)).ceiling
+        if value > ceiling:
+            raise serializers.ValidationError(
+                f"This project allows a scout at most {ceiling} messages a day. Set {ceiling} or less, or "
+                "leave it empty to use the project default."
+            )
+        return value
+
+    def validate_precheck_query(self, value: str | None) -> str | None:
+        return _validate_precheck_query(value)
+
+
+def _display_name_field() -> serializers.CharField:
+    """The scout's label, as written. Separate from the skill name, which stays its identity."""
+    return serializers.CharField(
+        required=False,
+        allow_blank=True,
+        trim_whitespace=True,
+        max_length=SignalScoutConfig.MAX_DISPLAY_NAME_LENGTH,
+        help_text=(
+            "Name shown wherever people identify this scout, written however you want it — spaces, "
+            "capitalization, and acronyms are kept as typed, and two scouts may share one. It does "
+            "not change the scout's skill name, which stays its identity, so renaming a scout keeps "
+            "its schedule, run history, notes, memory, and links. At most "
+            f"{SignalScoutConfig.MAX_DISPLAY_NAME_LENGTH} characters; blank means the scout has no "
+            "name of its own and is labelled from its skill name instead."
+        ),
+    )
+
+
+class SignalScoutConfigUpdateSerializer(_ScoutConfigCapabilityFieldsMixin, serializers.ModelSerializer):
+    """Editable display name, schedule, enablement, and emit posture for one scout config."""
+
+    display_name = _display_name_field()
+    precheck_disabled = serializers.BooleanField(required=False, help_text=_PRECHECK_DISABLED_HELP)
     enabled = serializers.BooleanField(
         required=False,
         help_text=(
@@ -2817,7 +5046,7 @@ class SignalScoutConfigUpdateSerializer(serializers.ModelSerializer):
             "apart. Set null to return to the rolling interval schedule."
         ),
     )
-    output_destinations = SignalScoutOutputDestinationsSerializer(
+    output_destinations = SignalScoutOutputDestinationsUpdateSerializer(
         required=False,
         help_text="Destinations that receive each finding or report this scout emits. Pass an empty object to disable delivery.",
     )
@@ -2839,44 +5068,79 @@ class SignalScoutConfigUpdateSerializer(serializers.ModelSerializer):
             "`no_output` quiet warning. Set it on watchdog scouts whose value is staying quiet."
         ),
     )
-    model = serializers.CharField(
-        required=False,
-        allow_null=True,
-        allow_blank=True,
-        max_length=200,
-        help_text=_SCOUT_MODEL_HELP,
-    )
-    tags = _scout_tags_field()
-    structured_output_schema = StructuredOutputSchemaField(
-        required=False,
-        allow_null=True,
-        help_text=_STRUCTURED_OUTPUT_SCHEMA_HELP,
-    )
-    mcp_gateway_server_ids = _mcp_gateway_server_ids_field()
-    write_scopes = _write_scopes_field()
 
-    def validate_run_cron_schedule(self, value: str | None) -> str | None:
-        return _validate_run_cron_schedule(value) if value is not None else None
+    spend_limit_usd = _spend_limit_usd_field()
+    spend_limit_window = _spend_limit_window_field()
+
+    suggestion_id = serializers.CharField(
+        required=False,
+        write_only=True,
+        max_length=64,
+        help_text=(
+            "Optional id of the canonical scout suggestion this request turns on. It records that the "
+            "scout came from that suggestion. An id this project's batch does not hold is ignored."
+        ),
+    )
+
+    def validate(self, attrs: dict) -> dict:
+        attrs = super().validate(attrs)
+        if "spend_limit_usd" in attrs or "spend_limit_window" in attrs:
+            stored = self.instance if isinstance(self.instance, SignalScoutConfig) else None
+            limit = attrs.get("spend_limit_usd", stored.spend_limit_usd if stored else None)
+            window = attrs.get("spend_limit_window", stored.spend_limit_window if stored else None)
+            if (limit is None) != (window is None):
+                raise serializers.ValidationError(
+                    {
+                        "spend_limit_usd" if limit is None else "spend_limit_window": (
+                            "Set spend_limit_usd and spend_limit_window together, or set both to null."
+                        )
+                    }
+                )
+            # Clearing the limit and resending the stored pair stay open with the flag off, so a
+            # project that leaves the preview can still remove a limit and edit other fields.
+            changed = (limit, window) != (
+                stored.spend_limit_usd if stored else None,
+                stored.spend_limit_window if stored else None,
+            )
+            if limit is not None and changed:
+                get_team = self.context.get("get_team")
+                team = get_team() if callable(get_team) else self.context.get("team")
+                if not isinstance(team, Team) or not scout_spend_limit_enabled(team):
+                    raise serializers.ValidationError(
+                        {"spend_limit_usd": "Scout spend limits are not available on this project yet."}
+                    )
+        return attrs
 
     def validate_output_destinations(self, value: dict) -> dict:
+        stored = self.instance.output_destinations if isinstance(self.instance, SignalScoutConfig) else None
+        if "messages" not in value and isinstance(stored, dict) and stored.get("messages"):
+            value = {**value, "messages": stored["messages"]}
+            # Turning Slack delivery off sends no `slack`. The kept routes send through the integration,
+            # so it stays, without its channel or members: reports stop posting and the routes keep working.
+            stored_slack = stored.get("slack")
+            if value.get("slack") is None and isinstance(stored_slack, dict) and "integration_id" in stored_slack:
+                value["slack"] = {"integration_id": stored_slack["integration_id"]}
         return _validate_output_destinations(value, self.context)
 
-    def validate_tags(self, value: list[str]) -> list[str]:
-        return _validate_scout_tags(value)
-
-    def validate_model(self, value: str | None) -> str | None:
-        return _validate_scout_model(value, self.context, current=self.instance.model if self.instance else None)
-
-    def validate_structured_output_schema(self, value: dict | None) -> dict | None:
-        return _validate_structured_output_schema(value)
-
-    def validate_mcp_gateway_server_ids(self, value: list[UUID]) -> list[str]:
-        return _normalize_mcp_gateway_server_ids(value)
-
-    def validate_write_scopes(self, value: list[str]) -> list[str]:
-        return _validate_write_scopes(value)
-
     def update(self, instance: SignalScoutConfig, validated_data: dict) -> SignalScoutConfig:
+        if "auto_pause_exempt" in validated_data:
+            validated_data["auto_pause_exempt_by_role"] = False
+        output_destinations = validated_data.get("output_destinations")
+        current_slack = instance.output_destinations.get("slack") if instance.output_destinations else None
+        incoming_slack = output_destinations.get("slack") if output_destinations else None
+        if (
+            isinstance(current_slack, dict)
+            and current_slack.get("thread_reports") is False
+            and isinstance(incoming_slack, dict)
+            and "thread_reports" not in incoming_slack
+        ):
+            incoming_slack["thread_reports"] = False
+        if (
+            isinstance(output_destinations, dict)
+            and "inbox" not in output_destinations
+            and not scout_lists_reports_in_inbox(instance.output_destinations)
+        ):
+            output_destinations["inbox"] = False
         # Re-anchor the coordinator's cron due-check only when the schedule actually changes —
         # an emit/enabled-only save must not defer an already-overdue scheduled run.
         schedule_fields = ("run_interval_minutes", "run_cron_schedule")
@@ -2900,6 +5164,16 @@ class SignalScoutConfigUpdateSerializer(serializers.ModelSerializer):
         # both of which re-check the enabled-scout cap — an unrelated edit must not sidestep that.
         if validated_data and instance.consecutive_failure_count:
             validated_data["consecutive_failure_count"] = 0
+        # A person who edits a background-managed scout takes it over, so the background coordinator
+        # must not change or remove it after this. An empty write is not an edit.
+        if validated_data and instance.managed_by == SignalScoutConfig.ManagedBy.BACKGROUND:
+            if validated_data.get("enabled") is False and instance.enabled:
+                request = self.context.get("request")
+                user = getattr(request, "user", None)
+                capture_background_scout_opted_out(
+                    config=instance, user=user if isinstance(user, User) else None, action=OPT_OUT_DISABLED
+                )
+            validated_data["managed_by"] = SignalScoutConfig.ManagedBy.TEAM
         if "enabled" in validated_data and validated_data["enabled"] != instance.enabled:
             target = (
                 SignalScoutConfig.Status.ACTIVE
@@ -2941,6 +5215,7 @@ class SignalScoutConfigUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = SignalScoutConfig
         fields = [
+            "display_name",
             "enabled",
             "emit",
             "run_interval_minutes",
@@ -2949,14 +5224,27 @@ class SignalScoutConfigUpdateSerializer(serializers.ModelSerializer):
             "structured_output_schema",
             "network_access",
             "model",
+            "custom_image_id",
             "auto_pause_exempt",
             "tags",
             "mcp_gateway_server_ids",
+            "repositories",
             "write_scopes",
+            "report_actions",
+            "max_report_actions_per_day",
+            "max_messages_per_day",
+            "spend_limit_usd",
+            "spend_limit_window",
+            "precheck_query",
+            "precheck_disabled",
+            "suggestion_id",
+            "lifecycle_locked",
+            "allowed_mcp_tools",
+            "tool_preset",
         ]
 
 
-class SignalScoutConfigOptionsSerializer(serializers.Serializer):
+class SignalScoutConfigOptionsSerializer(_ScoutConfigCapabilityFieldsMixin, serializers.Serializer):
     """Schedule, enablement, and delivery options accepted while creating a scout."""
 
     enabled = serializers.BooleanField(
@@ -3008,31 +5296,6 @@ class SignalScoutConfigOptionsSerializer(serializers.Serializer):
             "Takes precedence over `run_interval_minutes`; occurrences must be at least 30 minutes apart."
         ),
     )
-    model = serializers.CharField(
-        required=False,
-        allow_null=True,
-        allow_blank=True,
-        max_length=200,
-        help_text=_SCOUT_MODEL_HELP,
-    )
-    tags = _scout_tags_field()
-    structured_output_schema = StructuredOutputSchemaField(
-        required=False,
-        allow_null=True,
-        help_text=_STRUCTURED_OUTPUT_SCHEMA_HELP,
-    )
-
-    mcp_gateway_server_ids = _mcp_gateway_server_ids_field()
-    write_scopes = _write_scopes_field()
-
-    def validate_run_cron_schedule(self, value: str | None) -> str | None:
-        return _validate_run_cron_schedule(value) if value is not None else None
-
-    def validate_tags(self, value: list[str]) -> list[str]:
-        return _validate_scout_tags(value)
-
-    def validate_model(self, value: str | None) -> str | None:
-        return _validate_scout_model(value, self.context)
 
     def validate_output_destinations(self, value: dict) -> dict:
         context = self.context
@@ -3040,15 +5303,6 @@ class SignalScoutConfigOptionsSerializer(serializers.Serializer):
             team = context.get("team")
             context = {**context, "project_id": getattr(team, "project_id", None)}
         return _validate_output_destinations(value, context)
-
-    def validate_structured_output_schema(self, value: dict | None) -> dict | None:
-        return _validate_structured_output_schema(value)
-
-    def validate_mcp_gateway_server_ids(self, value: list[UUID]) -> list[str]:
-        return _normalize_mcp_gateway_server_ids(value)
-
-    def validate_write_scopes(self, value: list[str]) -> list[str]:
-        return _validate_write_scopes(value)
 
 
 class SignalScoutConfigCreateSerializer(SignalScoutConfigOptionsSerializer):
@@ -3058,30 +5312,125 @@ class SignalScoutConfigCreateSerializer(SignalScoutConfigOptionsSerializer):
     registered the row, the provided tunables are applied to it instead.
     """
 
+    display_name = _display_name_field()
+    output_destinations = SignalScoutRoutedOutputDestinationsSerializer(
+        required=False,
+        help_text="Destinations that receive each finding or report this scout emits. Empty by default.",
+    )
     skill_name = serializers.CharField(
         max_length=200,
         help_text=(
-            "The `signals-scout-*` skill to register a config for. The skill must already "
-            "exist on this project — author it via the skills store first."
+            "The skill to register a config for. Any valid skill name works — the config row is "
+            "what makes a skill a scout. The skill must already exist on this project — author it "
+            "via the skills store first."
         ),
     )
 
     def validate_skill_name(self, value: str) -> str:
-        # A config for a non-scout skill would never dispatch (the coordinator only considers
-        # `signals-scout-*` names), so reject it here instead of minting an invisible orphan.
-        if not value.startswith(SIGNALS_SCOUT_SKILL_PREFIX):
-            raise serializers.ValidationError(f"Scout skill names must start with '{SIGNALS_SCOUT_SKILL_PREFIX}'.")
+        # The generic skill-name contract first, not the stricter contract the sibling create
+        # serializer applies: this field names a skill the project already holds, and the harness
+        # seeds the canonical scouts under names the bundled fleet also uses. Nothing downstream
+        # re-checks it: the model column carries no validator, `create_skill` skips the pattern,
+        # and the view's existence check only proves a row exists. It is also what keeps scout
+        # names and the `pipeline:` note audiences disjoint (see `note_targets`).
+        value = validate_skill_name_value(value)
+        if error := reserved_scout_name_error(value):
+            raise serializers.ValidationError(error)
         return value
+
+
+class ScoutPrecheckReason(models.TextChoices):
+    ROWS = "rows"
+    NO_ROWS = "no_rows"
+    FALSE_VALUE = "false_value"
+    QUERY_ERROR = "query_error"
+
+
+class SignalScoutPrecheckTestRequestSerializer(serializers.Serializer):
+    precheck_query = serializers.CharField(
+        required=False,
+        allow_null=True,
+        allow_blank=True,
+        trim_whitespace=False,
+        max_length=PRECHECK_MAX_QUERY_LENGTH,
+        help_text=(
+            "HogQL `SELECT` to try, with the same `{since}`, `{now}` and `{interval_minutes}` placeholders "
+            "a saved pre-check gets. Omit it, or pass null or blank, to try the scout's effective query: "
+            "its own `precheck_query`, or the default its skill ships."
+        ),
+    )
+
+    def validate_precheck_query(self, value: str | None) -> str | None:
+        return _validate_precheck_query(value)
+
+
+class SignalScoutPrecheckTestSerializer(serializers.Serializer):
+    would_run = serializers.BooleanField(
+        help_text="Whether a scheduled run that started now would run the scout. False means it would skip the run."
+    )
+    reason = serializers.ChoiceField(
+        choices=ScoutPrecheckReason.choices,
+        help_text=(
+            "Why: `rows` (the query found rows), `no_rows` (it found none, so the run is skipped), "
+            "`false_value` (it returned one false value, so the run is skipped), or `query_error` (the "
+            "query failed, so the run starts as if there were no pre-check)."
+        ),
+    )
+    since = serializers.DateTimeField(
+        help_text="The value bound to `{since}`: the start of the last run that ran, or when the scout was created."
+    )
+    now = serializers.DateTimeField(help_text="The value bound to `{now}`.")
+    interval_minutes = serializers.IntegerField(
+        help_text=(
+            "The value bound to `{interval_minutes}`: the scout's rolling interval, or for a cron "
+            "schedule the gap in minutes between the fire times around now."
+        ),
+    )
+    row_count = serializers.IntegerField(
+        help_text=f"How many rows the query returned, at most {PRECHECK_MAX_ROWS}.",
+    )
+    columns = serializers.ListField(
+        child=serializers.CharField(),
+        help_text="The column names of the result, in order.",
+    )
+    rows_text = serializers.CharField(
+        help_text=(
+            "The rows as the scout reads them: one JSON object per line, cut before the text passes "
+            "the size limit. Empty when the query returned no rows or failed."
+        ),
+    )
+    error = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "Why the query failed, when it failed. A syntax or schema error is given as written; other "
+            "failures read as a general message. Null when the query ran."
+        ),
+    )
+    acting_user = UserBasicSerializer(
+        allow_null=True,
+        read_only=True,
+        help_text=(
+            "The member scheduled runs check the query as, when that is not you. The test runs with your "
+            "access, so a table you can read can still fail on a scheduled run, and the run then starts "
+            "as if there were no pre-check. Null when scheduled runs check it as you."
+        ),
+    )
 
 
 class SignalScoutCreateSerializer(serializers.Serializer):
     """Create a runnable custom scout and its config in one atomic request."""
 
+    display_name = _display_name_field()
     name = serializers.CharField(
+        required=False,
         max_length=64,
         help_text=(
-            "Unique scout name. Must start with `signals-scout-` and contain only lowercase letters, "
-            "numbers, and hyphens."
+            "Optional skill name for the scout — its permanent identifier, containing only "
+            "lowercase letters, numbers, and hyphens. Omit it and one is generated from "
+            "`display_name` (`My APM scout` becomes `my-apm-scout`), with a numeric suffix when "
+            "that name is taken. Pass it to pick the identifier yourself, or to keep a client "
+            "written before display names working unchanged. The `signals-scout-` prefix is "
+            "optional."
         ),
     )
     description = serializers.CharField(
@@ -3117,10 +5466,18 @@ class SignalScoutCreateSerializer(serializers.Serializer):
     )
 
     def validate_name(self, value: str) -> str:
-        value = validate_skill_name_value(value)
-        if not value.startswith(SIGNALS_SCOUT_SKILL_PREFIX):
-            raise serializers.ValidationError(f"Scout names must start with '{SIGNALS_SCOUT_SKILL_PREFIX}'.")
+        value = validate_new_skill_name_value(value)
+        if error := reserved_scout_name_error(value):
+            raise serializers.ValidationError(error)
         return value
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        # One of the two has to say what the scout is called. `name` alone is the pre-display-name
+        # client; `display_name` alone is the modern one, and the slug is derived from it. The
+        # error names `display_name` because that is the field a person fills in.
+        if not attrs.get("name") and not attrs.get("display_name"):
+            raise serializers.ValidationError({"display_name": "Give the scout a name."})
+        return attrs
 
     def validate_body(self, value: str) -> str:
         return validate_skill_body_size(value)
@@ -3155,6 +5512,29 @@ class SignalScoutCreateResponseSerializer(serializers.Serializer):
     config = SignalScoutConfigSerializer()
 
 
+class SignalScoutManualRunRequestSerializer(serializers.Serializer):
+    """Request body for an on-demand (`run now`) scout dispatch.
+
+    Every field is optional: a plain trigger sends no body at all.
+    """
+
+    note = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        max_length=MAX_RUN_NOTE_CHARS,
+        help_text=(
+            "Optional steering for this run only, such as 'focus on the checkout regression' or "
+            "'skip the staging traffic today'. The agent reads it alongside the scout's durable "
+            "notes and weighs it the same way: it directs attention, it never forces a finding. "
+            "Use it instead of leaving a scout note that would also steer every later scheduled "
+            "run. The note is kept on the run for history and is never read by another run. "
+            "Because the agent reads it verbatim while holding privileged tools, a run that "
+            "carries one needs `llm_skill:write` on top of `signal_scout:write`, plus editor "
+            "access to skills, the same bar as leaving a note."
+        ),
+    )
+
+
 class SignalScoutManualRunSerializer(serializers.Serializer):
     """Response for an on-demand (`run now`) scout dispatch.
 
@@ -3179,7 +5559,7 @@ class SignalScoutManualRunSerializer(serializers.Serializer):
 
 
 class ScoutLimitsSerializer(serializers.Serializer):
-    """A team's enforced scout run caps and current usage.
+    """A team's enforced scout caps and current usage.
 
     These are the values the coordinator actually applies at dispatch (resolved per-team override →
     fleet-wide default → code constant), so the UI can show the real throttle rather than what a
@@ -3199,6 +5579,9 @@ class ScoutLimitsSerializer(serializers.Serializer):
     runs_remaining_today = serializers.IntegerField(
         allow_null=True,
         help_text="Runs still allowed in the trailing 24h window (max_runs_per_day − runs_today), or null when uncapped.",
+    )
+    max_enabled_scouts = serializers.IntegerField(
+        help_text="Most scouts the project can have switched on at once. Enabling another past this is rejected.",
     )
 
 
@@ -3221,6 +5604,149 @@ class ScoutMetadataSerializer(serializers.Serializer):
     limits = ScoutLimitsSerializer(help_text="The team's enforced scout run caps and current usage.")
 
 
+# --- Tool catalogue ---------------------------------------------------------
+
+
+class ScoutToolCatalogueEntrySerializer(serializers.Serializer):
+    """One MCP tool, with what a scout would need to call it."""
+
+    name = serializers.CharField(
+        source="definition.name",
+        help_text="The tool's permanent identifier, for example `insight-get`. This is the name a scout calls.",
+    )
+    title = serializers.CharField(
+        source="definition.title", help_text="The label people read, for example `Get insight`."
+    )
+    summary = serializers.CharField(
+        source="definition.summary",
+        help_text=(
+            "One line on what the tool does. The tool's full description runs to several kilobytes on some "
+            "tools, so it is not part of this listing."
+        ),
+    )
+    category = serializers.CharField(
+        source="definition.category",
+        help_text="The product area the tool belongs to, for example `Error tracking`. Use it to group the listing.",
+    )
+    feature = serializers.CharField(
+        source="definition.feature",
+        help_text="The feature key the MCP server filters on, for example `error_tracking`. Narrower than `category`.",
+    )
+    required_scopes = serializers.ListField(
+        source="definition.required_scopes",
+        child=serializers.CharField(),
+        help_text="The API scopes a token must carry to call the tool. Empty for a tool that needs none.",
+    )
+    # Not `read_only`: that name is a DRF `Field` attribute, so a field declared under it
+    # shadows the base class and fails the typecheck.
+    is_read_only = serializers.BooleanField(
+        source="definition.read_only",
+        help_text="True when the tool only reads. A false value means the tool can change the project's data.",
+    )
+    requires_ai_consent = serializers.BooleanField(
+        source="definition.requires_ai_consent",
+        help_text="True when the tool is hidden until the project consents to AI features.",
+    )
+    holdable = serializers.BooleanField(
+        help_text=(
+            "True when a scout run can hold every scope the tool requires. A false value means no scout "
+            "reaches the tool, whatever it is granted, so it cannot be configured for one."
+        )
+    )
+    missing_scopes = serializers.ListField(
+        child=serializers.CharField(),
+        help_text=(
+            "Required scopes the baseline `signals_scout` preset does not carry. On a holdable tool these "
+            "are what the scout has to be granted, or the preset it has to opt into. On a tool that is not "
+            "holdable they include every scope no scout can reach, and can also include scopes a person can "
+            "grant. Compare them with `grantable_write_scopes` and `presets` to tell the two apart."
+        ),
+    )
+    feature_flag = serializers.CharField(
+        source="definition.feature_flag",
+        allow_null=True,
+        help_text=(
+            "Feature flag key that gates the tool, or null when the tool is always served. The flag resolves "
+            "per project, so evaluate it for the project you are configuring before you offer the tool."
+        ),
+    )
+    feature_flag_behavior = serializers.CharField(
+        source="definition.feature_flag_behavior",
+        allow_null=True,
+        help_text=(
+            "How `feature_flag` gates the tool: `enable` (served only while the flag is on) or `disable` "
+            "(served only while the flag is off). Null means the default, `enable`."
+        ),
+    )
+    feature_flag_variant = serializers.CharField(
+        source="definition.feature_flag_variant",
+        allow_null=True,
+        help_text="Variant of `feature_flag` the tool needs, or null when any truthy value serves it.",
+    )
+    hidden_when_flag_on = serializers.CharField(
+        source="definition.hidden_when_flag_on",
+        allow_null=True,
+        help_text="A second flag key that hides the tool while it is on, independent of `feature_flag`. Usually null.",
+    )
+    feature_entitlement = serializers.CharField(
+        source="definition.feature_entitlement",
+        allow_null=True,
+        help_text="Plan feature the organization must have for the tool to be served, or null when the tool is free.",
+    )
+
+
+class ScoutScopePresetSerializer(serializers.Serializer):
+    """A scope preset a scout run can be dispatched with."""
+
+    name = serializers.CharField(
+        help_text=(
+            "The preset's name. `signals_scout` is what every scout holds; `signals_scout_reports` adds the "
+            "report channel and is used only by a scout whose skill opted into it."
+        )
+    )
+    scopes = serializers.ListField(
+        child=serializers.CharField(),
+        help_text="Every scope a token minted from this preset carries, including the internal ones.",
+    )
+
+
+class ScoutToolPresetSerializer(serializers.Serializer):
+    name = serializers.CharField(help_text="Preset identifier accepted when saving a scout config.")
+    label = serializers.CharField(help_text="Human-readable preset name.")  # type: ignore[assignment]
+    tools = serializers.ListField(
+        child=serializers.CharField(),
+        help_text="Exact tool names expanded on save. A preset with non-holdable tools cannot be saved.",
+    )
+
+
+class ScoutToolCatalogueSerializer(serializers.Serializer):
+    """The MCP tool catalogue, with the scout scope postures to read it against."""
+
+    tools = ScoutToolCatalogueEntrySerializer(
+        many=True,
+        help_text=("Every catalogued MCP tool, ordered by name. Tools that a successor has replaced are left out."),
+    )
+    tool_presets = ScoutToolPresetSerializer(many=True, help_text="Tool selections expanded and validated on save.")
+    run_context_tools = serializers.SerializerMethodField(
+        help_text="Tools every scout run holds. Show these as always available, excluding them from saved selections."
+    )
+    presets = ScoutScopePresetSerializer(
+        many=True,
+        help_text="The scope presets a scout run can be dispatched with, and the scopes each one resolves to.",
+    )
+    grantable_write_scopes = serializers.ListField(
+        child=serializers.CharField(),
+        help_text=(
+            "The write scopes a person can grant to one scout from its settings. A scope outside this set "
+            "can never be added to a scout's token."
+        ),
+    )
+
+    @extend_schema_field(serializers.ListField(child=serializers.CharField()))
+    def get_run_context_tools(self, _obj: object) -> list[str]:
+        return sorted(SCOUT_RUN_CONTEXT_TOOLS)
+
+
 # --- Members (reviewer routing) --------------------------------------------
 
 
@@ -3233,6 +5759,61 @@ class ScoutMembersQuerySerializer(serializers.Serializer):
             "Case-insensitive substring filter over member email and first/last name. Use it to narrow a "
             "large project's roster to the owner you're trying to match instead of pulling every member."
         ),
+    )
+    team = serializers.CharField(
+        required=False,
+        help_text=(
+            "Team slug (case-insensitive, no `@org/` prefix), for example `team-desktop`. Narrows the roster "
+            "to the members on that team, maintainers first, so a slug from a scout note, CODEOWNERS, or an "
+            "owners file resolves to people you can route to. Returns an error, not an empty list, when "
+            "the project has no synced team roster or the roster holds no rows for the slug. Rosters sync "
+            "team by team, so a slug with no rows usually means that team is not synced here, not that it "
+            "does not exist."
+        ),
+    )
+
+
+class ScoutMemberTeamSerializer(serializers.Serializer):
+    """One team a member belongs to, from the project's synced team roster."""
+
+    provider = serializers.CharField(
+        help_text="Where the team is defined, for example `github`. Today every team comes from GitHub."
+    )
+    slug = serializers.CharField(help_text="The team's slug, lowercased. For example `team-desktop`.")
+    name = serializers.CharField(help_text="The team's display name. For example `Team Desktop`.")
+    is_maintainer = serializers.BooleanField(
+        help_text=(
+            "True when this member maintains the team. Prefer maintainers when you pick reviewers for a "
+            "team, and treat false as 'not known to maintain it': some rosters sync without roles."
+        )
+    )
+
+
+class ScoutMemberActivityObjectSerializer(serializers.Serializer):
+    type = serializers.CharField(help_text="The object type in snake case, such as `dashboard` or `feature_flag`.")
+    name = serializers.CharField(help_text="The latest name of the object.")
+
+
+class ScoutMemberActivitySerializer(serializers.Serializer):
+    """What one member worked on recently, from their activity summary."""
+
+    headline = serializers.CharField(allow_null=True, help_text="One line about the member's recent work.")
+    themes = serializers.ListField(
+        child=serializers.CharField(), help_text="The labels of the main threads of the member's recent work."
+    )
+    owned = ScoutMemberActivityObjectSerializer(
+        many=True,
+        help_text=f"Up to {MAX_MEMBER_ACTIVITY_OBJECTS} objects the member created or changed, the most edited first.",
+    )
+    watched = ScoutMemberActivityObjectSerializer(
+        many=True,
+        help_text=f"Up to {MAX_MEMBER_ACTIVITY_OBJECTS} objects the member opened on several days, the most opened "
+        "first. A member who only reads the work shows up here. A specific object here can support a reviewer "
+        "pick when the pick's `reason` names it.",
+    )
+    generated_at = serializers.DateTimeField(allow_null=True, help_text="When the summary was written.")
+    stale = serializers.BooleanField(
+        help_text="True when the summary waits for a rebuild in a newer format. Give a stale summary less weight."
     )
 
 
@@ -3251,10 +5832,112 @@ class ScoutMemberSerializer(serializers.Serializer):
     github_login = serializers.CharField(
         allow_null=True,
         help_text=(
-            "The member's resolved GitHub login (lowercased), already resolved server-side — put this value "
-            "in a report's `suggested_reviewers` once you've matched the finding's owner to this row. Null "
-            "when the member has no linked GitHub identity: a null-login member can't be routed to at all "
-            "(neither a login nor a uuid resolves), so pick a different owner or leave `suggested_reviewers` "
-            "empty."
+            "The member's resolved GitHub login (lowercased), already resolved server-side. Null when "
+            "the member has no linked GitHub account, which does not stop you routing to them: pass "
+            "their `user_uuid` in `suggested_reviewers` and the report reaches them. A null login only "
+            "means no draft PR can be opened as that person."
+        ),
+    )
+    teams = ScoutMemberTeamSerializer(
+        many=True,
+        help_text=(
+            "The teams this member is on, from the project's synced team roster. Empty when no roster is "
+            "synced, or when the member has no linked GitHub account, since the roster is keyed on that "
+            "login. The roster is a periodic snapshot, so it can lag the live team."
+        ),
+    )
+    activity = ScoutMemberActivitySerializer(
+        allow_null=True,
+        required=False,
+        default=None,
+        help_text=(
+            "What the member worked on recently. Use it as context to check against the report, not as proof: "
+            "general activity is not evidence that the member owns the affected work. Filled only when the call "
+            f"passes `search` or `team` and returns at most {MAX_MEMBERS_WITH_ACTIVITY} members. Null when the "
+            "member has no ready summary, or when activity summaries are not available for this project."
+        ),
+    )
+
+
+class ScoutReportDiscussionsQuerySerializer(serializers.Serializer):
+    """Query params for `scout-report-discussions-list`."""
+
+    report_id = serializers.UUIDField(
+        required=False,
+        help_text="Narrow to discussions on one report. Returns nothing for a report your scout never emitted or edited.",
+    )
+    since = serializers.DateTimeField(
+        required=False,
+        help_text=(
+            "Only discussions started or updated at or after this time, so a discussion that began earlier "
+            f"but concluded since is included. Defaults to {DEFAULT_DISCUSSIONS_SINCE.days} days ago. Pass the "
+            "`completed_at` of your newest completed run to read only what changed since then."
+        ),
+    )
+    limit = serializers.IntegerField(
+        required=False,
+        min_value=1,
+        max_value=MAX_DISCUSSIONS_LIMIT,
+        default=DEFAULT_DISCUSSIONS_LIMIT,
+        help_text=f"Maximum rows to return, newest first. Defaults to {DEFAULT_DISCUSSIONS_LIMIT}.",
+    )
+
+
+class ScoutDiscussionStarterSerializer(serializers.Serializer):
+    """The project member who started a discussion."""
+
+    user_uuid = serializers.CharField(
+        help_text="The member's stable PostHog user UUID, the same `user_uuid` `scout-members-list` returns."
+    )
+    first_name = serializers.CharField(help_text="The member's first name (may be empty).")
+    last_name = serializers.CharField(help_text="The member's last name (may be empty).")
+
+
+class ScoutReportDiscussionSerializer(serializers.Serializer):
+    """One discussion a person opened on a report your scout emitted or edited."""
+
+    report_id = serializers.CharField(help_text="The report the discussion is about.")
+    report_title = serializers.CharField(help_text="The report's title, truncated.")
+    involvement = serializers.ChoiceField(
+        choices=ReportInvolvement.choices,
+        help_text="`authored` when your scout emitted the report, `edited` when it only edited it.",
+    )
+    source = serializers.ChoiceField(  # type: ignore[assignment]  # field named `source` shadows DRF Field.source
+        choices=DiscussionSource.choices,
+        help_text="`inbox` when the discussion started from Ask AI in the inbox, `slack` when it started from a reply in the report's Slack thread.",
+    )
+    task_id = serializers.CharField(help_text="The discussion task.")
+    created_at = serializers.DateTimeField(help_text="When the discussion started.")
+    active_at = serializers.DateTimeField(
+        help_text="When the discussion last changed, for example when a run wrote its summary. Rows sort by it, newest first."
+    )
+    status = serializers.CharField(
+        allow_null=True,
+        help_text="Status of the discussion's latest run, for example `in_progress` or `completed`. Null before it runs.",
+    )
+    task_summary = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "The latest run's summary of the conversation and its outcome. Null when no run has written one yet, "
+            "or when the summary could have been written by someone who may not steer scouts on this project. "
+            "For a `slack` discussion, other people in the public thread can shape the summary, so it is "
+            "returned when the person who started the discussion may steer scouts."
+        ),
+    )
+    question = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "For a `slack` discussion, the message that started it, in the person's own words. Null when that "
+            "person may not steer scouts on this project, or started a later Slack discussion on the same report. "
+            "Always null for an `inbox` discussion, because a scout note carried its question."
+        ),
+    )
+    started_by = ScoutDiscussionStarterSerializer(
+        allow_null=True,
+        help_text=(
+            "The member who opened the discussion: who opened Ask AI on an `inbox` discussion, or whose message "
+            "started a `slack` discussion. Not the author of `task_summary`: any project member can rewrite an "
+            "`inbox` summary, and others in a Slack thread can shape a `slack` one. Null when the discussion has "
+            "no creator, or when the creator no longer has access to this project."
         ),
     )

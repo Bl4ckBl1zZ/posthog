@@ -3,7 +3,7 @@
  * MCP service uses these Zod schemas for generated tool handlers.
  * To regenerate: hogli build:openapi
  *
- * PostHog API - MCP 10 enabled ops
+ * PostHog API - MCP 13 enabled ops
  * OpenAPI spec version: 1.0.0
  */
 import * as zod from 'zod'
@@ -88,6 +88,14 @@ export const HeatmapsListQueryParams = () => zod.object({
         .describe(
             "Number of hottest-first points to skip, for paging through cooler coordinates. Ignored for the 'scrolldepth' type."
         ),
+    timestamp_from: zod.iso
+        .datetime({ offset: true })
+        .optional()
+        .describe('Inclusive UTC instant. Supply with timestamp_to to override date bounds.'),
+    timestamp_to: zod.iso
+        .datetime({ offset: true })
+        .optional()
+        .describe('Exclusive UTC instant. Supply with timestamp_from to override date bounds.'),
     type: zod
         .string()
         .min(1)
@@ -198,6 +206,14 @@ export const HeatmapsEventsRetrieveQueryParams = () => zod.object({
         .describe(
             "JSON array of the heatmap coordinates to drill into, e.g. '[{\"x\": 0.5, \"y\": 100}]'. Each point needs 'x' (relative x, 0..1) and 'y' (absolute client-y pixels) matching values returned by the heatmaps list endpoint; an optional 'target_fixed' boolean matches fixed-position elements. Returns the individual session interactions behind those spots."
         ),
+    timestamp_from: zod.iso
+        .datetime({ offset: true })
+        .optional()
+        .describe('Inclusive UTC instant. Supply with timestamp_to to override date bounds.'),
+    timestamp_to: zod.iso
+        .datetime({ offset: true })
+        .optional()
+        .describe('Exclusive UTC instant. Supply with timestamp_from to override date bounds.'),
     type: zod
         .string()
         .min(1)
@@ -406,7 +422,7 @@ export const SavedRegenerateCreateParams = () => zod.object({
 })
 
 /**
- * Summarizes a project's web analytics over a lookback window (default 7 days): unique visitors, pageviews, sessions, bounce rate, and average session duration with period-over-period comparisons, plus the top 5 pages, top 5 traffic sources, and goal conversions.
+ * Summarizes a project's web analytics over the last `days` complete days, ending yesterday (default 7): unique visitors, pageviews, sessions, bounce rate, and average session duration compared with the equal-length period before, plus the top 5 pages, top 5 traffic sources, and goal conversions. Test accounts are excluded when the project's default says so; see `metadata.filter_test_accounts`.
  * @summary Summarize web analytics
  */
 export const WebAnalyticsWeeklyDigestParams = () => zod.object({
@@ -425,12 +441,100 @@ export const WebAnalyticsWeeklyDigestQueryParams = () => zod.object({
         .boolean()
         .default(webAnalyticsWeeklyDigestQueryCompareDefault)
         .describe(
-            'When true (default), include period-over-period change for each metric comparing against the prior equal-length period. Set to false to skip the comparison query (faster).'
+            'When true (default), include period-over-period change for each metric comparing against the `days` complete days before the window. Set to false to skip the comparison query (faster).'
         ),
     days: zod
         .number()
         .default(webAnalyticsWeeklyDigestQueryDaysDefault)
-        .describe('Lookback window in days (1–90). Defaults to 7.'),
+        .describe(
+            'Number of complete days to summarize (1–90), ending yesterday in the project timezone. Defaults to 7.'
+        ),
+})
+
+/**
+ * The project's own bot rules, in the order they are checked at query time.
+ * @summary List custom bot rules
+ */
+export const WebAnalyticsBotRulesListParams = () => zod.object({
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
+})
+
+/**
+ * Add one bot rule to the project. A rule combines one or more single-property conditions with AND or OR. A pattern is rejected if it cannot run, because a broken rule would break every query that classifies traffic for the project.
+ * @summary Create a custom bot rule
+ */
+export const WebAnalyticsBotRulesCreateParams = () => zod.object({
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
+})
+
+export const webAnalyticsBotRulesCreateBodyCombinerDefault = `AND`
+export const webAnalyticsBotRulesCreateBodyItemsItemIdMax = 100
+
+export const WebAnalyticsBotRulesCreateBody = () => zod.object({
+    name: zod
+        .string()
+        .describe(
+            'Label reported by the `Bot name` property when the rule matches. Also the operator for a rule on a bot PostHog does not know.'
+        ),
+    category: zod
+        .string()
+        .optional()
+        .describe(
+            "Reported by the `Traffic category` property. Defaults to 'custom'. A built-in category such as ai_crawler or search_crawler relabels the traffic type too."
+        ),
+    combiner: zod
+        .string()
+        .default(webAnalyticsBotRulesCreateBodyCombinerDefault)
+        .describe(
+            "How the conditions combine: 'AND' flags an event only when every condition matches, 'OR' when any one of them does."
+        ),
+    items: zod
+        .array(
+            zod.object({
+                id: zod
+                    .string()
+                    .max(webAnalyticsBotRulesCreateBodyItemsItemIdMax)
+                    .optional()
+                    .describe('Stable id for the condition. Generated when omitted.'),
+                key: zod
+                    .string()
+                    .describe(
+                        'Event property the condition reads. One of: $raw_user_agent, $ip, $lib, $host, $pathname, $current_url, $browser, $os, $browser_language, $screen_width, $screen_height, $geoip_country_code, $referrer, $referring_domain.'
+                    ),
+                matcher: zod
+                    .string()
+                    .describe(
+                        "How `pattern` is compared: 'contains' (case-insensitive substring), 'regex' (RE2), 'exact' (case-sensitive equality), or 'cidr' (an IP network range, only valid with the `$ip` property)."
+                    ),
+                pattern: zod
+                    .string()
+                    .describe(
+                        "Value matched against the property named by `key`. For 'cidr' this is a network range like 192.0.2.0\/24."
+                    ),
+            })
+        )
+        .describe('The conditions of this rule. Each one reads a single event property.'),
+})
+
+/**
+ * Remove one bot rule by its id. The built-in bot list is unaffected.
+ * @summary Delete a custom bot rule
+ */
+export const WebAnalyticsBotRulesDestroyParams = () => zod.object({
+    id: zod.string(),
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
 })
 
 /**

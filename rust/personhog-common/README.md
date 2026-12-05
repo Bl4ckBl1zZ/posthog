@@ -65,3 +65,9 @@ graph TB
 - N -> M pods (deployment handoff)
 - crashed pods/corrupted disks
 - ensures handoffs do not introduce split brain invariant or cause service interruptions amongst the different actors in the distributed system
+
+## Person CDC feeds (`cdc_parity`)
+
+`src/cdc_parity/` holds the rules for the two person CDC feeds that `personhog-publisher` produces, the `clickhouse_person_distinct_id` rows and the `person_merge_events`.
+It covers strict decoding of the wire shapes and the fold to end state: the highest version per distinct id, one merge target per person, and survivor chains.
+The test harness folds a published topic through it.

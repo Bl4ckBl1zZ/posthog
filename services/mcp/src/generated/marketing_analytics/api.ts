@@ -3,7 +3,7 @@
  * MCP service uses these Zod schemas for generated tool handlers.
  * To regenerate: hogli build:openapi
  *
- * PostHog API - MCP 10 enabled ops
+ * PostHog API - MCP 13 enabled ops
  * OpenAPI spec version: 1.0.0
  */
 import * as zod from 'zod'
@@ -290,6 +290,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -354,6 +355,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -413,6 +415,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -474,6 +477,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -532,6 +536,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -590,6 +595,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -619,6 +625,18 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 .optional(),
                                         }),
                                         zod.object({
+                                            cohort_deleted: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                                ),
+                                            cohort_missing: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                                ),
                                             cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                             key: zod
                                                 .literal('id')
@@ -655,6 +673,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -713,6 +732,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -771,6 +791,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -833,6 +854,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -891,6 +913,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -996,6 +1019,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1054,6 +1078,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1112,6 +1137,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1170,6 +1196,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1224,6 +1251,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1282,6 +1310,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1336,6 +1365,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1394,6 +1424,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1455,6 +1486,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -1520,6 +1552,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                             'in',
                                                                             'not_in',
                                                                             'is_cleaned_path_exact',
+                                                                            'is_cleaned_path_not_exact',
                                                                             'flag_evaluates_to',
                                                                             'semver_eq',
                                                                             'semver_neq',
@@ -1590,6 +1623,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -1655,6 +1689,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -1719,6 +1754,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -1835,6 +1871,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -2146,6 +2183,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -2210,6 +2248,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2269,6 +2308,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2330,6 +2370,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2388,6 +2429,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2446,6 +2488,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2475,6 +2518,18 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 .optional(),
                                         }),
                                         zod.object({
+                                            cohort_deleted: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                                ),
+                                            cohort_missing: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                                ),
                                             cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                             key: zod
                                                 .literal('id')
@@ -2511,6 +2566,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -2569,6 +2625,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2627,6 +2684,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2689,6 +2747,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2747,6 +2806,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2852,6 +2912,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2910,6 +2971,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -2968,6 +3030,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3026,6 +3089,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3080,6 +3144,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3138,6 +3203,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3192,6 +3258,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3250,6 +3317,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3311,6 +3379,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3376,6 +3445,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                             'in',
                                                                             'not_in',
                                                                             'is_cleaned_path_exact',
+                                                                            'is_cleaned_path_not_exact',
                                                                             'flag_evaluates_to',
                                                                             'semver_eq',
                                                                             'semver_neq',
@@ -3446,6 +3516,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -3511,6 +3582,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -3575,6 +3647,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -3691,6 +3764,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -3740,6 +3814,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                         schema_map: zod
                             .union([zod.record(zod.string(), zod.union([zod.string(), zod.unknown()])), zod.null()])
                             .optional(),
+                        use_in_recommendations: zod.union([zod.boolean(), zod.null()]).optional(),
                         version: zod.union([zod.number(), zod.null()]).optional(),
                     })
                     .describe(
@@ -3788,6 +3863,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -3852,6 +3928,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3911,6 +3988,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -3972,6 +4050,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4030,6 +4109,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4088,6 +4168,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4117,6 +4198,18 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 .optional(),
                                         }),
                                         zod.object({
+                                            cohort_deleted: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                                ),
+                                            cohort_missing: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                                ),
                                             cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                             key: zod
                                                 .literal('id')
@@ -4153,6 +4246,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -4211,6 +4305,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4269,6 +4364,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4331,6 +4427,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4389,6 +4486,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4494,6 +4592,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4552,6 +4651,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4610,6 +4710,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4668,6 +4769,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4722,6 +4824,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4780,6 +4883,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4834,6 +4938,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4892,6 +4997,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -4953,6 +5059,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -5018,6 +5125,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                             'in',
                                                                             'not_in',
                                                                             'is_cleaned_path_exact',
+                                                                            'is_cleaned_path_not_exact',
                                                                             'flag_evaluates_to',
                                                                             'semver_eq',
                                                                             'semver_neq',
@@ -5088,6 +5196,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -5153,6 +5262,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -5217,6 +5327,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -5333,6 +5444,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -5643,6 +5755,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -5707,6 +5820,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -5766,6 +5880,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -5827,6 +5942,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -5885,6 +6001,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -5943,6 +6060,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -5972,6 +6090,18 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 .optional(),
                                         }),
                                         zod.object({
+                                            cohort_deleted: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                                ),
+                                            cohort_missing: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                                ),
                                             cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                             key: zod
                                                 .literal('id')
@@ -6008,6 +6138,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -6066,6 +6197,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6124,6 +6256,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6186,6 +6319,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6244,6 +6378,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6349,6 +6484,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6407,6 +6543,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6465,6 +6602,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6523,6 +6661,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6577,6 +6716,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6635,6 +6775,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6689,6 +6830,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6747,6 +6889,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6808,6 +6951,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -6873,6 +7017,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                             'in',
                                                                             'not_in',
                                                                             'is_cleaned_path_exact',
+                                                                            'is_cleaned_path_not_exact',
                                                                             'flag_evaluates_to',
                                                                             'semver_eq',
                                                                             'semver_neq',
@@ -6943,6 +7088,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -7008,6 +7154,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -7072,6 +7219,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -7188,6 +7336,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -7237,6 +7386,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                         schema_map: zod
                             .union([zod.record(zod.string(), zod.union([zod.string(), zod.unknown()])), zod.null()])
                             .optional(),
+                        use_in_recommendations: zod.union([zod.boolean(), zod.null()]).optional(),
                         version: zod.union([zod.number(), zod.null()]).optional(),
                     })
                     .describe(
@@ -7287,6 +7437,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -7351,6 +7502,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7410,6 +7562,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7471,6 +7624,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7529,6 +7683,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7587,6 +7742,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7616,6 +7772,18 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 .optional(),
                                         }),
                                         zod.object({
+                                            cohort_deleted: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                                ),
+                                            cohort_missing: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                                ),
                                             cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                             key: zod
                                                 .literal('id')
@@ -7652,6 +7820,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -7710,6 +7879,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7768,6 +7938,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7830,6 +8001,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7888,6 +8060,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -7993,6 +8166,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8051,6 +8225,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8109,6 +8284,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8167,6 +8343,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8221,6 +8398,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8279,6 +8457,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8333,6 +8512,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8391,6 +8571,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8452,6 +8633,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -8517,6 +8699,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                             'in',
                                                                             'not_in',
                                                                             'is_cleaned_path_exact',
+                                                                            'is_cleaned_path_not_exact',
                                                                             'flag_evaluates_to',
                                                                             'semver_eq',
                                                                             'semver_neq',
@@ -8587,6 +8770,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -8652,6 +8836,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -8716,6 +8901,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -8832,6 +9018,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -9143,6 +9330,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -9207,6 +9395,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9266,6 +9455,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9327,6 +9517,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9385,6 +9576,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9443,6 +9635,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9472,6 +9665,18 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 .optional(),
                                         }),
                                         zod.object({
+                                            cohort_deleted: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                                ),
+                                            cohort_missing: zod
+                                                .union([zod.boolean(), zod.null()])
+                                                .optional()
+                                                .describe(
+                                                    'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                                ),
                                             cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                             key: zod
                                                 .literal('id')
@@ -9508,6 +9713,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -9566,6 +9772,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9624,6 +9831,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9686,6 +9894,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9744,6 +9953,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9849,6 +10059,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9907,6 +10118,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -9965,6 +10177,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -10023,6 +10236,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -10077,6 +10291,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -10135,6 +10350,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -10189,6 +10405,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -10247,6 +10464,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -10308,6 +10526,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -10373,6 +10592,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                             'in',
                                                                             'not_in',
                                                                             'is_cleaned_path_exact',
+                                                                            'is_cleaned_path_not_exact',
                                                                             'flag_evaluates_to',
                                                                             'semver_eq',
                                                                             'semver_neq',
@@ -10443,6 +10663,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -10508,6 +10729,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -10572,6 +10794,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -10688,6 +10911,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                                                         'in',
                                                         'not_in',
                                                         'is_cleaned_path_exact',
+                                                        'is_cleaned_path_not_exact',
                                                         'flag_evaluates_to',
                                                         'semver_eq',
                                                         'semver_neq',
@@ -10739,6 +10963,7 @@ export const MarketingAnalyticsConversionGoalsUpdatePartialUpdateBody = () => zo
                             .optional(),
                         table_name: zod.union([zod.string(), zod.null()]).optional(),
                         timestamp_field: zod.union([zod.string(), zod.null()]).optional(),
+                        use_in_recommendations: zod.union([zod.boolean(), zod.null()]).optional(),
                         version: zod.union([zod.number(), zod.null()]).optional(),
                     })
                     .describe(
@@ -11016,6 +11241,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -11080,6 +11306,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11139,6 +11366,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11200,6 +11428,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11258,6 +11487,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11316,6 +11546,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11345,6 +11576,18 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         .optional(),
                                 }),
                                 zod.object({
+                                    cohort_deleted: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                        ),
+                                    cohort_missing: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                        ),
                                     cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                     key: zod
                                         .literal('id')
@@ -11381,6 +11624,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -11439,6 +11683,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11497,6 +11742,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11559,6 +11805,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11617,6 +11864,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11720,6 +11968,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11778,6 +12027,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11836,6 +12086,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11894,6 +12145,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -11948,6 +12200,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -12006,6 +12259,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -12060,6 +12314,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -12118,6 +12373,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -12179,6 +12435,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -12244,6 +12501,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -12314,6 +12572,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -12379,6 +12638,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -12443,6 +12703,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -12555,6 +12816,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -12864,6 +13126,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -12928,6 +13191,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -12987,6 +13251,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13048,6 +13313,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13106,6 +13372,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13164,6 +13431,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13193,6 +13461,18 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         .optional(),
                                 }),
                                 zod.object({
+                                    cohort_deleted: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                        ),
+                                    cohort_missing: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                        ),
                                     cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                     key: zod
                                         .literal('id')
@@ -13229,6 +13509,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -13287,6 +13568,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13345,6 +13627,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13407,6 +13690,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13465,6 +13749,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13568,6 +13853,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13626,6 +13912,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13684,6 +13971,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13742,6 +14030,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13796,6 +14085,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13854,6 +14144,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13908,6 +14199,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -13966,6 +14258,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14027,6 +14320,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14092,6 +14386,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -14162,6 +14457,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -14227,6 +14523,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -14291,6 +14588,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -14403,6 +14701,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -14449,6 +14748,12 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                     .describe('Properties configurable in the interface'),
                 response: zod.union([zod.record(zod.string(), zod.unknown()), zod.null()]).optional(),
                 schema_map: zod.record(zod.string(), zod.union([zod.string(), zod.unknown()])),
+                use_in_recommendations: zod
+                    .union([zod.boolean(), zod.null()])
+                    .optional()
+                    .describe(
+                        "When true, Google Ads recommendations judge campaigns by this goal's conversions instead of the conversions Google Ads reports. Conversions from every marked goal are added together, so marking two goals the same person completes counts that person twice. Defaults to false."
+                    ),
                 version: zod
                     .union([zod.number(), zod.null()])
                     .optional()
@@ -14506,6 +14811,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -14570,6 +14876,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14629,6 +14936,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14690,6 +14998,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14748,6 +15057,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14806,6 +15116,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14835,6 +15146,18 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         .optional(),
                                 }),
                                 zod.object({
+                                    cohort_deleted: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                        ),
+                                    cohort_missing: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                        ),
                                     cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                     key: zod
                                         .literal('id')
@@ -14871,6 +15194,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -14929,6 +15253,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -14987,6 +15312,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15049,6 +15375,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15107,6 +15434,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15210,6 +15538,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15268,6 +15597,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15326,6 +15656,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15384,6 +15715,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15438,6 +15770,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15496,6 +15829,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15550,6 +15884,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15608,6 +15943,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15669,6 +16005,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -15734,6 +16071,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -15804,6 +16142,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -15869,6 +16208,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -15933,6 +16273,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -16045,6 +16386,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -16350,6 +16692,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -16414,6 +16757,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16473,6 +16817,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16534,6 +16879,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16592,6 +16938,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16650,6 +16997,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16679,6 +17027,18 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         .optional(),
                                 }),
                                 zod.object({
+                                    cohort_deleted: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                        ),
+                                    cohort_missing: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                        ),
                                     cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                     key: zod
                                         .literal('id')
@@ -16715,6 +17075,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -16773,6 +17134,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16831,6 +17193,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16893,6 +17256,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -16951,6 +17315,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17054,6 +17419,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17112,6 +17478,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17170,6 +17537,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17228,6 +17596,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17282,6 +17651,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17340,6 +17710,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17394,6 +17765,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17452,6 +17824,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17513,6 +17886,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -17578,6 +17952,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -17648,6 +18023,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -17713,6 +18089,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -17777,6 +18154,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -17889,6 +18267,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -17935,6 +18314,12 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                     .describe('Properties configurable in the interface'),
                 response: zod.union([zod.record(zod.string(), zod.unknown()), zod.null()]).optional(),
                 schema_map: zod.record(zod.string(), zod.union([zod.string(), zod.unknown()])),
+                use_in_recommendations: zod
+                    .union([zod.boolean(), zod.null()])
+                    .optional()
+                    .describe(
+                        "When true, Google Ads recommendations judge campaigns by this goal's conversions instead of the conversions Google Ads reports. Conversions from every marked goal are added together, so marking two goals the same person completes counts that person twice. Defaults to false."
+                    ),
                 version: zod
                     .union([zod.number(), zod.null()])
                     .optional()
@@ -17994,6 +18379,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -18058,6 +18444,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18117,6 +18504,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18178,6 +18566,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18236,6 +18625,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18294,6 +18684,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18323,6 +18714,18 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         .optional(),
                                 }),
                                 zod.object({
+                                    cohort_deleted: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                        ),
+                                    cohort_missing: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                        ),
                                     cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                     key: zod
                                         .literal('id')
@@ -18359,6 +18762,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -18417,6 +18821,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18475,6 +18880,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18537,6 +18943,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18595,6 +19002,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18698,6 +19106,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18756,6 +19165,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18814,6 +19224,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18872,6 +19283,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18926,6 +19338,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -18984,6 +19397,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -19038,6 +19452,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -19096,6 +19511,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -19157,6 +19573,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -19222,6 +19639,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -19292,6 +19710,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -19357,6 +19776,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -19421,6 +19841,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -19533,6 +19954,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -19839,6 +20261,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -19903,6 +20326,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -19962,6 +20386,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20023,6 +20448,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20081,6 +20507,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20139,6 +20566,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20168,6 +20596,18 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         .optional(),
                                 }),
                                 zod.object({
+                                    cohort_deleted: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort is deleted or does not exist.'
+                                        ),
+                                    cohort_missing: zod
+                                        .union([zod.boolean(), zod.null()])
+                                        .optional()
+                                        .describe(
+                                            'Set by the feature flag API when the cohort does not exist, so it cannot be restored.'
+                                        ),
                                     cohort_name: zod.union([zod.string(), zod.null()]).optional(),
                                     key: zod
                                         .literal('id')
@@ -20204,6 +20644,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -20262,6 +20703,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20320,6 +20762,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20382,6 +20825,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20440,6 +20884,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20543,6 +20988,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20601,6 +21047,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20659,6 +21106,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20717,6 +21165,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20771,6 +21220,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20829,6 +21279,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20883,6 +21334,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -20941,6 +21393,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -21002,6 +21455,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                         'in',
                                         'not_in',
                                         'is_cleaned_path_exact',
+                                        'is_cleaned_path_not_exact',
                                         'flag_evaluates_to',
                                         'semver_eq',
                                         'semver_neq',
@@ -21067,6 +21521,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                                     'in',
                                                                     'not_in',
                                                                     'is_cleaned_path_exact',
+                                                                    'is_cleaned_path_not_exact',
                                                                     'flag_evaluates_to',
                                                                     'semver_eq',
                                                                     'semver_neq',
@@ -21137,6 +21592,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -21202,6 +21658,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -21266,6 +21723,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                             'in',
                                                             'not_in',
                                                             'is_cleaned_path_exact',
+                                                            'is_cleaned_path_not_exact',
                                                             'flag_evaluates_to',
                                                             'semver_eq',
                                                             'semver_neq',
@@ -21378,6 +21836,7 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                                                 'in',
                                                 'not_in',
                                                 'is_cleaned_path_exact',
+                                                'is_cleaned_path_not_exact',
                                                 'flag_evaluates_to',
                                                 'semver_eq',
                                                 'semver_neq',
@@ -21426,6 +21885,12 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
                 schema_map: zod.record(zod.string(), zod.union([zod.string(), zod.unknown()])),
                 table_name: zod.string(),
                 timestamp_field: zod.string(),
+                use_in_recommendations: zod
+                    .union([zod.boolean(), zod.null()])
+                    .optional()
+                    .describe(
+                        "When true, Google Ads recommendations judge campaigns by this goal's conversions instead of the conversions Google Ads reports. Conversions from every marked goal are added together, so marking two goals the same person completes counts that person twice. Defaults to false."
+                    ),
                 version: zod
                     .union([zod.number(), zod.null()])
                     .optional()
@@ -21435,6 +21900,39 @@ export const MarketingAnalyticsConversionGoalsCreateCreateBody = () => zod.objec
         .describe('Wrapper for OpenAPI schema generation - one goal, in any of the three node shapes.')
         .describe(
             'The conversion goal. Must match one of the ConversionGoalFilter shapes: an events node, an actions node or a data warehouse node. conversion_goal_id is assigned by the server and any value sent is ignored.'
+        ),
+})
+
+/**
+ * @summary Read persisted conversion recommendations
+ */
+export const MarketingAnalyticsConversionRecommendationsRetrieveParams = () => zod.object({
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
+})
+
+/**
+ * @summary Start a conversion recommendation analysis
+ */
+export const MarketingAnalyticsConversionRecommendationsStartCreateParams = () => zod.object({
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
+})
+
+export const marketingAnalyticsConversionRecommendationsStartCreateBodyRefreshDefault = false
+
+export const MarketingAnalyticsConversionRecommendationsStartCreateBody = () => zod.object({
+    refresh: zod
+        .boolean()
+        .default(marketingAnalyticsConversionRecommendationsStartCreateBodyRefreshDefault)
+        .describe(
+            'False starts the first 30-day analysis once. True requests a new 14-day analysis; use only after an explicit user request.'
         ),
 })
 
@@ -21504,6 +22002,36 @@ export const MarketingAnalyticsExplainConversionGoalRetrieveQueryParams = () => 
         .describe('conversion_goal_id of the goal to explain, as returned by the conversion_goals list endpoint.'),
     date_from: zod.string().nullish().describe('ISO start; defaults to 30 days ago'),
     date_to: zod.string().nullish().describe('ISO end; defaults to now'),
+})
+
+/**
+ * Rank everything wrong with a team's marketing analytics setup into concrete suggestions, each carrying the evidence behind it and — where one exists — an `apply` operation to pass straight to apply_setup_ops, plus a `readiness` block saying which capabilities (cost, ROAS, cost per customer, retention by channel) are unlocked and which suggestion is blocking each. Prefer this over `diagnose` when the question is 'what should I fix next': diagnose explains what is wrong, setup_plan says what to do about it in a form you can act on. Read-only.
+ * @summary Get the marketing analytics setup plan
+ */
+export const MarketingAnalyticsSetupPlanRetrieveParams = () => zod.object({
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
+})
+
+export const marketingAnalyticsSetupPlanRetrieveQueryDateFromDefault = `-30d`
+
+export const marketingAnalyticsSetupPlanRetrieveQueryRefreshDefault = false
+
+export const MarketingAnalyticsSetupPlanRetrieveQueryParams = () => zod.object({
+    date_from: zod
+        .string()
+        .min(1)
+        .default(marketingAnalyticsSetupPlanRetrieveQueryDateFromDefault)
+        .describe(
+            "Window for campaign spend and the UTM catalogue, as a relative range (e.g. '-30d'); defaults to -30d"
+        ),
+    refresh: zod
+        .boolean()
+        .default(marketingAnalyticsSetupPlanRetrieveQueryRefreshDefault)
+        .describe('Re-run every check instead of serving a recent result. Use right after changing something.'),
 })
 
 /**

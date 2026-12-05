@@ -1,6 +1,8 @@
 use crate::authorizer::Signal;
-use crate::log_record::{override_timestamp, KafkaLogRow};
-use crate::service::{decode_body_if_gzip_magic, Service};
+use crate::log_record::{apply_timestamp_override, datetime_from_millis, KafkaLogRow};
+use crate::service::{
+    decode_body_if_gzip_magic, expansion_rejection, log_row_expanded_bytes, Service,
+};
 use axum::{
     extract::State,
     extract::{Path, Query},
@@ -9,7 +11,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as base64_standard, Engine};
 use bytes::Bytes;
-use chrono::{TimeZone, Utc};
+use chrono::Utc;
 use serde::{Deserialize, Deserializer};
 use serde_json::json;
 use std::collections::HashMap;
@@ -105,22 +107,6 @@ pub fn parse_datadog_tags(ddtags: Option<&str>) -> HashMap<String, String> {
     attributes
 }
 
-fn extract_token_from_auth_header(headers: &HeaderMap) -> Option<String> {
-    headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .map(|auth| {
-            // Support both "Bearer <token>" and just "<token>"
-            if let Some(token) = auth.strip_prefix("Bearer ") {
-                token.trim().to_string()
-            } else if let Some(token) = auth.strip_prefix("bearer ") {
-                token.trim().to_string()
-            } else {
-                auth.trim().to_string()
-            }
-        })
-}
-
 fn hex_to_base64(hex_str: &str) -> String {
     // Remove any 0x prefix if present
     let hex_str = hex_str.strip_prefix("0x").unwrap_or(hex_str);
@@ -172,16 +158,8 @@ pub fn datadog_log_to_kafka_row(
     let status = log.status.as_deref().or(query_params.status.as_deref());
     let (severity_text, severity_number) = normalize_datadog_severity(status);
 
-    let raw_timestamp = log
-        .timestamp
-        .and_then(|ts| {
-            // Datadog uses milliseconds since epoch
-            Utc.timestamp_millis_opt(ts).single()
-        })
-        .unwrap_or_else(Utc::now);
-
-    let (timestamp, original_timestamp) = override_timestamp(raw_timestamp);
-    let was_overridden = original_timestamp.is_some();
+    // Datadog uses milliseconds since epoch
+    let raw_timestamp = datetime_from_millis(log.timestamp);
 
     let service = log.service.or_else(|| query_params.service.clone());
     let hostname = log.hostname.or_else(|| query_params.hostname.clone());
@@ -237,9 +215,7 @@ pub fn datadog_log_to_kafka_row(
         attributes.insert(key.clone(), value.to_string());
     }
 
-    if let Some(original) = original_timestamp {
-        attributes.insert("$originalTimestamp".to_string(), original.to_rfc3339());
-    }
+    let (timestamp, was_overridden) = apply_timestamp_override(raw_timestamp, &mut attributes);
 
     let row = KafkaLogRow {
         uuid: Uuid::now_v7().to_string(),
@@ -300,28 +276,15 @@ pub async fn export_datadog_logs_http(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-    // Try to get token from: path, Authorization header, or query param
-    let token = match path_token {
-        Some(Path(t)) if !t.is_empty() => t,
-        _ => match extract_token_from_auth_header(&headers) {
-            Some(t) if !t.is_empty() => t,
-            _ => match query_params.token.as_deref() {
-                Some(t) if !t.is_empty() => t.to_string(),
-                _ => {
-                    error!("No token provided");
-                    return Err((
-                        StatusCode::UNAUTHORIZED,
-                        Json(json!({"error": "No token provided"})),
-                    ));
-                }
-            },
-        },
-    };
-
     // Datadog agents ship logs, so this shares the logs signal.
-    service.authorizer.authorize_token(&token, Signal::Logs)?;
+    let token = service.authorizer.authorize_from_path_header_or_query(
+        path_token.as_ref().map(|Path(token)| token.as_str()),
+        &headers,
+        query_params.token.as_deref(),
+        Signal::Logs,
+    )?;
 
-    tracing::Span::current().record("token", &token);
+    tracing::Span::current().record("token", token);
 
     let body = decode_body_if_gzip_magic(body, service.max_request_body_size_bytes)?;
 
@@ -339,17 +302,30 @@ pub async fn export_datadog_logs_http(
         },
     };
 
-    let results: Vec<(KafkaLogRow, bool)> = logs
-        .into_iter()
-        .map(|log| datadog_log_to_kafka_row(log, &query_params))
-        .collect();
+    let mut rows: Vec<KafkaLogRow> = Vec::with_capacity(logs.len());
+    let mut timestamps_overridden: u64 = 0;
+    let mut expanded_bytes: usize = 0;
+    for log in logs {
+        let (row, overridden) = datadog_log_to_kafka_row(log, &query_params);
+        expanded_bytes += log_row_expanded_bytes(&row);
+        if expanded_bytes > service.max_expanded_request_bytes {
+            return Err(expansion_rejection(service.max_expanded_request_bytes));
+        }
+        timestamps_overridden += u64::from(overridden);
+        rows.push(row);
+    }
 
-    let row_count = results.len();
-    let timestamps_overridden = results.iter().filter(|(_, overridden)| *overridden).count() as u64;
-    let rows: Vec<KafkaLogRow> = results.into_iter().map(|(row, _)| row).collect();
+    let row_count = rows.len();
     if let Err(e) = service
         .sink
-        .write(&token, rows, body.len() as u64, timestamps_overridden)
+        .write(
+            token,
+            rows,
+            body.len() as u64,
+            timestamps_overridden,
+            None,
+            None,
+        )
         .await
     {
         error!("Failed to send logs to Kafka: {}", e);

@@ -2,10 +2,12 @@
 
 import pytest
 
+from django.db import connection
+
 from asgiref.sync import sync_to_async
 from parameterized import parameterized_class
 
-from posthog.models import PropertyDefinition
+from posthog.models import Project, Team
 from posthog.temporal.cleanup_property_definitions.activities import (
     delete_property_definitions_from_clickhouse,
     delete_property_definitions_from_postgres,
@@ -21,15 +23,18 @@ from posthog.temporal.tests.cleanup_property_definitions.conftest import (
     insert_property_definition_to_ch,
 )
 
+from products.event_definitions.backend.models import PropertyDefinition
 from products.event_definitions.backend.models.event_property import EventProperty
 
 
-def create_property_definition(team, name: str, property_type: int) -> PropertyDefinition:
+def create_property_definition(
+    team, name: str, property_type: int, project: Project | None = None
+) -> PropertyDefinition:
     """Create a PropertyDefinition with the correct fields for the given type.
 
     GROUP type requires group_type_index to be set due to database constraint.
     """
-    kwargs = {"team": team, "name": name, "type": property_type}
+    kwargs = {"team": team, "name": name, "type": property_type, "project": project}
     if property_type == PropertyDefinition.Type.GROUP:
         kwargs["group_type_index"] = 0
     return PropertyDefinition.objects.create(**kwargs)
@@ -141,6 +146,44 @@ class TestDeletePropertyDefinitionsFromPostgres:
         assert await verify_other_remains()
 
     @pytest.mark.asyncio
+    async def test_deletes_the_retained_ee_rows_of_the_deleted_definitions(self):
+        @sync_to_async
+        def create_and_plant() -> tuple[str, str]:
+            deleted = create_property_definition(self.team, f"{self.prefix}_temp_prop", self.property_type)
+            kept = create_property_definition(self.team, f"{self.prefix}_kept_prop", self.property_type)
+            with connection.cursor() as cursor:
+                for definition in (deleted, kept):
+                    cursor.execute(
+                        "INSERT INTO ee_enterprisepropertydefinition (propertydefinition_ptr_id, description, updated_at, verified) "
+                        "VALUES (%s, 'old', now(), false)",
+                        [definition.pk],
+                    )
+            return str(deleted.pk), str(kept.pk)
+
+        deleted_id, kept_id = await create_and_plant()
+
+        await self.activity_environment.run(
+            delete_property_definitions_from_postgres,
+            DeletePostgresPropertyDefinitionsInput(
+                team_id=self.team.id,
+                pattern=f"^{self.prefix}_temp_.*",
+                property_type=self.property_type,
+            ),
+        )
+
+        @sync_to_async
+        def retained_ids() -> set[str]:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT propertydefinition_ptr_id::text FROM ee_enterprisepropertydefinition "
+                    "WHERE propertydefinition_ptr_id = ANY(%s::uuid[])",
+                    [[deleted_id, kept_id]],
+                )
+                return {row[0] for row in cursor.fetchall()}
+
+        assert await retained_ids() == {kept_id}
+
+    @pytest.mark.asyncio
     async def test_returns_zero_when_no_matches(self):
         result = await self.activity_environment.run(
             delete_property_definitions_from_postgres,
@@ -213,6 +256,37 @@ class TestDeletePropertyDefinitionsFromPostgres:
             other_team.delete()
 
         await cleanup()
+
+    @pytest.mark.asyncio
+    async def test_deletes_definition_another_environment_of_the_project_recorded(self, organization):
+        prop_name = f"{self.prefix}_sibling_prop"
+
+        @sync_to_async
+        def create_sibling_definition():
+            sibling_team = Team.objects.create(organization=organization, project=self.team.project, name="Sibling")
+            create_property_definition(sibling_team, prop_name, self.property_type, project=self.team.project)
+            return sibling_team
+
+        sibling_team = await create_sibling_definition()
+
+        result = await self.activity_environment.run(
+            delete_property_definitions_from_postgres,
+            DeletePostgresPropertyDefinitionsInput(
+                team_id=self.team.id,
+                pattern=f"^{self.prefix}_.*",
+                property_type=self.property_type,
+            ),
+        )
+
+        @sync_to_async
+        def sibling_definition_exists_then_cleanup():
+            exists = PropertyDefinition.objects.filter(team=sibling_team, name=prop_name).exists()
+            sibling_team.delete()
+            return exists
+
+        sibling_definition_exists = await sibling_definition_exists_then_cleanup()
+        assert result["property_definitions_deleted"] == 1
+        assert not sibling_definition_exists
 
     @pytest.mark.asyncio
     async def test_deletes_in_batches(self):

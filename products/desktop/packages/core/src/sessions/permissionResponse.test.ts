@@ -2,6 +2,7 @@ import type { SessionConfigOption } from "@agentclientprotocol/sdk";
 import type { PermissionRequest } from "@posthog/shared";
 import { describe, expect, it } from "vitest";
 import {
+  confirmsPersistentApproval,
   formatPermissionAnswerPrompt,
   getPermissionOptionMeta,
   isOtherPermissionOption,
@@ -102,6 +103,25 @@ describe("planPermissionResponse", () => {
     const plan = planPermissionResponse(permission, "allow");
     expect(plan.applyAllowAlwaysUpgrade).toBe(false);
   });
+
+  it.each(["allow_session", "network_1"])(
+    "preserves the session mode for the scoped %s grant",
+    (optionId) => {
+      const permission = makePermission([
+        {
+          optionId,
+          kind: "allow_always",
+          _meta: { preservePermissionMode: true },
+        },
+      ]);
+
+      expect(planPermissionResponse(permission, optionId)).toEqual({
+        applyAllowAlwaysUpgrade: false,
+        respondWithCustomInput: false,
+        resendPromptText: null,
+      });
+    },
+  );
 
   it("keeps auto mode when always allowing a tool", () => {
     const modeOption: SessionConfigOption = {
@@ -216,4 +236,39 @@ describe("formatPermissionAnswerPrompt", () => {
       ).toBeNull();
     },
   );
+});
+
+describe("confirmsPersistentApproval", () => {
+  const savedApproval = {
+    taskRunId: "run-1",
+    receivedAt: 0,
+    toolCall: { toolCallId: "tool-1", _meta: { persistsApproval: true } },
+    options: [
+      { optionId: "allow", name: "Approve", kind: "allow_once" },
+      { optionId: "reject", name: "No", kind: "reject_once" },
+    ],
+  } as PermissionRequest;
+
+  it.each([
+    {
+      label: "allowing a saved approval",
+      permission: savedApproval,
+      optionId: "allow",
+      expected: true,
+    },
+    {
+      label: "declining a saved approval",
+      permission: savedApproval,
+      optionId: "reject",
+      expected: false,
+    },
+    {
+      label: "allowing a run-scoped approval",
+      permission: { ...savedApproval, toolCall: { toolCallId: "tool-1" } },
+      optionId: "allow",
+      expected: false,
+    },
+  ])("is $expected when $label", ({ permission, optionId, expected }) => {
+    expect(confirmsPersistentApproval(permission, optionId)).toBe(expected);
+  });
 });

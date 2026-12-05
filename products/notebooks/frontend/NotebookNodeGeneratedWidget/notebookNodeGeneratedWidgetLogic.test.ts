@@ -5,13 +5,19 @@ import { expectLogic } from 'kea-test-utils'
 import { ApiError } from 'lib/api-error'
 import { JSONContent } from 'lib/components/RichContentEditor/types'
 import { lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
+import { notebookNodeStalenessLogic } from 'scenes/notebooks/Notebook/notebookNodeStalenessLogic'
+import { notebookRunLogic } from 'scenes/notebooks/Notebook/notebookRunLogic'
 import { NotebookNodeType } from 'scenes/notebooks/types'
 
 import { initKeaTests } from '~/test/init'
 
 import {
+    notebooksWidgetAttach,
     notebooksWidgetCancel,
     notebooksWidgetGenerate,
+    notebooksWidgetFork,
+    notebooksWidgetPin,
+    notebooksWidgetPublish,
     notebooksWidgetRevert,
     notebooksWidgetSource,
     notebooksWidgetStatus,
@@ -26,15 +32,20 @@ import type {
 import {
     formatWidgetElapsed,
     getWidgetDataDependencies,
+    getWidgetSourceFrameNames,
     getWidgetWorkingStatus,
     notebookNodeGeneratedWidgetLogic,
 } from './notebookNodeGeneratedWidgetLogic'
 import { DEFAULT_WIDGET_PROMPT } from './widgetModels'
 
 jest.mock('products/notebooks/frontend/generated/api', () => ({
+    notebooksWidgetAttach: jest.fn(),
     notebooksWidgetCancel: jest.fn(),
     notebooksWidgetFrame: jest.fn(),
     notebooksWidgetGenerate: jest.fn(),
+    notebooksWidgetFork: jest.fn(),
+    notebooksWidgetPin: jest.fn(),
+    notebooksWidgetPublish: jest.fn(),
     notebooksWidgetRevert: jest.fn(),
     notebooksWidgetSource: jest.fn(),
     notebooksWidgetStatus: jest.fn(),
@@ -47,18 +58,22 @@ function status(overrides: Partial<WidgetStatusApi> = {}): WidgetStatusApi {
         error_detail: null,
         artifact_url: null,
         frame_names: [],
+        input_bindings: {},
+        input_contract: [],
         current_version_id: null,
+        pinned_version_id: null,
         widget_id: null,
         instance_id: null,
         has_versions: false,
         active_job: null,
         security_review: null,
+        is_reusable: false,
         build_hash: null,
         ...overrides,
     }
 }
 
-const emptyVersions: WidgetVersionPageApi = { results: [], count: 0, next_offset: null }
+const emptyVersions: WidgetVersionPageApi = { results: [], count: 0, next: null, previous: null, next_offset: null }
 
 describe('notebookNodeGeneratedWidgetLogic', () => {
     const props = {
@@ -76,7 +91,11 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
     beforeEach(() => {
         initKeaTests()
         jest.mocked(notebooksWidgetCancel).mockReset()
+        jest.mocked(notebooksWidgetAttach).mockReset()
         jest.mocked(notebooksWidgetGenerate).mockReset()
+        jest.mocked(notebooksWidgetFork).mockReset()
+        jest.mocked(notebooksWidgetPin).mockReset()
+        jest.mocked(notebooksWidgetPublish).mockReset()
         jest.mocked(notebooksWidgetRevert).mockReset()
         jest.mocked(notebooksWidgetSource).mockReset()
         jest.mocked(notebooksWidgetStatus).mockReset()
@@ -104,6 +123,122 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         )
         expect(notebooksWidgetGenerate).not.toHaveBeenCalled()
     })
+
+    it.each(['pin', 'pin-history', 'follow'] as const)(
+        'keeps the rendered preview available when %s selects the same version',
+        async (operation) => {
+            const selectedId = operation === 'pin-history' ? 'version-0' : 'version-1'
+            const ready = status({
+                lifecycle_status: 'ready',
+                current_version_id: 'version-1',
+                artifact_url: 'https://example.com/widget.html',
+                is_reusable: true,
+                has_versions: true,
+            })
+            jest.mocked(notebooksWidgetStatus).mockResolvedValue(ready)
+            jest.mocked(notebooksWidgetPin).mockResolvedValue({
+                ...ready,
+                current_version_id: selectedId,
+                pinned_version_id: operation === 'follow' ? null : selectedId,
+            })
+            logic = notebookNodeGeneratedWidgetLogic(props)
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+            logic.actions.selectVersion(selectedId)
+            logic.actions.artifactAvailable()
+            await expectLogic(logic, () =>
+                operation === 'follow' ? logic.actions.followLatestVersion() : logic.actions.pinSelectedVersion()
+            ).toFinishAllListeners()
+            expect(logic.values.artifactLoading).toBe(false)
+            expect(logic.values.selectedVersionId).toBe(selectedId)
+        }
+    )
+
+    it('refreshes a running preview when an agent changes its persisted input bindings', async () => {
+        const ready = status({
+            lifecycle_status: 'ready',
+            current_version_id: 'version-1',
+            artifact_url: 'https://example.com/widget.html',
+            input_bindings: { revenue: { source: 'original_df' } },
+        })
+        jest.mocked(notebooksWidgetStatus).mockResolvedValue(ready)
+        logic = notebookNodeGeneratedWidgetLogic(props)
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+        const revision = logic.values.frameRevision
+        logic.actions.artifactAvailable()
+        jest.mocked(notebooksWidgetStatus).mockResolvedValue({
+            ...ready,
+            input_bindings: { revenue: { source: 'replacement_df' } },
+        })
+        await expectLogic(logic, () => logic.actions.loadStatus()).toFinishAllListeners()
+        expect(logic.values.frameRevision).toBe(revision + 1)
+        expect(logic.values.artifactLoading).toBe(true)
+        await expectLogic(logic, () => logic.actions.loadStatus()).toFinishAllListeners()
+        expect(logic.values.frameRevision).toBe(revision + 1)
+    })
+
+    it('forks the historical version selected in the preview', async () => {
+        const ready = status({
+            lifecycle_status: 'ready',
+            current_version_id: 'latest',
+            is_reusable: true,
+            has_versions: true,
+        })
+        jest.mocked(notebooksWidgetStatus).mockResolvedValue(ready)
+        jest.mocked(notebooksWidgetFork).mockResolvedValue(status({ current_version_id: 'forked' }))
+        logic = notebookNodeGeneratedWidgetLogic(props)
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+        logic.actions.selectVersion('historical')
+        await expectLogic(logic, () => logic.actions.forkReusableWidget()).toFinishAllListeners()
+        expect(notebooksWidgetFork).toHaveBeenCalledWith(
+            String(MOCK_TEAM_ID),
+            props.notebookShortId,
+            props.nodeId,
+            { version_id: 'historical' },
+            expect.anything()
+        )
+    })
+
+    it.each([
+        { isEditable: true, inputBindings: { revenue: { source: 'sales_df' } } },
+        { isEditable: false, inputBindings: { revenue: { source: 'sales_df' } } },
+        { isEditable: true, inputBindings: undefined },
+        { isEditable: false, inputBindings: undefined },
+    ])(
+        'attaches a saved widget written as MDX only for an editor ($isEditable, $inputBindings)',
+        async ({ isEditable, inputBindings }) => {
+            const widgetId = '00000000-0000-4000-8000-000000000042'
+            const attached = status({ instance_id: 'instance-42', widget_id: widgetId, is_reusable: true })
+            jest.mocked(notebooksWidgetStatus).mockResolvedValue(status())
+            jest.mocked(notebooksWidgetAttach).mockResolvedValue(attached)
+            logic = notebookNodeGeneratedWidgetLogic({
+                ...props,
+                isEditable,
+                reusableWidgetId: widgetId,
+                inputBindings,
+            })
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+            expect(logic.values.status?.widget_id).toBe(isEditable ? widgetId : null)
+            if (isEditable) {
+                expect(notebooksWidgetAttach).toHaveBeenCalledWith(
+                    String(MOCK_TEAM_ID),
+                    props.notebookShortId,
+                    props.nodeId,
+                    { widget_id: widgetId, version_id: null, input_bindings: inputBindings ?? {} },
+                    expect.objectContaining({
+                        signal: expect.anything(),
+                        headers: { 'X-PostHog-Widget-Auto-Attach': 'true' },
+                    })
+                )
+            } else {
+                expect(notebooksWidgetAttach).not.toHaveBeenCalled()
+            }
+            expect(notebooksWidgetGenerate).not.toHaveBeenCalled()
+        }
+    )
 
     it('persists a newly inserted widget before retrying its initial status', async () => {
         jest.mocked(notebooksWidgetStatus)
@@ -140,6 +275,57 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
 
         expect(logic.values.statusLoadError).toBe('The widget request timed out.')
         expect(logic.values.statusLoading).toBe(false)
+    })
+
+    it.each([
+        { operation: 'publish', reason: 'timeout' },
+        { operation: 'publish', reason: 'unmount' },
+        { operation: 'attach', reason: 'timeout' },
+        { operation: 'attach', reason: 'unmount' },
+    ])('cancels a pending $operation on $reason', async ({ operation, reason }) => {
+        jest.mocked(notebooksWidgetStatus).mockResolvedValue(status())
+        let requestSignal: AbortSignal | undefined
+        jest.mocked(operation === 'publish' ? notebooksWidgetPublish : notebooksWidgetAttach).mockImplementation(
+            (_projectId, _shortId, _nodeId, _body, options) =>
+                new Promise<never>((_resolve, reject) => {
+                    requestSignal = options?.signal ?? undefined
+                    requestSignal?.addEventListener('abort', () => reject(requestSignal?.reason), { once: true })
+                })
+        )
+        logic = notebookNodeGeneratedWidgetLogic({
+            ...props,
+            reusableWidgetId: operation === 'attach' ? '00000000-0000-4000-8000-000000000042' : undefined,
+        })
+        jest.mocked(notebooksWidgetStatus).mockResolvedValueOnce(status({ instance_id: 'existing' }))
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+        jest.useFakeTimers()
+        const requestFailed = jest.spyOn(logic.actions, operation === 'publish' ? 'publishFailed' : 'statusFailed')
+        if (operation === 'publish') {
+            logic.actions.setPublishName('Revenue chart')
+            logic.actions.publishReusableWidget()
+            expect(logic.values.publishInFlight).toBe(true)
+        } else {
+            logic.actions.loadStatus()
+            await jest.advanceTimersByTimeAsync(0)
+            expect(logic.values.statusLoading).toBe(true)
+        }
+
+        if (reason === 'unmount') {
+            logic.unmount()
+        } else {
+            await jest.advanceTimersByTimeAsync(30_000)
+        }
+        jest.useRealTimers()
+        await expectLogic(logic).toFinishAllListeners()
+
+        expect(requestSignal?.aborted).toBe(true)
+        if (reason === 'unmount') {
+            expect(requestFailed).not.toHaveBeenCalled()
+        } else {
+            expect(requestFailed).toHaveBeenCalledWith('The widget request timed out.')
+            expect(operation === 'publish' ? logic.values.publishInFlight : logic.values.statusLoading).toBe(false)
+        }
     })
 
     it('aborts outstanding widget requests when the node unmounts', async () => {
@@ -192,6 +378,9 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
 
             expect(notebooksWidgetStatus).not.toHaveBeenCalled()
             expect(logic.values.statusLoadError).toBe('This widget has an invalid identifier.')
+            logic.actions.setPublishName('Revenue chart')
+            await expectLogic(logic, () => logic.actions.publishReusableWidget()).toFinishAllListeners()
+            expect(notebooksWidgetPublish).not.toHaveBeenCalled()
         }
     )
 
@@ -223,6 +412,8 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         jest.mocked(notebooksWidgetVersions).mockResolvedValue({
             results: [version],
             count: 1,
+            next: null,
+            previous: null,
             next_offset: null,
         })
         logic = notebookNodeGeneratedWidgetLogic(props)
@@ -264,7 +455,13 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         }
         // The first status carries no version, matching a settings panel opened before generation.
         jest.mocked(notebooksWidgetStatus).mockResolvedValue(status())
-        jest.mocked(notebooksWidgetVersions).mockResolvedValue({ results: [firstVersion], count: 1, next_offset: null })
+        jest.mocked(notebooksWidgetVersions).mockResolvedValue({
+            results: [firstVersion],
+            count: 1,
+            next: null,
+            previous: null,
+            next_offset: null,
+        })
         logic = notebookNodeGeneratedWidgetLogic(props)
         logic.mount()
         await expectLogic(logic).toFinishAllListeners()
@@ -330,7 +527,13 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
                         resolveResetRequest = resolve
                     })
             )
-            .mockResolvedValueOnce({ results: [currentVersion], count: 1, next_offset: null })
+            .mockResolvedValueOnce({
+                results: [currentVersion],
+                count: 1,
+                next: null,
+                previous: null,
+                next_offset: null,
+            })
         logic = notebookNodeGeneratedWidgetLogic(props)
         logic.mount()
         await expectLogic(logic).toDispatchActions(['statusReceived'])
@@ -339,7 +542,7 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         logic.actions.loadVersions(true)
 
         logic.actions.statusReceived(readyStatus)
-        resolveInitialRequest({ results: [initialVersion], count: 1, next_offset: null })
+        resolveInitialRequest({ results: [initialVersion], count: 1, next: null, previous: null, next_offset: null })
         await expectLogic(logic).toFinishAllListeners()
 
         expect(notebooksWidgetVersions).toHaveBeenCalledTimes(1)
@@ -347,38 +550,181 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
 
         logic.actions.loadVersions(true)
         logic.actions.loadVersions(true)
-        resolveResetRequest({ results: [initialVersion], count: 1, next_offset: null })
+        resolveResetRequest({ results: [initialVersion], count: 1, next: null, previous: null, next_offset: null })
         await expectLogic(logic).toFinishAllListeners()
 
         expect(notebooksWidgetVersions).toHaveBeenCalledTimes(3)
         expect(logic.values.versions).toEqual([currentVersion])
     })
 
-    it('refreshes the signed preview URL before reloading the frame', async () => {
-        let resolveReload: (status: WidgetStatusApi) => void = () => undefined
-        jest.mocked(notebooksWidgetStatus)
-            .mockResolvedValueOnce(
-                status({ lifecycle_status: 'ready', artifact_url: 'https://example.com/widget-old.html' })
-            )
-            .mockImplementationOnce(
-                () =>
-                    new Promise((resolve) => {
-                        resolveReload = resolve
+    it.each(['manual', 'run all', 'source cell'] as const)(
+        'refreshes the signed preview URL after %s',
+        async (trigger) => {
+            const content: JSONContent = {
+                type: 'doc',
+                content: [
+                    {
+                        type: NotebookNodeType.SQLV2,
+                        attrs: { nodeId: 'source', returnVariable: 'revenue', code: 'SELECT {target} AS target' },
+                    },
+                ],
+            }
+            let resolveReload: (status: WidgetStatusApi) => void = () => undefined
+            jest.mocked(notebooksWidgetStatus)
+                .mockResolvedValueOnce(
+                    status({
+                        lifecycle_status: 'ready',
+                        artifact_url: 'https://example.com/widget-old.html',
+                        current_version_id: 'version-1',
+                        frame_names: ['revenue'],
                     })
+                )
+                .mockImplementationOnce(
+                    () =>
+                        new Promise((resolve) => {
+                            resolveReload = resolve
+                        })
+                )
+            logic = notebookNodeGeneratedWidgetLogic({ ...props, getContent: () => content })
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+
+            const staleness = notebookNodeStalenessLogic({ shortId: props.notebookShortId })
+            staleness.actions.nodeRunFinished('source', 'failed', content)
+            staleness.actions.nodeRunFinished('unrelated', 'done', content)
+            expect(notebooksWidgetStatus).toHaveBeenCalledTimes(1)
+            if (trigger === 'manual') {
+                logic.actions.refreshData()
+            } else if (trigger === 'source cell') {
+                staleness.actions.nodeRunFinished('source', 'done', content)
+            } else {
+                logic.actions.runFinished({
+                    run_id: 'run-1',
+                    status: 'done',
+                    trigger: 'ui',
+                    variables: [],
+                    cell_count: 1,
+                    current_index: 1,
+                    cells: [],
+                    created_at: '2026-01-01T00:00:00Z',
+                })
+            }
+            expect(logic.values.dataRefreshInFlight).toBe(true)
+            resolveReload(
+                status({
+                    lifecycle_status: 'ready',
+                    artifact_url: 'https://example.com/widget-new.html',
+                    current_version_id: 'version-1',
+                    frame_names: ['revenue'],
+                })
             )
-        logic = notebookNodeGeneratedWidgetLogic(props)
-        logic.mount()
-        await expectLogic(logic).toFinishAllListeners()
+            await expectLogic(logic).toFinishAllListeners()
 
-        logic.actions.refreshData()
-        expect(logic.values.dataRefreshInFlight).toBe(true)
-        resolveReload(status({ lifecycle_status: 'ready', artifact_url: 'https://example.com/widget-new.html' }))
-        await expectLogic(logic).toFinishAllListeners()
+            expect(logic.values.status?.artifact_url).toBe('https://example.com/widget-new.html')
+            expect(logic.values.frameRevision).toBe(1)
+            expect(logic.values.dataRefreshInFlight).toBe(false)
+        }
+    )
 
-        expect(logic.values.status?.artifact_url).toBe('https://example.com/widget-new.html')
-        expect(logic.values.frameRevision).toBe(1)
-        expect(logic.values.dataRefreshInFlight).toBe(false)
-    })
+    it.each(['done', 'failed'] as const)(
+        'refreshes a widget once when its source reruns before a stale chain ends with an unrelated %s cell',
+        async (lastCellStatus) => {
+            const content: JSONContent = {
+                type: 'doc',
+                content: ['source', 'unrelated'].map((nodeId) => ({
+                    type: NotebookNodeType.SQLV2,
+                    attrs: { nodeId, returnVariable: nodeId, code: 'SELECT 1' },
+                })),
+            }
+            const ready = status({
+                lifecycle_status: 'ready',
+                current_version_id: 'version-1',
+                frame_names: ['source'],
+            })
+            jest.mocked(notebooksWidgetStatus)
+                .mockResolvedValueOnce({ ...ready, artifact_url: 'https://example.com/old.html' })
+                .mockResolvedValueOnce({ ...ready, artifact_url: 'https://example.com/new.html' })
+            logic = notebookNodeGeneratedWidgetLogic({ ...props, getContent: () => content })
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+            const staleness = notebookNodeStalenessLogic({ shortId: props.notebookShortId })
+            staleness.actions.registerChainNode('source')
+            staleness.actions.registerChainNode('unrelated')
+            staleness.actions.markStaleNodeIds(['source', 'unrelated'])
+            staleness.actions.runStaleChain(content)
+
+            staleness.actions.nodeRunFinished('source', 'done', content)
+            expect(notebooksWidgetStatus).toHaveBeenCalledTimes(1)
+            staleness.actions.nodeRunFinished('unrelated', lastCellStatus, content)
+            await expectLogic(logic).toFinishAllListeners()
+
+            expect(notebooksWidgetStatus).toHaveBeenCalledTimes(2)
+            expect(logic.values.status?.artifact_url).toBe('https://example.com/new.html')
+        }
+    )
+
+    it.each([
+        ['failed', ['source'], 1],
+        ['interrupted', ['source'], 1],
+        ['failed', ['tail'], 0],
+        ['failed', ['source', 'tail'], 0],
+        ['failed', ['source', 'later'], 1],
+    ] as const)(
+        'refreshes eligible widget inputs after a %s notebook run (%j)',
+        async (statusAfterRun, frames, refreshes) => {
+            const cells = ['source', 'tail', 'later'].map((id) => ({
+                node_id: id,
+                cell_type: 'sql',
+                dataframe_name: id,
+            }))
+            const content: JSONContent = {
+                type: 'doc',
+                content: cells.map(({ node_id }) => ({
+                    type: NotebookNodeType.SQLV2,
+                    attrs: { nodeId: node_id, returnVariable: node_id, code: 'SELECT 1' },
+                })),
+            }
+            const ready = status({
+                lifecycle_status: 'ready',
+                current_version_id: 'version-1',
+                frame_names: [...frames],
+            })
+            jest.mocked(notebooksWidgetStatus)
+                .mockResolvedValueOnce({ ...ready, artifact_url: 'https://example.com/old.html' })
+                .mockResolvedValue({ ...ready, artifact_url: 'https://example.com/new.html' })
+            logic = notebookNodeGeneratedWidgetLogic({ ...props, getContent: () => content })
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+            const notebookRun = notebookRunLogic({ shortId: props.notebookShortId })
+            const running = {
+                run_id: 'run-1',
+                status: 'running',
+                trigger: 'ui',
+                variables: [],
+                cell_count: cells.length,
+                current_index: 0,
+                cells,
+                created_at: '2026-01-01T00:00:00Z',
+            }
+            notebookRun.actions.setRun(running)
+            const staleness = notebookNodeStalenessLogic({ shortId: props.notebookShortId })
+            staleness.actions.markStaleNodeIds(['source'])
+            staleness.actions.nodeRunFinished('source', 'done', content)
+            expect(notebooksWidgetStatus).toHaveBeenCalledTimes(1)
+
+            const terminal = {
+                ...running,
+                status: statusAfterRun,
+                cells: [{ ...cells[0], status: 'done' }, { ...cells[1], status: statusAfterRun }, cells[2]],
+            }
+            notebookRun.actions.setRun(terminal)
+            notebookRun.actions.runFinished(terminal)
+            await expectLogic(logic).toFinishAllListeners()
+
+            expect(logic.values.frameRevision).toBe(refreshes)
+            expect(notebooksWidgetStatus).toHaveBeenCalledTimes(1 + refreshes)
+        }
+    )
 
     it('reloads the preview when a newer status request supersedes the refresh', async () => {
         let resolveRefresh: (status: WidgetStatusApi) => void = () => undefined
@@ -477,10 +823,18 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         })
         jest.mocked(notebooksWidgetStatus).mockResolvedValue(readyStatus)
         jest.mocked(notebooksWidgetVersions)
-            .mockResolvedValueOnce({ results: [historicalVersion], count: 1, next_offset: null })
+            .mockResolvedValueOnce({
+                results: [historicalVersion],
+                count: 1,
+                next: null,
+                previous: null,
+                next_offset: null,
+            })
             .mockResolvedValueOnce({
                 results: [{ ...historicalVersion, artifact_url: 'https://example.com/widget-new.html' }],
                 count: 1,
+                next: null,
+                previous: null,
                 next_offset: null,
             })
         logic = notebookNodeGeneratedWidgetLogic(props)
@@ -533,6 +887,8 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         jest.mocked(notebooksWidgetVersions).mockResolvedValue({
             results: [previousVersion],
             count: 1,
+            next: null,
+            previous: null,
             next_offset: null,
         })
         logic = notebookNodeGeneratedWidgetLogic(props)
@@ -595,10 +951,18 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
             })
         )
         jest.mocked(notebooksWidgetVersions)
-            .mockResolvedValueOnce({ results: [previousVersion], count: 1, next_offset: null })
+            .mockResolvedValueOnce({
+                results: [previousVersion],
+                count: 1,
+                next: null,
+                previous: null,
+                next_offset: null,
+            })
             .mockResolvedValueOnce({
                 results: [failedVersion, { ...previousVersion, is_current: false }],
                 count: 2,
+                next: null,
+                previous: null,
                 next_offset: null,
             })
         logic = notebookNodeGeneratedWidgetLogic(props)
@@ -742,6 +1106,92 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         })
     })
 
+    it.each<{ frameName: string; inputBindings: WidgetStatusApi['input_bindings']; live: boolean }>([
+        { frameName: 'insight_df', inputBindings: {}, live: false },
+        { frameName: 'widget_input', inputBindings: { widget_input: { source: 'insight_df' } }, live: true },
+    ])(
+        'prepares $frameName before refreshing widget data and ignores repeated clicks',
+        async ({ frameName, inputBindings, live }) => {
+            let content: JSONContent = {
+                type: 'doc',
+                content: [{ type: NotebookNodeType.Query, attrs: { nodeId: 'insight', returnVariable: 'insight_df' } }],
+            }
+            let finishPreparation: () => void = () => undefined
+            const preparation = new Promise<void>((resolve) => {
+                finishPreparation = resolve
+            })
+            const prepareInsightDataframes = jest.fn(async () => {
+                await preparation
+                content = {
+                    type: 'doc',
+                    content: [
+                        {
+                            type: NotebookNodeType.Query,
+                            attrs: { nodeId: 'insight', returnVariable: 'insight_df', dataframeQuery: 'SELECT 1' },
+                        },
+                    ],
+                }
+            })
+            jest.mocked(notebooksWidgetStatus).mockResolvedValue(
+                status({
+                    lifecycle_status: 'ready',
+                    frame_names: [frameName],
+                    input_bindings: inputBindings,
+                    has_versions: true,
+                })
+            )
+            logic = notebookNodeGeneratedWidgetLogic({ ...props, getContent: () => content, prepareInsightDataframes })
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+
+            if (live) {
+                logic.actions.streamFrame(true)
+            }
+            logic.actions.runDataDependencies()
+            logic.actions.runDataDependencies()
+            expect(logic.values.dataRefreshInFlight).toBe(true)
+            expect(prepareInsightDataframes).toHaveBeenCalledTimes(1)
+            expect(prepareInsightDataframes).toHaveBeenCalledWith(['insight_df'])
+            expect(notebooksWidgetStatus).toHaveBeenCalledTimes(1)
+
+            finishPreparation()
+            await expectLogic(logic).toFinishAllListeners()
+            expect(props.persistNotebook).toHaveBeenCalledTimes(1)
+            expect(logic.values.updatedFrames).toEqual(live ? { [frameName]: 1 } : {})
+            expect(notebooksWidgetStatus).toHaveBeenCalledTimes(live ? 1 : 2)
+            expect(logic.values.runtimeError).toBeNull()
+            expect(logic.values.dataRefreshInFlight).toBe(false)
+        }
+    )
+
+    it('allows retrying widget data refresh after insight preparation fails', async () => {
+        const prepareInsightDataframes = jest.fn().mockRejectedValue(new Error('Preparation failed. Try again.'))
+        jest.mocked(notebooksWidgetStatus).mockResolvedValue(
+            status({ lifecycle_status: 'ready', frame_names: ['insight_df'], has_versions: true })
+        )
+        logic = notebookNodeGeneratedWidgetLogic({ ...props, prepareInsightDataframes })
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+        const toastError = jest.spyOn(lemonToast, 'error').mockReturnValue('toast-id')
+
+        await logic.asyncActions.runDataDependencies()
+        expect(logic.values.runtimeError).toBe('Preparation failed. Try again.')
+        expect(toastError).toHaveBeenCalledWith('Preparation failed. Try again.')
+        expect(logic.values.dataRefreshInFlight).toBe(false)
+        expect(props.persistNotebook).not.toHaveBeenCalled()
+        await logic.asyncActions.runDataDependencies()
+        expect(prepareInsightDataframes).toHaveBeenCalledTimes(2)
+    })
+
+    it('uses notebook-local dataframe names when resolving reusable widget dependencies', () => {
+        expect(
+            getWidgetSourceFrameNames(['customers', 'revenue'], {
+                customers: { source: 'enterprise_accounts' },
+                revenue: { source: 'monthly_revenue', hog: 'return rows' },
+            })
+        ).toEqual(['enterprise_accounts', 'monthly_revenue'])
+    })
+
     it('does not run a partial data chain when a widget frame has no matching cell', async () => {
         const content: JSONContent = {
             type: 'doc',
@@ -771,8 +1221,15 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
 
     it('loads the selected version source and queues an improvement from it', async () => {
         const versionId = '00000000-0000-0000-0000-000000000009'
+        const prepareInsightDataframes = jest.fn().mockResolvedValue(undefined)
         jest.mocked(notebooksWidgetStatus).mockResolvedValue(
-            status({ lifecycle_status: 'ready', current_version_id: versionId, has_versions: true })
+            status({
+                lifecycle_status: 'ready',
+                current_version_id: versionId,
+                has_versions: true,
+                frame_names: ['points'],
+                input_bindings: { points: { source: 'insight_df' } },
+            })
         )
         jest.mocked(notebooksWidgetVersions).mockResolvedValue({
             results: [
@@ -794,11 +1251,13 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
                 },
             ],
             count: 1,
+            next: null,
+            previous: null,
             next_offset: null,
         })
         jest.mocked(notebooksWidgetSource).mockResolvedValue({ source: 'export default function Widget() {}' })
         jest.mocked(notebooksWidgetGenerate).mockResolvedValue(status({ lifecycle_status: 'generating' }))
-        logic = notebookNodeGeneratedWidgetLogic(props)
+        logic = notebookNodeGeneratedWidgetLogic({ ...props, prepareInsightDataframes })
         logic.mount()
         await expectLogic(logic).toFinishAllListeners()
 
@@ -832,6 +1291,25 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
             expect.objectContaining({ signal: expect.anything() })
         )
         expect(logic.values.sourceModalOpen).toBe(false)
+        expect(prepareInsightDataframes.mock.calls).toEqual([[['insight_df']], []])
+    })
+
+    it('stops an improvement when a required insight cannot be prepared', async () => {
+        const versionId = '00000000-0000-0000-0000-000000000009'
+        const prepareInsightDataframes = jest.fn().mockRejectedValue(new Error('Preparation failed. Try again.'))
+        jest.mocked(notebooksWidgetStatus).mockResolvedValue(
+            status({ current_version_id: versionId, frame_names: ['insight_df'], has_versions: true })
+        )
+        logic = notebookNodeGeneratedWidgetLogic({ ...props, prepareInsightDataframes })
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        await logic.asyncActions.generateWidget('Use a darker background', 'claude-sonnet-4-6', 'improve', versionId)
+
+        expect(prepareInsightDataframes).toHaveBeenCalledWith(['insight_df'])
+        expect(notebooksWidgetGenerate).not.toHaveBeenCalled()
+        expect(logic.values.generationRequestLoading).toBe(false)
+        expect(logic.values.generationError).toBe('Preparation failed. Try again.')
     })
 
     it('waits for immutable version metadata before improving source', async () => {
@@ -860,7 +1338,13 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         jest.mocked(notebooksWidgetStatus).mockResolvedValue(
             status({ lifecycle_status: 'ready', current_version_id: currentVersionId, has_versions: true })
         )
-        jest.mocked(notebooksWidgetVersions).mockResolvedValue({ results: [], count: 0, next_offset: null })
+        jest.mocked(notebooksWidgetVersions).mockResolvedValue({
+            results: [],
+            count: 0,
+            next: null,
+            previous: null,
+            next_offset: null,
+        })
         jest.mocked(notebooksWidgetSource).mockResolvedValue({ source: 'export default function Widget() {}' })
         logic = notebookNodeGeneratedWidgetLogic(props)
         logic.mount()
@@ -949,7 +1433,7 @@ describe('notebookNodeGeneratedWidgetLogic', () => {
         logic.actions.generateWidget('Render a globe', 'claude-sonnet-4-6', 'initial')
         await expectLogic(logic).toFinishAllListeners()
 
-        expect(props.persistNotebook).toHaveBeenCalledTimes(1)
+        expect(props.persistNotebook).toHaveBeenCalledTimes(2)
         expect(notebooksWidgetGenerate).toHaveBeenCalledTimes(2)
         expect(jest.mocked(notebooksWidgetGenerate).mock.calls[1][3].generation_id).toBe(
             jest.mocked(notebooksWidgetGenerate).mock.calls[0][3].generation_id

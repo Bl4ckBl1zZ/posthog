@@ -1,17 +1,35 @@
 import { useActions, useValues } from 'kea'
 
 import { IconCheckCircle, IconCopy, IconInfo, IconWarning } from '@posthog/icons'
-import { LemonButton, LemonModal, LemonSwitch, Tooltip, lemonToast } from '@posthog/lemon-ui'
+import {
+    LemonBanner,
+    LemonButton,
+    LemonModal,
+    LemonSkeleton,
+    LemonSwitch,
+    Tooltip,
+    lemonToast,
+} from '@posthog/lemon-ui'
 
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { copyToClipboard } from 'lib/utils/copyToClipboard'
 import { twoFactorLogic } from 'scenes/authentication/two-factor-setup/twoFactorLogic'
-import { membersLogic } from 'scenes/organization/membersLogic'
 import { userLogic } from 'scenes/userLogic'
 
+import { membersLogic } from '~/models/membersLogic'
 import { UserType } from '~/types'
 
+import { QuillTwoFactorSettings } from './QuillTwoFactorSettings'
+
 export function TwoFactorSettings(): JSX.Element {
-    const { status, isDisable2FAModalOpen, isBackupCodesModalOpen } = useValues(twoFactorLogic)
+    const {
+        status,
+        statusLoadFailed,
+        isDisable2FAModalOpen,
+        isBackupCodesModalOpen,
+        generatingCodes,
+        generatingCodesLoading,
+    } = useValues(twoFactorLogic)
 
     const { updateUser } = useActions(userLogic)
     const { loadMemberUpdates } = useActions(membersLogic)
@@ -23,15 +41,70 @@ export function TwoFactorSettings(): JSX.Element {
         toggleDisable2FAModal,
         toggleBackupCodesModal,
     } = useActions(twoFactorLogic)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     const handleSuccess = (): void => {
         updateUser({})
         loadMemberUpdates()
     }
 
-    const hasTotp = status?.has_totp ?? false
-    const hasPasskeys = status?.has_passkeys ?? false
-    const passkeysEnabled = status?.passkeys_enabled_for_2fa ?? false
+    const confirmDisable2FA = (): void => {
+        disable2FA()
+        toggleDisable2FAModal(false)
+        handleSuccess()
+    }
+
+    const copyBackupCodes = (): void => {
+        if (generatingCodes) {
+            void copyToClipboard(generatingCodes.backup_codes.join('\n'), 'backup codes')
+        }
+    }
+
+    const togglePasskeysFor2FA = async (): Promise<void> => {
+        if (status?.has_passkeys) {
+            try {
+                await updateUser(
+                    {
+                        passkeys_enabled_for_2fa: !status.passkeys_enabled_for_2fa,
+                    } as Partial<UserType>,
+                    () => {
+                        // Reload 2FA status after successful update
+                        loadStatus()
+                    }
+                )
+            } catch (e: any) {
+                const { detail } = e as Record<string, any>
+                lemonToast.error(detail || 'Failed to update passkey 2FA setting')
+            }
+        }
+    }
+
+    if (todayRailNav) {
+        return (
+            <QuillTwoFactorSettings
+                onConfirmDisable2FA={confirmDisable2FA}
+                onCopyBackupCodes={copyBackupCodes}
+                onTogglePasskeysFor2FA={togglePasskeysFor2FA}
+            />
+        )
+    }
+
+    if (!status) {
+        return statusLoadFailed ? (
+            <LemonBanner type="error" action={{ children: 'Retry', onClick: () => loadStatus() }}>
+                Couldn't load your 2FA settings.
+            </LemonBanner>
+        ) : (
+            <div className="space-y-2">
+                <LemonSkeleton className="h-6 w-40" />
+                <LemonSkeleton className="h-32 w-full" />
+            </div>
+        )
+    }
+
+    const hasTotp = status.has_totp
+    const hasPasskeys = status.has_passkeys
+    const passkeysEnabled = status.passkeys_enabled_for_2fa
 
     return (
         <div className="flex flex-col items-start space-y-4">
@@ -42,15 +115,7 @@ export function TwoFactorSettings(): JSX.Element {
                     footer={
                         <>
                             <LemonButton onClick={() => toggleDisable2FAModal(false)}>Cancel</LemonButton>
-                            <LemonButton
-                                type="primary"
-                                status="danger"
-                                onClick={() => {
-                                    disable2FA()
-                                    toggleDisable2FAModal(false)
-                                    handleSuccess()
-                                }}
-                            >
+                            <LemonButton type="primary" status="danger" onClick={confirmDisable2FA}>
                                 Disable 2FA
                             </LemonButton>
                         </>
@@ -64,42 +129,42 @@ export function TwoFactorSettings(): JSX.Element {
             )}
 
             {isBackupCodesModalOpen && (
-                <LemonModal title="Backup Codes" onClose={() => toggleBackupCodesModal(false)}>
+                <LemonModal title="Backup codes" onClose={() => toggleBackupCodesModal(false)}>
                     <div className="deprecated-space-y-4 max-w-md">
-                        {status?.backup_codes?.length ? (
+                        {generatingCodes?.backup_codes.length ? (
                             <>
                                 <p>
                                     Save these backup codes in a secure location. Each code can only be used once to
-                                    sign in if you lose access to your authentication device.
+                                    sign in if you lose access to your authentication device. You won't be able to see
+                                    them again after you close this window.
                                 </p>
-                                <div className="bg-primary p-4 rounded font-mono deprecated-space-y-1 relative">
+                                <div className="ph-no-capture ph-replay-block bg-primary p-4 rounded font-mono deprecated-space-y-1 relative">
                                     <LemonButton
                                         icon={<IconCopy />}
                                         size="small"
                                         className="absolute top-4 right-4"
-                                        onClick={() => {
-                                            void copyToClipboard(status.backup_codes.join('\n') || '', 'backup codes')
-                                        }}
+                                        onClick={copyBackupCodes}
                                     >
                                         Copy
                                     </LemonButton>
-                                    {status.backup_codes.map((code) => (
+                                    {generatingCodes.backup_codes.map((code) => (
                                         <div key={code}>{code}</div>
                                     ))}
                                 </div>
                             </>
                         ) : (
-                            <div className="bg-primary p-4 rounded font-mono deprecated-space-y-1 relative">
-                                <p className="text-secondary mb-0">No backup codes generated</p>
-                            </div>
+                            <p>
+                                {status.backup_codes_remaining
+                                    ? `You have ${status.backup_codes_remaining} unused backup ${status.backup_codes_remaining === 1 ? 'code' : 'codes'}. Backup codes are only shown once, when you generate them. Generate new codes to replace them.`
+                                    : "You don't have any unused backup codes. Generate codes to sign in if you lose access to your authentication device."}
+                            </p>
                         )}
                         <LemonButton
                             type="primary"
-                            onClick={() => {
-                                generateBackupCodes()
-                            }}
+                            onClick={() => generateBackupCodes()}
+                            loading={generatingCodesLoading}
                         >
-                            {status?.backup_codes?.length ? 'Generate new codes' : 'Generate backup codes'}
+                            {status.backup_codes_remaining ? 'Generate new codes' : 'Generate backup codes'}
                         </LemonButton>
                     </div>
                 </LemonModal>
@@ -108,7 +173,7 @@ export function TwoFactorSettings(): JSX.Element {
             <div className="space-y-1">
                 {/* 2FA Status Indicator */}
                 <div className="mb-4 flex items-center deprecated-space-x-2">
-                    {status?.is_enabled ? (
+                    {status.is_enabled ? (
                         <>
                             <IconCheckCircle color="green" className="text-xl" />
                             <span className="font-medium">2FA enabled</span>
@@ -159,7 +224,7 @@ export function TwoFactorSettings(): JSX.Element {
                                             size="small"
                                             onClick={() => toggleBackupCodesModal(true)}
                                         >
-                                            View backup codes
+                                            Backup codes
                                         </LemonButton>
                                         <LemonButton
                                             type="secondary"
@@ -219,24 +284,7 @@ export function TwoFactorSettings(): JSX.Element {
                                             ? 'Add a passkey in Passkeys settings to enable this method'
                                             : undefined
                                     }
-                                    onChange={async () => {
-                                        if (hasPasskeys) {
-                                            try {
-                                                await updateUser(
-                                                    {
-                                                        passkeys_enabled_for_2fa: !passkeysEnabled,
-                                                    } as Partial<UserType>,
-                                                    () => {
-                                                        // Reload 2FA status after successful update
-                                                        loadStatus()
-                                                    }
-                                                )
-                                            } catch (e: any) {
-                                                const { detail } = e as Record<string, any>
-                                                lemonToast.error(detail || 'Failed to update passkey 2FA setting')
-                                            }
-                                        }
-                                    }}
+                                    onChange={togglePasskeysFor2FA}
                                     tooltip={
                                         hasPasskeys
                                             ? passkeysEnabled

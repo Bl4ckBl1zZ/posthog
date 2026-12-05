@@ -13,9 +13,17 @@ import {
     createAddLogFunction,
     getSensitiveValues,
     isSegmentPluginHogFunction,
+    redactError,
     redactSensitiveValues,
 } from '../utils'
-import { CdpFetchConfig, cdpTrackedFetch, getNextRetryTime, isFetchResponseRetriable } from '../utils/cdp-fetch'
+import {
+    CdpFetchConfig,
+    cdpTrackedFetch,
+    getNextRetryTime,
+    isFetchResponseRetriable,
+    parseRetryAfterMs,
+    readFetchResponseText,
+} from '../utils/cdp-fetch'
 import { createInvocationResult } from '../utils/invocation-utils'
 
 const pluginExecutionDuration = new Histogram({
@@ -125,6 +133,9 @@ const convertFetchResponse = <Data = unknown>(response: FetchResponse, text: str
         bytes: () => {
             throw new Error('Not implemented')
         },
+        textStream: () => {
+            throw new Error('Not implemented')
+        },
         blob: () => {
             throw new Error('Not implemented')
         },
@@ -148,7 +159,10 @@ export class SegmentDestinationExecutorService {
         invocation: CyclotronJobInvocationHogFunction
     ): Promise<CyclotronJobInvocationResult<CyclotronJobInvocationHogFunction>> {
         const result = createInvocationResult<CyclotronJobInvocationHogFunction>(invocation)
-        const addLog = createAddLogFunction(result.logs)
+        // Debug logs dump the resolved inputs and request options, which carry integration secrets and
+        // credential headers. The logs reach the test API response and stored function logs.
+        const sensitiveValues = getSensitiveValues(invocation.hogFunction, invocation.state.globals.inputs ?? {})
+        const addLog = createAddLogFunction(result.logs, sensitiveValues)
 
         // Upsert the tries count on the metadata
         const metadata = (invocation.queueMetadata as { tries: number }) || { tries: 0 }
@@ -157,6 +171,7 @@ export class SegmentDestinationExecutorService {
 
         // Indicates if a retry is possible. Once we have peformed 1 successful non-GET request, we can't retry.
         let retriesPossible = true
+        let retryAfterMs: number | undefined
 
         const segmentDestinationId = isSegmentPluginHogFunction(invocation.hogFunction)
             ? invocation.hogFunction.template_id
@@ -174,7 +189,6 @@ export class SegmentDestinationExecutorService {
 
             // All segment options are done as inputs
             const config = invocation.state.globals.inputs
-            const sensitiveValues = getSensitiveValues(invocation.hogFunction, config)
 
             if (config.debug_mode) {
                 addLog('debug', 'config', config)
@@ -304,7 +318,7 @@ export class SegmentDestinationExecutorService {
                         hogFunctionId: invocation.hogFunction.id,
                     })
 
-                    const fetchResponseText = (await fetchResponse?.text()) ?? 'unknown'
+                    const fetchResponseText = await readFetchResponseText(fetchResponse)
 
                     if (fetchError || !fetchResponse || fetchResponse.status >= 400) {
                         if (
@@ -329,6 +343,8 @@ export class SegmentDestinationExecutorService {
                                 fetchResponse?.status
                             } (${reportableResponseText}). ${retriesPossible ? 'Scheduling retry...' : ''}`
                         )
+
+                        retryAfterMs = parseRetryAfterMs(fetchResponse)
 
                         // If it's retriable and we have retries left, we can trigger a retry, otherwise we just pass through to the function
                         if (retriesPossible || (options?.throwHttpErrors ?? true)) {
@@ -380,6 +396,9 @@ export class SegmentDestinationExecutorService {
                 }
             }
         } catch (e) {
+            // A destination's own error can quote a credential. The error reaches the test API response
+            // and the stored invocation result.
+            e = redactError(e, sensitiveValues)
             if (e instanceof SegmentFetchError) {
                 if (retriesPossible) {
                     // We have retries left so we can trigger a retry
@@ -388,7 +407,8 @@ export class SegmentDestinationExecutorService {
                     result.invocation.queueScheduledAt = getNextRetryTime(
                         this.serverConfig.CDP_FETCH_BACKOFF_BASE_MS,
                         this.serverConfig.CDP_FETCH_BACKOFF_MAX_MS,
-                        metadata.tries
+                        metadata.tries,
+                        retryAfterMs
                     )
                     return result
                 }

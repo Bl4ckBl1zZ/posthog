@@ -31,7 +31,7 @@ from posthog.redis import get_client
 from posthog.storage import object_storage
 
 from products.context_layer.backend import repo_lint
-from products.context_layer.backend.models import ContextLayerConfig
+from products.context_layer.backend.models import ContextLayerConfig, WikiPageProposal
 from products.context_layer.backend.repo_lint import lint_repo
 from products.context_layer.backend.scaffold import generate_index, generate_project_indexes, write_default_structure
 
@@ -48,6 +48,7 @@ BUNDLE_MAX_OBJECTS = 500_000
 # sum across commits rather than the size of any one of them. A prose wiki lands
 # far below this; a bundle that exceeds it has to be split.
 BUNDLE_MAX_CUMULATIVE_TREE_BYTES = 1_000_000_000
+BUNDLE_MAX_MOUNT_BYTES = 100_000_000
 DREAM_BRANCH_RE = re.compile(r"dream/\d{4}-\d{2}-\d{2}")
 LOCK_TTL_MS = 60_000
 LOCK_RENEW_INTERVAL_SECONDS = 20.0
@@ -124,6 +125,12 @@ class BundleExport:
 
 
 @frozen
+class BundleContent:
+    content: bytes
+    head_sha: str
+
+
+@frozen
 class LandingStats:
     pages_added: int
     pages_modified: int
@@ -149,7 +156,7 @@ def _lock_key(organization_id: uuid.UUID | str) -> str:
 
 # Renewal and release must check ownership and act atomically: after TTL expiry
 # another writer may hold the key, and a plain get-then-expire/delete could
-# extend or drop that writer's lock. Same scripts as posthog/api/query_coalescer.py.
+# extend or drop that writer's lock.
 _RENEW_LOCK_SCRIPT = """
 if redis.call("get", KEYS[1]) == ARGV[1] then
     return redis.call("pexpire", KEYS[1], ARGV[2])
@@ -650,15 +657,45 @@ def _lint_incoming_commits(workdir: Path, base: str, tip: str) -> None:
     _run_git(["checkout", "--quiet", "--force", tip], cwd=workdir)
 
 
-def _assert_dream_paths(workdir: Path, base: str, tip: str) -> None:
-    changed: set[tuple[str, str]] = set()
+# Agent harnesses load these as instructions from whatever directory they read, so only the server writes them.
+INSTRUCTION_FILE_NAMES = frozenset({"agents.md", "agents.override.md", "claude.md", "claude.local.md", "gemini.md"})
+
+
+def is_instruction_file_path(path: str) -> bool:
+    return any(part.lower() in INSTRUCTION_FILE_NAMES for part in Path(path).parts)
+
+
+@frozen
+class ChangedPath:
+    status: str
+    path: str
+
+
+def _changed_paths(workdir: Path, base: str, tip: str) -> set[ChangedPath]:
+    changed: set[ChangedPath] = set()
     for sha in _run_git(["rev-list", "--reverse", f"{base}..{tip}"], cwd=workdir).split():
-        for line in _run_git(
-            ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", sha], cwd=workdir
-        ).splitlines():
-            status, _, path = line.partition("\t")
-            changed.add((status, path))
-    forbidden = sorted(path for status, path in changed if not _dream_may_edit(path, status=status))
+        # NUL-separated, because the line format C-quotes non-ASCII paths and would hide their real names.
+        fields = _run_git(
+            ["diff-tree", "--no-commit-id", "--name-status", "--no-renames", "-r", "-z", sha], cwd=workdir
+        ).split("\0")
+        changed.update(ChangedPath(status=status, path=path) for status, path in zip(fields[0::2], fields[1::2]))
+    return changed
+
+
+def _assert_instruction_files_untouched(workdir: Path, base: str, tip: str) -> None:
+    touched = sorted(
+        change.path
+        for change in _changed_paths(workdir, base, tip)
+        # Deleting a nested one stays open so a file planted before this guard can be cleaned up.
+        if is_instruction_file_path(change.path) and not (change.status == "D" and "/" in change.path)
+    )
+    if touched:
+        raise LintFailedError([f"{path} is maintained by the server and cannot be edited" for path in touched])
+
+
+def _assert_dream_paths(workdir: Path, base: str, tip: str) -> None:
+    changed = _changed_paths(workdir, base, tip)
+    forbidden = sorted(change.path for change in changed if not _dream_may_edit(change.path, status=change.status))
     if forbidden:
         raise BundleConflictError(
             "dreaming may edit context pages only; server-owned or structural paths changed: " + ", ".join(forbidden)
@@ -667,14 +704,21 @@ def _assert_dream_paths(workdir: Path, base: str, tip: str) -> None:
 
 def _dream_may_edit(path: str, *, status: str = "M") -> bool:
     parts = Path(path).parts
-    if not path.endswith(".md") or not parts or Path(path).name == "index.md":
+    if (
+        not path.endswith(".md")
+        or not parts
+        or any(part.lower() in {"index.md"} | INSTRUCTION_FILE_NAMES for part in parts)
+    ):
         return False
     if parts[0] in {"org", "areas", "decisions"}:
         return True
     return status == "M" and (
         len(parts) >= 3
         and parts[0] == "projects"
-        and (parts[2] == "overview.md" or (parts[2] == "spaces" and len(parts) == 4))
+        and (
+            parts[2] == "overview.md"
+            or (parts[2] in {"spaces", repo_lint.SLACK_CHANNELS_DIRECTORY} and len(parts) == 4)
+        )
     )
 
 
@@ -721,6 +765,7 @@ def land_commit_bundle(
             subject = _run_git(["log", "-1", "--format=%s"], cwd=workdir)
             _run_git(["commit", "--amend", "--quiet", "-m", subject, "-m", summary], cwd=workdir)
             rebased = _run_git(["rev-parse", "HEAD"], cwd=workdir)
+        _assert_instruction_files_untouched(workdir, DEFAULT_BRANCH, rebased)
         _lint_incoming_commits(workdir, DEFAULT_BRANCH, rebased)
         _run_git(["checkout", "--quiet", DEFAULT_BRANCH], cwd=workdir)
         _run_git(["merge", "--ff-only", "--quiet", rebased], cwd=workdir)
@@ -735,6 +780,7 @@ def land_dream_branch(
     *,
     branch: str,
     summary: str | None = None,
+    task_run_id: uuid.UUID | None = None,
 ) -> str:
     """Land a night's `dream/<YYYY-MM-DD>` branch as one two-parent merge commit
     (`dream: <date>`), keeping the branch ref, so every night stays trackable
@@ -758,6 +804,8 @@ def land_dream_branch(
             merge_args = ["merge", "--no-ff", "--quiet", "-m", f"dream: {branch.removeprefix('dream/')}"]
             if summary:
                 merge_args.extend(["-m", summary])
+            if task_run_id is not None:
+                merge_args.extend(["-m", f"Task-Run-Id: {task_run_id}"])
             _run_git([*merge_args, branch], cwd=workdir)
         except ContextLayerStoreError as error:
             raise BundleConflictError(f"the dream branch conflicts with the current head: {error}") from error
@@ -788,6 +836,7 @@ def purge_repo_history(organization_id: uuid.UUID | str, *, message: str = "Purg
     with repo_writer_lock(organization_id):
         head_sha = get_config(organization_id).head_sha
         try:
+            WikiPageProposal.objects.unscoped().filter(team__organization_id=organization_id).delete()
             _prune_bundles_except(organization_id, head_sha)
         except Exception:
             # The rewrite landed but old bundles with the purged content are
@@ -817,3 +866,22 @@ def get_bundle_export(organization_id: uuid.UUID | str, *, expiration_seconds: i
     if url is None:
         raise ContextLayerStoreError(f"could not presign the bundle for organization {organization_id}")
     return BundleExport(url=url, head_sha=config.head_sha)
+
+
+def read_bundle(organization_id: uuid.UUID | str) -> BundleContent:
+    config = get_config(organization_id)
+    key = bundle_key(organization_id, config.head_sha)
+    try:
+        head = object_storage.head_object_strict(key)
+        if head is None:
+            raise ContextLayerStoreError(f"no bundle for organization {organization_id} at {config.head_sha}")
+        if head["ContentLength"] > BUNDLE_MAX_MOUNT_BYTES:
+            raise ContextLayerStoreError(
+                f"bundle for organization {organization_id} is past the {BUNDLE_MAX_MOUNT_BYTES // 1_000_000} MB mount limit"
+            )
+        content = object_storage.read_bytes(key, missing_ok=True)
+    except object_storage.ObjectStorageError as error:
+        raise ContextLayerStoreError(f"could not read the bundle for organization {organization_id}") from error
+    if content is None:
+        raise ContextLayerStoreError(f"no bundle for organization {organization_id} at {config.head_sha}")
+    return BundleContent(content=content, head_sha=config.head_sha)

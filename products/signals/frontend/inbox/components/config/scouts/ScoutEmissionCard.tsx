@@ -1,3 +1,4 @@
+import { useValues } from 'kea'
 import { memo, useEffect, useRef, useState } from 'react'
 
 import { IconArrowRight, IconChevronDown, IconExternal } from '@posthog/icons'
@@ -10,8 +11,10 @@ import { addProjectIdIfMissing } from 'lib/utils/kea-router'
 import { urls } from 'scenes/urls'
 
 import { captureScoutAction } from '../../../inboxAnalytics'
+import { scoutFleetLogic } from '../../../logics/scoutFleetLogic'
 import { LinkedSignalReport, SignalScoutEmission, SignalScoutRunSummary } from '../../../types'
-import { prettifyScoutSkillName } from '../../../utils/scoutRunsWindow'
+import { useInboxReportDetailUrl } from '../../../utils/inboxReportUrls'
+import { scoutNameForSkill } from '../../../utils/scoutRunsWindow'
 import { SignalReportPriorityBadge } from '../../badges/SignalReportPriorityBadge'
 import { ScoutTimestamp } from './ScoutTimestamp'
 
@@ -27,7 +30,7 @@ function MonoId({ label, value }: { label: string; value: string }): JSX.Element
 
 /**
  * One emitted finding in the scout detail Signals section. Shares the collapse/expand grammar of
- * the run rows: a header (chevron · severity · confidence · timestamp) that stays visible, a 2-line
+ * the run rows: a header (chevron · severity · timestamp) that stays visible, a 2-line
  * markdown preview when collapsed, and the full markdown plus an id/task-run footer when expanded.
  *
  * `isDeepLinked` marks the finding the current `/inbox/scouts/<skill>/<finding>` URL points at — it
@@ -56,8 +59,10 @@ export const ScoutEmissionCard = memo(function ScoutEmissionCard({
     showScout?: boolean
 }): JSX.Element {
     const [expanded, setExpanded] = useState(isDeepLinked)
-    const confidencePercent = Math.round((emission.confidence ?? 0) * 100)
+    const { scoutNamesBySkill } = useValues(scoutFleetLogic)
+    const scoutName = scoutNameForSkill(scoutNamesBySkill, skillName)
     const cardRef = useRef<HTMLDivElement>(null)
+    const reportUrl = useInboxReportDetailUrl()
 
     // A deep-linked finding may mount after the URL is already settled (emissions load async), so
     // bring it into view and open it once it appears. Keyed on the finding id so re-selecting a
@@ -111,14 +116,7 @@ export const ScoutEmissionCard = memo(function ScoutEmissionCard({
                         className={`size-4 shrink-0 text-muted transition-transform ${expanded ? '' : '-rotate-90'}`}
                     />
                     <SignalReportPriorityBadge priority={emission.severity} />
-                    {showScout && (
-                        <span className="truncate text-xs font-medium text-default">
-                            {prettifyScoutSkillName(skillName)}
-                        </span>
-                    )}
-                    <span className="whitespace-nowrap text-[11px] text-muted tabular-nums">
-                        {confidencePercent}% confidence
-                    </span>
+                    {showScout && <span className="truncate text-xs font-medium text-default">{scoutName}</span>}
                     <span className="flex-1" />
                     <ScoutTimestamp time={emission.emitted_at} />
                 </button>
@@ -151,7 +149,7 @@ export const ScoutEmissionCard = memo(function ScoutEmissionCard({
 
                 {report && (
                     <Link
-                        to={urls.inboxReport('reports', report.id)}
+                        to={reportUrl(report.id)}
                         className="mt-2 inline-flex max-w-full items-center gap-1 rounded bg-primary-highlight px-2 py-0.5 text-xs font-medium text-primary"
                         onClick={() =>
                             captureScoutAction({
@@ -176,7 +174,7 @@ export const ScoutEmissionCard = memo(function ScoutEmissionCard({
                                 to={urls.inboxScout(skillName)}
                                 className="flex items-center gap-1 font-medium shrink-0"
                             >
-                                View {prettifyScoutSkillName(skillName)} <IconArrowRight className="size-3" />
+                                View {scoutName} <IconArrowRight className="size-3" />
                             </Link>
                         )}
                         {run.task_url && (

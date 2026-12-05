@@ -7,11 +7,11 @@ shape on this endpoint).
 
 from __future__ import annotations
 
+import uuid
 import base64
 import hashlib
 from datetime import datetime, timedelta
 
-from django.core.cache import cache
 from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.utils import timezone
@@ -21,22 +21,37 @@ import structlog
 from rest_framework.request import Request
 from rest_framework.response import Response
 
-from posthog.api.oauth.client_assertion import ClientAssertionError, extract_client_assertion, verify_client_assertion
+from posthog.api.oauth.client_assertion import (
+    PRIVATE_KEY_REQUIRED_MESSAGE,
+    UNREADABLE_CLIENT_ASSERTION_MESSAGE,
+    ClientAssertionError,
+    extract_client_assertion,
+    presents_client_assertion,
+    verify_client_assertion,
+)
 from posthog.api.oauth.client_auth import extract_client_credentials, verify_client_secret
-from posthog.models.oauth import OAuthAccessToken, OAuthApplication, OAuthRefreshToken
+from posthog.models.oauth import (
+    OAuthAccessToken,
+    OAuthApplication,
+    OAuthRefreshToken,
+    ProvisioningSigning,
+    lock_oauth_connection,
+)
 from posthog.models.user import User
 from posthog.models.utils import generate_random_oauth_access_token, generate_random_oauth_refresh_token
-from posthog.scopes import narrow_scopes_to_ceiling, scopes_within_ceiling
+from posthog.scopes.ceilings import narrow_scopes_to_ceiling, scopes_within_ceiling
 
 from ee.api.agentic_provisioning.analytics import capture_provisioning_event
 from ee.api.agentic_provisioning.constants import (
-    ACCESS_TOKEN_EXPIRY_SECONDS,
     AUTH_CODE_CACHE_PREFIX,
     PARTNER_TOKEN_EXPIRY_SECONDS,
+    is_well_formed_token,
+    provisioning_cache,
 )
 from ee.api.agentic_provisioning.exceptions import ProvisioningError
 from ee.api.agentic_provisioning.ratelimits import Budget, rate_limited
 from ee.api.agentic_provisioning.tokens import (
+    base_team_id_from_scope,
     compute_partner_scoped_teams,
     get_available_teams_for_user,
     lock_application,
@@ -46,20 +61,33 @@ from ee.api.agentic_provisioning.views.base import ProvisioningAPIView
 logger = structlog.get_logger(__name__)
 
 
-def _require_client_authentication(request: Request, oauth_app: OAuthApplication, grant_type: str) -> None:
-    """Make confidential partners prove themselves before their grant is spent.
+def _require_client_authentication(request: Request, oauth_app: OAuthApplication, grant_type: str) -> str:
+    """Make confidential partners, and partners that must sign, prove themselves before their grant is spent.
 
     Public partners keep ``code_verifier`` as their only client authentication, which is what
-    RFC 7636 prescribes and RFC 6749 section 3.2.1 expects. The app is resolved from the grant
-    rather than from a caller-supplied client_id, so a confidential partner cannot reach the
-    public path by presenting nothing.
+    RFC 7636 prescribes and RFC 6749 section 3.2.1 expects, unless they must sign: see
+    ``OAuthApplication.provisioning_signing``. The app is resolved from the grant rather than
+    from a caller-supplied client_id, so a confidential partner cannot reach the public path by
+    presenting nothing. Returns the request's signing tag for analytics.
     """
-    if not oauth_app.requires_client_authentication:
-        return
-
+    signing = oauth_app.provisioning_signing
     if oauth_app.uses_private_key_jwt_auth:
         _verify_assertion_or_fail(request, oauth_app, grant_type)
-        return
+        return signing.request_tag(signed=True)
+
+    signing_tag = signing.request_tag(signed=False)
+    if signing is ProvisioningSigning.REQUIRED:
+        capture_provisioning_event(
+            "token_exchange",
+            "private_key_required",
+            partner=oauth_app,
+            grant_type=grant_type,
+            provisioning_signing=signing_tag,
+        )
+        raise ProvisioningError("invalid_client", PRIVATE_KEY_REQUIRED_MESSAGE, status=401)
+
+    if not oauth_app.uses_client_secret_auth:
+        return signing_tag
 
     credentials = extract_client_credentials(request)
     if credentials is None:
@@ -75,15 +103,24 @@ def _require_client_authentication(request: Request, oauth_app: OAuthApplication
             "token_exchange", "invalid_client_credentials", partner=oauth_app, grant_type=grant_type
         )
         raise ProvisioningError("invalid_client", "Invalid client credentials", status=401)
+    return signing_tag
 
 
 def _verify_assertion_or_fail(request: Request, oauth_app: OAuthApplication, grant_type: str) -> None:
     assertion = extract_client_assertion(request)
     if assertion is None:
+        presented = presents_client_assertion(request)
         capture_provisioning_event(
-            "token_exchange", "missing_client_assertion", partner=oauth_app, grant_type=grant_type
+            "token_exchange",
+            "unreadable_client_assertion" if presented else "missing_client_assertion",
+            partner=oauth_app,
+            grant_type=grant_type,
         )
-        raise ProvisioningError("invalid_client", "A client_assertion is required", status=401)
+        raise ProvisioningError(
+            "invalid_client",
+            UNREADABLE_CLIENT_ASSERTION_MESSAGE if presented else "A client_assertion is required",
+            status=401,
+        )
 
     # The assertion is verified against the app the grant names, so an assertion validly
     # signed by a different client cannot be used to redeem this one's grant.
@@ -131,9 +168,12 @@ class OAuthTokenView(ProvisioningAPIView):
         if not code:
             capture_provisioning_event("token_exchange", "missing_code", grant_type="authorization_code")
             raise ProvisioningError("invalid_request", "code is required")
+        if not is_well_formed_token(code):
+            capture_provisioning_event("token_exchange", "invalid_code", grant_type="authorization_code")
+            raise ProvisioningError("invalid_grant", "Invalid or expired authorization code")
 
         cache_key = f"{AUTH_CODE_CACHE_PREFIX}{code}"
-        code_data = cache.get(cache_key)
+        code_data = provisioning_cache.get(cache_key)
         if code_data is None:
             capture_provisioning_event("token_exchange", "invalid_code", grant_type="authorization_code")
             raise ProvisioningError("invalid_grant", "Invalid or expired authorization code")
@@ -173,13 +213,16 @@ class OAuthTokenView(ProvisioningAPIView):
             capture_provisioning_event("token_exchange", "oauth_app_missing", grant_type="authorization_code")
             raise ProvisioningError("invalid_grant", "Unknown application for this authorization code")
 
-        _require_client_authentication(request, oauth_app, "authorization_code")
+        signing_tag = _require_client_authentication(request, oauth_app, "authorization_code")
 
         # Consume the code before rate limiting so a leaked auth code can't be replayed
         # to burn the partner's bucket. Auth codes are single-use by spec, so the
         # tradeoff (rate-limited client loses the code) is acceptable — clients can
-        # re-initiate the OAuth flow if rate-limited.
-        cache.delete(cache_key)
+        # re-initiate the OAuth flow if rate-limited. Two concurrent requests can both read
+        # the code, so only the one whose delete removes the key may mint tokens.
+        if not provisioning_cache.delete(cache_key):
+            capture_provisioning_event("token_exchange", "code_already_redeemed", grant_type="authorization_code")
+            raise ProvisioningError("invalid_grant", "Invalid or expired authorization code")
 
         self.charge_rate_limit(request, oauth_app, endpoint="token_exchanges")
 
@@ -225,12 +268,6 @@ class OAuthTokenView(ProvisioningAPIView):
                 raise ProvisioningError("invalid_scope", "Requested scopes exceed the application's allowed scopes")
             scope_str = " ".join(requested_scopes)
 
-            token_expiry = (
-                PARTNER_TOKEN_EXPIRY_SECONDS
-                if oauth_app and oauth_app.is_provisioning_partner
-                else ACCESS_TOKEN_EXPIRY_SECONDS
-            )
-
             scoped_teams = compute_partner_scoped_teams(oauth_app, user, team_id)
             # A partner token carries its restriction in scoped_teams alone, and the standard
             # OAuth permission check treats an empty scoped_teams as unrestricted (permissions.py).
@@ -246,7 +283,7 @@ class OAuthTokenView(ProvisioningAPIView):
                 application=oauth_app,
                 token=access_token_value,
                 user=user,
-                expires=timezone.now() + timedelta(seconds=token_expiry),
+                expires=timezone.now() + timedelta(seconds=PARTNER_TOKEN_EXPIRY_SECONDS),
                 scope=scope_str,
                 scoped_teams=scoped_teams,
             )
@@ -258,6 +295,7 @@ class OAuthTokenView(ProvisioningAPIView):
                 user=user,
                 access_token=access_token,
                 scoped_teams=scoped_teams,
+                token_family=uuid.uuid4(),
             )
 
         account_id = str(code_data.get("org_id", ""))
@@ -272,6 +310,7 @@ class OAuthTokenView(ProvisioningAPIView):
             team_id=team_id,
             user_id=user.id,
             granted_team_count=len(scoped_teams),
+            provisioning_signing=signing_tag,
         )
 
         return Response(
@@ -279,7 +318,7 @@ class OAuthTokenView(ProvisioningAPIView):
                 "token_type": "bearer",
                 "access_token": access_token_value,
                 "refresh_token": refresh_token_value,
-                "expires_in": token_expiry,
+                "expires_in": PARTNER_TOKEN_EXPIRY_SECONDS,
                 "account": {
                     "id": account_id,
                     "payment_credentials": "orchestrator",
@@ -299,23 +338,27 @@ class OAuthTokenView(ProvisioningAPIView):
         # keeps that work out of the row lock taken below, where it would serialize every
         # concurrent refresh for the partner. Resolving the app unlocked is safe because only
         # its registration state is read, which the lock does not protect anyway.
-        application_id = (
+        token_owner = (
             OAuthRefreshToken.objects.filter(token=refresh_token_value, revoked__isnull=True)
-            .values_list("application_id", flat=True)
+            .values_list("application_id", "user_id")
             .first()
         )
+        application_id, user_id = token_owner if token_owner else (None, None)
+
+        signing_tag: str | None = None
         if application_id:
             unlocked_app = OAuthApplication.objects.filter(id=application_id).first()
             if unlocked_app is not None:
-                _require_client_authentication(request, unlocked_app, "refresh_token")
+                signing_tag = _require_client_authentication(request, unlocked_app, "refresh_token")
 
-        # Lock the app row first (revoke_application_sessions locks it before sweeping tokens),
-        # then re-read the refresh token under that lock, so the rotate-and-mint serializes with
-        # the revoke: either we hold the lock and our new tokens land before its sweep, or it
-        # committed first and we see the token already revoked (or the stamp) and reject. Looking
-        # the app up by id first (without locking the token row) keeps the lock order app→token,
-        # matching the revoke, so the two can't deadlock.
+        # Re-read the refresh token under the connection lock (taken by revoke_oauth_session) and
+        # the app row lock (taken by revoke_application_sessions), so the rotate-and-mint
+        # serializes with both revokes: either our new tokens land before the revoke's sweep, or
+        # the revoke committed first and we see the token gone or revoked (or the stamp) and
+        # reject. The connection lock goes first, before any row lock, as lock_oauth_connection requires.
         with transaction.atomic():
+            if application_id and user_id:
+                lock_oauth_connection(user_id=user_id, application_id=application_id)
             locked_app = lock_application(application_id) if application_id else None
             old_refresh = (
                 OAuthRefreshToken.objects.select_related("user", "access_token")
@@ -325,6 +368,12 @@ class OAuthTokenView(ProvisioningAPIView):
             if old_refresh is None:
                 capture_provisioning_event("token_exchange", "invalid_refresh_token", grant_type="refresh_token")
                 raise ProvisioningError("invalid_grant", "Invalid or revoked refresh token")
+
+            if locked_app is None or not locked_app.is_provisioning_partner:
+                capture_provisioning_event("token_exchange", "not_provisioning_partner", grant_type="refresh_token")
+                raise ProvisioningError(
+                    "invalid_grant", "This refresh token's application is not a provisioning partner"
+                )
 
             oauth_app = locked_app
             user = old_refresh.user
@@ -339,16 +388,12 @@ class OAuthTokenView(ProvisioningAPIView):
                 capture_provisioning_event("token_exchange", "user_inactive", grant_type="refresh_token")
                 raise ProvisioningError("invalid_grant", "User is not active; re-authorize.")
 
-            # base_team_id at refresh: the first team in the prior scope. The consent team
-            # (authorized at grant time) has the lowest id and sorts first at issuance;
-            # partner-provisioned teams are always created later, so they take higher ids
-            # and are only ever appended after it. [0] is therefore the consent team. This
-            # ordering is load-bearing: compute_partner_scoped_teams re-adds the consent
-            # team only when it is base_team_id (it has no TeamProvisioningConfig for this
-            # app), so a lower-id provisioned team becoming [0] would silently drop the
-            # consent team from the refreshed scope. If the prior token was somehow empty-
-            # scoped, fall back to zero so the helper short-circuits without claiming a team.
-            base_team_id = old_scoped_teams[0] if old_scoped_teams else 0
+            # base_team_id at refresh must be the consent team. compute_partner_scoped_teams
+            # keeps base_team_id unconditionally but keeps other teams only when they have a
+            # TeamProvisioningConfig for this app, so any other base silently drops an
+            # unattributed consent team from the refreshed scope. An empty prior scope yields
+            # zero, so the helper short-circuits without claiming a team.
+            base_team_id = base_team_id_from_scope(oauth_app, old_scoped_teams)
             scoped_teams = compute_partner_scoped_teams(oauth_app, user, base_team_id)
 
             # Same fail-closed rule as issuance: an empty scoped_teams is unrestricted under the
@@ -364,7 +409,7 @@ class OAuthTokenView(ProvisioningAPIView):
             # token gets an empty scope rather than inheriting anything implicit.
             old_scope = old_refresh.access_token.scope if old_refresh.access_token else ""
 
-            sessions_revoked_at = locked_app.sessions_revoked_at if locked_app else None
+            sessions_revoked_at = oauth_app.sessions_revoked_at
             if sessions_revoked_at is not None and old_refresh.created < sessions_revoked_at:
                 capture_provisioning_event("token_exchange", "sessions_revoked", grant_type="refresh_token")
                 raise ProvisioningError("invalid_grant", "Application sessions were revoked; re-authorize.")
@@ -373,7 +418,7 @@ class OAuthTokenView(ProvisioningAPIView):
             # token rows — a since-tightened ceiling must drop the removed scopes, and a
             # token now fully outside the ceiling has to re-authorize rather than refresh.
             # Done up front so a rejected refresh never revokes the caller's only token.
-            app_scopes = oauth_app.ceiling_scopes if oauth_app else []
+            app_scopes = oauth_app.ceiling_scopes
             narrowed_scopes = narrow_scopes_to_ceiling(old_scope.split(), app_scopes)
             if narrowed_scopes is None:
                 capture_provisioning_event("token_exchange", "scope_ceiling_exceeded", grant_type="refresh_token")
@@ -383,10 +428,7 @@ class OAuthTokenView(ProvisioningAPIView):
                 )
             new_scope = " ".join(narrowed_scopes)
 
-            # Not is_provisioning_partner: an admin clearing that flag to disable a partner
-            # leaves its outstanding refresh tokens working, and they must stay throttled.
-            if oauth_app and oauth_app.carries_provisioning_config:
-                self.charge_rate_limit(request, oauth_app, endpoint="token_refreshes")
+            self.charge_rate_limit(request, oauth_app, endpoint="token_refreshes")
 
             old_access = old_refresh.access_token
             old_refresh.access_token = None
@@ -396,18 +438,12 @@ class OAuthTokenView(ProvisioningAPIView):
             if old_access:
                 old_access.delete()
 
-            token_expiry = (
-                PARTNER_TOKEN_EXPIRY_SECONDS
-                if oauth_app and oauth_app.is_provisioning_partner
-                else ACCESS_TOKEN_EXPIRY_SECONDS
-            )
-
             new_access_value = generate_random_oauth_access_token(None)
             new_access = OAuthAccessToken.objects.create(
                 application=oauth_app,
                 token=new_access_value,
                 user=user,
-                expires=timezone.now() + timedelta(seconds=token_expiry),
+                expires=timezone.now() + timedelta(seconds=PARTNER_TOKEN_EXPIRY_SECONDS),
                 scope=new_scope,
                 scoped_teams=scoped_teams,
             )
@@ -419,6 +455,7 @@ class OAuthTokenView(ProvisioningAPIView):
                 user=user,
                 access_token=new_access,
                 scoped_teams=scoped_teams,
+                token_family=old_refresh.token_family,
             )
 
         capture_provisioning_event(
@@ -429,6 +466,7 @@ class OAuthTokenView(ProvisioningAPIView):
             team_id=base_team_id,
             user_id=user.id if user else None,
             granted_team_count=len(scoped_teams),
+            provisioning_signing=signing_tag,
         )
 
         return Response(
@@ -436,6 +474,6 @@ class OAuthTokenView(ProvisioningAPIView):
                 "token_type": "bearer",
                 "access_token": new_access_value,
                 "refresh_token": new_refresh_value,
-                "expires_in": token_expiry,
+                "expires_in": PARTNER_TOKEN_EXPIRY_SECONDS,
             }
         )

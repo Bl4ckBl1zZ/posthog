@@ -8,7 +8,7 @@ import { preflightLogic } from 'lib/logic/preflightLogic'
 
 import { SlackChannelType } from '~/types'
 
-import { integrationsUsersRetrieve } from 'products/integrations/frontend/generated/api'
+import { integrationsChannelsRetrieve, integrationsUsersRetrieve } from 'products/integrations/frontend/generated/api'
 import type { SlackUserApi, SlackUsersResponseApi } from 'products/integrations/frontend/generated/api.schemas'
 
 import type { PreflightStatus } from '../../types'
@@ -26,8 +26,8 @@ const SLACK_INTEGRATION_INACTIVE_FALLBACK_MESSAGE =
 export interface slackIntegrationLogicValues {
     preflight: PreflightStatus | null // preflightLogic
     siteUrlMisconfigured: boolean // preflightLogic
-    _fetchedSlackChannelById: SlackChannelType | null
     _fetchedSlackChannels: SlackChannelType[]
+    _fetchedSlackChannelsById: Record<string, SlackChannelType>
     _fetchedSlackUsersById: Record<string, SlackUserApi>
     allSlackChannels: {
         channels: SlackChannelType[]
@@ -37,7 +37,9 @@ export interface slackIntegrationLogicValues {
     allSlackChannelsLoading: boolean
     allSlackUsers: SlackUsersResponseApi | null
     allSlackUsersLoading: boolean
+    attemptedSlackChannelIds: Record<string, true>
     attemptedSlackUserIds: Record<string, true>
+    channelListGeneration: number
     getChannelRefreshButtonDisabledReason: () => string
     getUsersRefreshButtonDisabledReason: () => string
     isMemberOfSlackChannel: (channel: string) => boolean | null
@@ -72,7 +74,7 @@ export interface slackIntegrationLogicActions {
     loadAllSlackChannelsSuccess: (
         allSlackChannels: {
             channels: SlackChannelType[]
-            has_more?: boolean | undefined
+            has_more?: boolean
             lastRefreshedAt: string
         } | null,
         payload?: {
@@ -82,7 +84,7 @@ export interface slackIntegrationLogicActions {
     ) => {
         allSlackChannels: {
             channels: SlackChannelType[]
-            has_more?: boolean | undefined
+            has_more?: boolean
             lastRefreshedAt: string
         } | null
         payload?: {
@@ -117,8 +119,12 @@ export interface slackIntegrationLogicActions {
             search: string
         }
     }
-    loadSlackChannelById: (channelId: string) => {
+    loadSlackChannelById: (
+        channelId: string,
+        forceRefresh?: boolean
+    ) => {
         channelId: string
+        forceRefresh: boolean
     }
     loadSlackChannelByIdFailure: (
         error: string,
@@ -131,11 +137,13 @@ export interface slackIntegrationLogicActions {
         slackChannelById: SlackChannelType | null,
         payload?: {
             channelId: string
+            forceRefresh: boolean
         }
     ) => {
         slackChannelById: SlackChannelType | null
         payload?: {
             channelId: string
+            forceRefresh: boolean
         }
     }
     loadSlackUserById: (userId: string) => {
@@ -159,6 +167,9 @@ export interface slackIntegrationLogicActions {
             userId: string
         }
     }
+    recheckSlackChannelMembership: (channelIds: string[]) => {
+        channelIds: string[]
+    }
     setRecentlySubscribedChannelIds: (channelIds: string[]) => {
         channelIds: string[]
     }
@@ -178,7 +189,7 @@ export interface slackIntegrationLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
         slackChannels: (
             _fetchedSlackChannels: SlackChannelType[],
-            _fetchedSlackChannelById: SlackChannelType | null
+            _fetchedSlackChannelsById: Record<string, SlackChannelType>
         ) => SlackChannelType[]
         slackUsers: (
             allSlackUsers: SlackUsersResponseApi | null,
@@ -219,7 +230,8 @@ export const slackIntegrationLogic = kea<slackIntegrationLogicType>([
         loadAllSlackChannels: (forceRefresh: boolean = false, search: string = '') => ({ forceRefresh, search }),
         loadAllSlackUsers: (forceRefresh: boolean = false, search: string = '') => ({ forceRefresh, search }),
         loadSlackUserById: (userId: string) => ({ userId }),
-        loadSlackChannelById: (channelId: string) => ({ channelId }),
+        loadSlackChannelById: (channelId: string, forceRefresh: boolean = false) => ({ channelId, forceRefresh }),
+        recheckSlackChannelMembership: (channelIds: string[]) => ({ channelIds }),
         setRecentlySubscribedChannelIds: (channelIds: string[]) => ({ channelIds }),
         setSlackIntegrationInactive: (message: string | null) => ({ message }),
     }),
@@ -310,13 +322,31 @@ export const slackIntegrationLogic = kea<slackIntegrationLogicType>([
         slackChannelById: [
             null as SlackChannelType | null,
             {
-                loadSlackChannelById: async ({ channelId }, breakpoint) => {
-                    await breakpoint(500)
+                loadSlackChannelById: async ({ channelId, forceRefresh }) => {
+                    const generation = values.channelListGeneration
                     try {
-                        const res = await api.integrations.slackChannelsById(props.id, channelId)
-                        // The by-id endpoint always calls Slack live, so a success is real proof
-                        // the connection works again.
-                        actions.setSlackIntegrationInactive(null)
+                        const res = await integrationsChannelsRetrieve(
+                            String(ApiConfig.getCurrentProjectId()),
+                            props.id,
+                            {
+                                channel_id: channelId,
+                                ...(forceRefresh ? { force_refresh: true } : {}),
+                            }
+                        )
+                        if (values.channelListGeneration !== generation) {
+                            // A forced refresh landed while this lookup was in flight. Its list is
+                            // the newer answer, and a non-forced lookup can be served from the
+                            // backend cache the refresh just replaced, so drop this one whole: null
+                            // keeps the by-id record untouched, and returning before the clear below
+                            // keeps whatever the refresh said about the connection.
+                            return null
+                        }
+                        if (forceRefresh) {
+                            // Matches the list loader: only a forced lookup provably reached Slack,
+                            // so only it may hide the reconnect banner. A plain lookup can be served
+                            // from the backend's cached list while the token is still revoked.
+                            actions.setSlackIntegrationInactive(null)
+                        }
                         return res.channels[0] || null
                     } catch (e: any) {
                         if (e?.code === SLACK_INTEGRATION_INACTIVE_ERROR_CODE) {
@@ -339,10 +369,31 @@ export const slackIntegrationLogic = kea<slackIntegrationLogicType>([
                 loadAllSlackChannelsSuccess: (prev, { allSlackChannels }) => allSlackChannels?.channels ?? prev,
             },
         ],
-        _fetchedSlackChannelById: [
-            null as SlackChannelType | null,
+        attemptedSlackChannelIds: [
+            {} as Record<string, true>,
             {
-                loadSlackChannelByIdSuccess: (_, { slackChannelById }) => slackChannelById,
+                loadSlackChannelById: (state, { channelId }) => ({ ...state, [channelId]: true }),
+                loadAllSlackChannels: (state, { forceRefresh }) => (forceRefresh ? {} : state),
+            },
+        ],
+        channelListGeneration: [
+            0,
+            {
+                // Counts forced refreshes so a by-id lookup can tell whether the list moved under
+                // it while it was in flight. Read in the loader, never rendered.
+                loadAllSlackChannels: (state, { forceRefresh }) => (forceRefresh ? state + 1 : state),
+            },
+        ],
+        _fetchedSlackChannelsById: [
+            {} as Record<string, SlackChannelType>,
+            {
+                loadSlackChannelByIdSuccess: (state, { slackChannelById }) =>
+                    slackChannelById ? { ...state, [slackChannelById.id]: slackChannelById } : state,
+                // Cleared with `attemptedSlackChannelIds`, which the picker reads to decide whether a
+                // channel still needs a lookup. Holding a channel here while its marker is gone left
+                // the stale copy answering the membership check with nothing able to replace it, so
+                // "Check again" could never clear the warning for a channel the app had just joined.
+                loadAllSlackChannels: (state, { forceRefresh }) => (forceRefresh ? {} : state),
             },
         ],
         attemptedSlackUserIds: [
@@ -383,20 +434,31 @@ export const slackIntegrationLogic = kea<slackIntegrationLogicType>([
         loadAllSlackChannelsSuccess: () => {
             actions.setRecentlySubscribedChannelIds(getRecentSlackChannelIds(props.id))
         },
+        // Re-reads the picked channels straight from Slack, which is one call each, rather than
+        // enumerating the workspace. That keeps the re-check off the full list's refresh cooldown,
+        // so someone who has just invited the app does not wait out a cooldown to see it worked.
+        recheckSlackChannelMembership: ({ channelIds }) => {
+            for (const channelId of channelIds) {
+                actions.loadSlackChannelById(channelId, true)
+            }
+        },
     })),
 
     selectors({
         slackChannels: [
-            (s) => [s._fetchedSlackChannels, s._fetchedSlackChannelById],
+            (s) => [s._fetchedSlackChannels, s._fetchedSlackChannelsById],
             (
                 _fetchedSlackChannels: SlackChannelType[],
-                _fetchedSlackChannelById: SlackChannelType | null
+                _fetchedSlackChannelsById: Record<string, SlackChannelType>
             ): SlackChannelType[] => {
-                const channels = [..._fetchedSlackChannels]
-                if (_fetchedSlackChannelById && !channels.find((x) => x.id === _fetchedSlackChannelById.id)) {
-                    channels.push(_fetchedSlackChannelById)
-                }
-                return channels
+                const listedIds = new Set(_fetchedSlackChannels.map((channel) => channel.id))
+                return [
+                    // A by-id lookup is the newest word on that channel, because the map is cleared
+                    // whenever the list is force-refreshed. Let it override the listed copy so a live
+                    // re-check of one channel's membership is not shadowed by the cached list.
+                    ..._fetchedSlackChannels.map((channel) => _fetchedSlackChannelsById[channel.id] ?? channel),
+                    ...Object.values(_fetchedSlackChannelsById).filter((channel) => !listedIds.has(channel.id)),
+                ]
             },
         ],
         slackUsers: [

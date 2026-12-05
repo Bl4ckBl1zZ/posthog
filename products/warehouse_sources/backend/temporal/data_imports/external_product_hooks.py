@@ -11,10 +11,10 @@ pipeline degrades to a no-op, which keeps warehouse_sources importable on its ow
 
 import uuid
 import dataclasses
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, Any, Optional
 
-from products.warehouse_sources.backend.facade.contracts import RevenueViewSyncInput
+from products.warehouse_sources.backend.facade.contracts import PersonPropertySyncProgress, RevenueViewSyncInput
 
 if TYPE_CHECKING:
     from products.warehouse_sources.backend.models.external_data_schema import ExternalDataSchema
@@ -187,6 +187,22 @@ def person_property_sync_enabled_for(team_id: int, binding: WarehouseBinding) ->
     return person_property_projection_for(team_id, binding) is not None
 
 
+SavedQueryPropertySourcesResolver = Callable[[int, Collection[str]], set[str]]
+_saved_query_property_sources_resolver: Optional[SavedQueryPropertySourcesResolver] = None
+
+
+def register_saved_query_property_sources(fn: SavedQueryPropertySourcesResolver) -> None:
+    global _saved_query_property_sources_resolver
+    _saved_query_property_sources_resolver = fn
+
+
+def saved_queries_with_property_sources(team_id: int, saved_query_ids: Collection[str]) -> set[str]:
+    """The given saved queries that a configured property source reads, whether or not its sync runs today."""
+    if _saved_query_property_sources_resolver is None:
+        return set()
+    return _saved_query_property_sources_resolver(team_id, saved_query_ids)
+
+
 @dataclasses.dataclass(frozen=True)
 class AccountPropertySourceProjection:
     """One account-target source's materialization projection."""
@@ -220,7 +236,8 @@ class PersonPropertySyncSource:
     the identifier (a person's distinct_id, or a group's key) and ``column_property_map`` maps
     warehouse column -> property name. ``property_descriptions`` maps property name -> description
     (only the properties given one). ``target`` is "person" or "group"; ``group_type_index`` is the
-    group type (0-4) for group targets, else None."""
+    group type (0-4) for group targets, else None. ``remove_when_missing`` is person-only and is
+    acted on only when the run proves it read the complete table."""
 
     source_id: str
     definition_id: str
@@ -229,6 +246,7 @@ class PersonPropertySyncSource:
     property_descriptions: dict[str, str] = dataclasses.field(default_factory=dict)
     target: str = "person"
     group_type_index: int | None = None
+    remove_when_missing: bool = False
 
 
 PersonPropertySyncSourcesResolver = Callable[[int, WarehouseBinding], Optional[list[PersonPropertySyncSource]]]
@@ -266,6 +284,7 @@ class PersonPropertySyncActivityInputs:
     schema_name: str
     last_synced_at: str | None
     saved_query_id: uuid.UUID | None = None
+    complete_table_read: bool = False
 
     @property
     def binding(self) -> WarehouseBinding:
@@ -281,6 +300,7 @@ class PersonPropertySyncActivityInputs:
             "job_id": self.job_id,
             "source_type": self.source_type,
             "schema_name": self.schema_name,
+            "complete_table_read": self.complete_table_read,
         }
 
 
@@ -305,6 +325,12 @@ class PersonPropertyBackfillActivityInputs:
     # "backfill" (auto on create/enable) or "manual" (a user asked to re-run). Recorded on the run.
     trigger: str
     saved_query_id: uuid.UUID | None = None
+    # Signal-with-start uses an empty workflow seed, then supplies the real activity input via its
+    # start signal. The default preserves replay for executions started before that trigger existed.
+    skip_initial_run: bool = False
+    # True when the workflow records a failed run itself. A workflow from before that change leaves it
+    # False, so the activity still records its own failure for it during a rolling deploy.
+    workflow_records_failure: bool = False
 
     @property
     def binding(self) -> WarehouseBinding:
@@ -320,6 +346,25 @@ class PersonPropertyBackfillActivityInputs:
             "schema_name": self.schema_name,
             "trigger": self.trigger,
         }
+
+
+@dataclasses.dataclass(frozen=True)
+class PersonPropertyFailedRunInputs:
+    """Payload the sync and backfill workflows send to record a run as failed once its activity
+    has given up. The activity cannot do this itself when it was timed out, cancelled or killed."""
+
+    team_id: int
+    schema_id: uuid.UUID | None
+    saved_query_id: uuid.UUID | None
+    job_id: str | None
+    trigger: str
+    started_at: str
+    error: str
+    count_failure: bool = True
+
+    @property
+    def binding(self) -> WarehouseBinding:
+        return _binding_from_ids(self.schema_id, self.saved_query_id)
 
 
 # --- Data-quality checks gate ---------------------------------------------------------
@@ -392,6 +437,11 @@ class PersonPropertySyncRunRecord:
     produced: int
     skipped_missing_person: int
     error: str | None
+    count_failure: bool = True
+    # The Temporal run that did the work, so the run's progress lines can be found in log_entries.
+    workflow_id: str | None = None
+    workflow_run_id: str | None = None
+    removed: int = 0
 
 
 PersonPropertySyncRecorder = Callable[[PersonPropertySyncRunRecord], None]
@@ -407,3 +457,18 @@ def record_person_property_sync_run(record: PersonPropertySyncRunRecord) -> None
     if _person_property_sync_recorder is None:
         return
     _person_property_sync_recorder(record)
+
+
+PersonPropertySyncProgressRecorder = Callable[[PersonPropertySyncProgress], None]
+_person_property_sync_progress_recorder: Optional[PersonPropertySyncProgressRecorder] = None
+
+
+def register_person_property_sync_progress_recorder(fn: PersonPropertySyncProgressRecorder) -> None:
+    global _person_property_sync_progress_recorder
+    _person_property_sync_progress_recorder = fn
+
+
+def record_person_property_sync_progress(progress: PersonPropertySyncProgress) -> None:
+    if _person_property_sync_progress_recorder is None:
+        return
+    _person_property_sync_progress_recorder(progress)

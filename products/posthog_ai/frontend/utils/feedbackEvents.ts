@@ -1,5 +1,7 @@
 import posthog from 'posthog-js'
 
+import { feedbackContextUrl } from './ticketMetadata'
+
 export interface RunRef {
     taskId?: string
     runId?: string
@@ -9,7 +11,8 @@ export interface RunRef {
 function feedbackContext(sessionId: string, traceId: string | null, run: RunRef | undefined): Record<string, unknown> {
     return {
         $ai_session_id: sessionId,
-        $ai_trace_id: traceId,
+        ...(traceId ? { $ai_trace_id: traceId } : {}),
+        ai_context_url: feedbackContextUrl({ sessionId, sessionKind: 'task', traceId, run }),
         ai_product: 'posthog_ai',
         agent_runtime: 'sandbox',
         task_id: run?.taskId ?? null,
@@ -44,6 +47,33 @@ export function captureTurnFeedbackText(
         turn_index: turnIndex,
         ...feedbackContext(sessionId, traceId, run),
     })
+}
+
+/** Feedback typed as a `/good`, `/bad`, or `/feedback` command. A rating without text is valid, and so is text without a rating. */
+export function captureCommandFeedback(
+    sessionId: string,
+    traceId: string | null,
+    rating: 'good' | 'bad' | null,
+    run: RunRef,
+    feedbackText?: string
+): void {
+    if (rating) {
+        posthog.capture('$ai_metric', {
+            $ai_metric_name: 'feedback',
+            $ai_metric_value: rating,
+            feedback_trigger_type: 'slash_command',
+            turn_index: null,
+            ...feedbackContext(sessionId, traceId, run),
+        })
+    }
+    if (feedbackText) {
+        posthog.capture('$ai_feedback', {
+            $ai_feedback_text: feedbackText,
+            feedback_trigger_type: 'slash_command',
+            turn_index: null,
+            ...feedbackContext(sessionId, traceId, run),
+        })
+    }
 }
 
 export type FeedbackPromptRating = 'bad' | 'okay' | 'good' | 'dismissed' | 'implicit_dismiss'

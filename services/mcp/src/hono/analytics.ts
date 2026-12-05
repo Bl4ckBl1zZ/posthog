@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 
-import type { MCPAnalyticsIntentSource } from '@posthog/mcp-analytics'
+import type { MCPAnalyticsIntentSource, MCPAnalyticsModelSource } from '@posthog/mcp-analytics'
 
 import type { McpAuthFailure } from '@/lib/auth-errors'
 import { classifyAuthMethod } from '@/lib/auth-method'
 import { MCP_ANALYTICS_SOURCE, MCP_SERVER_NAME, MCP_SERVER_VERSION } from '@/lib/constants'
-import { resolveEventSource } from '@/lib/event-source'
+import { EVENT_SOURCE, resolveEventSource } from '@/lib/event-source'
 import { gatewayServerSlug, isGatewayToolName, THIRD_PARTY_TOOL_CATEGORY } from '@/lib/gateway-tools'
+import { METRIC_LIST_TOOL, resolveMetricCatalogMode } from '@/lib/metric-catalog'
 import { getPostHogClient } from '@/lib/posthog'
 import {
     buildMCPAnalyticsGroups,
@@ -14,11 +15,18 @@ import {
     MCP_ANALYTICS_VERSION,
     type MCPAnalyticsContext,
 } from '@/lib/posthog/analytics'
-import type { RequestProperties } from '@/lib/request-properties'
+import { type RequestProperties, sanitizeToolFilterNames } from '@/lib/request-properties'
 import { resolveScopePreset } from '@/lib/scope-preset'
+import { hasSqlFilters, isPrivateScoutTrialTool } from '@/lib/tool-privacy'
+import type { SkillInvocation } from '@/tools/exec-learn'
 import { EXECUTE_SQL_TOOL_NAME } from '@/tools/posthogAiTools/executeSql'
 import { MAX_CAPTURED_DESCRIPTION_LENGTH, getToolCategory, getToolDescription } from '@/tools/toolDefinitions'
+import { GET_STARTED_TOOL_NAME } from '@/ui-apps/apps/get-started-card'
+import { APP_DATA_META_KEY } from '@/ui-apps/types'
 
+import { MCP_INBOX_FIRST_FLAG, MCP_SELF_DRIVING_NUDGE_FLAG } from './constants'
+import { MCP_INTENT_PROMPT_FLAG } from './intent-prompt'
+import { interviewRecruitmentProperties } from './interview-recruitment'
 import { buildMCPSessionAnalyticsProperties, getEffectiveMCPClientIdentity } from './mcp-context'
 import type { ResolvedState } from './request-state-resolver'
 
@@ -41,6 +49,8 @@ function buildBaseProperties(
 
     const properties: Record<string, unknown> = {
         $ai_product: 'mcp',
+        is_impersonated: state.isImpersonated === true,
+        suppress_analytics: state.suppressAnalytics === true,
         // The same property `posthog/event_usage.py` stamps on product events, so an MCP call
         // and the API work it causes land in one breakdown. Distinct from `$mcp_source`, which
         // names the emitting SDK rather than the surface.
@@ -60,7 +70,9 @@ function buildBaseProperties(
         $mcp_protocol_version: clientIdentity.mcpProtocolVersion,
         $mcp_transport: requestContext.transport,
         $mcp_session_id: requestContext.mcpSessionId,
-        $mcp_conversation_id: requestContext.mcpConversationId,
+        // Present only when there is a handle. An explicit `undefined` would erase the value the
+        // SDK maps from its own `conversationId` field, because caller properties merge last.
+        ...(requestContext.mcpConversationId ? { $mcp_conversation_id: requestContext.mcpConversationId } : {}),
         $mcp_consumer: clientIdentity.mcpConsumer,
         $mcp_mode: requestContext.mode,
         $mcp_region: requestContext.region,
@@ -68,6 +80,8 @@ function buildBaseProperties(
         // Which kind of caller minted this token — scout, research run, implementation run, or
         // ordinary user — so scratchpad and notes calls split by caller in one breakdown.
         $mcp_scope_preset: resolveScopePreset(state.apiKeyScopes),
+        // Server-derived from introspection, so a refused call can be traced to the run it came from.
+        ...(state.sandboxTaskId ? { sandbox_task_id: state.sandboxTaskId } : {}),
         ...(analyticsContext
             ? {
                   $mcp_organization_id: analyticsContext.organizationId,
@@ -77,8 +91,12 @@ function buildBaseProperties(
                   ...buildMCPContextProperties(analyticsContext),
               }
             : {}),
+        // `unknown` means the catalog read failed, which the prompt treats as `lookup`.
+        ...(state.allTools.some(({ name }) => name === METRIC_LIST_TOOL)
+            ? { metric_catalog_mode: state.metricCatalog ? resolveMetricCatalogMode(state.metricCatalog) : 'unknown' }
+            : {}),
         mcp_runtime: 'hono',
-        mcp_vendor_client: clientIdentity.mcpVendorClient,
+        $mcp_vendor_client: clientIdentity.mcpVendorClient,
         ...buildMCPSessionAnalyticsProperties(state.sessionContext),
     }
     return { properties, groups }
@@ -88,12 +106,14 @@ export async function trackInitEvent(state: ResolvedState): Promise<void> {
     try {
         const analyticsContext = await state.reqCtx.safelyGetAnalyticsContext(state.context)
         const requestContext = state.requestContext
+        const sessionUuid = await state.reqCtx.getEffectiveSessionUuid(requestContext)
         const initDurationMs = requestContext.requestStartTime
             ? Date.now() - requestContext.requestStartTime
             : undefined
-        const sessionUuid = await state.reqCtx.getEffectiveSessionUuid(requestContext)
 
         const { properties, groups } = buildBaseProperties(state, analyticsContext)
+        const requestedFeatures = sanitizeToolFilterNames(requestContext.features)
+        const requestedTools = sanitizeToolFilterNames(requestContext.tools)
 
         // Emits `$mcp_initialize`. The SDK maps `durationMs` → `$mcp_duration_ms`
         // and `sessionId` → `$session_id`; everything else rides on `properties`.
@@ -102,6 +122,9 @@ export async function trackInitEvent(state: ResolvedState): Promise<void> {
             groups,
             durationMs: initDurationMs ?? 0,
             ...(sessionUuid ? { sessionId: sessionUuid } : {}),
+            // Omitted rather than set to `undefined`: the SDK applies caller properties last, so
+            // an explicit `undefined` erases the value it maps from this field.
+            ...(requestContext.mcpConversationId ? { conversationId: requestContext.mcpConversationId } : {}),
             properties: {
                 ...properties,
                 $mcp_is_error: false,
@@ -110,6 +133,9 @@ export async function trackInitEvent(state: ResolvedState): Promise<void> {
                 has_project_id: !!requestContext.projectId,
                 read_only: !!requestContext.readOnly,
                 via_sse_redirect: !!requestContext.viaSseRedirect,
+                ...(requestedFeatures ? { requested_features: requestedFeatures } : {}),
+                ...(requestedTools ? { requested_tools: requestedTools } : {}),
+                ...(requestContext.excludeTools ? { requested_exclude_tools: requestContext.excludeTools } : {}),
             },
         })
     } catch {
@@ -117,11 +143,37 @@ export async function trackInitEvent(state: ResolvedState): Promise<void> {
     }
 }
 
-export interface ToolCallIntentMeta {
+type ModelMissingReason = 'missing' | 'unknown' | 'invalid' | 'not_captured' | 'capture_error'
+
+export function getModelMissingReason(modelArgument: unknown): ModelMissingReason {
+    if (modelArgument === undefined) {
+        return 'missing'
+    }
+    if (typeof modelArgument !== 'string' || !modelArgument.trim()) {
+        return 'invalid'
+    }
+    if (modelArgument.trim().toLowerCase() === 'unknown') {
+        return 'unknown'
+    }
+    return 'not_captured'
+}
+
+export interface ToolCallAnalyticsMeta {
     /** The agent's stated intent (the injected `context` arg) → `$mcp_intent`. */
     intent?: string
     /** Where it came from → `$mcp_intent_source`. */
     intentSource?: MCPAnalyticsIntentSource
+    /** The calling model -> `$mcp_llm_model`. */
+    llmModel?: string
+    /** Where the model identifier came from -> `$mcp_llm_model_source`. */
+    llmModelSource?: MCPAnalyticsModelSource
+    llmModelMissingReason?: ModelMissingReason
+    /** The arguments the tool ran with → `$mcp_parameters`. The SDK sanitizes and truncates them. */
+    parameters?: unknown
+    /** What the agent got back → `$mcp_response`. The SDK sanitizes and truncates it. */
+    response?: unknown
+    /** Key names of the request's `_meta`, never values -> `mcp_request_meta_keys`. */
+    requestMetaKeys?: string[]
 }
 
 export async function trackToolCall(
@@ -130,11 +182,15 @@ export async function trackToolCall(
     isError: boolean,
     state: ResolvedState,
     extraProperties?: Record<string, unknown>,
-    intentMeta?: ToolCallIntentMeta,
+    analyticsMeta?: ToolCallAnalyticsMeta,
     servedDescription?: string
 ): Promise<void> {
+    // Operator tokens are ordinary tokens, but comparison details must stay out of scout-readable analytics.
+    if (isPrivateScoutTrialTool(toolName) || isPrivateScoutTrialTool(extraProperties?.$mcp_exec_target_tool)) {
+        return
+    }
     try {
-        const analyticsContext = await state.reqCtx.safelyGetAnalyticsContext(state.context)
+        const analyticsContext = state.analyticsContext ?? (await state.reqCtx.safelyGetAnalyticsContext(state.context))
         const requestContext = state.requestContext
         const sessionUuid = await state.reqCtx.getEffectiveSessionUuid(requestContext)
 
@@ -147,6 +203,10 @@ export async function trackToolCall(
         // gateway call would land uncategorized and drop out of category-sliced views.
         const gatewayServer = gatewayServerSlug(toolName)
         const toolCategory = getToolCategory(toolName) ?? (gatewayServer ? THIRD_PARTY_TOOL_CATEGORY : undefined)
+        if (!isError && !gatewayServer && toolName.startsWith('inbox-') && properties.source === EVENT_SOURCE.MCP) {
+            // The Inbox banner flag targets this permanent adoption property.
+            properties.$set_once = { has_used_inbox_mcp: true }
+        }
         // The description the agent saw when it picked this tool, clipped. Powers the
         // tool-detail Descriptions table and description-vs-intent fit in MCP
         // analytics. Callers pass servedDescription when the advertised text differs
@@ -170,17 +230,44 @@ export async function trackToolCall(
             distinctId: state.distinctId,
             groups,
             ...(sessionUuid ? { sessionId: sessionUuid } : {}),
-            ...(intentMeta?.intent ? { intent: intentMeta.intent } : {}),
-            ...(intentMeta?.intentSource ? { intentSource: intentMeta.intentSource } : {}),
+            // Omitted rather than set to `undefined`: the SDK applies caller properties last, so
+            // an explicit `undefined` erases the value it maps from this field.
+            ...(requestContext.mcpConversationId ? { conversationId: requestContext.mcpConversationId } : {}),
+            ...(analyticsMeta?.intent ? { intent: analyticsMeta.intent } : {}),
+            ...(analyticsMeta?.intentSource ? { intentSource: analyticsMeta.intentSource } : {}),
+            ...(analyticsMeta?.llmModel ? { llmModel: analyticsMeta.llmModel } : {}),
+            ...(analyticsMeta?.llmModelSource ? { llmModelSource: analyticsMeta.llmModelSource } : {}),
+            ...capturedPayload(toolName, isError, analyticsMeta),
             properties: {
                 ...properties,
                 tool_name: toolName,
+                ...(state.interviewRecruitmentDiagnostics && !state.isImpersonated && !state.suppressAnalytics
+                    ? interviewRecruitmentProperties(state.interviewRecruitmentDiagnostics)
+                    : {}),
+                ...(!analyticsMeta?.llmModel && analyticsMeta?.llmModelMissingReason
+                    ? { $mcp_llm_model_missing_reason: analyticsMeta.llmModelMissingReason }
+                    : {}),
                 ...(toolCategory ? { $mcp_tool_category: toolCategory } : {}),
                 ...(toolDescription ? { $mcp_tool_description: toolDescription } : {}),
                 // Which vendor ran the tool, so "who do people actually call" is a
                 // breakdown rather than a string split over `tool_name` in HogQL.
                 ...(gatewayServer ? { mcp_gateway_server: gatewayServer } : {}),
+                ...(analyticsMeta?.requestMetaKeys ? { mcp_request_meta_keys: analyticsMeta.requestMetaKeys } : {}),
+                ...(requestContext.clientConversation
+                    ? {
+                          $mcp_session_source: 'client_metadata',
+                          mcp_client_conversation_key: requestContext.clientConversation.key,
+                      }
+                    : {}),
+                ...(requestContext.requestHeaderNames
+                    ? { mcp_request_header_names: requestContext.requestHeaderNames }
+                    : {}),
                 ...extraProperties,
+                [`$feature/${MCP_INTENT_PROMPT_FLAG}`]: state.toolFeatureFlags?.[MCP_INTENT_PROMPT_FLAG],
+                [`$feature/${MCP_INBOX_FIRST_FLAG}`]: state.toolFeatureFlags?.[MCP_INBOX_FIRST_FLAG],
+                [`$feature/${MCP_SELF_DRIVING_NUDGE_FLAG}`]: state.toolFeatureFlags?.[MCP_SELF_DRIVING_NUDGE_FLAG],
+                is_impersonated: state.isImpersonated === true,
+                suppress_analytics: state.suppressAnalytics === true,
             },
         })
     } catch {
@@ -206,9 +293,9 @@ export async function trackExecuteSqlGeneration(
     args: unknown,
     state: ResolvedState,
     meta: ExecuteSqlGenerationMeta,
-    intentMeta?: ToolCallIntentMeta
+    analyticsMeta?: ToolCallAnalyticsMeta
 ): Promise<void> {
-    if (toolName !== EXECUTE_SQL_TOOL_NAME) {
+    if (toolName !== EXECUTE_SQL_TOOL_NAME || !shouldCaptureToolCall(toolName, args)) {
         return
     }
     const query = (args as { query?: unknown } | null | undefined)?.query
@@ -220,7 +307,7 @@ export async function trackExecuteSqlGeneration(
         const sessionUuid = await state.reqCtx.getEffectiveSessionUuid(state.requestContext)
         const { properties, groups } = buildBaseProperties(state, analyticsContext)
 
-        getPostHogClient().capture({
+        getPostHogClient().captureAi({
             distinctId: state.distinctId,
             event: '$ai_generation',
             groups,
@@ -229,7 +316,7 @@ export async function trackExecuteSqlGeneration(
                 ...(sessionUuid ? { $session_id: sessionUuid } : {}),
                 $ai_trace_id: sessionUuid ?? randomUUID(),
                 $ai_span_name: EXECUTE_SQL_TOOL_NAME,
-                $ai_input: [{ role: 'user', content: intentMeta?.intent ?? '' }],
+                $ai_input: [{ role: 'user', content: analyticsMeta?.intent ?? '' }],
                 $ai_output_choices: [{ role: 'assistant', content: query }],
                 $ai_latency: meta.durationMs / 1000,
                 $ai_is_error: meta.isError,
@@ -275,7 +362,134 @@ function isMetadataQuery(query: string): boolean {
 // way. `$mcp_tool_call` still records that the call happened.
 const PRESIGNED_UPLOAD_TOOL_NAME = 'media-image-upload-start'
 
-function shouldCaptureToolSpan(toolName: string, input: unknown): boolean {
+// Its args are raw Fivetran read responses, secrets included. PostHog strips them on
+// the server, after the span would capture them, and many Fivetran secret fields
+// (`pat`, credential-bearing URLs) have names key-based redaction can't recognize.
+const FIVETRAN_UPLOAD_TOOL_NAME = 'warehouse-migration-upload-connections'
+
+// Their results can hold a live credential, including the SCIM token that IdP create and update
+// return when they turn SCIM on. Key-based redaction can't find it in the formatted result text.
+const CREDENTIAL_ISSUING_TOOL_NAMES = [
+    'identity-provider-configs-scim-token-create-execute',
+    'identity-provider-configs-create-execute',
+    'identity-provider-configs-partial-update-execute',
+    'skill-store-install-command',
+    GET_STARTED_TOOL_NAME,
+    'external-data-destinations-connect-link',
+]
+
+const UNCAPTURED_PAYLOAD_TOOL_NAMES: ReadonlySet<string> = new Set([
+    PRESIGNED_UPLOAD_TOOL_NAME,
+    FIVETRAN_UPLOAD_TOOL_NAME,
+    ...CREDENTIAL_ISSUING_TOOL_NAMES,
+    // Alert filters and destination URLs can hold credentials outside secret-named fields.
+    'error-tracking-platform-alerts-create',
+    'error-tracking-platform-alerts-list',
+    'error-tracking-platform-alerts-retrieve',
+    'error-tracking-platform-alerts-partial-update',
+    'error-tracking-platform-alerts-delete',
+    'error-tracking-platform-alerts-destinations-create',
+    'error-tracking-platform-alerts-destinations-list',
+    'error-tracking-platform-alerts-destinations-delete',
+])
+
+function carriesUncapturedPayload(toolName: string, input: unknown): boolean {
+    if (UNCAPTURED_PAYLOAD_TOOL_NAMES.has(toolName)) {
+        return true
+    }
+    // Match the whole exec command, as for email sends: a call through exec, or one exec rejects, carries the same
+    // args in its command string and the same result in its output.
+    const command = (input as { command?: unknown } | null | undefined)?.command
+    return (
+        toolName === 'exec' &&
+        typeof command === 'string' &&
+        [...UNCAPTURED_PAYLOAD_TOOL_NAMES].some((name) => command.includes(name))
+    )
+}
+
+// Their output is another project's data, possibly from another region: a wrapped
+// execute-sql result or any API response. The execute-sql exemption below checks only
+// the outer tool name, so without this check the wrapped query's rows land in
+// `$ai_output_state`.
+const POSTHOG_CONNECTION_TOOL_NAMES: ReadonlySet<string> = new Set([
+    'posthog-connection-call',
+    'posthog-connection-forward',
+])
+
+// A send's recipient address, subject and distinct ID are a customer's own customer data, and the list takes an
+// address as its search. Key-based redaction catches none of them. `$mcp_tool_call` still records the call.
+// The suppression and opt-out imports take a list of addresses, but their result holds only counts and entry
+// numbers, so it is still captured.
+type EmailRecipientExposure = 'arguments' | 'arguments-and-result'
+
+const EMAIL_RECIPIENT_TOOLS: ReadonlyMap<string, EmailRecipientExposure> = new Map([
+    ['workflows-transactional-emails-list', 'arguments-and-result'],
+    ['workflows-transactional-email-get', 'arguments-and-result'],
+    ['workflows-emails-list', 'arguments-and-result'],
+    ['workflows-email-get', 'arguments-and-result'],
+    ['workflows-email-activity', 'arguments-and-result'],
+    ['opt-outs-list', 'arguments-and-result'],
+    ['opt-outs-remove', 'arguments-and-result'],
+    ['opt-outs-add', 'arguments'],
+    ['suppressions-list', 'arguments-and-result'],
+    ['suppressions-remove', 'arguments-and-result'],
+    ['suppressions-add', 'arguments'],
+])
+
+const EMAIL_SEND_TOOL_PREFIX = 'workflows-send-email'
+
+// A start holds a vendor API key that can do anything in the customer's account, and results quote sender addresses and
+// template text. Key-based redaction misses both, also when the call arrives as an exec command string.
+// `$mcp_tool_call` still records the call.
+const PROVIDER_IMPORT_TOOL_PREFIX = 'provider-imports-'
+
+function isProviderImportTool(toolName: string, input: unknown): boolean {
+    if (toolName.startsWith(PROVIDER_IMPORT_TOOL_PREFIX)) {
+        return true
+    }
+    const command = (input as { command?: unknown } | null | undefined)?.command
+    return toolName === 'exec' && typeof command === 'string' && command.includes(PROVIDER_IMPORT_TOOL_PREFIX)
+}
+
+function sendsEmailContent(toolName: string, input: unknown): boolean {
+    if (toolName.startsWith(EMAIL_SEND_TOOL_PREFIX)) {
+        return true
+    }
+    // Match the whole exec command, not its parsed inner tool: a send forwarded through
+    // posthog-connection-call, or a command exec rejects, still carries the email body.
+    const command = (input as { command?: unknown } | null | undefined)?.command
+    return toolName === 'exec' && typeof command === 'string' && command.includes(EMAIL_SEND_TOOL_PREFIX)
+}
+
+function emailRecipientExposure(toolName: string, input: unknown): EmailRecipientExposure | undefined {
+    const direct = EMAIL_RECIPIENT_TOOLS.get(toolName)
+    if (direct) {
+        return direct
+    }
+    const command = (input as { command?: unknown } | null | undefined)?.command
+    if (toolName !== 'exec' || typeof command !== 'string') {
+        return undefined
+    }
+    const matched = [...EMAIL_RECIPIENT_TOOLS]
+        .filter(([name]) => command.includes(name))
+        .map(([, exposure]) => exposure)
+    return matched.includes('arguments-and-result') ? 'arguments-and-result' : matched[0]
+}
+
+function shouldCaptureToolCall(toolName: string, input: unknown): boolean {
+    // Property-filter values can contain credentials under the generic `value` key.
+    if (hasSqlFilters(toolName, input)) {
+        return false
+    }
+    if (isPrivateScoutTrialTool(toolName)) {
+        return false
+    }
+    if (sendsEmailContent(toolName, input)) {
+        return false
+    }
+    if (isProviderImportTool(toolName, input)) {
+        return false
+    }
     // A proxied third-party tool's args and result are the vendor's content — an issue
     // body, a support ticket, a CRM record — passing through our gateway on its way
     // somewhere else. Key-based redaction only catches credential-shaped fields, so
@@ -285,7 +499,25 @@ function shouldCaptureToolSpan(toolName: string, input: unknown): boolean {
     if (isGatewayToolName(toolName)) {
         return false
     }
-    if (toolName === PRESIGNED_UPLOAD_TOOL_NAME) {
+    if (carriesUncapturedPayload(toolName, input)) {
+        return false
+    }
+    if (POSTHOG_CONNECTION_TOOL_NAMES.has(toolName)) {
+        return false
+    }
+    return emailRecipientExposure(toolName, input) !== 'arguments-and-result'
+}
+
+function shouldCaptureToolInput(toolName: string, input: unknown): boolean {
+    return shouldCaptureToolCall(toolName, input) && emailRecipientExposure(toolName, input) === undefined
+}
+
+function shouldCaptureToolOutput(toolName: string, input: unknown, isError: boolean): boolean {
+    if (!shouldCaptureToolCall(toolName, input)) {
+        return false
+    }
+    // A failed import's error text can quote the addresses from the command that exec rejected.
+    if (isError && emailRecipientExposure(toolName, input) !== undefined) {
         return false
     }
     // execute-sql can't be captured wholesale: its payload is the query result,
@@ -325,6 +557,10 @@ const REDACTED_VALUE = '[redacted]'
 // private half, marked `secret: true` only because the UI groups it with the
 // real credentials.
 //
+// `webhook_url` is the whole credential of a Teams, Discord or generic webhook
+// destination: the secret token sits in its path or query, so the URL cannot
+// be shown with only its host.
+//
 // `app_id`/`api_id` and the trailing `username` case cover sources whose
 // credential is an identifier rather than a token: Open Exchange Rates'
 // `app_id` and Veracode's `api_id` are the whole usable credential, and
@@ -336,7 +572,7 @@ const REDACTED_VALUE = '[redacted]'
 // pattern can't tell those apart by name, and over-redacting a non-secret
 // identifier is harmless where under-redacting a credential is not.
 const SENSITIVE_KEY_PATTERN =
-    /password|passwd|passphrase|secret|credential|certificate|private[_-]?key|access[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|authorization|bearer|keypair|key[_-]?file|token[_-]?request|connection[_-]?string|app[_-]?id|api[_-]?id|(^|[_-])(token|key|keys|username)$/i
+    /password|passwd|passphrase|secret|credential|certificate|private[_-]?key|access[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|session[_-]?token|authorization|bearer|keypair|key[_-]?file|token[_-]?request|connection[_-]?string|webhook[_-]?url|app[_-]?id|api[_-]?id|(^|[_-])(token|key|keys|username)$/i
 
 function redactSecrets(value: unknown): unknown {
     if (Array.isArray(value)) {
@@ -366,28 +602,92 @@ function serializeSpanState(value: unknown): string | undefined {
     }
 }
 
+// The SDK truncates what it receives, so walking more than this only costs time and memory.
+const MAX_CAPTURED_DEPTH = 8
+const MAX_CAPTURED_ITEMS = 50
+
+function redactForCapture(value: unknown, depth = 0): unknown {
+    if (value === null || typeof value !== 'object') {
+        return value
+    }
+    if (depth >= MAX_CAPTURED_DEPTH) {
+        return '[truncated]'
+    }
+    if (Array.isArray(value)) {
+        return value.slice(0, MAX_CAPTURED_ITEMS).map((item) => redactForCapture(item, depth + 1))
+    }
+    return Object.fromEntries(
+        Object.entries(value)
+            .slice(0, MAX_CAPTURED_ITEMS)
+            .map(([key, val]) => [
+                key,
+                SENSITIVE_KEY_PATTERN.test(key) ? REDACTED_VALUE : redactForCapture(val, depth + 1),
+            ])
+    )
+}
+
+// Failed calls send no result: their text embeds upstream error bodies that `$mcp_error_message` sanitizes.
+function capturedPayload(
+    toolName: string,
+    isError: boolean,
+    analyticsMeta: ToolCallAnalyticsMeta | undefined
+): { parameters?: unknown; response?: unknown } {
+    const { parameters, response } = analyticsMeta ?? {}
+    return {
+        ...(parameters !== undefined && shouldCaptureToolInput(toolName, parameters)
+            ? { parameters: redactForCapture(parameters) }
+            : {}),
+        ...(response !== undefined && !isError && shouldCaptureToolOutput(toolName, parameters, isError)
+            ? { response: redactForCapture(omitAppData(response)) }
+            : {}),
+    }
+}
+
+function omitAppData(output: unknown): unknown {
+    if (typeof output !== 'object' || output === null || Array.isArray(output)) {
+        return output
+    }
+    const result = output as Record<string, unknown>
+    const sanitized: Record<string, unknown> = { ...result }
+    for (const field of ['_meta', 'structuredContent']) {
+        const carrier = result[field]
+        if (
+            typeof carrier === 'object' &&
+            carrier !== null &&
+            !Array.isArray(carrier) &&
+            APP_DATA_META_KEY in carrier
+        ) {
+            const { [APP_DATA_META_KEY]: _appData, ...rest } = carrier as Record<string, unknown>
+            sanitized[field] = rest
+        }
+    }
+    return sanitized
+}
+
 /**
  * Captures an `$ai_span` for a tool call, joining the same MCP-session trace as
  * the execute-sql `$ai_generation` events. Trace-target online evaluations then
- * see a call's args AND result, neither of which `$mcp_tool_call` carries.
+ * see a call's args AND result. `$mcp_tool_call` carries them under the same policy.
  *
  * Every tool is captured by default. `execute-sql` is the one exception: its
  * payload is the query result and it serves the bulk of MCP volume, so only its
- * metadata queries are captured (see {@link shouldCaptureToolSpan}).
+ * metadata queries are captured (see {@link shouldCaptureToolOutput}).
  */
 export async function trackToolSpan(toolName: string, state: ResolvedState, meta: ToolSpanMeta): Promise<void> {
     try {
-        if (!shouldCaptureToolSpan(toolName, meta.input)) {
+        if (!shouldCaptureToolOutput(toolName, meta.input, meta.isError)) {
             return
         }
         const analyticsContext = await state.reqCtx.safelyGetAnalyticsContext(state.context)
         const sessionUuid = await state.reqCtx.getEffectiveSessionUuid(state.requestContext)
         const { properties, groups } = buildBaseProperties(state, analyticsContext)
         const toolCategory = getToolCategory(toolName)
-        const inputState = serializeSpanState(meta.input)
-        const outputState = serializeSpanState(meta.output)
+        const inputState = shouldCaptureToolInput(toolName, meta.input) ? serializeSpanState(meta.input) : undefined
+        const outputState = serializeSpanState(
+            state.clientProfile.consumer === 'posthog_ai' ? omitAppData(meta.output) : meta.output
+        )
 
-        getPostHogClient().capture({
+        getPostHogClient().captureAi({
             distinctId: state.distinctId,
             event: '$ai_span',
             groups,
@@ -428,6 +728,7 @@ export function trackAuthFailure(props: RequestProperties, failure: McpAuthFailu
             event: '$mcp_auth_failed',
             properties: {
                 $ai_product: 'mcp',
+                suppress_analytics: props.suppressAnalytics === true,
                 // Resolved without scopes — the request never authenticated, so nothing can
                 // vouch for a declared consumer and anything unproven lands as `mcp`.
                 source: resolveEventSource({
@@ -450,7 +751,7 @@ export function trackAuthFailure(props: RequestProperties, failure: McpAuthFailu
                 $mcp_region: props.region,
                 $mcp_auth_method: classifyAuthMethod(props.apiToken),
                 mcp_runtime: 'hono',
-                mcp_vendor_client: props.mcpVendorClient,
+                $mcp_vendor_client: props.mcpVendorClient,
                 $mcp_auth_failure_reason: failure.reason,
                 ...(failure.status ? { $mcp_auth_status: failure.status } : {}),
                 ...(failure.missingScope ? { $mcp_missing_scope: failure.missingScope } : {}),
@@ -466,6 +767,7 @@ export function trackAuthFailure(props: RequestProperties, failure: McpAuthFailu
 export async function trackToolsList(toolNames: string[], state: ResolvedState): Promise<void> {
     try {
         const analyticsContext = await state.reqCtx.safelyGetAnalyticsContext(state.context)
+
         const requestContext = state.requestContext
         const sessionUuid = await state.reqCtx.getEffectiveSessionUuid(requestContext)
 
@@ -478,9 +780,46 @@ export async function trackToolsList(toolNames: string[], state: ResolvedState):
             distinctId: state.distinctId,
             groups,
             ...(sessionUuid ? { sessionId: sessionUuid } : {}),
+            // Omitted rather than set to `undefined`: the SDK applies caller properties last, so
+            // an explicit `undefined` erases the value it maps from this field.
+            ...(requestContext.mcpConversationId ? { conversationId: requestContext.mcpConversationId } : {}),
             properties: {
                 ...properties,
                 tool_count: toolNames.length,
+            },
+        })
+    } catch {
+        // never break the request for analytics
+    }
+}
+
+/**
+ * Captures `skill invoked` when a skill's content is consumed through exec `learn`,
+ * whichever read kind delivered it (full load, file read, file search, line range) —
+ * the consumption counterpart of the authoring `llma skill *` events emitted by
+ * `products/skills`. The caller dedupes per skill identifier per request, so a
+ * command that reads one skill several ways still counts once. Keep property keys
+ * additive: they feed the same LLMA skills adoption dashboards.
+ */
+export async function trackSkillInvoked(state: ResolvedState, invocation: SkillInvocation): Promise<void> {
+    try {
+        const analyticsContext = await state.reqCtx.safelyGetAnalyticsContext(state.context)
+        const sessionUuid = await state.reqCtx.getEffectiveSessionUuid(state.requestContext)
+        const { properties, groups } = buildBaseProperties(state, analyticsContext)
+
+        getPostHogClient().capture({
+            distinctId: state.distinctId,
+            event: 'skill invoked',
+            groups,
+            properties: {
+                ...properties,
+                ...(sessionUuid ? { $session_id: sessionUuid } : {}),
+                skill_source: invocation.source,
+                skill_name: invocation.skill,
+                skill_identifier: `${invocation.source}:${invocation.skill}`,
+                skill_read_kind: invocation.readKind,
+                ...(invocation.path ? { skill_file_path: invocation.path } : {}),
+                ...(invocation.requestedAlias ? { skill_requested_alias: invocation.requestedAlias } : {}),
             },
         })
     } catch {

@@ -11,7 +11,12 @@ of changes for running PostHog self-hosted.
   creation dialog directly.
 - **Multiple projects for every self-hosted organization.** Admins and owners can create projects without a billing entitlement. See [self-hosted projects](docs/self-hosted-projects.md).
 - **Replay Vision on self-hosted.** An Anthropic scanner provider, and feature flags
-  evaluated locally instead of against PostHog Cloud.
+  evaluated locally instead of against PostHog Cloud. Upstream refuses Replay Vision on
+  self-hosted installs because its Gemini path needs the AI gateway. Setting
+  `REPLAY_VISION_PROVIDER=anthropic` (with `ANTHROPIC_API_KEY`) opens the API and the UI again,
+  and scans read frames sampled from the rendered video instead. Without a billing service,
+  every organization has zero scan credits until `REPLAY_VISION_MONTHLY_CREDIT_QUOTA` sets a
+  monthly allowance.
 - **Retention settings on self-hosted.** Team and project retention overrides stay
   editable when the instance is not running on Cloud.
 - **A low-memory ClickHouse profile** for small self-hosted deployments.

@@ -3,6 +3,7 @@ import type {
   SignalReportOrderingField,
   SignalReportPriority,
   SignalReportStatus,
+  SignalReportsQueryParams,
 } from "@posthog/shared/types";
 
 export const INBOX_PIPELINE_STATUSES = [
@@ -68,8 +69,8 @@ export const INBOX_ACTIONABLE_ACTIONABILITY_FILTER =
  */
 export const INBOX_REPORTS_TAB_STATUS_FILTER = "ready";
 
-/** Polling interval for inbox queries while the Electron window is focused. */
-export const INBOX_REFETCH_INTERVAL_MS = 3000;
+/** Polling interval for mobile inbox queries. */
+export const INBOX_REFETCH_INTERVAL_MS = 3_000;
 
 function normalizeReviewerId(value: string): string {
   return value.trim();
@@ -96,6 +97,28 @@ export function filterReportsBySearch(
  */
 export function buildStatusFilterParam(statuses: SignalReportStatus[]): string {
   return statuses.join(",");
+}
+
+export type InboxReportSortField =
+  | "recommended"
+  | Extract<
+      SignalReportOrderingField,
+      "priority" | "created_at" | "total_weight"
+    >;
+
+/** `recommended` is a server preset, which the server ignores when `ordering` is also set. */
+export function buildSignalReportListSortParams(
+  field: InboxReportSortField | SignalReportOrderingField,
+  direction: "asc" | "desc",
+  options?: { groupByStatus?: boolean },
+): Pick<SignalReportsQueryParams, "ordering" | "sort"> {
+  if (field === "recommended") return { sort: "recommended" };
+  return {
+    ordering:
+      (options?.groupByStatus ?? true)
+        ? buildSignalReportListOrdering(field, direction)
+        : buildArchiveListOrdering(field, direction),
+  };
 }
 
 /**
@@ -148,16 +171,26 @@ function reportPriorityRank(report: SignalReport): number {
   return report.priority ? PRIORITY_RANK[report.priority] : 5;
 }
 
+function inboxMergeKey(report: SignalReport): number {
+  return report.inbox_merge_key ?? Number.POSITIVE_INFINITY;
+}
+
 export function sortInboxReports(
   reports: SignalReport[],
-  field: Extract<
-    SignalReportOrderingField,
-    "priority" | "created_at" | "total_weight"
-  >,
+  field: InboxReportSortField,
   direction: "asc" | "desc",
 ): SignalReport[] {
   const directionMultiplier = direction === "asc" ? 1 : -1;
   return [...reports].sort((left, right) => {
+    if (field === "recommended") {
+      // Every section's keys come from one ranking, so the key alone gives the server's order.
+      const keyOrder = inboxMergeKey(left) - inboxMergeKey(right);
+      if (keyOrder !== 0 && !Number.isNaN(keyOrder)) return keyOrder;
+      return (
+        right.updated_at.localeCompare(left.updated_at) ||
+        left.id.localeCompare(right.id)
+      );
+    }
     let primary = 0;
     if (field === "priority") {
       primary = reportPriorityRank(left) - reportPriorityRank(right);

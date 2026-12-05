@@ -1,28 +1,51 @@
 import json
+from datetime import UTC, datetime
 from typing import Any, Optional
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import APIBaseTest, ClickhouseTestMixin, QueryMatchingTest
 from unittest.mock import ANY, MagicMock, patch
 
-from django.db import connection
+from django.conf import UserSettingsHolder, settings
+from django.db import DatabaseError, connection
+from django.test.utils import CaptureQueriesContext
 
+import jwt
 from parameterized import parameterized
 from rest_framework import status
 
-from posthog.cdp.templates.fixtures import template_slack
-from posthog.cdp.templates.helpers import mock_transpile
-from posthog.cdp.templates.hog_function_template import sync_template_to_db
+from posthog.models.activity_logging.activity_log import ActivityLog
+from posthog.models.integration import Integration
 
-from products.actions.backend.models.action import Action
+from products.access_control.backend.models.access_control import AccessControl
+from products.actions.backend.facade.api import get_actions
+from products.actions.backend.facade.testing import create_action
 from products.cdp.backend.api.hog_function import (
     MAX_HOG_CODE_SIZE_BYTES,
     MAX_LOG_TRANSFORMATIONS_PER_TEAM,
     MAX_TRANSFORMATIONS_PER_TEAM,
+    HogFunctionViewSet,
 )
 from products.cdp.backend.api.test.test_hog_function_templates import MOCK_NODE_TEMPLATES
+from products.cdp.backend.filters import RUNTIME_CONTRACT
 from products.cdp.backend.models.hog_function_template import HogFunctionTemplate
-from products.cdp.backend.models.hog_functions.hog_function import DEFAULT_STATE, HogFunction, HogFunctionState
+from products.cdp.backend.models.hog_functions.hog_function import (
+    DEFAULT_STATE,
+    MAX_EXECUTION_ORDER,
+    HogFunction,
+    HogFunctionState,
+)
+from products.cdp.backend.models.hog_functions.hog_function_revision import HogFunctionRevision
+from products.cdp.backend.services.hog_function_content import comparable_content
+from products.cdp.backend.templates.fixtures import template_slack
+from products.cdp.backend.templates.helpers import mock_transpile
+from products.cdp.backend.templates.hog_function_template import sync_template_to_db
+from products.cdp.backend.test.liquid_validate_fake import (
+    BROKEN_LIQUID,
+    LIQUID_VALIDATE_KEY,
+    broken_liquid_error,
+    fake_liquid_validate_api,
+)
 from products.cohorts.backend.models.cohort import Cohort
 
 from common.hogvm.python.operation import HOGQL_BYTECODE_VERSION, Operation
@@ -31,7 +54,7 @@ webhook_template = MOCK_NODE_TEMPLATES[0]
 geoip_template = MOCK_NODE_TEMPLATES[2]
 
 
-EXAMPLE_FULL = {
+EXAMPLE_FULL: dict[str, Any] = {
     "name": "HogHook",
     "hog": "fetch(inputs.url, {\n  'headers': inputs.headers,\n  'body': inputs.payload,\n  'method': inputs.method\n});",
     "type": "destination",
@@ -84,6 +107,21 @@ def get_db_field_value(field, model_id):
     cursor = connection.cursor()
     cursor.execute(f"select {field} from posthog_hogfunction where id='{model_id}';")
     return cursor.fetchone()[0]
+
+
+_REPORT_FILTERS = {"events": [{"id": "$signals_report_ready", "type": "events"}]}
+_OTHER_INTERNAL_FILTERS = {"events": [{"id": "$activity_log_entry_created", "type": "events"}]}
+_WRITE = ["hog_function:write"]
+_WRITE_INBOX = ["hog_function:write", "inbox:read"]
+_RERUN = ["hog_function:write", "person:read", "group:read"]
+
+
+def _alert_filters(event_id: str = "$logs_alert_firing", alert_id: str = "alert-1", **overrides: Any) -> dict:
+    return {
+        "events": [{"id": event_id, "type": "events"}],
+        "properties": [{"key": "alert_id", "value": alert_id, "operator": "exact", "type": "event"}],
+        **overrides,
+    }
 
 
 class TestHogFunctionAPIWithoutAvailableFeature(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
@@ -189,21 +227,38 @@ class TestHogFunctionAPIWithoutAvailableFeature(ClickhouseTestMixin, APIBaseTest
         )
         self.assertEqual(delete_response.status_code, status.HTTP_200_OK, delete_response.json())
 
-    def test_generic_api_cannot_subscribe_to_managed_alert_events(self):
+    @parameterized.expand([("$billing_alert_firing",), ("$logs_alert_incident_closed",), ("$metrics_alert_broken",)])
+    def test_generic_api_cannot_subscribe_to_managed_alert_events(self, event_id):
         response = self.client.post(
             f"/api/projects/{self.team.id}/hog_functions/",
             data={
-                "name": "Forged billing destination",
+                "name": "Forged alert destination",
                 "hog": "fetch('https://example.com');",
                 "type": "internal_destination",
                 "enabled": True,
-                "filters": {"events": [{"id": "$billing_alert_firing", "type": "events"}]},
+                "filters": {"events": [{"id": event_id, "type": "events"}]},
             },
         )
 
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.json())
         self.assertEqual(response.json()["attr"], "filters")
         self.assertIn("managed through the alert API", response.json()["detail"])
+
+    def test_generic_api_cannot_subscribe_to_reserved_internal_events(self):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                "name": "Workflow result exfiltration",
+                "hog": "fetch('https://example.com');",
+                "type": "internal_destination",
+                "enabled": True,
+                "filters": {"events": [{"id": "$workflow_step_resume", "type": "events"}]},
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.json())
+        self.assertEqual(response.json()["attr"], "filters")
+        self.assertIn("reserved for the product that emits it", response.json()["detail"])
 
     def test_generic_api_can_create_and_list_legacy_insight_alert_destinations(self):
         response = self.client.post(
@@ -229,33 +284,463 @@ class TestHogFunctionAPIWithoutAvailableFeature(ClickhouseTestMixin, APIBaseTest
         listed_ids = {item["id"] for item in list_response.json()["results"]}
         self.assertIn(function_id, listed_ids)
 
-    def test_generic_api_lists_but_cannot_patch_managed_alert_destinations(self):
-        managed = HogFunction.objects.create(
+    def _create_internal_destination(self, filters: dict, deleted: bool = False) -> HogFunction:
+        return HogFunction.objects.create(
             team=self.team,
-            name="Billing alert destination",
+            name="Alert destination",
             hog="return event",
             type="internal_destination",
             enabled=True,
-            inputs_schema=[],
-            inputs={},
-            filters={
-                "events": [{"id": "$billing_alert_firing", "type": "events"}],
-                "properties": [{"key": "alert_id", "value": "alert-1"}],
-            },
+            deleted=deleted,
+            inputs_schema=[{"key": "channel", "type": "string", "required": True}],
+            inputs={"channel": {"value": "#alerts"}},
+            filters=filters,
         )
+
+    def test_generic_api_lists_and_retrieves_managed_alert_destinations(self):
+        managed = self._create_internal_destination(_alert_filters())
 
         list_response = self.client.get(f"/api/projects/{self.team.id}/hog_functions/?full=true")
         retrieve_response = self.client.get(f"/api/projects/{self.team.id}/hog_functions/{managed.id}/")
-        patch_response = self.client.patch(
-            f"/api/projects/{self.team.id}/hog_functions/{managed.id}/",
-            data={"name": "Renamed alert destination"},
-        )
 
         self.assertEqual(list_response.status_code, status.HTTP_200_OK)
         listed_ids = {item["id"] for item in list_response.json()["results"]}
         self.assertIn(str(managed.id), listed_ids)
         self.assertEqual(retrieve_response.status_code, status.HTTP_200_OK, retrieve_response.json())
+
+    @parameterized.expand(
+        [
+            ("$logs_alert_firing",),
+            ("$logs_alert_incident_opened",),
+            ("$metrics_alert_broken",),
+            ("$traces_alert_incident_closed",),
+            ("$insight_alert_incident_opened",),
+        ]
+    )
+    def test_generic_api_can_edit_an_alert_destination_of_an_editable_source(self, event_id):
+        managed = self._create_internal_destination(_alert_filters(event_id))
+
+        # The editor echoes the stored filters back unchanged alongside the edited fields
+        patch_response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{managed.id}/",
+            data={
+                "name": "Renamed alert destination",
+                "enabled": False,
+                "inputs": {"channel": {"value": "#oncall"}},
+                "filters": managed.filters,
+            },
+        )
+
+        self.assertEqual(patch_response.status_code, status.HTTP_200_OK, patch_response.json())
+        managed.refresh_from_db()
+        self.assertEqual(managed.name, "Renamed alert destination")
+        self.assertFalse(managed.enabled)
+        self.assertEqual((managed.inputs or {})["channel"]["value"], "#oncall")
+        self.assertEqual((managed.filters or {})["events"], [{"id": event_id, "type": "events"}])
+
+    @parameterized.expand(
+        [
+            ("another managed event", {"filters": _alert_filters("$logs_alert_resolved")}, "filters"),
+            ("another alert", {"filters": _alert_filters(alert_id="alert-2")}, "filters"),
+            ("no alert id", {"filters": _alert_filters(properties=[])}, "filters"),
+            (
+                "another operator",
+                {
+                    "filters": _alert_filters(
+                        properties=[{"key": "alert_id", "value": "alert-1", "operator": "is_not", "type": "event"}]
+                    )
+                },
+                "filters",
+            ),
+            (
+                "another property type",
+                {
+                    "filters": _alert_filters(
+                        properties=[{"key": "alert_id", "value": "alert-1", "operator": "exact", "type": "person"}]
+                    )
+                },
+                "filters",
+            ),
+            ("no managed event", {"filters": _alert_filters("$pageview")}, "filters"),
+            ("soft delete", {"deleted": True}, "deleted"),
+        ]
+    )
+    def test_generic_api_cannot_change_which_alert_owns_a_managed_destination(self, _name, data, attr):
+        managed = self._create_internal_destination(_alert_filters())
+
+        patch_response = self.client.patch(f"/api/projects/{self.team.id}/hog_functions/{managed.id}/", data=data)
+
         self.assertEqual(patch_response.status_code, status.HTTP_400_BAD_REQUEST, patch_response.json())
+        self.assertEqual(patch_response.json()["attr"], attr)
+        managed.refresh_from_db()
+        self.assertFalse(managed.deleted)
+        self.assertEqual({key: (managed.filters or {})[key] for key in ("events", "properties")}, _alert_filters())
+
+    @parameterized.expand([("$billing_alert_firing",), ("$replay_vision_alert_match",)])
+    def test_generic_api_cannot_edit_another_alert_products_destination(self, event_id):
+        managed = self._create_internal_destination(_alert_filters(event_id))
+
+        patch_response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{managed.id}/",
+            data={"name": "Renamed alert destination", "inputs": {"channel": {"value": "#oncall"}}},
+        )
+
+        self.assertEqual(patch_response.status_code, status.HTTP_400_BAD_REQUEST, patch_response.json())
+        self.assertIn("managed through the alert API", patch_response.json()["detail"])
+        managed.refresh_from_db()
+        self.assertEqual((managed.inputs or {})["channel"]["value"], "#alerts")
+
+    @parameterized.expand(
+        [
+            ("edit with both write scopes", "patch", "", ["hog_function:write", "logs:write"], status.HTTP_200_OK),
+            ("edit with hog function write only", "patch", "", ["hog_function:write"], status.HTTP_403_FORBIDDEN),
+            ("edit with logs write only", "patch", "", ["logs:write"], status.HTTP_403_FORBIDDEN),
+            (
+                "edit insight destination with both write scopes",
+                "patch",
+                "",
+                ["hog_function:write", "alert:write"],
+                status.HTTP_200_OK,
+                ("$insight_alert_incident_opened",),
+            ),
+            (
+                "edit insight destination with hog function write only",
+                "patch",
+                "",
+                ["hog_function:write"],
+                status.HTTP_403_FORBIDDEN,
+                ("$insight_alert_incident_opened",),
+            ),
+            ("restore revision", "post", "revisions/1/restore", ["hog_function:write"], status.HTTP_403_FORBIDDEN),
+            ("publish", "post", "publish/", ["hog_function:write"], status.HTTP_403_FORBIDDEN),
+            ("discard draft", "post", "discard_draft/", ["hog_function:write"], status.HTTP_403_FORBIDDEN),
+            (
+                "rerun without logs write",
+                "post",
+                "rerun/",
+                ["hog_function:write", "person:read", "group:read"],
+                status.HTTP_403_FORBIDDEN,
+            ),
+            (
+                "rerun without the data read scopes",
+                "post",
+                "rerun/",
+                ["hog_function:write", "logs:write"],
+                status.HTTP_403_FORBIDDEN,
+            ),
+            (
+                "metrics edit with metrics and alert write",
+                "patch",
+                "",
+                ["hog_function:write", "metrics:write", "alert:write"],
+                status.HTTP_200_OK,
+                ("$metrics_alert_firing",),
+            ),
+            (
+                "metrics edit without alert write",
+                "patch",
+                "",
+                ["hog_function:write", "metrics:write"],
+                status.HTTP_403_FORBIDDEN,
+                ("$metrics_alert_firing",),
+            ),
+            (
+                "metrics edit with logs write",
+                "patch",
+                "",
+                ["hog_function:write", "logs:write"],
+                status.HTTP_403_FORBIDDEN,
+                ("$metrics_alert_firing",),
+            ),
+            (
+                "traces edit with tracing and alert write",
+                "patch",
+                "",
+                ["hog_function:write", "tracing:write", "alert:write"],
+                status.HTTP_200_OK,
+                ("$traces_alert_resolved",),
+            ),
+            (
+                "logs and metrics edit with logs write only",
+                "patch",
+                "",
+                ["hog_function:write", "logs:write"],
+                status.HTTP_403_FORBIDDEN,
+                ("$logs_alert_firing", "$metrics_alert_firing"),
+            ),
+            (
+                "logs and metrics edit with every write scope",
+                "patch",
+                "",
+                ["hog_function:write", "logs:write", "metrics:write", "alert:write"],
+                status.HTTP_200_OK,
+                ("$logs_alert_firing", "$metrics_alert_firing"),
+            ),
+            (
+                "traces edit with hog function write only",
+                "patch",
+                "",
+                ["hog_function:write"],
+                status.HTTP_403_FORBIDDEN,
+                ("$traces_alert_resolved",),
+            ),
+        ]
+    )
+    def test_writing_to_an_alert_destination_needs_its_sources_write_scope_too(
+        self, _name, method, path, scopes, expected_status, event_ids=("$logs_alert_firing",)
+    ):
+        managed = self._create_internal_destination(
+            _alert_filters(events=[{"id": event_id, "type": "events"} for event_id in event_ids])
+        )
+        key = self.create_personal_api_key_with_scopes(scopes)
+        self.client.logout()
+
+        response = getattr(self.client, method)(
+            f"/api/projects/{self.team.id}/hog_functions/{managed.id}/{path}",
+            data={"name": "Renamed alert destination"},
+            HTTP_AUTHORIZATION=f"Bearer {key}",
+        )
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+        managed.refresh_from_db()
+        self.assertEqual(managed.name == "Renamed alert destination", expected_status == status.HTTP_200_OK)
+
+    @parameterized.expand(
+        [
+            ("logs", "$logs_alert_firing", "logs"),
+            ("metrics", "$metrics_alert_firing", "metrics"),
+            ("metrics alert", "$metrics_alert_firing", "alert"),
+            ("traces alert", "$traces_alert_resolved", "alert"),
+        ]
+    )
+    def test_editing_an_alert_destination_needs_editor_access_on_each_of_its_resources(
+        self, _name, event_id, denied_resource
+    ):
+        managed = self._create_internal_destination(_alert_filters(event_id))
+
+        with patch(
+            "products.access_control.backend.facade.user_access_control.UserAccessControl.check_access_level_for_resource",
+            side_effect=lambda resource, required_level=None, **_: resource != denied_resource,
+        ):
+            patch_response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{managed.id}/",
+                data={"name": "Renamed alert destination"},
+            )
+
+        self.assertEqual(patch_response.status_code, status.HTTP_403_FORBIDDEN, patch_response.json())
+        managed.refresh_from_db()
+        self.assertEqual(managed.name, "Alert destination")
+
+    @parameterized.expand(
+        [
+            ("create with inbox read", "create", ["hog_function:write", "inbox:read"], status.HTTP_201_CREATED),
+            ("create with legacy task read", "create", ["hog_function:write", "task:read"], status.HTTP_201_CREATED),
+            ("create without inbox read", "create", ["hog_function:write"], status.HTTP_403_FORBIDDEN),
+            (
+                "edit stored destination with inbox read",
+                "edit",
+                ["hog_function:write", "inbox:read"],
+                status.HTTP_200_OK,
+            ),
+            ("edit stored destination without inbox read", "edit", ["hog_function:write"], status.HTTP_403_FORBIDDEN),
+            ("move a destination onto the event", "retarget", ["hog_function:write"], status.HTTP_403_FORBIDDEN),
+        ]
+    )
+    def test_a_destination_on_signals_reports_needs_the_inbox_read_scope(self, _name, mode, scopes, expected_status):
+        report_filters = _REPORT_FILTERS
+        key = self.create_personal_api_key_with_scopes(scopes)
+        self.client.logout()
+
+        if mode == "create":
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/",
+                data={
+                    "name": "Inbox webhook",
+                    "hog": "fetch('https://example.com');",
+                    "type": "internal_destination",
+                    "filters": report_filters,
+                },
+                HTTP_AUTHORIZATION=f"Bearer {key}",
+            )
+        else:
+            stored_filters = (
+                report_filters
+                if mode == "edit"
+                else {"events": [{"id": "$activity_log_entry_created", "type": "events"}]}
+            )
+            destination = self._create_internal_destination(stored_filters)
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{destination.id}/",
+                data={"filters": report_filters, "inputs": {"channel": {"value": "#elsewhere"}}},
+                HTTP_AUTHORIZATION=f"Bearer {key}",
+            )
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+
+    @parameterized.expand(
+        [
+            # The Hog VM uses JavaScript truthiness, and a template is only known when it runs.
+            ("true", _REPORT_FILTERS, True, status.HTTP_400_BAD_REQUEST),
+            ("string false", _REPORT_FILTERS, "false", status.HTTP_400_BAD_REQUEST),
+            ("string zero", _REPORT_FILTERS, "0", status.HTTP_400_BAD_REQUEST),
+            ("one", _REPORT_FILTERS, 1, status.HTTP_400_BAD_REQUEST),
+            ("template", _REPORT_FILTERS, "{false}", status.HTTP_400_BAD_REQUEST),
+            ("false", _REPORT_FILTERS, False, status.HTTP_201_CREATED),
+            ("no debug input", _REPORT_FILTERS, None, status.HTTP_201_CREATED),
+            ("empty string", _REPORT_FILTERS, "", status.HTTP_201_CREATED),
+            ("zero", _REPORT_FILTERS, 0, status.HTTP_201_CREATED),
+            ("true for another event", _OTHER_INTERNAL_FILTERS, True, status.HTTP_201_CREATED),
+        ]
+    )
+    def test_a_destination_on_signals_reports_cannot_log_debug_output(self, _name, filters, debug, expected_status):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                "name": "Inbox webhook",
+                "hog": "fetch('https://example.com');",
+                "type": "internal_destination",
+                "filters": filters,
+                "inputs_schema": [{"key": "debug", "type": "json", "required": False}],
+                "inputs": {} if debug is None else {"debug": {"value": debug}},
+            },
+        )
+
+        self.assertEqual(response.status_code, expected_status, response.json())
+
+    def test_turning_on_debug_for_a_stored_report_destination_is_refused(self):
+        destination = self._create_internal_destination(_REPORT_FILTERS)
+        destination.inputs_schema = [{"key": "debug", "type": "boolean", "required": False}]
+        destination.save(update_fields=["inputs_schema"])
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{destination.id}/",
+            data={"inputs": {"debug": {"value": True}}},
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.json())
+        self.assertEqual(response.json()["attr"], "inputs")
+
+    def _destination_with_report_history(self, history: str) -> HogFunction:
+        destination = self._create_internal_destination(_OTHER_INTERNAL_FILTERS)
+        if history == "revision":
+            for version, filters in ((1, _REPORT_FILTERS), (2, _OTHER_INTERNAL_FILTERS)):
+                HogFunctionRevision.objects.for_team(self.team.id).create(
+                    team_id=self.team.id, hog_function=destination, version=version, content={"filters": filters}
+                )
+        elif history == "draft":
+            destination.draft = {"filters": _REPORT_FILTERS}
+            destination.save(update_fields=["draft"])
+        return destination
+
+    @parameterized.expand(
+        [
+            ("restore a report revision", "revision", "post", "revisions/1/restore", _WRITE, True),
+            (
+                "restore a report revision with inbox read",
+                "revision",
+                "post",
+                "revisions/1/restore",
+                _WRITE_INBOX,
+                False,
+            ),
+            ("restore another revision", "revision", "post", "revisions/2/restore", _WRITE, False),
+            ("publish a report draft", "draft", "post", "publish", _WRITE, True),
+            ("publish a report draft with inbox read", "draft", "post", "publish", _WRITE_INBOX, False),
+            ("rerun after leaving the event", "revision", "post", "rerun", _RERUN, True),
+            (
+                "rerun after leaving the event with inbox read",
+                "revision",
+                "post",
+                "rerun",
+                [*_RERUN, "inbox:read"],
+                False,
+            ),
+            ("rerun a destination never on the event", "none", "post", "rerun", _RERUN, False),
+            ("read logs after leaving the event", "revision", "get", "logs", ["hog_function:read"], True),
+            ("read logs with inbox read", "revision", "get", "logs", ["hog_function:read", "inbox:read"], False),
+            ("read logs of a destination never on the event", "none", "get", "logs", ["hog_function:read"], False),
+        ]
+    )
+    def test_report_history_of_a_destination_needs_the_inbox_read_scope(
+        self, _name, history, method, path, scopes, forbidden
+    ):
+        destination = self._destination_with_report_history(history)
+        key = self.create_personal_api_key_with_scopes(scopes)
+        self.client.logout()
+
+        with patch(
+            "products.cdp.backend.api.hog_function.rerun_hog_invocations",
+            return_value=MagicMock(status_code=200, json=lambda: {"queued_count": 0, "skipped_count": 0}),
+        ):
+            response = getattr(self.client, method)(
+                f"/api/projects/{self.team.id}/hog_functions/{destination.id}/{path}/",
+                HTTP_AUTHORIZATION=f"Bearer {key}",
+            )
+
+        self.assertEqual(response.status_code == status.HTTP_403_FORBIDDEN, forbidden, response.content)
+
+    @parameterized.expand([("create",), ("logs",)])
+    def test_a_destination_on_signals_reports_needs_viewer_access_to_the_inbox(self, mode):
+        destination = self._destination_with_report_history("revision")
+        with patch(
+            "products.access_control.backend.facade.user_access_control.UserAccessControl.check_access_level_for_resource",
+            side_effect=lambda resource, required_level=None, **_: resource != "inbox",
+        ):
+            if mode == "create":
+                response = self.client.post(
+                    f"/api/projects/{self.team.id}/hog_functions/",
+                    data={
+                        "name": "Inbox webhook",
+                        "hog": "fetch('https://example.com');",
+                        "type": "internal_destination",
+                        "filters": _REPORT_FILTERS,
+                    },
+                )
+            else:
+                response = self.client.get(f"/api/projects/{self.team.id}/hog_functions/{destination.id}/logs/")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN, response.json())
+        self.assertFalse(HogFunction.objects.filter(team=self.team, name="Inbox webhook").exists())
+
+    def test_generic_api_cannot_restore_a_managed_alert_destination(self):
+        managed = self._create_internal_destination(_alert_filters(), deleted=True)
+
+        patch_response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{managed.id}/", data={"deleted": False}
+        )
+
+        self.assertEqual(patch_response.status_code, status.HTTP_400_BAD_REQUEST, patch_response.json())
+        self.assertEqual(patch_response.json()["attr"], "deleted")
+        managed.refresh_from_db()
+        self.assertTrue(managed.deleted)
+
+    def test_generic_api_can_test_invoke_a_managed_alert_destination(self):
+        managed = self._create_internal_destination(_alert_filters())
+        stored = self.client.get(f"/api/projects/{self.team.id}/hog_functions/{managed.id}/").json()
+        configuration = {key: stored[key] for key in ("name", "hog", "inputs_schema", "inputs", "filters")}
+
+        with patch("products.cdp.backend.api.hog_function.create_hog_invocation_test") as mock_invocation:
+            mock_invocation.return_value = MagicMock(status_code=200, json=lambda: {"status": "success"})
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/{managed.id}/invocations/",
+                data={"configuration": configuration},
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.json())
+        self.assertEqual(mock_invocation.call_args.kwargs["hog_function_id"], str(managed.id))
+
+    def test_generic_api_cannot_turn_a_destination_into_a_managed_alert_destination(self):
+        destination = self._create_internal_destination(
+            {"events": [{"id": "$error_tracking_issue_created", "type": "events"}]}
+        )
+
+        patch_response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{destination.id}/",
+            data={"filters": _alert_filters()},
+        )
+
+        self.assertEqual(patch_response.status_code, status.HTTP_400_BAD_REQUEST, patch_response.json())
+        self.assertEqual(patch_response.json()["attr"], "filters")
         self.assertIn("managed through the alert API", patch_response.json()["detail"])
 
     def test_functions_filtered_on_all_events_are_listed_and_retrievable(self):
@@ -292,8 +777,8 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
 
         # Create the action referenced in EXAMPLE_FULL
         # Use a high ID to avoid conflicts with auto-incrementing sequence
-        if not Action.objects.filter(id=999999, team=self.team).exists():
-            Action.objects.create(id=999999, name="Test Action", team=self.team, created_by=self.user)
+        if not get_actions(action_ids=[999999], team_id=self.team.id):
+            create_action(id=999999, name="Test Action", team=self.team, created_by=self.user)
 
     def _get_function_activity(
         self,
@@ -316,6 +801,42 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             }
         else:
             return actual_data
+
+    def test_retrieve_records_terraform_read_at_most_once_a_day(self):
+        function = HogFunction.objects.create(team=self.team, name="Insight alert", hog="return null")
+        url = f"/api/projects/{self.team.id}/hog_functions/{function.id}/"
+        terraform_ua = "posthog/terraform-provider; version: 1.0.22"
+
+        def stored() -> tuple:
+            return HogFunction.objects.values_list("last_terraform_read_at", "updated_at").get(pk=function.pk)
+
+        with time_machine.travel("2026-01-01T00:00:00Z", tick=False):
+            self.client.get(url)
+            assert stored() == (None, function.updated_at)
+
+            response = self.client.get(url, headers={"user-agent": terraform_ua})
+            assert response.status_code == status.HTTP_200_OK
+            assert "last_terraform_read_at" not in response.json()
+
+        with time_machine.travel("2026-01-01T23:00:00Z", tick=False):
+            self.client.get(url, headers={"user-agent": terraform_ua})
+        assert stored() == (datetime(2026, 1, 1, tzinfo=UTC), function.updated_at)
+
+        with time_machine.travel("2026-01-02T01:00:00Z", tick=False):
+            self.client.get(url, headers={"user-agent": terraform_ua})
+        assert stored() == (datetime(2026, 1, 2, 1, tzinfo=UTC), function.updated_at)
+
+    def test_retrieve_succeeds_when_recording_terraform_read_fails(self):
+        function = HogFunction.objects.create(team=self.team, name="Insight alert", hog="return null")
+
+        with patch.object(HogFunction, "record_terraform_read", side_effect=Exception("db down")):
+            response = self.client.get(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/",
+                headers={"user-agent": "posthog/terraform-provider; version: 1.0.22"},
+            )
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["id"] == str(function.id)
 
     def _create_hidden_template(self) -> None:
         HogFunctionTemplate.objects.create(
@@ -347,6 +868,34 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
         assert response.json()["attr"] == "template_id"
         assert not HogFunction.objects.filter(template_id="template-hidden-dest").exists()
+
+    def test_create_from_deprecated_template_is_allowed(self):
+        # Deprecated templates are hidden from the listing but stay resolvable by id, so the API must
+        # keep creating from them - integrations reference legacy plugin template ids directly.
+        HogFunctionTemplate.objects.create(
+            template_id="plugin-deprecated-transformation",
+            sha="1.0.0",
+            name="Deprecated transformation",
+            description="Legacy plugin",
+            code="return event",
+            code_language="hog",
+            inputs_schema=[],
+            type="transformation",
+            status="deprecated",
+            category=["Other"],
+            free=True,
+        )
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                "type": "transformation",
+                "name": "X",
+                "template_id": "plugin-deprecated-transformation",
+                "inputs": {},
+            },
+        )
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+        assert HogFunction.objects.filter(template_id="plugin-deprecated-transformation").exists()
 
     @parameterized.expand(
         [
@@ -436,6 +985,450 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
 
     @parameterized.expand(
         [
+            ("broken", BROKEN_LIQUID, status.HTTP_400_BAD_REQUEST),
+            ("valid", "{{ event.event }}", status.HTTP_201_CREATED),
+        ]
+    )
+    def test_create_checks_liquid_inputs_with_the_plugin_server(
+        self, _name: str, template: str, expected_status: int
+    ) -> None:
+        body = {"event": {"name": template}}
+        with fake_liquid_validate_api() as api:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/",
+                data={
+                    "type": "destination",
+                    "name": "Liquid destination",
+                    "hog": "return inputs.body",
+                    "enabled": True,
+                    "inputs_schema": [
+                        {"key": "body", "type": "json", "required": True},
+                        {"key": "token", "type": "string", "secret": True},
+                        {"key": "url", "type": "string"},
+                    ],
+                    "inputs": {
+                        "body": {"value": body, "templating": "liquid"},
+                        "token": {"value": "{{ secret }}", "templating": "liquid"},
+                        "url": {"value": "https://example.com/{event.event}"},
+                    },
+                },
+            )
+
+        assert response.status_code == expected_status, response.json()
+        if expected_status == status.HTTP_400_BAD_REQUEST:
+            assert response.json()["attr"] == "inputs__body"
+            assert response.json()["detail"] == broken_liquid_error("event.name")
+        assert HogFunction.objects.filter(team=self.team, name="Liquid destination").exists() == (
+            expected_status == status.HTTP_201_CREATED
+        )
+        [sent] = api.received
+        assert sent.url.endswith(f"/api/projects/{self.team.id}/liquid/validate")
+        assert sent.values == {"body": body}
+        claims = jwt.decode(
+            sent.authorization.removeprefix("Bearer "),
+            LIQUID_VALIDATE_KEY,
+            audience="posthog:cdp:liquid_validate",
+            algorithms=["HS256"],
+        )
+        assert claims["team_id"] == self.team.id
+
+    @parameterized.expand(
+        [
+            ("disable", True, {"enabled": False}, status.HTTP_200_OK),
+            ("delete", True, {"deleted": True}, status.HTTP_200_OK),
+            (
+                "disable_with_its_inputs_resent",
+                True,
+                {"enabled": False, "inputs": {"body": {"value": {"event": BROKEN_LIQUID}, "templating": "liquid"}}},
+                status.HTTP_200_OK,
+            ),
+            ("enable", False, {"enabled": True}, status.HTTP_400_BAD_REQUEST),
+        ]
+    )
+    def test_only_a_save_that_leaves_the_function_on_checks_its_stored_liquid(
+        self, _name: str, stored_enabled: bool, payload: dict, expected_status: int
+    ) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Stored broken liquid",
+            hog="return inputs.body",
+            type="destination",
+            enabled=stored_enabled,
+            inputs_schema=[{"key": "body", "type": "json", "required": True}],
+            inputs={"body": {"value": {"event": BROKEN_LIQUID}, "templating": "liquid"}},
+        )
+        with fake_liquid_validate_api() as api:
+            response = self.client.patch(f"/api/projects/{self.team.id}/hog_functions/{function.id}/", data=payload)
+
+        assert response.status_code == expected_status, response.json()
+        function.refresh_from_db()
+        if payload.get("deleted"):
+            assert function.deleted is True
+        else:
+            assert function.enabled is False
+        if expected_status == status.HTTP_400_BAD_REQUEST:
+            assert response.json()["detail"] == broken_liquid_error("event")
+        else:
+            assert api.received == []
+
+    @parameterized.expand([("enabled_false", {"enabled": False}), ("enabled_left_out", {})])
+    def test_creating_a_disabled_function_does_not_check_its_liquid(self, _name: str, enabled: dict) -> None:
+        with fake_liquid_validate_api() as api:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/",
+                data={
+                    "type": "destination",
+                    "name": "Disabled liquid destination",
+                    "hog": "return inputs.body",
+                    "inputs_schema": [{"key": "body", "type": "json", "required": True}],
+                    "inputs": {"body": {"value": {"event": BROKEN_LIQUID}, "templating": "liquid"}},
+                    **enabled,
+                },
+            )
+
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+        assert response.json()["enabled"] is False
+        assert api.received == []
+
+    def test_enabling_a_disabled_function_revalidates_stored_mapping_liquid(self) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Disabled mapping liquid",
+            hog="return inputs.body",
+            type="destination",
+            enabled=False,
+            inputs_schema=[],
+            inputs={},
+            mappings=[
+                {
+                    "name": "Event mapping",
+                    "inputs_schema": [{"key": "payload", "type": "json", "required": True}],
+                    "inputs": {"payload": {"value": {"event": {"name": BROKEN_LIQUID}}, "templating": "liquid"}},
+                }
+            ],
+        )
+        with fake_liquid_validate_api() as api:
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/", data={"enabled": True}
+            )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["detail"] == broken_liquid_error("event.name")
+        assert [sent.values for sent in api.received] == [{"payload": {"event": {"name": BROKEN_LIQUID}}}]
+        function.refresh_from_db()
+        assert function.enabled is False
+
+    def test_enabling_validates_design_for_mapping_only_native_email_matching_worker(self) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Disabled mapping email",
+            hog="return inputs.body",
+            type="destination",
+            enabled=False,
+            inputs_schema=[],
+            inputs={},
+            mappings=[
+                {
+                    "name": "Email mapping",
+                    "inputs_schema": [{"key": "custom_email", "type": "native_email", "required": True}],
+                    "inputs": {
+                        "custom_email": {
+                            "value": {"subject": "Hi", "design": {"raw": BROKEN_LIQUID}},
+                            "templating": "liquid",
+                        }
+                    },
+                }
+            ],
+        )
+        with fake_liquid_validate_api() as api:
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/", data={"enabled": True}
+            )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["detail"] == broken_liquid_error("design.raw")
+        assert api.received[0].values == {"custom_email": {"subject": "Hi", "design": {"raw": BROKEN_LIQUID}}}
+
+    @parameterized.expand(
+        [
+            ("missing_key", [{"type": "native_email"}]),
+            ("non_list", 123),
+        ]
+    )
+    def test_malformed_inputs_schema_returns_400_not_500_for_liquid_email_lookup(
+        self, _name: str, malformed_schema: Any
+    ) -> None:
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                "type": "destination",
+                "name": "Malformed schema",
+                "hog": "return 1",
+                "enabled": False,
+                "inputs_schema": malformed_schema,
+            },
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+
+    def test_trimmed_top_level_email_schema_key_strips_design_in_mapping(self) -> None:
+        with fake_liquid_validate_api() as api:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/",
+                data={
+                    "type": "destination",
+                    "name": "Trimmed email key",
+                    "hog": "return inputs.message",
+                    "enabled": True,
+                    "inputs_schema": [{"key": " message ", "type": "native_email", "required": False}],
+                    "inputs": {},
+                    "mappings": [
+                        {
+                            "name": "Mapping",
+                            "inputs_schema": [{"key": "message", "type": "native_email", "required": True}],
+                            "inputs": {
+                                "message": {
+                                    "value": {
+                                        "subject": "Hi {{ person.name }}",
+                                        "html": "<p>Hi</p>",
+                                        "text": "Hi",
+                                        "to": {"email": "a@example.com", "name": ""},
+                                        "from": {"email": "b@example.com", "name": "PH"},
+                                        "design": {"raw": BROKEN_LIQUID},
+                                    },
+                                    "templating": "liquid",
+                                }
+                            },
+                        }
+                    ],
+                },
+            )
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+        assert "design" not in api.received[0].values["message"]
+
+    def test_create_by_template_id_strips_mapping_email_design_using_template_schema(self) -> None:
+        HogFunctionTemplate.objects.create(
+            template_id="template-email-mapping-create-test",
+            sha="abcdef",
+            name="Email Mapping Create Template",
+            description="Template with top-level email input",
+            code="return inputs.message",
+            code_language="hog",
+            inputs_schema=[{"key": "message", "type": "email", "required": False}],
+            type="destination",
+            status="stable",
+            category=[],
+        )
+        with fake_liquid_validate_api() as api:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/",
+                data={
+                    "type": "destination",
+                    "name": "Template email mapping",
+                    "template_id": "template-email-mapping-create-test",
+                    "enabled": True,
+                    "mappings": [
+                        {
+                            "name": "Mapping",
+                            "inputs_schema": [{"key": "message", "type": "email", "required": True}],
+                            "inputs": {
+                                "message": {
+                                    "value": {
+                                        "subject": "Hi {{ person.name }}",
+                                        "html": "<p>Hi</p>",
+                                        "text": "Hi",
+                                        "to": {"email": "a@example.com", "name": ""},
+                                        "from": {"email": "b@example.com", "name": "PH"},
+                                        "design": {"raw": BROKEN_LIQUID},
+                                    },
+                                    "templating": "liquid",
+                                }
+                            },
+                        }
+                    ],
+                },
+            )
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+        assert "design" not in api.received[0].values["message"]
+
+    def test_mcp_code_edit_stages_draft_despite_unchanged_broken_inputs_and_publish_checks_them(self) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Live destination with legacy broken liquid",
+            hog="return inputs.email",
+            type="destination",
+            enabled=True,
+            inputs_schema=[{"key": "email", "type": "native_email", "required": True}],
+            inputs={
+                "email": {
+                    "templating": "liquid",
+                    "value": {
+                        "subject": f"Hi {BROKEN_LIQUID}",
+                        "html": "<p>Hi</p>",
+                        "text": "Hi",
+                        "to": {"email": "a@example.com", "name": ""},
+                        "from": {"email": "b@example.com", "name": "PH"},
+                    },
+                }
+            },
+            mappings=[
+                {
+                    "name": "Event mapping",
+                    "inputs_schema": [{"key": "payload", "type": "json", "required": True}],
+                    "inputs": {"payload": {"value": {"event": {"name": BROKEN_LIQUID}}, "templating": "liquid"}},
+                }
+            ],
+        )
+        with fake_liquid_validate_api() as api:
+            staged = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/",
+                data={
+                    "hog": "return 1",
+                    "inputs": {
+                        "email": {
+                            "templating": "liquid",
+                            "value": {
+                                "subject": f"Updated {BROKEN_LIQUID}",
+                                "html": "<p>Hi</p>",
+                                "text": "Hi",
+                                "to": {"email": "a@example.com", "name": ""},
+                                "from": {"email": "b@example.com", "name": "PH"},
+                            },
+                        }
+                    },
+                },
+                HTTP_X_POSTHOG_CLIENT="mcp",
+            )
+            assert staged.status_code == status.HTTP_200_OK, staged.json()
+            assert api.received == []
+            function.refresh_from_db()
+            assert function.draft is not None
+
+            preview = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/publish/",
+                data={"confirm": False},
+            )
+            assert preview.status_code == status.HTTP_200_OK, preview.json()
+            published = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/publish/",
+                data={"confirm": True, "confirm_token": preview.json()["confirm_token"]},
+            )
+            assert published.status_code == status.HTTP_400_BAD_REQUEST, published.json()
+            assert broken_liquid_error("subject", col=9) in published.json()["detail"]
+            assert len(api.received) >= 1
+
+    def test_mapping_update_does_not_inherit_top_level_broken_liquid_exemption(self) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Enabled destination with broken top-level body",
+            hog="return inputs.body",
+            type="destination",
+            enabled=True,
+            inputs_schema=[{"key": "body", "type": "json", "required": True}],
+            inputs={"body": {"value": {"event": {"name": BROKEN_LIQUID}}, "templating": "liquid"}},
+            mappings=[
+                {
+                    "name": "Event mapping",
+                    "inputs_schema": [{"key": "body", "type": "json", "required": True}],
+                    "inputs": {"body": {"value": {"event": {"name": "{{ event.event }}"}}, "templating": "liquid"}},
+                }
+            ],
+        )
+        with fake_liquid_validate_api() as api:
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/",
+                data={
+                    "mappings": [
+                        {
+                            "name": "Event mapping",
+                            "inputs_schema": [{"key": "body", "type": "json", "required": True}],
+                            "inputs": {"body": {"value": {"event": {"name": BROKEN_LIQUID}}, "templating": "liquid"}},
+                        }
+                    ]
+                },
+            )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["detail"] == broken_liquid_error("event.name")
+        assert [sent.values for sent in api.received] == [{"body": {"event": {"name": BROKEN_LIQUID}}}]
+
+    def test_schema_only_patch_enabling_liquid_validates_stored_top_level_inputs(self) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Enabled destination with literal text",
+            hog="return inputs.body",
+            type="destination",
+            enabled=True,
+            inputs_schema=[{"key": "body", "type": "json", "required": True, "templating": False}],
+            inputs={"body": {"value": {"event": {"name": BROKEN_LIQUID}}}},
+        )
+        with fake_liquid_validate_api() as api:
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/",
+                data={"inputs_schema": [{"key": "body", "type": "json", "required": True, "templating": "liquid"}]},
+            )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["detail"] == broken_liquid_error("event.name")
+        assert [sent.values for sent in api.received] == [{"body": {"event": {"name": BROKEN_LIQUID}}}]
+
+    def test_incomplete_mapping_schema_rejected_on_patch_and_legacy_enable_stays_safe(self) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Disabled destination",
+            hog="return 1",
+            type="destination",
+            enabled=False,
+            inputs_schema=[],
+            inputs={},
+            mappings=[],
+        )
+        bad_patch = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{function.id}/",
+            data={"mappings": [{"inputs_schema": [{}]}]},
+        )
+        assert bad_patch.status_code == status.HTTP_400_BAD_REQUEST, bad_patch.json()
+
+        # A legacy stored mapping with empty optional description (valid in worker, no Liquid) still activates cleanly.
+        HogFunction.objects.filter(pk=function.id).update(
+            mappings=[{"inputs_schema": [{"key": "note", "type": "string", "description": ""}], "inputs": {}}]
+        )
+        enable_response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{function.id}/",
+            data={"enabled": True},
+        )
+        assert enable_response.status_code == status.HTTP_200_OK, enable_response.json()
+
+    def test_never_sends_a_stored_secret_whose_key_the_schema_repeats(self) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Repeated secret key",
+            hog="return inputs.body",
+            type="destination",
+            enabled=True,
+            inputs_schema=[
+                {"key": "body", "type": "json", "required": True},
+                {"key": "token", "type": "string", "secret": True},
+                {"key": "token", "type": "string"},
+            ],
+            inputs={"body": {"value": {"event": "{{ event.event }}"}, "templating": "liquid"}},
+            encrypted_inputs={"token": {"value": "{{ stored_secret }}", "templating": "liquid"}},
+        )
+        with fake_liquid_validate_api() as api:
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{function.id}/",
+                data={
+                    "inputs": {
+                        "body": {"value": {"event": "{{ event.event }}"}, "templating": "liquid"},
+                        "token": {"secret": True},
+                    }
+                },
+            )
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        assert [sent.values for sent in api.received] == [{"body": {"event": "{{ event.event }}"}}]
+        function.refresh_from_db()
+        assert function.encrypted_inputs["token"]["value"] == "{{ stored_secret }}"
+
+    @parameterized.expand(
+        [
             # A function built from the template that legitimately calls the reserved function keeps
             # the template's own calls, so it can still be disabled and deleted. Adding a call the
             # template does not make is refused even on that function.
@@ -513,7 +1506,16 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
     def test_uncompilable_filters_only_block_saves_that_leave_function_enabled(
         self, _name, initial_enabled, patch, expected
     ):
-        cohort = Cohort.objects.create(team=self.team, name="Test users", is_static=True)
+        cohort = Cohort.objects.create(
+            team=self.team,
+            name="Test users",
+            filters={
+                "properties": {
+                    "type": "AND",
+                    "values": [{"type": "person", "key": "email", "operator": "icontains", "value": "@example.com"}],
+                }
+            },
+        )
         self.team.test_account_filters = [{"key": "id", "type": "cohort", "value": cohort.pk}]
         self.team.save()
         fn = HogFunction.objects.create(
@@ -526,6 +1528,9 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             hog="return event",
             filters={"filter_test_accounts": True},
         )
+        # Static only after the save: a save leaving the function enabled and uncompilable is refused.
+        cohort.is_static = True
+        cohort.save()
         response = self.client.patch(
             f"/api/projects/{self.team.id}/hog_functions/{fn.id}/",
             data=patch,
@@ -534,11 +1539,62 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         if expected == status.HTTP_400_BAD_REQUEST:
             assert "static cohort" in response.json()["detail"]
 
+    def test_a_new_runtime_stamp_alone_is_not_a_content_change(self):
+        # A re-save against a newer runtime rewrites every stamp. That must not version the function.
+        stamped = {
+            "filters": {"events": [{"id": "$pageview"}], "bytecode": ["_H", 1], "bytecode_contract": "new"},
+            "inputs": {"url": {"value": "https://example.com", "bytecode": ["_H", 1], "bytecode_contract": "new"}},
+            "mappings": [
+                {"filters": {"bytecode_contract": "new"}, "inputs": {"k": {"value": 1, "bytecode_contract": "new"}}}
+            ],
+        }
+        unstamped = {
+            "filters": {"events": [{"id": "$pageview"}], "bytecode": ["_H", 1]},
+            "inputs": {"url": {"value": "https://example.com", "bytecode": ["_H", 1]}},
+            "mappings": [{"filters": {}, "inputs": {"k": {"value": 1}}}],
+        }
+        assert comparable_content(stamped) == comparable_content(unstamped)
+
+    def test_kept_bytecode_keeps_the_contract_it_was_compiled_against(self):
+        # When a save cannot recompile the filters, the model keeps the last working bytecode. The
+        # stamp has to stay with that bytecode, or the runtime would read old code as freshly compiled.
+        fn = HogFunction.objects.create(
+            team=self.team,
+            name="Destination",
+            type="destination",
+            enabled=True,
+            inputs_schema=[],
+            inputs={},
+            hog="return event",
+            filters={"filter_test_accounts": True},
+        )
+        HogFunction.objects.filter(pk=fn.pk).update(filters={**(fn.filters or {}), "bytecode_contract": "older"})
+        fn.refresh_from_db()
+        self.team.test_account_filters = [{"type": "hogql", "key": "$virt_is_bot = false"}]
+        self.team.save()
+
+        fn.save()
+
+        fn.refresh_from_db()
+        filters = fn.filters or {}
+        assert filters["bytecode"] is not None
+        assert "$virt_is_bot" in filters["bytecode_error"]
+        assert filters["bytecode_contract"] == "older"
+
     def test_uncompilable_filters_disable_with_string_boolean_value(self):
         # A client may send the boolean as a JSON string ("false"). The enable-guard reads the raw
         # value before field coercion, so it must coerce rather than rely on truthiness - otherwise
         # "false" is truthy and the disable is wrongly rejected with the filter error.
-        cohort = Cohort.objects.create(team=self.team, name="Test users", is_static=True)
+        cohort = Cohort.objects.create(
+            team=self.team,
+            name="Test users",
+            filters={
+                "properties": {
+                    "type": "AND",
+                    "values": [{"type": "person", "key": "email", "operator": "icontains", "value": "@example.com"}],
+                }
+            },
+        )
         self.team.test_account_filters = [{"key": "id", "type": "cohort", "value": cohort.pk}]
         self.team.save()
         fn = HogFunction.objects.create(
@@ -551,6 +1607,9 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             hog="return event",
             filters={"filter_test_accounts": True},
         )
+        # Static only after the save: a save leaving the function enabled and uncompilable is refused.
+        cohort.is_static = True
+        cohort.save()
         response = self.client.patch(
             f"/api/projects/{self.team.id}/hog_functions/{fn.id}/",
             data={"enabled": "false"},
@@ -589,6 +1648,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             "filters": {
                 "source": "events",
                 "bytecode": ["_H", HOGQL_BYTECODE_VERSION, 29],
+                "bytecode_contract": RUNTIME_CONTRACT,
             },
             "icon_url": None,
             "template": None,
@@ -787,6 +1847,21 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.status_code == status.HTTP_200_OK, response.json()
         assert self.client.get(f"/api/projects/{self.team.id}/hog_functions/{id}").status_code == status.HTTP_200_OK
 
+    def test_an_edit_that_loaded_the_function_before_a_delete_does_not_undelete_it(self, *args):
+        id = self.client.post(f"/api/projects/{self.team.id}/hog_functions/", data={**EXAMPLE_FULL}).json()["id"]
+        route_to_draft = HogFunctionViewSet._should_route_to_draft
+
+        # A queryset soft delete commits after the request loaded the function and before it takes the row lock.
+        def deleted_meanwhile(viewset: HogFunctionViewSet, serializer: Any) -> bool:
+            HogFunction.objects.filter(id=id).update(deleted=True)
+            return route_to_draft(viewset, serializer)
+
+        with patch.object(HogFunctionViewSet, "_should_route_to_draft", deleted_meanwhile):
+            response = self.client.patch(f"/api/projects/{self.team.id}/hog_functions/{id}/", data={"name": "Renamed"})
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND, response.json()
+        assert HogFunction.objects.get(id=id).deleted
+
     def test_inputs_required(self, *args):
         payload = {
             "name": "Fetch URL",
@@ -875,56 +1950,95 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             "attr": "inputs_schema__0__type",
         }
 
-    def test_secret_inputs_not_returned(self, *args):
+    @parameterized.expand(
+        [
+            (
+                "string",
+                {"key": "url", "type": "string", "label": "Webhook URL", "secret": True, "required": True},
+                "I AM SECRET",
+                {
+                    "bytecode": ["_H", 1, 32, "I AM SECRET"],
+                    "bytecode_contract": RUNTIME_CONTRACT,
+                    "value": "I AM SECRET",
+                    "order": 0,
+                },
+                "gAAAAABlkgC8AAAAAAAAAAAAAAAAAAAAAKvzDjuLG689YjjVhmmbXAtZSRoucXuT8VtokVrCotIx3ttPcVufoVt76dyr2phbuotMldKMVv_Y6uzMDZFjX1VQVJqL13wH-WALMn9obfpLYD_WWOUdMA6VurFg1Txdova1LGOzaeT-wm3rcdlM5mFI--I0NEHhfTCSP2c0mY9mHSdrOKj0biqX7SIAB_Zn7We1Xyp-msWTqSs1OYnnXHHg6kcpmjm2slU2WVlR5AJ_",
+                {"secret": True},
+                [],
+            ),
+            (
+                "dictionary_paired_with_plain_dictionary",
+                {
+                    "key": "secret_headers",
+                    "type": "dictionary",
+                    "label": "Secret headers",
+                    "secret": True,
+                    "required": False,
+                    "templating": False,
+                },
+                {"Authorization": "Bearer I AM SECRET"},
+                {"value": {"Authorization": "Bearer I AM SECRET"}, "order": 0},
+                None,
+                {"secret": True, "value": {"Authorization": "********"}},
+                [{"key": "headers", "type": "dictionary", "label": "Headers", "required": False}],
+            ),
+            (
+                "dictionary_without_plain_pair",
+                {
+                    "key": "account_lookup",
+                    "type": "dictionary",
+                    "label": "Account lookup",
+                    "secret": True,
+                    "required": False,
+                    "templating": False,
+                },
+                {"I AM SECRET": "account-1"},
+                {"value": {"I AM SECRET": "account-1"}, "order": 0},
+                None,
+                {"secret": True},
+                [],
+            ),
+        ]
+    )
+    def test_secret_inputs_not_returned(
+        self,
+        _name,
+        schema,
+        secret_value,
+        expected_encrypted_input,
+        expected_ciphertext,
+        expected_masked,
+        other_schemas,
+        *args,
+    ):
         payload = {
             "name": "Fetch URL",
             "hog": "fetch(inputs.url);",
-            "inputs_schema": [
-                {"key": "url", "type": "string", "label": "Webhook URL", "secret": True, "required": True},
-            ],
-            "inputs": {
-                "url": {
-                    "value": "I AM SECRET",
-                },
-            },
+            "inputs_schema": [schema, *other_schemas],
+            "inputs": {schema["key"]: {"value": secret_value}},
             "type": "destination",
         }
-        expectation = {
-            "url": {
-                "secret": True,
-            }
-        }
+        unset_inputs = {other["key"]: None for other in other_schemas}
+        expectation = {schema["key"]: expected_masked, **unset_inputs}
         # Fernet encryption is deterministic, but has a temporal component and utilizes os.urandom() for the IV
-        with freeze_time("2024-01-01T00:01:00Z"):
+        with time_machine.travel("2024-01-01T00:01:00Z", tick=False):
             with patch("os.urandom", return_value=b"\x00" * 16):
                 res = self.client.post(f"/api/projects/{self.team.id}/hog_functions/", data={**payload})
         assert res.status_code == status.HTTP_201_CREATED, res.json()
         assert res.json()["inputs"] == expectation
         res = self.client.get(f"/api/projects/{self.team.id}/hog_functions/{res.json()['id']}")
         assert res.json()["inputs"] == expectation
+        assert "I AM SECRET" not in res.content.decode()
 
         # Finally check the DB has the real value
         obj = HogFunction.objects.get(id=res.json()["id"])
-        assert obj.inputs == {}
-        assert obj.encrypted_inputs == {
-            "url": {
-                "bytecode": [
-                    "_H",
-                    1,
-                    32,
-                    "I AM SECRET",
-                ],
-                "value": "I AM SECRET",
-                "order": 0,
-            },
-        }
+        assert obj.inputs == unset_inputs
+        assert obj.encrypted_inputs == {schema["key"]: expected_encrypted_input}
 
         raw_encrypted_inputs = get_db_field_value("encrypted_inputs", obj.id)
-
-        assert (
-            raw_encrypted_inputs
-            == "gAAAAABlkgC8AAAAAAAAAAAAAAAAAAAAAKvzDjuLG689YjjVhmmbXAtZSRoucXuT8VtokVrCotIx3ttPcVufoVt76dyr2phbuotMldKMVv_Y6uzMDZFjX1Uvej4GHsYRbsTN_txcQHNnU7zvLee83DhHIrThEjceoq8i7hbfKrvqjEi7GCGc_k_Gi3V5KFxDOfLKnke4KM4s"
-        )
+        assert "I AM SECRET" not in raw_encrypted_inputs
+        if expected_ciphertext is not None:
+            assert raw_encrypted_inputs == expected_ciphertext
 
     def test_masked_secrets_lists_only_functions_storing_the_mask(self, *args):
         secret_schema = [{"key": "api_key", "type": "string", "label": "API key", "secret": True, "required": True}]
@@ -1006,6 +2120,161 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         obj = HogFunction.objects.get(id=res.json()["id"])
         assert obj.encrypted_inputs["secret1"]["value"] == "I AM SECRET"
         assert obj.encrypted_inputs["secret2"]["value"] == "I AM ALSO SECRET"
+
+    def test_secret_input_turned_public_keeps_a_new_value(self, *args):
+        payload = {
+            "type": "destination",
+            "name": "Fetch URL",
+            "hog": "fetch(inputs.url);",
+            "inputs_schema": [{"key": "token", "type": "string", "label": "Token", "secret": True, "required": True}],
+            "inputs": {"token": {"value": "I AM SECRET"}},
+        }
+        res = self.client.post(f"/api/projects/{self.team.id}/hog_functions/", data=payload)
+        function_id = res.json()["id"]
+
+        res = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{function_id}",
+            data={
+                "inputs_schema": [{"key": "token", "type": "string", "label": "Token", "required": True}],
+                "inputs": {"token": {"value": "I AM PUBLIC NOW"}},
+            },
+        )
+
+        assert res.status_code == status.HTTP_200_OK, res.json()
+        assert res.json()["inputs"]["token"]["value"] == "I AM PUBLIC NOW"
+        obj = HogFunction.objects.get(id=function_id)
+        assert (obj.inputs or {})["token"]["value"] == "I AM PUBLIC NOW"
+        assert (obj.encrypted_inputs or {}) == {}
+
+    @parameterized.expand(
+        [("disable", {"enabled": False}), ("delete", {"deleted": True}), ("rename", {"name": "Renamed"})]
+    )
+    def test_stored_duplicate_input_keys_do_not_block_updates(self, _name: str, payload: dict) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Legacy duplicates",
+            type="destination",
+            enabled=True,
+            hog="print(inputs.message)",
+            inputs_schema=[{"key": "message", "type": "string"}, {"key": "message", "type": "string"}],
+            inputs={"message": {"value": "hello"}},
+        )
+
+        res = self.client.patch(f"/api/projects/{self.team.id}/hog_functions/{function.id}", data=payload)
+
+        assert res.status_code == status.HTTP_200_OK, res.json()
+
+    @parameterized.expand(
+        [
+            ("resend_stored_mapping", [], False, status.HTTP_200_OK),
+            ("add_duplicate_to_mapping", [{"key": "added", "type": "string"}] * 2, False, status.HTTP_400_BAD_REQUEST),
+            ("add_third_copy", [{"key": "click_id", "type": "string"}], False, status.HTTP_400_BAD_REQUEST),
+            ("new_mapping_repeats_key", [], True, status.HTTP_400_BAD_REQUEST),
+            ("new_mapping_in_the_stored_position", [], "replace", status.HTTP_400_BAD_REQUEST),
+        ]
+    )
+    def test_stored_duplicate_mapping_keys_do_not_block_full_saves(
+        self, _name: str, extra_schema: list[dict], add_mapping: bool | str, expected_status: int
+    ) -> None:
+        mapping = {
+            "name": "Signed up",
+            "inputs_schema": [{"key": "click_id", "type": "string"}, {"key": "click_id", "type": "string"}],
+            "inputs": {"click_id": {"value": "{event.properties.click_id}"}},
+        }
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Legacy mapping duplicates",
+            type="destination",
+            hog="print(inputs.click_id)",
+            inputs_schema=[],
+            inputs={},
+            mappings=[mapping],
+        )
+
+        res = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{function.id}",
+            data={
+                "name": "Renamed",
+                "mappings": (
+                    [{**mapping, "name": "Logged in"}]
+                    if add_mapping == "replace"
+                    else [
+                        {**mapping, "inputs_schema": [*mapping["inputs_schema"], *extra_schema]},
+                        *([{**mapping, "name": "Logged in"}] if add_mapping else []),
+                    ]
+                ),
+            },
+        )
+
+        assert res.status_code == expected_status, res.json()
+        if expected_status == status.HTTP_400_BAD_REQUEST:
+            assert res.json()["attr"] == f"mappings__{1 if add_mapping is True else 0}__inputs_schema"
+
+    @parameterized.expand(
+        [
+            ("clean", ["message"], ["added", "added"]),
+            ("already_duplicated", ["message", "message"], ["added", "added"]),
+            ("third_copy", ["message", "message"], ["message"]),
+        ]
+    )
+    def test_newly_duplicated_input_key_is_rejected(
+        self, _name: str, stored_keys: list[str], added_keys: list[str]
+    ) -> None:
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Legacy duplicates",
+            type="destination",
+            hog="print(inputs.message)",
+            inputs_schema=[{"key": key, "type": "string"} for key in stored_keys],
+            inputs={"message": {"value": "hello"}},
+        )
+
+        res = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{function.id}",
+            data={
+                "inputs_schema": [
+                    *({"key": key, "type": "string"} for key in [*stored_keys, *added_keys]),
+                ]
+            },
+        )
+
+        assert res.status_code == status.HTTP_400_BAD_REQUEST, res.json()
+        assert res.json()["detail"] == "Each input key must be unique. Remove duplicate keys."
+
+    @parameterized.expand(
+        [("rename", {"name": "Renamed"}), ("disable", {"enabled": False}), ("delete", {"deleted": True})]
+    )
+    def test_stored_secret_mapping_does_not_block_updates(self, _name: str, payload: dict) -> None:
+        mappings = [
+            {
+                "name": "Secret mapping",
+                "inputs_schema": [{"key": "token", "type": "string", "label": "Token", "secret": True}],
+                "inputs": {"token": {"value": "legacy-plaintext-value"}},
+                "filters": {"events": [{"id": "$pageview", "name": "$pageview", "type": "events", "order": 0}]},
+            }
+        ]
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Legacy secret mapping",
+            type="destination",
+            enabled=True,
+            hog="print(inputs.token)",
+            inputs_schema=[],
+            mappings=mappings,
+        )
+
+        res = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{function.id}",
+            data={"mappings": mappings},
+        )
+        assert res.status_code == status.HTTP_400_BAD_REQUEST, res.json()
+
+        res = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{function.id}",
+            data=payload,
+        )
+
+        assert res.status_code == status.HTTP_200_OK, res.json()
 
     def test_secret_inputs_updated_if_changed(self, *args):
         payload = {
@@ -1122,6 +2391,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                     32,
                     "http://localhost:2080/0e02d917-563f-4050-9725-aad881b69937",
                 ],
+                "bytecode_contract": RUNTIME_CONTRACT,
                 "order": 0,
             },
             "payload": {
@@ -1154,6 +2424,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                         2,
                     ],
                 },
+                "bytecode_contract": RUNTIME_CONTRACT,
             },
             "method": {"value": "POST", "order": 2},
             "headers": {
@@ -1177,12 +2448,41 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                         2,
                     ]
                 },
+                "bytecode_contract": RUNTIME_CONTRACT,
                 "order": 3,
             },
         }
 
+    @parameterized.expand([("actions", str), ("events", str), ("actions", float)])
+    @patch(
+        "products.access_control.backend.facade.user_access_control.UserAccessControl.access_controls_supported", True
+    )
+    def test_filter_action_needs_viewer_access_unless_already_used(self, filter_list: str, id_type: type):
+        action = create_action(
+            team=self.team, name="restricted", steps_json=[{"event": "$pageview"}], created_by=self.user
+        )
+        AccessControl.objects.create(team=self.team, resource="action", resource_id=str(action.id), access_level="none")
+        filters = {filter_list: [{"id": id_type(action.id), "name": "restricted", "type": "actions", "order": 0}]}
+        stored = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/", data={**EXAMPLE_FULL, "filters": filters}
+        )
+        assert stored.status_code == status.HTTP_201_CREATED, stored.json()
+        self.client.force_login(self._create_user("destination-member@example.com"))
+
+        created = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/", data={**EXAMPLE_FULL, "filters": filters}
+        )
+        edited = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{stored.json()['id']}/",
+            data={"name": "Renamed", "filters": filters},
+        )
+
+        assert created.status_code == status.HTTP_400_BAD_REQUEST, created.json()
+        assert HogFunction.objects.filter(team=self.team).count() == 1
+        assert edited.status_code == status.HTTP_200_OK, edited.json()
+
     def test_generates_filters_bytecode(self, *args):
-        action = Action.objects.create(
+        action = create_action(
             team=self.team,
             name="test action",
             steps_json=[{"event": "$pageview", "url": "docs", "url_matching": "contains"}],
@@ -1262,6 +2562,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                 3,
                 2,
             ],
+            "bytecode_contract": RUNTIME_CONTRACT,
         }
 
     def test_saves_masking_config(self, *args):
@@ -1279,6 +2580,25 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             "hash": "{person.properties.email}",
             "bytecode": ["_H", HOGQL_BYTECODE_VERSION, 32, "email", 32, "properties", 32, "person", 1, 3],
         }
+
+    @parameterized.expand(
+        [
+            ("missing_ttl", {"threshold": 20, "hash": "{person.properties.email}"}, "ttl"),
+            ("missing_hash", {"ttl": 60, "threshold": 20}, "hash"),
+        ]
+    )
+    def test_patch_rejects_incomplete_masking_config(self, _name, masking, missing_field):
+        created = self.client.post(f"/api/projects/{self.team.id}/hog_functions/", data=EXAMPLE_FULL)
+        assert created.status_code == status.HTTP_201_CREATED, created.json()
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{created.json()['id']}/",
+            data={"masking": masking},
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["attr"] == f"masking__{missing_field}"
+        assert HogFunction.objects.get(id=created.json()["id"]).masking is None
 
     @patch("posthog.permissions.posthoganalytics.feature_enabled", return_value=True)
     def test_loads_status_when_enabled_and_available(self, *args):
@@ -1433,13 +2753,13 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert filtered_actual_activities == expected_activities
 
     def test_list_with_filters_filter(self, *args):
-        action1 = Action.objects.create(
+        action1 = create_action(
             team=self.team,
             name="test action",
             steps_json=[{"event": "$pageview", "url": "docs", "url_matching": "contains"}],
         )
 
-        action2 = Action.objects.create(
+        action2 = create_action(
             team=self.team,
             name="test action",
             steps_json=[{"event": "$pageview", "url": "docs", "url_matching": "contains"}],
@@ -1491,7 +2811,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert len(response.json()["results"]) == 1
 
     def test_list_with_filter_groups_filter(self, *args):
-        action1 = Action.objects.create(
+        action1 = create_action(
             team=self.team,
             name="test action",
             steps_json=[{"event": "$pageview", "url": "docs", "url_matching": "contains"}],
@@ -1727,7 +3047,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.status_code == status.HTTP_201_CREATED, response.json()
         assert response.json()["filters"]["source"] == "data-warehouse-view"
 
-    @patch("posthog.cdp.site_functions.transpile", side_effect=mock_transpile)
+    @patch("products.cdp.backend.site_functions.transpile", side_effect=mock_transpile)
     def test_create_hog_function_with_site_app_type(self, mock_transpile_fn):
         response = self.client.post(
             f"/api/projects/{self.team.id}/hog_functions/",
@@ -1742,7 +3062,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.json()["bytecode"] is None
         assert "Hello, site_app" in response.json()["transpiled"]
 
-    @patch("posthog.cdp.site_functions.transpile", side_effect=mock_transpile)
+    @patch("products.cdp.backend.site_functions.transpile", side_effect=mock_transpile)
     def test_create_hog_function_with_site_destination_type(self, mock_transpile_fn):
         response = self.client.post(
             f"/api/projects/{self.team.id}/hog_functions/",
@@ -1812,6 +3132,51 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             "type": "validation_error",
         }
 
+    def test_cannot_create_legacy_destination_via_api(self):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                **EXAMPLE_FULL,
+                "type": "legacy_destination",
+            },
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json() == {
+            "attr": "type",
+            "detail": "Cannot create legacy destination functions via this API.",
+            "code": "invalid_input",
+            "type": "validation_error",
+        }
+
+    def test_can_disable_a_migrated_legacy_destination(self):
+        # The serializer resolves template_id on update, so the row has to exist
+        HogFunctionTemplate.objects.create(
+            template_id="plugin-customerio-plugin",
+            sha="1",
+            name="Customer.io",
+            code="",
+            inputs_schema=[{"key": "customerioSiteId", "type": "string"}],
+            type="legacy_destination",
+        )
+        hog_function = HogFunction.objects.create(
+            team=self.team,
+            name="Migrated",
+            type="legacy_destination",
+            template_id="plugin-customerio-plugin",
+            enabled=True,
+            inputs_schema=[{"key": "customerioSiteId", "type": "string"}],
+            inputs={"customerioSiteId": {"value": "site-1"}},
+        )
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/{hog_function.id}/",
+            data={"enabled": False},
+        )
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        hog_function.refresh_from_db()
+        assert hog_function.enabled is False
+
     def test_transpiled_field_not_populated_for_other_types(self):
         response = self.client.post(
             f"/api/projects/{self.team.id}/hog_functions/",
@@ -1836,7 +3201,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert "detail" in response.json()
         assert "Error in TypeScript code" in response.json()["detail"]
 
-    @patch("posthog.cdp.site_functions.transpile", side_effect=mock_transpile)
+    @patch("products.cdp.backend.site_functions.transpile", side_effect=mock_transpile)
     def test_create_typescript_destination_with_inputs(self, mock_transpile_fn):
         payload = {
             "name": "TypeScript Destination Function",
@@ -1875,7 +3240,25 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             }
         }
 
-    def test_validates_mappings(self):
+    @parameterized.expand(
+        [
+            ("required", {"required": True}, "inputs__required_field", "This field is required."),
+            ("duplicate", {"key": "message"}, "inputs_schema", "Each input key must be unique. Remove duplicate keys."),
+            (
+                "secret",
+                {"secret": True},
+                "inputs_schema",
+                "Mappings do not support secret inputs. Set secrets in the destination inputs instead.",
+            ),
+            (
+                "secret_string",
+                {"secret": "true"},
+                "inputs_schema",
+                "Mappings do not support secret inputs. Set secrets in the destination inputs instead.",
+            ),
+        ]
+    )
+    def test_validates_mappings(self, _name: str, schema_options: dict, error_attr: str, error_detail: str) -> None:
         payload = {
             "name": "TypeScript Destination Function",
             "hog": "export function onLoad() { console.log(inputs.message); }",
@@ -1885,7 +3268,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                     "inputs": {"message": {"value": "Hello, TypeScript {arrayMap(a -> a, [1, 2, 3])}!"}},
                     "inputs_schema": [
                         {"key": "message", "type": "string", "label": "Message", "required": True},
-                        {"key": "required_field", "type": "string", "label": "Required", "required": True},
+                        {"key": "required_field", "type": "string", "label": "Required", **schema_options},
                     ],
                 },
             ],
@@ -1903,11 +3286,12 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.json() == {
             "type": "validation_error",
             "code": "invalid_input",
-            "detail": "This field is required.",
-            "attr": "mappings__0__inputs__required_field",
+            "detail": error_detail,
+            "attr": f"mappings__0__{error_attr}",
         }
 
-    def test_compiles_valid_mappings(self):
+    @parameterized.expand([("default", {}), ("false", {"secret": False}), ("string_false", {"secret": "false"})])
+    def test_compiles_valid_mappings(self, _name: str, schema_options: dict) -> None:
         payload = {
             "name": "TypeScript Destination Function",
             "hog": "print(inputs.message)",
@@ -1916,7 +3300,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                 {
                     "inputs": {"message": {"value": "Hello, {arrayMap(a -> a, [1, 2, 3])}!"}},
                     "inputs_schema": [
-                        {"key": "message", "type": "string", "label": "Message", "required": True},
+                        {"key": "message", "type": "string", "label": "Message", "required": True, **schema_options},
                     ],
                     "filters": {
                         "events": [{"id": "$pageview", "name": "$pageview", "type": "events", "order": 0}],
@@ -1982,6 +3366,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                             "concat",
                             3,
                         ],
+                        "bytecode_contract": RUNTIME_CONTRACT,
                         "order": 0,
                     }
                 },
@@ -2015,6 +3400,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                         3,
                         2,
                     ],
+                    "bytecode_contract": RUNTIME_CONTRACT,
                     "filter_test_accounts": True,
                 },
             }
@@ -2068,7 +3454,7 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
     def test_list_hog_functions_ordered_by_execution_order_and_updated_at(self):
         # Create functions with different execution orders and update times
         # First create all functions with the same timestamp
-        with freeze_time("2024-01-01T00:00:00Z"):
+        with time_machine.travel("2024-01-01T00:00:00Z", tick=False):
             self.client.post(
                 f"/api/projects/{self.team.id}/hog_functions/",
                 data={
@@ -2153,9 +3539,182 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                     Operation.STRING,
                     "http://localhost:2080/0e02d917-563f-4050-9725-aad881b69937",
                 ],
+                "bytecode_contract": RUNTIME_CONTRACT,
                 "order": 0,
                 "value": "http://localhost:2080/0e02d917-563f-4050-9725-aad881b69937",
             }
+
+    @parameterized.expand(
+        [
+            ("saved_function_real_requests", True, False, False, None),
+            ("saved_function_runs_its_stored_config", True, False, True, None),
+            ("new_function_real_requests", False, False, False, None),
+            ("new_function_mocked_requests", False, True, False, None),
+            ("native_destination_ignores_mocking", False, True, False, "native-example"),
+            ("segment_destination_ignores_mocking", True, True, False, "segment-example"),
+        ]
+    )
+    def test_test_invocation_with_real_requests_is_logged_without_input_values(
+        self,
+        _name: str,
+        saved: bool,
+        mock_async_functions: bool,
+        omit_stored_fields: bool,
+        template_id: Optional[str],
+    ):
+        integration = Integration.objects.create(team=self.team, kind="slack", config={}, created_by=self.user)
+        mapping_integration = Integration.objects.create(team=self.team, kind="slack", config={}, created_by=self.user)
+        configuration = {
+            **EXAMPLE_FULL,
+            "inputs_schema": [
+                *EXAMPLE_FULL["inputs_schema"],
+                {"key": "workspace", "type": "integration", "integration": "slack"},
+            ],
+            "inputs": {
+                **EXAMPLE_FULL["inputs"],
+                "workspace": {"value": integration.id},
+                "payload": {"value": {"event": "{event}", "team": "{inputs.workspace.team}"}},
+            },
+            "mappings": [
+                {
+                    "name": "Pageviews",
+                    "inputs_schema": [
+                        {"key": "mapping_workspace", "type": "integration", "integration": "slack"},
+                        {"key": "mapping_text", "type": "string"},
+                    ],
+                    "inputs": {
+                        "mapping_workspace": {"value": mapping_integration.id},
+                        "mapping_text": {"value": "{{ inputs.mapping_workspace.team }}", "templating": "liquid"},
+                    },
+                }
+            ],
+        }
+        if template_id:
+            HogFunctionTemplate.objects.create(
+                template_id=template_id,
+                sha="1.0.0",
+                name="Example",
+                description="Example destination",
+                code="return event",
+                code_language="hog",
+                inputs_schema=[],
+                type="destination",
+                status="stable",
+                category=["Other"],
+                free=True,
+            )
+            configuration["template_id"] = template_id
+        function_id = "new"
+        if saved:
+            created = self.client.post(f"/api/projects/{self.team.id}/hog_functions/", data=configuration)
+            assert created.status_code == status.HTTP_201_CREATED, created.json()
+            function_id = created.json()["id"]
+
+        tested_configuration = (
+            {
+                key: value
+                for key, value in configuration.items()
+                if key not in ("hog", "inputs", "inputs_schema", "mappings")
+            }
+            if omit_stored_fields
+            else configuration
+        )
+        with patch("products.cdp.backend.api.hog_function.create_hog_invocation_test") as mock_invocation:
+            mock_invocation.return_value = MagicMock(
+                status_code=500,
+                json=lambda: {"errors": ["Worker failed"], "request_origins": ["https://example.com"]},
+            )
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/{function_id}/invocations/",
+                data={"configuration": tested_configuration, "mock_async_functions": mock_async_functions},
+            )
+        assert mock_invocation.call_count == 1, response.json()
+
+        rows = list(ActivityLog.objects.filter(team_id=self.team.id, scope="HogFunction", activity="tested"))
+        if mock_async_functions and not template_id:
+            assert rows == []
+            return
+        assert len(rows) == 1
+        assert rows[0].user == self.user
+        assert rows[0].item_id == (function_id if saved else None)
+        detail = rows[0].detail
+        assert detail is not None
+        assert detail["context"] == {
+            "mock_async_functions": mock_async_functions,
+            "integration_ids": sorted([integration.id, mapping_integration.id]),
+            "input_keys": ["headers", "method", "payload", "url", "workspace"],
+            "mapping_input_keys": ["mapping_text", "mapping_workspace"],
+            "input_references": {"payload": ["workspace"]},
+            "mapping_input_references": {"mapping_text": ["mapping_workspace"]},
+            "hog": EXAMPLE_FULL["hog"],
+            "request_origins": ["https://example.com"],
+        }
+        assert "0e02d917-563f-4050-9725-aad881b69937" not in json.dumps(detail)
+
+    def test_test_invocation_with_real_requests_does_not_run_when_its_activity_log_write_fails(self):
+        # Under `settings.TEST`, `log_activity` raises on every failed write, strict or not. The override
+        # stays in its module, because route modules read `settings.TEST` when the URL conf loads.
+        production_settings = UserSettingsHolder(settings)
+        production_settings.TEST = False
+        with (
+            patch("products.cdp.backend.api.hog_function.create_hog_invocation_test") as mock_invocation,
+            patch.object(ActivityLog.objects, "create", side_effect=DatabaseError("insert rejected")),
+            patch("posthog.models.activity_logging.activity_log.settings", production_settings),
+        ):
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/new/invocations/",
+                data={"configuration": EXAMPLE_FULL, "mock_async_functions": False},
+            )
+        assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+        mock_invocation.assert_not_called()
+
+    def test_test_invocation_rejects_a_posthog_connection_input(self):
+        connection = Integration.objects.create(team=self.team, kind="posthog", created_by=self.user)
+
+        with patch(
+            "products.cdp.backend.api.hog_function.create_hog_invocation_test"
+        ) as mock_create_hog_invocation_test:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/new/invocations/",
+                data={
+                    "configuration": {
+                        **EXAMPLE_FULL,
+                        "inputs_schema": [
+                            *EXAMPLE_FULL["inputs_schema"],
+                            {"key": "connection", "type": "integration", "integration": "slack"},
+                        ],
+                        "inputs": {**EXAMPLE_FULL["inputs"], "connection": {"value": connection.id}},
+                    },
+                },
+            )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert "PostHog connection" in json.dumps(response.json())
+        mock_create_hog_invocation_test.assert_not_called()
+
+    def test_test_invocation_of_unsaved_function_cannot_borrow_a_hidden_templates_reserved_calls(self):
+        self._create_email_template()
+
+        with patch(
+            "products.cdp.backend.api.hog_function.create_hog_invocation_test"
+        ) as mock_create_hog_invocation_test:
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/new/invocations/",
+                data={
+                    "configuration": {
+                        "type": "destination",
+                        "name": "Sneaky",
+                        "template_id": "template-email-test",
+                        "hog": "sendEmail({'to': {'email': 'someone@example.com'}, 'subject': 'hi'})",
+                        "inputs": {},
+                    },
+                    "mock_async_functions": False,
+                },
+            )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert "is internal and cannot be used" in json.dumps(response.json())
+        mock_create_hog_invocation_test.assert_not_called()
 
     @parameterized.expand(
         [
@@ -2180,6 +3739,19 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             )
 
             assert response.json() == {"status": "error", "errors": expected}
+
+    def test_webhook_source_saves_inputs_reading_request_variables(self) -> None:
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                **EXAMPLE_FULL,
+                "type": "source_webhook",
+                "hog": "return {'status': 200}",
+                "inputs_schema": [{"key": "order", "type": "string", "label": "Order", "required": True}],
+                "inputs": {"order": {"value": "{variables.order_id}"}},
+            },
+        )
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
 
     # warehouse_source_webhook is intentionally omitted: it's excluded from the viewset queryset
     # entirely (see test_warehouse_source_webhook_excluded), so its rerun endpoint 404s before the
@@ -2544,6 +4116,73 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
                 "Transformations only have access to project, event, and inputs."
             ),
         }
+
+    def test_destination_rejects_inputs_referencing_unavailable_globals(self):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                **EXAMPLE_FULL,
+                "inputs": {**EXAMPLE_FULL["inputs"], "url": {"value": "https://example.com/{distinct_id}"}},
+            },
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["attr"] == "inputs__url"
+        assert response.json()["detail"] == (
+            "Invalid template: Variable not available in inputs: distinct_id. Inputs can read event, person, "
+            "groups, project, source and inputs, and in a workflow also variables."
+        )
+
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                **EXAMPLE_FULL,
+                "inputs": {**EXAMPLE_FULL["inputs"], "url": {"value": "https://example.com/{event.distinct_id}"}},
+            },
+        )
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+
+    def test_destination_rejects_inputs_reading_workflow_variables(self) -> None:
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                **EXAMPLE_FULL,
+                "inputs": {**EXAMPLE_FULL["inputs"], "url": {"value": "https://example.com/{variables.ticket_number}"}},
+            },
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["attr"] == "inputs__url"
+        assert response.json()["detail"] == (
+            "Invalid template: Variable not available in inputs: variables. Inputs can read event, person, "
+            "groups, project, source and inputs, and in a workflow also variables."
+        )
+
+    @parameterized.expand(
+        [
+            # An input saved before this check must not trap the function: disabling or deleting it
+            # stays possible, while any save that leaves it enabled is still rejected.
+            ("disable_allowed", True, {"enabled": False}, status.HTTP_200_OK),
+            ("delete_allowed", True, {"deleted": True}, status.HTTP_200_OK),
+            ("edit_while_disabled_allowed", False, {"name": "renamed"}, status.HTTP_200_OK),
+            ("enable_blocked", False, {"enabled": True}, status.HTTP_400_BAD_REQUEST),
+            ("edit_while_enabled_blocked", True, {"name": "renamed"}, status.HTTP_400_BAD_REQUEST),
+        ]
+    )
+    def test_unavailable_input_global_only_blocks_saves_that_leave_function_enabled(
+        self, _name, initial_enabled, patch, expected
+    ):
+        function = HogFunction.objects.create(
+            team=self.team,
+            name="Saved before the check",
+            type="destination",
+            hog="fetch(inputs.url)",
+            inputs_schema=[{"key": "url", "type": "string", "required": True}],
+            inputs={"url": {"value": "https://example.com/{distinct_id}"}},
+            enabled=initial_enabled,
+        )
+        response = self.client.patch(f"/api/projects/{self.team.id}/hog_functions/{function.id}/", data=patch)
+        assert response.status_code == expected, response.json()
+        if expected == status.HTTP_400_BAD_REQUEST:
+            assert response.json()["attr"] == "inputs__url"
 
     def test_limits_transformation_functions_per_team(self):
         """Test that we can create unlimited disabled transformations but only 20 enabled ones"""
@@ -2929,6 +4568,73 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert names_in_order[1] == "Transform A", "A should be second (order 1, updated earlier)"
         assert names_in_order[2] == "Transform C", "C should be last (order 3)"
 
+    @parameterized.expand([("create",), ("reenable",), ("undelete",)])
+    def test_transformation_placed_at_end_when_sibling_holds_max_execution_order(self, action: str):
+        HogFunction.objects.create(
+            team=self.team, name="Last", type="transformation", hog="return event", execution_order=MAX_EXECUTION_ORDER
+        )
+
+        if action == "create":
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/hog_functions/",
+                data={"name": "New", "type": "transformation", "hog": "return event"},
+            )
+            assert response.status_code == status.HTTP_201_CREATED, response.json()
+        else:
+            sibling = HogFunction.objects.create(
+                team=self.team,
+                name="Sibling",
+                type="transformation",
+                hog="return event",
+                inputs_schema=[],
+                execution_order=1,
+                enabled=False,
+                deleted=action == "undelete",
+            )
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/hog_functions/{sibling.id}/",
+                data={"enabled": True} if action == "reenable" else {"deleted": False},
+            )
+            assert response.status_code == status.HTTP_200_OK, response.json()
+
+        assert response.json()["execution_order"] == MAX_EXECUTION_ORDER
+
+    @parameterized.expand(
+        [
+            ("order_above_column_max", lambda id: {id: MAX_EXECUTION_ORDER + 1}, "less than or equal to"),
+            ("key_not_a_uuid", lambda id: {id: 5, "not-a-uuid": 2}, "'not-a-uuid' is not a valid hog function UUID"),
+            ("same_id_in_two_cases", lambda id: {id.upper(): 2, id: 3}, "'{id}' is listed more than once"),
+        ]
+    )
+    def test_rearrange_rejects_invalid_orders_without_writing(self, _name, build_orders, expected_detail):
+        function = HogFunction.objects.create(
+            team=self.team, name="Transform", type="transformation", hog="return event", execution_order=1
+        )
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/rearrange/",
+            data={"orders": build_orders(str(function.id))},
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert expected_detail.format(id=function.id) in response.json()["detail"]
+        function.refresh_from_db()
+        assert function.execution_order == 1
+
+    def test_rearrange_updates_function_named_by_uppercase_id(self):
+        function = HogFunction.objects.create(
+            team=self.team, name="Transform", type="transformation", hog="return event", execution_order=1
+        )
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/hog_functions/rearrange/",
+            data={"orders": {str(function.id).upper(): 5}},
+        )
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        function.refresh_from_db()
+        assert function.execution_order == 5
+
     def test_create_in_folder(self):
         response = self.client.post(
             f"/api/projects/{self.team.id}/hog_functions/",
@@ -3072,6 +4778,40 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert len(response.json()["results"]) == 50, "With limit=50 and offset=100, should return last 50 items"
         assert response.json()["count"] == 150, "Total count should still be 150"
 
+    def _create_functions_from_template(self, count: int, with_template_fk: bool) -> None:
+        template = HogFunctionTemplate.get_template(template_slack.id) if with_template_fk else None
+        for i in range(count):
+            HogFunction.objects.create(
+                team=self.team,
+                name=f"Query count function {i}",
+                hog="return event",
+                type="destination",
+                enabled=False,
+                created_by=self.user,
+                template_id=template_slack.id,
+                hog_function_template=template,
+            )
+
+    def _list_query_count(self, expected_results: int) -> int:
+        url = f"/api/projects/{self.team.id}/hog_functions/"
+        self.client.get(url)
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(url)
+        assert response.status_code == status.HTTP_200_OK
+        results = response.json()["results"]
+        assert len(results) == expected_results
+        assert {row["template"]["id"] for row in results} == {template_slack.id}
+        return len(ctx.captured_queries)
+
+    @parameterized.expand([("with_template_fk", True), ("template_id_only", False)])
+    def test_list_query_count_does_not_grow_with_function_count(self, _name: str, with_template_fk: bool) -> None:
+        self._create_functions_from_template(2, with_template_fk)
+        few = self._list_query_count(2)
+        self._create_functions_from_template(4, with_template_fk)
+        many = self._list_query_count(6)
+
+        assert few == many, f"listing 6 functions cost {many} queries vs {few} for 2, so something N+1s"
+
     @patch("products.cdp.backend.api.hog_function.posthoganalytics.feature_enabled", return_value=False)
     def test_enable_backfills_blocked_without_feature_flag(self, mock_feature_enabled):
         """Test that enable_backfills is blocked when the feature flag is disabled."""
@@ -3120,6 +4860,31 @@ class TestHogFunctionAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
 
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert response.json()["error"] == "Backfills are only supported for event-sourced destinations."
+
+    @patch("products.cdp.backend.api.hog_function.posthoganalytics.feature_enabled", return_value=True)
+    def test_enable_backfills_rejects_filters_a_batch_export_cannot_apply(self, _mock_feature_enabled):
+        response = self.client.post(f"/api/projects/{self.team.id}/hog_functions/", data=EXAMPLE_FULL)
+        assert response.status_code == status.HTTP_201_CREATED
+        function_id = response.json()["id"]
+
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/{function_id}/enable_backfills/",
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json() == {"error": "Each filter must have a 'type' of one of: 'event', 'hogql', 'person'"}
+        assert HogFunction.objects.get(id=function_id).batch_export_id is None
+
+
+_LOG_FILTER_GROUP = {
+    "type": "AND",
+    "values": [
+        {
+            "type": "AND",
+            "values": [{"key": "service.name", "operator": "exact", "value": "api", "type": "log_resource_attribute"}],
+        }
+    ],
+}
 
 
 class TestLogTransformationAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
@@ -3174,6 +4939,326 @@ class TestLogTransformationAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
             data={"name": "Renamed while flag off"},
         )
         assert response.status_code == status.HTTP_200_OK, response.json()
+
+    @parameterized.expand(
+        [
+            (
+                "filter_group_stored",
+                {"filter_group": _LOG_FILTER_GROUP},
+                status.HTTP_201_CREATED,
+                _LOG_FILTER_GROUP,
+            ),
+            (
+                "empty_filter_group_clears_filters",
+                {"filter_group": {"type": "AND", "values": [{"type": "AND", "values": []}]}},
+                status.HTTP_201_CREATED,
+                None,
+            ),
+            ("empty", {}, status.HTTP_201_CREATED, None),
+            (
+                "empty_or_group_rejected",
+                {"filter_group": {"type": "AND", "values": [{"type": "OR", "values": []}]}},
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "unwrapped_empty_group_rejected",
+                {"filter_group": {"type": "AND", "values": []}},
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "event_filters_rejected",
+                {"events": [{"id": "$pageview", "type": "events", "order": 0}]},
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            ("string_filter_group_rejected", {"filter_group": "bad"}, status.HTTP_400_BAD_REQUEST, None),
+            (
+                "null_leaf_rejected",
+                {"filter_group": {"type": "AND", "values": [None]}},
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "non_log_leaf_type_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [{"key": "email", "operator": "exact", "value": "a", "type": "person"}],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "unsupported_operator_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [{"key": "level", "operator": "is_date_before", "value": "x", "type": "log"}],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "missing_value_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {"type": "AND", "values": [{"key": "env", "operator": "exact", "type": "log_attribute"}]}
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "empty_list_value_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "env", "operator": "icontains", "value": [], "type": "log_attribute"}
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "empty_string_substring_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "env", "operator": "icontains", "value": "", "type": "log_attribute"}
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "multi_value_substring_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {
+                                        "key": "env",
+                                        "operator": "icontains",
+                                        "value": ["a", "b"],
+                                        "type": "log_attribute",
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "empty_key_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [{"key": "", "operator": "exact", "value": "prod", "type": "log_attribute"}],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "oversized_key_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "k" * 1025, "operator": "exact", "value": "prod", "type": "log_attribute"}
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "empty_exact_value_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [{"key": "env", "operator": "exact", "value": "", "type": "log_attribute"}],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "empty_string_in_list_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "env", "operator": "in", "value": ["prod", ""], "type": "log_attribute"}
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "multi_value_comparison_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "status", "operator": "gt", "value": [100, 200], "type": "log_attribute"}
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "re2_incompatible_regex_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "message", "operator": "regex", "value": "(?<=token=)\\S+", "type": "log"}
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "valid_regex_stored",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "message", "operator": "regex", "value": "token=\\S+", "type": "log"}
+                                ],
+                            }
+                        ],
+                    }
+                },
+                status.HTTP_201_CREATED,
+                {
+                    "type": "AND",
+                    "values": [
+                        {
+                            "type": "AND",
+                            "values": [{"key": "message", "operator": "regex", "value": "token=\\S+", "type": "log"}],
+                        }
+                    ],
+                },
+            ),
+            (
+                "nested_empty_group_rejected",
+                {
+                    "filter_group": {
+                        "type": "AND",
+                        "values": [
+                            {"type": "OR", "values": []},
+                            {
+                                "type": "AND",
+                                "values": [
+                                    {"key": "env", "operator": "exact", "value": "prod", "type": "log_attribute"}
+                                ],
+                            },
+                        ],
+                    }
+                },
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+            (
+                "malformed_filter_group_rejected",
+                {"filter_group": {"type": "AND", "values": [{"key": "service.name", "value": "api"}]}},
+                status.HTTP_400_BAD_REQUEST,
+                None,
+            ),
+        ]
+    )
+    def test_log_transformation_filters(self, _name, filters, expected_status, expected_filter_group):
+        response = self._create_log_transformation(filters=filters)
+        assert response.status_code == expected_status, response.json()
+        if expected_status == status.HTTP_201_CREATED:
+            assert response.json()["filters"].get("filter_group") == expected_filter_group
+
+    def test_filter_group_rejected_for_event_transformations(self):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/hog_functions/",
+            data={
+                "name": "Event transformation",
+                "type": "transformation",
+                "hog": "return event",
+                "enabled": False,
+                "filters": {"filter_group": _LOG_FILTER_GROUP},
+            },
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
 
     def test_execution_order_is_scoped_per_type(self):
         event_response = self.client.post(
@@ -3257,16 +5342,6 @@ class TestLogTransformationAPI(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
             },
         )
         assert response.status_code == status.HTTP_201_CREATED, response.json()
-
-    @parameterized.expand(
-        [
-            ("with_event_filter", {"events": [{"id": "$pageview", "type": "events", "order": 0}]}, 400),
-            ("empty", {}, 201),
-        ]
-    )
-    def test_filters_rejected_unless_empty(self, _name, filters, expected_status):
-        response = self._create_log_transformation(filters=filters)
-        assert response.status_code == expected_status, response.json()
 
     @parameterized.expand(
         [

@@ -1,11 +1,16 @@
 """Tests for unified summarize_and_save activity."""
 
 import uuid
+import threading
+import dataclasses
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
 import pytest
 from unittest.mock import patch
+
+from temporalio.exceptions import ApplicationError
+from temporalio.testing import ActivityEnvironment
 
 from posthog.temporal.ai_observability.trace_summarization.models import SummarizeAndSaveInput, TextReprExpiredError
 from posthog.temporal.ai_observability.trace_summarization.summarize_and_save import summarize_and_save_activity
@@ -21,8 +26,15 @@ def mock_team(db):
     from posthog.models.organization import Organization
     from posthog.models.team import Team
 
-    organization = Organization.objects.create(name="Test Org")
+    from products.ai_observability.backend.models.clustering_config import ClusteringConfig
+    from products.ai_observability.backend.models.clustering_job import ClusteringJob
+
+    organization = Organization.objects.create(name="Test Org", is_ai_data_processing_approved=True)
     team = Team.objects.create(organization=organization, name="Test Team")
+    ClusteringConfig.objects.create(team=team, enabled=True)
+    ClusteringJob.objects.create(
+        id="00000000-0000-0000-0000-000000000123", team=team, name="Traces", analysis_level="trace"
+    )
     return team
 
 
@@ -37,6 +49,12 @@ def _make_mock_summary():
     )
 
 
+async def _run_activity(input_data, attempt=1):
+    env = ActivityEnvironment()
+    env.info = dataclasses.replace(env.info, attempt=attempt)
+    return await env.run(summarize_and_save_activity, input_data)
+
+
 def _make_input(mock_team, generation_id=None):
     return SummarizeAndSaveInput(
         redis_key="llma:summarization:trace:1:abc:text_repr",
@@ -49,7 +67,7 @@ def _make_input(mock_team, generation_id=None):
         generation_id=generation_id,
         event_count=3,
         text_repr_length=100,
-        job_id="123",
+        job_id="00000000-0000-0000-0000-000000000123",
         job_name="OpenAI only",
     )
 
@@ -59,6 +77,52 @@ def _make_input(mock_team, generation_id=None):
     _noop_heartbeater,
 )
 class TestSummarizeAndSaveActivity:
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "change", ["job_disabled", "job_deleted", "filters_changed", "project_disabled", "consent_revoked"]
+    )
+    async def test_obsolete_job_does_not_request_a_summary(self, mock_team, change):
+        from asgiref.sync import sync_to_async
+
+        from products.ai_observability.backend.facade.clustering_runtime import scope_key
+        from products.ai_observability.backend.models.clustering_config import ClusteringConfig
+        from products.ai_observability.backend.models.clustering_job import ClusteringJob
+
+        @sync_to_async
+        def change_job():
+            job = ClusteringJob.objects.get(team=mock_team)
+            if change == "job_disabled":
+                job.enabled = False
+                job.save()
+            elif change == "job_deleted":
+                job.delete()
+            elif change == "filters_changed":
+                job.event_filters = [{"key": "$ai_model", "type": "event", "value": "example-model"}]
+                job.save()
+            elif change == "project_disabled":
+                ClusteringConfig.objects.filter(team=mock_team).update(enabled=False)
+            else:
+                mock_team.organization.is_ai_data_processing_approved = False
+                mock_team.organization.save()
+
+        input_data = dataclasses.replace(_make_input(mock_team), job_scope=scope_key("trace", []))
+        await change_job()
+        with (
+            patch("posthog.temporal.ai_observability.trace_summarization.summarize_and_save.get_async_client"),
+            patch(
+                "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.load_text_repr",
+                return_value="Example trace",
+            ),
+            patch(
+                "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.summarize",
+                side_effect=AssertionError("Obsolete jobs must not send data to the model"),
+            ) as summarize,
+        ):
+            with pytest.raises(ApplicationError, match="disabled or the job has changed"):
+                await _run_activity(input_data)
+            summarize.assert_not_called()
+
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
     async def test_redis_key_missing_raises_text_repr_expired(self, mock_team):
@@ -71,11 +135,12 @@ class TestSummarizeAndSaveActivity:
             mock_load.return_value = None
 
             with pytest.raises(TextReprExpiredError):
-                await summarize_and_save_activity(_make_input(mock_team))
+                await _run_activity(_make_input(mock_team))
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
-    async def test_trace_summary_success(self, mock_team):
+    @pytest.mark.parametrize("attempt,final_attempt", [(1, False), (2, True)])
+    async def test_trace_summary_success(self, mock_team, attempt, final_attempt):
         mock_summary = _make_mock_summary()
         input_data = _make_input(mock_team)
 
@@ -90,9 +155,7 @@ class TestSummarizeAndSaveActivity:
             patch(
                 "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.summarize"
             ) as mock_summarize,
-            patch(
-                "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.create_event"
-            ) as mock_create_event,
+            patch("posthog.temporal.ai_observability.generated_event_usage.create_event") as mock_create_event,
             patch(
                 "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.LLMTracesSummarizerEmbedder"
             ) as mock_embedder_class,
@@ -100,7 +163,7 @@ class TestSummarizeAndSaveActivity:
             mock_load.return_value = "text_repr content"
             mock_summarize.return_value = mock_summary
 
-            result = await summarize_and_save_activity(input_data)
+            result = await _run_activity(input_data, attempt=attempt)
 
             assert result.success is True
             assert result.trace_id == input_data.trace_id
@@ -108,6 +171,8 @@ class TestSummarizeAndSaveActivity:
             assert result.embedding_requested is True
             # Dropping flex here silently doubles the pipeline's LLM bill, so pin it.
             assert mock_summarize.call_args.kwargs["flex"] is True
+            # A wrong final_attempt either alerts on failures the retry recovers or hides lost summaries.
+            assert mock_summarize.call_args.kwargs["final_attempt"] is final_attempt
             mock_create_event.assert_called_once()
             call_kwargs = mock_create_event.call_args.kwargs
             assert call_kwargs["event"] == "$ai_trace_summary"
@@ -142,9 +207,7 @@ class TestSummarizeAndSaveActivity:
             patch(
                 "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.summarize"
             ) as mock_summarize,
-            patch(
-                "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.create_event"
-            ) as mock_create_event,
+            patch("posthog.temporal.ai_observability.generated_event_usage.create_event") as mock_create_event,
             patch(
                 "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.LLMTracesSummarizerEmbedder"
             ) as mock_embedder_class,
@@ -152,7 +215,7 @@ class TestSummarizeAndSaveActivity:
             mock_load.return_value = "generation text repr"
             mock_summarize.return_value = mock_summary
 
-            result = await summarize_and_save_activity(input_data)
+            result = await _run_activity(input_data)
 
             assert result.success is True
             assert result.generation_id == generation_id
@@ -175,6 +238,37 @@ class TestSummarizeAndSaveActivity:
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
+    async def test_llm_call_runs_on_the_slot_sized_pool(self, mock_team, asyncify_executor):
+        threads: list[str] = []
+
+        def record_thread(**kwargs):
+            threads.append(threading.current_thread().name)
+            return _make_mock_summary()
+
+        asyncify_executor(2)
+        with (
+            patch("posthog.temporal.ai_observability.trace_summarization.summarize_and_save.get_async_client"),
+            patch(
+                "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.load_text_repr",
+                return_value="text_repr content",
+            ),
+            patch("posthog.temporal.ai_observability.trace_summarization.summarize_and_save.delete_text_repr"),
+            patch(
+                "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.summarize",
+                side_effect=record_thread,
+            ),
+            patch("posthog.temporal.ai_observability.generated_event_usage.create_event"),
+            patch(
+                "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.LLMTracesSummarizerEmbedder"
+            ),
+        ):
+            await _run_activity(_make_input(mock_team))
+
+        assert len(threads) == 1
+        assert threads[0].startswith("asyncify")
+
+    @pytest.mark.django_db(transaction=True)
+    @pytest.mark.asyncio
     async def test_embedding_failure_captured_not_fatal(self, mock_team):
         mock_summary = _make_mock_summary()
         input_data = _make_input(mock_team)
@@ -188,7 +282,7 @@ class TestSummarizeAndSaveActivity:
             patch(
                 "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.summarize"
             ) as mock_summarize,
-            patch("posthog.temporal.ai_observability.trace_summarization.summarize_and_save.create_event"),
+            patch("posthog.temporal.ai_observability.generated_event_usage.create_event"),
             patch(
                 "posthog.temporal.ai_observability.trace_summarization.summarize_and_save.LLMTracesSummarizerEmbedder"
             ) as mock_embedder_class,
@@ -197,7 +291,7 @@ class TestSummarizeAndSaveActivity:
             mock_summarize.return_value = mock_summary
             mock_embedder_class.return_value.embed_document.side_effect = Exception("Kafka down")
 
-            result = await summarize_and_save_activity(input_data)
+            result = await _run_activity(input_data)
 
             assert result.success is True
             assert result.embedding_requested is False

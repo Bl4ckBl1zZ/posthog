@@ -17,10 +17,12 @@ import {
     LogsColumnConfig,
     LogsColumnType,
     columnLabel,
+    customColumnFilterTarget,
 } from 'products/logs/frontend/components/LogsViewer/config/columns'
 import { logsViewerLogic } from 'products/logs/frontend/components/LogsViewer/logsViewerLogic'
 import { AttributeCell } from 'products/logs/frontend/components/VirtualizedLogsList/cells/AttributeCell'
 import { MessageCell } from 'products/logs/frontend/components/VirtualizedLogsList/cells/MessageCell'
+import { SessionErrorsCell } from 'products/logs/frontend/components/VirtualizedLogsList/cells/SessionErrorsCell'
 import {
     CHECKBOX_WIDTH,
     DEFAULT_ATTRIBUTE_COLUMN_WIDTH,
@@ -31,6 +33,7 @@ import {
     PATTERN_WIDTH,
     PERSON_WIDTH,
     RESIZER_HANDLE_WIDTH,
+    SESSION_ERRORS_WIDTH,
     SESSION_WIDTH,
     SEVERITY_WIDTH,
     TIMESTAMP_WIDTH,
@@ -94,6 +97,7 @@ function ControlsCell({ log }: { log: ParsedLogMessage }): JSX.Element {
                     onClick={(e) => e.stopPropagation()}
                 />
             </div>
+            <SessionErrorsCell log={log} />
         </div>
     )
 }
@@ -117,6 +121,7 @@ function ControlsHeader({ dataSourceRef }: { dataSourceRef: RefObject<ParsedLogM
                 />
             </div>
             <div style={{ width: EXPAND_WIDTH, flexShrink: 0 }} />
+            <div style={{ width: SESSION_ERRORS_WIDTH, flexShrink: 0 }} />
         </div>
     )
 }
@@ -199,7 +204,10 @@ export function createControlsColumn(params: {
 }): VirtualizedTableColumn<ParsedLogMessage> {
     return {
         key: 'controls',
-        sizing: { type: 'fixed', width: SEVERITY_WIDTH + CHECKBOX_WIDTH + EXPAND_WIDTH },
+        sizing: {
+            type: 'fixed',
+            width: SEVERITY_WIDTH + CHECKBOX_WIDTH + EXPAND_WIDTH + SESSION_ERRORS_WIDTH,
+        },
         render: (log) => <ControlsCell log={log} />,
         renderHeader: () => <ControlsHeader dataSourceRef={params.dataSourceRef} />,
     }
@@ -381,14 +389,23 @@ export function createConfiguredColumn(params: {
               ? (log: ParsedLogMessage): JSX.Element => (
                     <IdentityCell log={log} type={identityType} width={totalWidth} />
                 )
-              : (log: ParsedLogMessage): JSX.Element => (
-                    <AttributeCell
-                        attributeKey={semanticKey}
-                        value={getBuiltInValue ? getBuiltInValue(log) : customColumnValue(log, alias)}
-                        width={totalWidth}
-                        timestamp={log.timestamp}
-                    />
-                )
+              : (log: ParsedLogMessage): JSX.Element => {
+                    // Raw map: the stringified copy drops a `__proto__` key that the server still reads
+                    const filterTarget =
+                        config.type === 'custom'
+                            ? customColumnFilterTarget(config, log.originalLog.attributes, log.resource_attributes)
+                            : undefined
+                    return (
+                        <AttributeCell
+                            attributeKey={semanticKey}
+                            value={getBuiltInValue ? getBuiltInValue(log) : customColumnValue(log, alias)}
+                            filterKey={filterTarget?.key}
+                            filterType={filterTarget?.type}
+                            width={totalWidth}
+                            timestamp={log.timestamp}
+                        />
+                    )
+                }
 
     return {
         key: `col:${config.id}`,

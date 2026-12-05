@@ -9,6 +9,7 @@ import { Conversation, ConversationStatus, ConversationType } from '~/types'
 
 export const maxMocks: Mocks = {
     get: {
+        '/api/organizations/:organization_id/billing/projects/': { count: 0, next: null, previous: null, results: [] },
         '/api/environments/:team_id/conversations/': { results: [] },
     },
     post: {

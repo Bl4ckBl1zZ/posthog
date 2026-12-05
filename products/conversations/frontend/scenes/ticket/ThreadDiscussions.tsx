@@ -1,30 +1,31 @@
 import { useActions, useValues } from 'kea'
-import { useEffect } from 'react'
+import { useCallback, useEffect, useMemo } from 'react'
 
 import { IconChat } from '@posthog/icons'
 import { LemonTag } from '@posthog/lemon-ui'
 
+import { CommentWithRepliesType, commentsLogic } from 'lib/components/Comments/commentsLogic'
+import { getCommentAuthorName, getCommentText } from 'lib/components/Comments/commentUtils'
 import { TZLabel } from 'lib/components/TZLabel'
 import { IconSlack } from 'lib/lemon-ui/icons'
 import { ProfileBubbles } from 'lib/lemon-ui/ProfilePicture/ProfileBubbles'
 import { pluralize } from 'lib/utils/strings'
-import { getCommentAuthorName, getText } from 'scenes/comments/Comment'
-import { CommentWithRepliesType, commentsLogic } from 'scenes/comments/commentsLogic'
 
 import { sidePanelStateLogic } from '~/layout/navigation-3000/sidepanel/sidePanelStateLogic'
 import { ActivityScope, CommentType, SidePanelTab } from '~/types'
 
-import type { TimelineExtra } from '../../components/Chat/MessageList'
+import type { TimelineExtra } from '../../components/Chat/messageTimeline'
 import { TeamOnlyBadge } from '../../components/Chat/TeamOnlyBadge'
 
 /**
- * When the discussion happened. The root's timestamp is what the reader means by "when this started",
- * but a deleted root leaves only replies, so fall back to the first of those rather than emitting an
- * undefined `at` — `MessageList` sorts on `new Date(at).getTime()`, and one NaN scrambles the whole
- * timeline, not just this entry.
+ * When the discussion joined the ticket. Usually that's the root's timestamp, but a linked Slack thread's
+ * root carries the time the Slack thread started — possibly long before the link — so that one sits where
+ * it was linked, which is where the reader looks for it. A deleted root leaves only replies, so fall back
+ * to the first of those rather than emitting an undefined `at` — `MessageList` sorts on
+ * `new Date(at).getTime()`, and one NaN scrambles the whole timeline, not just this entry.
  */
 function anchorOf(thread: CommentWithRepliesType): string | undefined {
-    return thread.comment?.created_at ?? thread.replies[0]?.created_at
+    return thread.comment?.slack_thread?.linked_at ?? thread.comment?.created_at ?? thread.replies[0]?.created_at
 }
 
 /** How many Slack-only participants to name before summarising the rest. */
@@ -137,7 +138,7 @@ export function ThreadDiscussionEntry({
                 data-attr="ticket-thread-discussion"
             >
                 {root ? (
-                    <div className="ph-no-capture text-sm leading-snug line-clamp-2">{getText(root)}</div>
+                    <div className="ph-no-capture text-sm leading-snug line-clamp-2">{getCommentText(root)}</div>
                 ) : (
                     <div className="text-sm font-semibold italic text-secondary">Deleted comment</div>
                 )}
@@ -204,14 +205,18 @@ export function useDiscussionTimelineExtras(ticketId: string | undefined, enable
         }
     }, [enabled, ticketId, maybeLoadComments])
 
-    if (!enabled || !ticketId) {
-        return []
-    }
+    const openDiscussion = useCallback(
+        (threadId: string) => {
+            openSidePanel(SidePanelTab.Discussion, threadId)
+            // The panel selects from the URL option on change, so clicking the *same* card twice would
+            // otherwise be a no-op — after the reader collapsed that thread, the card would stop working.
+            setSelectedComment(threadId, true)
+        },
+        [openSidePanel, setSelectedComment]
+    )
 
-    return discussionTimelineExtras(commentsWithReplies, (threadId) => {
-        openSidePanel(SidePanelTab.Discussion, threadId)
-        // The panel selects from the URL option on change, so clicking the *same* card twice would
-        // otherwise be a no-op — after the reader collapsed that thread, the card would stop working.
-        setSelectedComment(threadId, true)
-    })
+    return useMemo(
+        () => (enabled && ticketId ? discussionTimelineExtras(commentsWithReplies, openDiscussion) : []),
+        [commentsWithReplies, enabled, openDiscussion, ticketId]
+    )
 }

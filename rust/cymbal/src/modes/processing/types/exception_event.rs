@@ -5,14 +5,21 @@ use serde_json::{Map, Value};
 use uuid::Uuid;
 
 use crate::{
+    core::code_variables::mask_code_variables,
     error::EventError,
     fingerprinting::{Fingerprint, FingerprintRecordPart, FingerprintVersion},
-    frames::releases::{ReleaseInfo, ReleaseRecord},
+    frames::{
+        releases::{ReleaseInfo, ReleaseRecord},
+        RawFrame,
+    },
     issue_resolution::{Issue, IssueSeverity},
     langs::native::DebugImage,
-    modes::processing::normalization::normalize_wire_order,
+    modes::processing::normalization::{normalize_legacy_tags, normalize_wire_order},
     recursively_sanitize_properties,
-    types::{event::AnyEvent, ExceptionList, ProcessedExceptionProperties, RawExceptionProperties},
+    types::{
+        event::AnyEvent, ExceptionList, ProcessedExceptionProperties, RawExceptionProperties,
+        Stacktrace,
+    },
 };
 
 use super::ProcessedExceptionPropertiesWire;
@@ -203,6 +210,39 @@ impl<S> ExceptionEvent<S> {
         self.uuid
     }
 
+    /// Resolved frames need this even when the event sent none: stored records replay old ones.
+    pub fn drop_code_variables(&mut self) {
+        self.for_each_code_variables(|code_variables| *code_variables = None);
+    }
+
+    pub fn mask_code_variables(&mut self) {
+        self.for_each_code_variables(|code_variables| {
+            if let Some(code_variables) = code_variables {
+                mask_code_variables(code_variables);
+            }
+        });
+    }
+
+    fn for_each_code_variables(&mut self, mut apply: impl FnMut(&mut Option<Value>)) {
+        for exception in self.exception_list.iter_mut() {
+            match &mut exception.stack {
+                Some(Stacktrace::Raw { frames }) => {
+                    for frame in frames.iter_mut() {
+                        if let RawFrame::Python(python) = frame {
+                            apply(&mut python.code_variables);
+                        }
+                    }
+                }
+                Some(Stacktrace::Resolved { frames }) => {
+                    for frame in frames.iter_mut() {
+                        apply(&mut frame.code_variables);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+
     pub fn team_id(&self) -> i32 {
         self.team_id
     }
@@ -332,6 +372,10 @@ impl ExceptionEvent<Resolved> {
 impl ExceptionEvent<Fingerprinted> {
     pub fn fingerprint(&self) -> &SelectedFingerprint {
         &self.state.fingerprint
+    }
+
+    pub fn release(&self) -> Option<&ReleaseInfo> {
+        self.state.metadata.release.as_ref()
     }
 
     pub(crate) fn exception_handled(&self) -> Option<bool> {
@@ -615,6 +659,14 @@ impl TryFrom<AnyEvent> for ExceptionEvent<Parsed> {
             .and_then(|object| object.get_mut("$exception_list"))
         {
             recursively_sanitize_properties(event.uuid, value, 0)?;
+            normalize_legacy_tags(value);
+        }
+        // Native resolution binds each image's debug_id as Postgres text, which rejects NUL.
+        if let Some(value) = properties
+            .as_object_mut()
+            .and_then(|object| object.get_mut("$debug_images"))
+        {
+            recursively_sanitize_properties(event.uuid, value, 0)?;
         }
 
         let mut raw: RawExceptionProperties = serde_json::from_value(properties)
@@ -629,12 +681,19 @@ impl TryFrom<AnyEvent> for ExceptionEvent<Parsed> {
             exception.exception_id = Some(Uuid::now_v7().to_string());
         }
 
+        // A new issue stores these as its name and description, and Postgres rejects NUL in
+        // text columns.
         if let Some(name) = raw.issue_name.as_mut() {
+            *name = name.replace('\u{0000}', "\u{FFFD}");
             truncate_with_ellipsis(name, MAX_ISSUE_NAME_LENGTH);
         }
         if let Some(description) = raw.issue_description.as_mut() {
+            *description = description.replace('\u{0000}', "\u{FFFD}");
             truncate_with_ellipsis(description, MAX_ISSUE_DESCRIPTION_LENGTH);
         }
+
+        raw.other
+            .retain(|key, _| !key.starts_with("$adaptive_ingestion_"));
 
         for key in [
             "$exception_sources",
@@ -742,6 +801,64 @@ mod tests {
     }
 
     #[test]
+    fn exception_relationship_ids_survive_processing() {
+        for mechanisms in [
+            serde_json::json!([
+                {"type": "generic", "handled": true, "exception_id": 0},
+                {"type": "chained", "source": "member", "exception_id": 1, "parent_id": 0},
+                {"type": "chained", "source": "cause", "exception_id": 2, "parent_id": 1},
+                {"type": "chained", "source": "member", "exception_id": 3, "parent_id": 0}
+            ]),
+            serde_json::json!([{"type": "generic", "handled": true}]),
+        ] {
+            let exceptions: Vec<Value> = mechanisms.as_array().unwrap().iter().map(|mechanism| {
+                serde_json::json!({"type": "Error", "value": "example failure", "mechanism": mechanism})
+            }).collect();
+            let parsed = ExceptionEvent::<Parsed>::try_from(AnyEvent {
+                uuid: Uuid::now_v7(),
+                event: "$exception".to_string(),
+                team_id: 42,
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+                properties: serde_json::json!({
+                    "$exception_list": exceptions,
+                    "$adaptive_ingestion_over_issue_line": true
+                }),
+                others: HashMap::new(),
+            })
+            .unwrap();
+            let issue = Issue {
+                id: Uuid::now_v7(),
+                team_id: 42,
+                status: crate::issue_resolution::IssueStatus::Active,
+                severity: None,
+                name: None,
+                description: None,
+                created_at: chrono::Utc::now(),
+                receipt_age_ms: None,
+                latest_release_id: None,
+                latest_release_created_at: None,
+                resolved_until: None,
+            };
+            let processed = parsed
+                .into_resolved()
+                .into_fingerprinted(SelectedFingerprint::manual("example-group".to_string()))
+                .into_linked(issue)
+                .into_rate_checked()
+                .into_finalized()
+                .into_clickhouse_properties();
+            assert!(processed
+                .get("$adaptive_ingestion_over_issue_line")
+                .is_none());
+            let output = processed["$exception_list"].as_array().unwrap();
+            assert_eq!(output.len(), exceptions.len());
+            for (index, exception) in output.iter().enumerate() {
+                assert_eq!(exception["mechanism"], mechanisms[index]);
+                assert!(Uuid::parse_str(exception["id"].as_str().unwrap()).is_ok());
+            }
+        }
+    }
+
+    #[test]
     fn selected_fingerprint_constructors_keep_origin_coherent() {
         let manual = SelectedFingerprint::manual("manual-value".to_string());
         assert_eq!(manual.value(), "manual-value");
@@ -802,6 +919,10 @@ mod tests {
             name: None,
             description: None,
             created_at: chrono::Utc::now(),
+            receipt_age_ms: None,
+            latest_release_id: None,
+            latest_release_created_at: None,
+            resolved_until: None,
         };
         let assignment = serde_json::to_value(fingerprinted.processed_properties(&issue)).unwrap();
         assert_eq!(assignment["$exception_issue_id"], issue.id.to_string());
@@ -826,7 +947,7 @@ mod tests {
     }
 
     #[test]
-    fn exception_release_emitted_only_when_a_release_resolves() {
+    fn exception_release_is_sanitized_and_emitted_only_when_a_release_resolves() {
         let issue = Issue {
             id: Uuid::now_v7(),
             team_id: 42,
@@ -835,8 +956,18 @@ mod tests {
             name: None,
             description: None,
             created_at: chrono::Utc::now(),
+            receipt_age_ms: None,
+            latest_release_id: None,
+            latest_release_created_at: None,
+            resolved_until: None,
         };
-        let record = release_record("hash-abc");
+        let mut record = release_record("hash-abc");
+        record.metadata = Some(serde_json::json!({
+            "git": {
+                "commit_id": "abc123",
+                "remote_url": "https://x-access-token:secret@github.com/example/repo.git?token=query-secret#access_token=fragment-secret"
+            }
+        }));
         let expected = serde_json::to_value(record.to_info()).unwrap();
 
         // A resolved release surfaces as `$exception_release` on both the grouping-rule projection
@@ -845,10 +976,21 @@ mod tests {
         resolved.state.metadata.release = Some(record.to_info());
         let grouping = resolved.grouping_rule_properties();
         assert_eq!(grouping["$exception_release"], expected);
+        assert_eq!(
+            grouping["$exception_release"]["metadata"]["git"],
+            serde_json::json!({
+                "commit_id": "abc123",
+                "remote_url": "https://github.com/example/repo.git"
+            })
+        );
         let fingerprinted =
             resolved.into_fingerprinted(SelectedFingerprint::manual("fp".to_string()));
         let wire = serde_json::to_value(fingerprinted.processed_properties(&issue)).unwrap();
         assert_eq!(wire["$exception_release"], expected);
+        assert_eq!(
+            wire["$exception_release"]["metadata"]["git"]["remote_url"],
+            "https://github.com/example/repo.git"
+        );
 
         // No release resolved: the property is omitted.
         let mut resolved = resolved_event();

@@ -15,7 +15,6 @@ export interface CloudLogGapFetchResult {
 export interface CloudLogGapReconcilerSession {
   taskId: string;
   processedLineCount: number;
-  logUrl: string | undefined;
 }
 
 export interface CloudLogGapReconcilerLogger {
@@ -29,7 +28,7 @@ export interface CloudLogGapReconcilerLogger {
  */
 export interface CloudLogGapReconcilerDeps {
   fetchLogs(
-    logUrl: string | undefined,
+    taskId: string,
     taskRunId: string,
     minEntryCount: number,
   ): Promise<CloudLogGapFetchResult>;
@@ -37,7 +36,6 @@ export interface CloudLogGapReconcilerDeps {
   commit(
     taskRunId: string,
     rawEntries: StoredLogEntry[],
-    logUrl: string | undefined,
     processedLineCount: number,
   ): void;
   logger: CloudLogGapReconcilerLogger;
@@ -116,17 +114,26 @@ export class CloudLogGapReconciler {
   private async reconcileOnce(
     request: CloudLogGapReconcileRequest,
   ): Promise<void> {
-    const {
-      taskId,
-      taskRunId,
-      expectedCount,
-      currentCount,
-      newEntries,
-      logUrl,
-    } = request;
+    const { taskId, taskRunId, expectedCount, currentCount, entryBatches } =
+      request;
 
-    const { rawEntries, totalLineCount, parseFailureCount } =
-      await this.deps.fetchLogs(logUrl, taskRunId, expectedCount);
+    let { rawEntries, totalLineCount, parseFailureCount } =
+      await this.deps.fetchLogs(taskId, taskRunId, expectedCount);
+
+    const missingLineCount = expectedCount - totalLineCount;
+    const streamedTail = this.buildStreamedTail(
+      entryBatches,
+      totalLineCount,
+      expectedCount,
+    );
+    if (
+      missingLineCount > 0 &&
+      streamedTail?.length === missingLineCount &&
+      parseFailureCount === 0
+    ) {
+      rawEntries = [...rawEntries, ...streamedTail];
+      totalLineCount = expectedCount;
+    }
 
     const session = this.deps.getSession(taskRunId);
     if (!session || session.taskId !== taskId) {
@@ -162,12 +169,7 @@ export class CloudLogGapReconciler {
 
     if (action.kind === "fill" || action.kind === "commit-best-effort") {
       this.deficiency.delete(taskRunId);
-      this.deps.commit(
-        taskRunId,
-        rawEntries,
-        logUrl ?? session.logUrl,
-        action.processedLineCount,
-      );
+      this.deps.commit(taskRunId, rawEntries, action.processedLineCount);
       return;
     }
 
@@ -178,7 +180,32 @@ export class CloudLogGapReconciler {
       expectedCount,
       fetchedCount: rawEntries.length,
       parseFailureCount,
-      entriesReceived: newEntries.length,
+      entriesReceived: entryBatches.reduce(
+        (total, batch) => total + batch.entries.length,
+        0,
+      ),
     });
+  }
+
+  private buildStreamedTail(
+    batches: CloudLogGapReconcileRequest["entryBatches"],
+    startCount: number,
+    endCount: number,
+  ): StoredLogEntry[] | undefined {
+    const entriesByIndex = new Map<number, StoredLogEntry>();
+    for (const batch of batches) {
+      const batchStart = batch.endCount - batch.entries.length;
+      batch.entries.forEach((entry, offset) => {
+        entriesByIndex.set(batchStart + offset, entry);
+      });
+    }
+
+    const tail: StoredLogEntry[] = [];
+    for (let index = startCount; index < endCount; index += 1) {
+      const entry = entriesByIndex.get(index);
+      if (!entry) return undefined;
+      tail.push(entry);
+    }
+    return tail;
   }
 }

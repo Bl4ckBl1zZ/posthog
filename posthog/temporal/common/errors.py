@@ -8,11 +8,17 @@ from temporalio.exceptions import (
 
 
 class NonReportableError(Exception):
-    """Marker for an expected, handled condition that must still fail the activity but should not
-    be reported to error tracking. The activity interceptor re-raises these without capturing them,
-    the same way it skips cancellations and egress backpressure. Subclass it for a failure that is
+    """Marker for an expected, handled condition that must still fail the activity or workflow but should
+    not be reported to error tracking. The interceptors re-raise these without capturing them,
+    the same way they skip cancellations and egress backpressure. Subclass it for a failure that is
     always caused by the customer's config or the upstream API (never a PostHog defect) and that
     retrying can't resolve, so a tracked exception would only be noise."""
+
+
+class NonReportableApplicationError(ApplicationError, NonReportableError):
+    """NonReportableError for an activity that must fail with a typed Temporal ApplicationError
+    (so the workflow can read `type` and `non_retryable`) while the failure stays out of error
+    tracking."""
 
 
 # Bound error strings so a multi-MB str(e) (ClickHouse 5xx body, Playwright HTML dump)

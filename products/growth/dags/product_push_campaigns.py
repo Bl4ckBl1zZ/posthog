@@ -3,14 +3,14 @@
 Two sequenced phases:
 
 1. Close — evaluate every ACTIVE campaign: close as adopted when the org started
-   using the product, as skipped when the 14-day window expired without adoption.
+   using the product, as skipped when its push window expired without adoption.
 2. Start — start the next campaign for every eligible org (past the signup grace
    period, no active campaign, out of the between-campaigns cooldown, or holding a
    due dated TAM pin).
 
 The start phase depends on the collected close results so a campaign that expires
-today frees its org for cadence evaluation in the same run (the cooldown then
-keeps it quiet for 7 days).
+today frees its org for cadence evaluation in the same run (the between-campaigns
+cooldown then keeps it quiet for COOLDOWN_DAYS).
 
 All business logic lives in products/growth/backend/product_push/; this file only
 orchestrates. Rollout controls (`rollout_percentage`, `max_starts`, `dry_run`)
@@ -30,11 +30,12 @@ import dagster
 import pydantic
 
 from posthog.clickhouse.query_tagging import get_query_tags
-from posthog.dags.common import JobOwners, dagster_tags, skip_if_already_running
+from posthog.dags.common import JobOwners, bounded_batches, dagster_tags, skip_if_already_running
 from posthog.exceptions_capture import capture_exception
 
 from products.growth.backend.models import ProductPushCampaign
 from products.growth.backend.product_push.service import (
+    SWEEP_CHUNK_SIZE,
     CloseBatchResult,
     StartBatchResult,
     evaluate_and_close_campaign_batch,
@@ -42,7 +43,7 @@ from products.growth.backend.product_push.service import (
     start_campaigns_for_org_batch,
 )
 
-SWEEP_BATCH_SIZE = 500
+MAX_BATCHES_PER_PHASE = 10
 
 _BATCH_OP_RETRY_POLICY = dagster.RetryPolicy(
     max_retries=3,
@@ -65,7 +66,15 @@ class StartSweepConfig(dagster.Config):
         default=[],
         description="Only consider these organization ids (UUIDs). Empty = all eligible organizations.",
     )
-    batch_size: int = pydantic.Field(default=SWEEP_BATCH_SIZE, gt=0)
+    max_batches: int = pydantic.Field(
+        default=MAX_BATCHES_PER_PHASE,
+        gt=0,
+        description="Split the selected organizations into at most this many batches (one op per batch).",
+    )
+    batch_size: int | None = pydantic.Field(
+        default=None,
+        description="Ignored. Kept so saved run configs that still set it pass validation; use max_batches.",
+    )
     rollout_percentage: float = pydantic.Field(
         default=1.0,
         ge=0.0,
@@ -106,13 +115,9 @@ def get_active_campaign_batches_op(context: dagster.OpExecutionContext):
     ]
     context.log.info(f"Found {len(campaign_ids)} active campaigns to evaluate")
 
-    if not campaign_ids:
-        yield dagster.DynamicOutput([], mapping_key="batch_0")
-        return
-    for index in range(0, len(campaign_ids), SWEEP_BATCH_SIZE):
-        yield dagster.DynamicOutput(
-            campaign_ids[index : index + SWEEP_BATCH_SIZE], mapping_key=f"batch_{index // SWEEP_BATCH_SIZE}"
-        )
+    batches = bounded_batches(campaign_ids, max_batches=MAX_BATCHES_PER_PHASE, min_batch_size=SWEEP_CHUNK_SIZE)
+    for index, batch in enumerate(batches or [[]]):
+        yield dagster.DynamicOutput(batch, mapping_key=f"batch_{index}")
 
 
 @dagster.op(retry_policy=_BATCH_OP_RETRY_POLICY)
@@ -173,15 +178,10 @@ def get_eligible_org_batches_op(
         f"(rollout={config.rollout_percentage}, max_starts={config.max_starts}, dry_run={config.dry_run})"
     )
 
-    if not organization_ids:
-        yield dagster.DynamicOutput(StartBatchSpec(organization_ids=[], dry_run=config.dry_run), mapping_key="batch_0")
-        return
-    for index in range(0, len(organization_ids), config.batch_size):
+    batches = bounded_batches(organization_ids, max_batches=config.max_batches, min_batch_size=SWEEP_CHUNK_SIZE)
+    for index, batch in enumerate(batches or [[]]):
         yield dagster.DynamicOutput(
-            StartBatchSpec(
-                organization_ids=organization_ids[index : index + config.batch_size], dry_run=config.dry_run
-            ),
-            mapping_key=f"batch_{index // config.batch_size}",
+            StartBatchSpec(organization_ids=batch, dry_run=config.dry_run), mapping_key=f"batch_{index}"
         )
 
 
@@ -255,7 +255,7 @@ def product_push_campaigns_job():
 
 @dagster.schedule(
     job=product_push_campaigns_job,
-    cron_schedule="0 6 * * *",
+    cron_schedule="21 6 * * *",
     execution_timezone="UTC",
     default_status=dagster.DefaultScheduleStatus.STOPPED,
 )

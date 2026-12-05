@@ -12,10 +12,16 @@ The seeder writes a definitive per-participation outcome (``reconcile_completed_
 ``superseded_at`` / retryable ``error``) before it sets ``run.reconcile_observed_at`` as its last
 write. This finalizer trusts those columns — never Kafka — and CASes the run out of
 ``reconciling`` once every participation has a terminal outcome.
+
+A run that stamped readiness with trailing chunks still unconfirmed moves to ``trailing`` rather
+than ``completed``. The seeder scans those days only after they end, and it completes the run when
+they confirm.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
 from uuid import UUID
 
 from django.conf import settings
@@ -26,17 +32,28 @@ import structlog
 from celery import current_app
 from prometheus_client import Counter, Gauge
 
-from posthog.tasks.utils import CeleryQueue
+from posthog.celery_queues import CeleryQueue
+from posthog.dataclasses import frozen
+from posthog.event_usage import groups
+from posthog.models.team.team import Team
+from posthog.ph_client import ph_scoped_capture
+from posthog.utils import get_instance_region
 
 from products.cohorts.backend.backfill.allowlist import parse_run_allowlist
 from products.cohorts.backend.backfill.readiness import stamp_events_readiness, stamp_person_properties_readiness
+from products.cohorts.backend.facade.ready_signals import realtime_cohort_ready
 from products.cohorts.backend.models.backfill import (
+    READINESS_CHUNKS,
+    CohortBackfillChunk,
+    CohortBackfillChunkStatus,
     CohortBackfillKind,
     CohortBackfillRun,
     CohortBackfillRunCohort,
     CohortBackfillRunStatus,
     CohortBackfillScope,
+    CohortBackfillTrigger,
 )
+from products.cohorts.backend.models.cohort import Cohort
 from products.cohorts.backend.models.dependencies import invalidate_team_behavioral_cohort_cache
 
 logger = structlog.get_logger(__name__)
@@ -45,7 +62,7 @@ logger = structlog.get_logger(__name__)
 # would close a forbidden product-dependency cycle; dispatch by registered task name instead. The
 # task pins the same string via ``name=`` so moving its module can't silently rename it out from
 # under us; test_finalize.py asserts the two still agree.
-FLAGS_CACHE_TASK = "products.feature_flags.backend.tasks.update_team_service_flags_cache"
+FLAGS_CACHE_TASK = "products.feature_flags.backend.tasks.invalidate_team_flags_cache_for_cohorts"
 
 READINESS_STAMPS_COUNTER = Counter(
     "posthog_cohort_backfill_readiness_stamps_total",
@@ -58,7 +75,7 @@ READINESS_STAMPS_COUNTER = Counter(
 RUNS_FINALIZED_COUNTER = Counter(
     "posthog_cohort_backfill_runs_finalized_total",
     "Backfill runs terminalized by the finalizer, by terminal status and backfill kind",
-    ["status", "kind"],  # status: "completed", "superseded"; kind: the CohortBackfillKind
+    ["status", "kind"],  # status: "completed", "trailing", "superseded"; kind: the CohortBackfillKind
 )
 
 # Split by reason: a shortfall is routine backpressure, an error is a crashed pass, and a gated run
@@ -85,6 +102,7 @@ HELD_RUNS_GAUGE = Gauge(
 class FinalizerPass:
     runs_scanned: int = 0
     completed: int = 0
+    trailing: int = 0
     superseded: int = 0
     held: int = 0
     errored: int = 0
@@ -92,6 +110,16 @@ class FinalizerPass:
     not_allowlisted: int = 0
     stamped_participations: int = 0
     invalidated_teams: int = 0
+
+
+@frozen
+class _ReadyCohort:
+    """A cohort whose last missing stamp one of this pass's runs set. Its event is built after the run commits."""
+
+    team_id: int
+    cohort_id: int
+    trigger_kind: str
+    run_created_at: datetime
 
 
 # Every kind this finalizer knows how to stamp. Discovery draws from these keys, so the lookup below
@@ -121,7 +149,8 @@ def _finalizable_kinds() -> tuple[str, ...]:
     return (CohortBackfillKind.BEHAVIORAL,)
 
 
-def _dispatch_flags_cache_update(team_id: int) -> None:
+def refresh_readiness_caches(team_id: int) -> None:
+    invalidate_team_behavioral_cohort_cache(team_id)
     # send_task bypasses the task decorator's options, so the queue must be routed explicitly.
     current_app.send_task(FLAGS_CACHE_TASK, args=(team_id,), queue=CeleryQueue.FEATURE_FLAGS.value)
 
@@ -184,15 +213,22 @@ def finalize_backfill_runs() -> FinalizerPass:
         observed.extend(discovered.order_by("reconcile_observed_at").values_list("id", "team_id")[:per_kind])
 
     teams_to_invalidate: set[int] = set()
+    stamped_cohorts: list[tuple[int, int]] = []
+    ready_cohorts: list[_ReadyCohort] = []
     for run_id, team_id in observed:
+        run_stamped: list[int] = []
+        run_ready: list[_ReadyCohort] = []
         try:
-            invalidate_team = _finalize_one_run(run_id, team_id, result)
+            invalidate_team = _finalize_one_run(run_id, team_id, result, run_stamped, run_ready)
         except Exception:
             # The transaction rolled back, so the run is still reconciling — count it so the pager
             # gauge reflects a stuck run rather than reading clean.
             logger.exception("cohort_backfill_finalizer_run_error", run_id=str(run_id), team_id=team_id)
             result.errored += 1
             continue
+        # Reached only when the run's transaction committed, so a rolled-back stamp never signals.
+        stamped_cohorts.extend((team_id, cohort_id) for cohort_id in run_stamped)
+        ready_cohorts.extend(run_ready)
         if invalidate_team:
             teams_to_invalidate.add(team_id)
 
@@ -200,15 +236,60 @@ def finalize_backfill_runs() -> FinalizerPass:
     # after the per-run transactions have committed.
     for team_id in teams_to_invalidate:
         try:
-            invalidate_team_behavioral_cohort_cache(team_id)
-            _dispatch_flags_cache_update(team_id)
+            refresh_readiness_caches(team_id)
         except Exception:
             logger.exception("cohort_backfill_finalizer_cache_invalidation_failed", team_id=team_id)
             continue
         result.invalidated_teams += 1
 
+    for team_id, cohort_id in stamped_cohorts:
+        for _receiver, response in realtime_cohort_ready.send_robust(
+            sender=Cohort, team_id=team_id, cohort_id=cohort_id
+        ):
+            if isinstance(response, Exception):
+                logger.error(
+                    "cohort_backfill_finalizer_ready_receiver_failed",
+                    team_id=team_id,
+                    cohort_id=cohort_id,
+                    error=str(response),
+                )
+
     _publish_held_runs(result)
+    try:
+        _report_ready_cohorts(ready_cohorts)
+    except Exception:
+        logger.exception("cohort_backfill_finalizer_ready_event_failed", cohorts=len(ready_cohorts))
     return result
+
+
+def _report_ready_cohorts(ready_cohorts: Sequence[_ReadyCohort]) -> None:
+    if not ready_cohorts:
+        return
+    team_ids = {each.team_id for each in ready_cohorts}
+    teams = Team.objects.only("uuid", "organization_id").in_bulk(team_ids)
+    cohorts = Cohort.objects.filter(team_id__in=team_ids).in_bulk([each.cohort_id for each in ready_cohorts])
+    with ph_scoped_capture(event_region=get_instance_region()) as capture:
+        for each in ready_cohorts:
+            team = teams.get(each.team_id)
+            cohort = cohorts.get(each.cohort_id)
+            ready_at = cohort.realtime_ready_at if cohort is not None and cohort.team_id == each.team_id else None
+            if team is None or cohort is None or ready_at is None:
+                continue
+            properties: dict[str, Any] = {
+                "cohort_id": each.cohort_id,
+                "trigger_kind": each.trigger_kind,
+                "seconds_since_run_created": max(0.0, (ready_at - each.run_created_at).total_seconds()),
+            }
+            # An edit, a team enablement and a repair leave `realtime_enabled_at` where it was, which can be
+            # the day the cohort was created, so only a turn-on's first build measures from it.
+            if each.trigger_kind == CohortBackfillTrigger.COHORT_CREATED and cohort.realtime_enabled_at is not None:
+                properties["seconds_since_turn_on"] = max(0.0, (ready_at - cohort.realtime_enabled_at).total_seconds())
+            capture(
+                distinct_id=str(team.uuid),
+                event="cohort realtime ready",
+                properties=properties,
+                groups=groups(team=team),
+            )
 
 
 def _publish_held_runs(result: FinalizerPass) -> None:
@@ -218,8 +299,33 @@ def _publish_held_runs(result: FinalizerPass) -> None:
     HELD_RUNS_GAUGE.labels(reason="not_allowlisted").set(result.not_allowlisted)
 
 
-def _finalize_one_run(run_id: UUID, team_id: int, result: FinalizerPass) -> bool:
-    """Terminalize one observed run. Returns whether the team's caches need invalidating."""
+def _stamp_completes_readiness(team_id: int, cohort_id: int, kind: str) -> bool:
+    # Locked before the stamp locks it, so a concurrent stamp of the other kind commits first and is seen here.
+    cohort = (
+        Cohort.objects.select_for_update(of=("self",))
+        .only("filters", "last_backfill_events_at", "last_backfill_person_properties_at")
+        .filter(id=cohort_id, team_id=team_id)
+        .first()
+    )
+    if cohort is None:
+        return False
+    try:
+        return cohort.pending_backfill_kinds() == {kind}
+    except Exception:
+        # Raising would roll back the run on every pass; the stamp below supersedes a malformed definition instead.
+        return False
+
+
+def _finalize_one_run(
+    run_id: UUID,
+    team_id: int,
+    result: FinalizerPass,
+    stamped_cohort_ids: list[int],
+    ready_cohorts: list[_ReadyCohort],
+) -> bool:
+    """Terminalize one observed run. Returns whether the team's caches need invalidating, adds
+    each cohort it stamps to ``stamped_cohort_ids``, and each cohort whose last missing stamp it sets
+    to ``ready_cohorts``."""
     stamped = 0
     superseded = 0
     held = 0
@@ -262,11 +368,23 @@ def _finalize_one_run(run_id: UUID, team_id: int, result: FinalizerPass) -> bool
                 stamped += 1
                 continue
             if participation.reconcile_completed_at is not None:
+                # Per stamp, not after the pass, which would report a cohort stamped twice in one pass twice.
+                completes = _stamp_completes_readiness(team_id, participation.cohort_id, run.backfill_kind)
                 if stamp_readiness(run, participation.cohort_id):
                     stamped += 1
                     invalidate_team = True
+                    stamped_cohort_ids.append(participation.cohort_id)
                     result.stamped_participations += 1
                     READINESS_STAMPS_COUNTER.labels(result="stamped", kind=run.backfill_kind).inc()
+                    if completes:
+                        ready_cohorts.append(
+                            _ReadyCohort(
+                                team_id=team_id,
+                                cohort_id=participation.cohort_id,
+                                trigger_kind=run.trigger_kind,
+                                run_created_at=run.created_at,
+                            )
+                        )
                 else:
                     # The stamp superseded the participation (and, for a cohort-scoped run, possibly
                     # the run row itself) inside this transaction.
@@ -298,7 +416,17 @@ def _finalize_one_run(run_id: UUID, team_id: int, result: FinalizerPass) -> bool
             result.held += 1
             return invalidate_team
 
-        terminal_status = CohortBackfillRunStatus.COMPLETED if stamped >= 1 else CohortBackfillRunStatus.SUPERSEDED
+        if stamped == 0:
+            terminal_status = CohortBackfillRunStatus.SUPERSEDED
+        elif (
+            CohortBackfillChunk.objects.for_team(team_id)
+            .filter(~READINESS_CHUNKS, run_id=run.id)
+            .exclude(status=CohortBackfillChunkStatus.CONFIRMED)
+            .exists()
+        ):
+            terminal_status = CohortBackfillRunStatus.TRAILING
+        else:
+            terminal_status = CohortBackfillRunStatus.COMPLETED
         transitioned = (
             CohortBackfillRun.objects.for_team(team_id)
             .filter(id=run.id, status=CohortBackfillRunStatus.RECONCILING)
@@ -307,10 +435,11 @@ def _finalize_one_run(run_id: UUID, team_id: int, result: FinalizerPass) -> bool
         if transitioned:
             if terminal_status == CohortBackfillRunStatus.COMPLETED:
                 result.completed += 1
-                RUNS_FINALIZED_COUNTER.labels(status="completed", kind=run.backfill_kind).inc()
+            elif terminal_status == CohortBackfillRunStatus.TRAILING:
+                result.trailing += 1
             else:
                 result.superseded += 1
-                RUNS_FINALIZED_COUNTER.labels(status="superseded", kind=run.backfill_kind).inc()
+            RUNS_FINALIZED_COUNTER.labels(status=terminal_status.value, kind=run.backfill_kind).inc()
         else:
             # We hold the run row's FOR UPDATE lock, so a missed CAS can only mean our own
             # readiness stamp superseded a cohort-scoped run inside this transaction —
@@ -324,7 +453,7 @@ def _finalize_one_run(run_id: UUID, team_id: int, result: FinalizerPass) -> bool
         # a crash between that pass's commit and its post-commit invalidation. (A crash after this
         # terminal transition commits leaves any staleness bounded by the flags-cache verifier task
         # and the behavioral-ids cache TTL, in the fail-closed direction.)
-        if terminal_status == CohortBackfillRunStatus.COMPLETED and stamped >= 1:
+        if stamped >= 1:
             invalidate_team = True
 
     return invalidate_team

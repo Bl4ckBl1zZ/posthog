@@ -1,8 +1,8 @@
 //! The day-chunk claim/CAS ledger in PostgreSQL: the sole owner of the `cohort_backfill_chunks` SQL.
 //!
-//! Written chunk statuses bind [`ChunkStatus::as_str`] as a parameter; the one multi-status `IN`
-//! predicate is hoisted into [`ACTIVE_STATUSES_SQL`], scanned by a unit test through
-//! [`ChunkStatus::from_str`] so the SQL vocabulary can never drift from the enum.
+//! Written chunk statuses bind [`ChunkStatus::as_str`] as a parameter; the multi-status `IN`
+//! predicates are hoisted into [`ACTIVE_STATUSES_SQL`] and [`SEEDABLE_RUN_STATUSES_SQL`], each
+//! scanned by a unit test through the enum's `from_str` so the SQL vocabulary can never drift.
 //! Every claim charges an attempt (saturating at the cap) and bumps the fencing `claim_epoch`;
 //! expired `produced` leases are reclaimable without an attempt cap (their tiles are already in
 //! Kafka and must reach `confirmed`), while expired `scanning` leases are capped and dead-lettered
@@ -11,7 +11,7 @@
 //! [`PgChunkStore::fail`] stamped, which is the only claim arm that reads `next_attempt_at`.
 //! Depends on `domain` (the pure chunk states it mints and the typed ids) and nothing above.
 
-use chrono::NaiveDate;
+use chrono::{DateTime, NaiveDate, Utc};
 use cohort_core::filters::TeamId;
 use cohort_core::{day_idx_of_naive_date, DayIdx};
 use sqlx::types::Json;
@@ -23,16 +23,21 @@ use uuid::Uuid;
 
 use crate::domain::{
     bands_for_day, person_chunk_sentinel_day, AttemptCount, Band, BandSpec, BandSpecError, ChunkId,
-    ChunkLease, ChunkSpec, ChunkStatus, ClaimEpoch, ClaimKind, ClaimedChunk, EnqueuedChunk, Halted,
-    PersonRange, PersonRangeError, ProduceHwms, ProducedChunk, RunId, SChunkMs, ScanVolume,
-    ScannedChunk, StreamedChunk,
+    ChunkLease, ChunkSpec, ChunkStatus, ClaimCandidates, ClaimEpoch, ClaimKind, ClaimedChunk,
+    DaySchedule, EnqueuedChunk, Halted, PersonRange, PersonRangeError, PlannedDay, ProduceHwms,
+    ProducedChunk, RunId, SChunkMs, ScanVolume, StreamedChunk, UtcMillis,
 };
 
 use super::lease::LeaseHandle;
+use super::runs::RunKind;
 use super::{Claimant, LeaseDuration, MaxAttempts, RenderedError, PERSISTED_ERROR_LIMIT};
 
 /// Chunk statuses holding a live lease — the targets of the fenced heartbeat/fail/confirm writes.
 const ACTIVE_STATUSES_SQL: &str = "('scanning', 'produced')";
+
+/// Run statuses whose chunks the seeder claims and heartbeats: the SQL twin of
+/// [`super::runs::RunStatus::seed_phase`].
+const SEEDABLE_RUN_STATUSES_SQL: &str = "('seeding', 'trailing')";
 
 #[derive(Debug, Clone)]
 pub struct PgChunkStore {
@@ -47,18 +52,27 @@ impl PgChunkStore {
     pub async fn plan_chunks(
         &self,
         run_id: RunId,
-        days: impl IntoIterator<Item = DayIdx>,
+        days: impl IntoIterator<Item = PlannedDay>,
         bands_per_day: NonZeroU16,
     ) -> Result<PlanOutcome, ChunkStoreError> {
         let mut ids = Vec::new();
         let mut dates = Vec::new();
         let mut bands = Vec::new();
-        for day in days {
+        let mut holds = Vec::new();
+        for PlannedDay { day, schedule } in days {
             let date = date_for_day(day).ok_or(ChunkStoreError::InvalidDay(day))?;
+            let hold = match schedule {
+                DaySchedule::Historical => None,
+                DaySchedule::Trailing { claimable_after } => Some(
+                    DateTime::<Utc>::from_timestamp_millis(claimable_after.as_i64())
+                        .ok_or(ChunkStoreError::InvalidClaimableAfter(claimable_after))?,
+                ),
+            };
             for band in bands_for_day(day, bands_per_day) {
                 ids.push(Uuid::now_v7());
                 dates.push(date);
                 bands.push(band.0);
+                holds.push(hold);
             }
         }
         if ids.is_empty() {
@@ -76,13 +90,14 @@ impl PgChunkStore {
                 WHERE id = $1 AND status = 'seeding'
                 FOR UPDATE
             ), input AS (
-                SELECT * FROM unnest($2::uuid[], $3::date[], $4::smallint[]) AS u(id, day, band)
+                SELECT * FROM unnest($2::uuid[], $3::date[], $4::smallint[], $6::timestamptz[])
+                    AS u(id, day, band, claimable_after)
             ), inserted AS (
                 INSERT INTO cohort_backfill_chunks
                     (id, run_id, team_id, day, band, status, claim_epoch, claimed_by, attempts,
-                     last_error, tiles_produced, created_at, updated_at)
+                     last_error, tiles_produced, claimable_after, created_at, updated_at)
                 SELECT u.id, r.id, r.team_id, u.day, u.band, $5, 0, '', 0, '', 0,
-                       now(), now()
+                       u.claimable_after, now(), now()
                 FROM input u CROSS JOIN target_run r
                 ON CONFLICT (run_id, day, band) DO NOTHING
                 RETURNING id
@@ -97,6 +112,7 @@ impl PgChunkStore {
         .bind(dates)
         .bind(bands)
         .bind(ChunkStatus::Pending.as_str())
+        .bind(holds)
         .fetch_one(&self.pool)
         .await?;
         if !result.run_seeding {
@@ -224,22 +240,48 @@ impl PgChunkStore {
 
     pub async fn claim_next(
         &self,
-        run_ids: &[RunId],
+        candidates: &ClaimCandidates,
         claimant: &Claimant,
         lease: LeaseDuration,
         max_attempts: MaxAttempts,
     ) -> Result<Option<Claim>, ChunkStoreError> {
-        if run_ids.is_empty() {
-            return Ok(None);
-        }
-        let run_ids = run_ids.iter().map(|run_id| run_id.0).collect::<Vec<_>>();
+        let run_ids = candidates
+            .iter()
+            .map(|candidate| candidate.run_id.0)
+            .collect::<Vec<_>>();
+        let team_loads = candidates
+            .iter()
+            .map(|candidate| i64::from(candidate.load.team))
+            .collect::<Vec<_>>();
+        let run_loads = candidates
+            .iter()
+            .map(|candidate| i64::from(candidate.load.run))
+            .collect::<Vec<_>>();
         let sql = format!(
             r#"
-            WITH next_chunk AS (
+            WITH candidate AS (
+                SELECT * FROM unnest($1::uuid[], $10::bigint[], $11::bigint[])
+                    AS u(run_id, team_load, run_load)
+            ), next_chunk AS (
                 SELECT c.id, c.status IN {active} AS was_reclaim
                 FROM cohort_backfill_chunks c
+                JOIN candidate u ON u.run_id = c.run_id
                 JOIN cohort_backfill_runs r ON r.id = c.run_id
-                WHERE c.run_id = ANY($1) AND r.status = 'seeding'
+                -- `ANY($1)` repeats the join so that the planner reads only the claimable chunks
+                -- through `cohort_bfc_run_status_day_idx`. With the join alone, it probes each
+                -- candidate through the `(run_id, day, band)` key and filters out every
+                -- confirmed chunk row by row. Only a plan built for the bound arrays does this,
+                -- so the statement is not cached.
+                WHERE c.run_id = ANY($1) AND r.status IN {seedable}
+                  -- A trailing day is scanned only once it has ended and its run is `trailing`.
+                  -- Claimed while the run still seeds, it would lose its lease when the
+                  -- reconciling CAS fires, because the heartbeat joins the same run statuses.
+                  -- The newest-day index depends on this too. Readiness does not wait for a
+                  -- trailing day. A trailing day scanned while a historical chunk still sends
+                  -- would make that chunk skip its tiles, and readiness could finish before the
+                  -- trailing day's tile lands.
+                  AND (c.claimable_after IS NULL
+                       OR (c.claimable_after <= now() AND r.status = 'trailing'))
                   AND ((c.status = $7 AND c.attempts < $4)
                        -- Only the failed→claim transition is gated on the backoff stamp. A chunk
                        -- that never ran (`pending`) and an expired lease reclaim both stay
@@ -248,10 +290,22 @@ impl PgChunkStore {
                            AND (c.next_attempt_at IS NULL OR c.next_attempt_at <= now()))
                        OR (c.status = $6 AND c.lease_expires_at < now())
                        OR (c.status = $5 AND c.lease_expires_at < now() AND c.attempts < $4))
-                -- Cross-kind priority rides on this ordering: person chunks are planned under a
-                -- far-future sentinel day, so behavioral work (readiness-gating, fence-sensitive)
-                -- always drains first. Reordering here silently inverts that.
-                ORDER BY c.day, c.band
+                -- `r.backfill_kind = $9` is true only for person runs, and `false` sorts first,
+                -- so behavioral chunks (readiness-gating, fence-sensitive) claim before person
+                -- chunks. The kind key must lead: person chunks sit on a far-future sentinel day,
+                -- which `day DESC` alone would claim first. Of the claimable chunks, only trailing
+                -- days have a `claimable_after`, so the next key puts them ahead of every load,
+                -- because their cohorts already serve as ready and under-count the boundary day
+                -- until the trailing tiles apply. The load keys come next: the team holding
+                -- the fewest of this replica's slots of the kind goes first, then the run holding
+                -- the fewest. A heavy run's chunk holds its slot for hours while a cheap one frees
+                -- its slot in seconds, so under day order alone the heavy run ends up holding
+                -- every slot and every other run advances one day per freed slot. A team alone
+                -- still gets every slot. Among equal loads, newest day first lets a short-window
+                -- cohort, whose days are all recent, finish without waiting behind a long run's
+                -- older days.
+                ORDER BY (r.backfill_kind = $9), (c.claimable_after IS NULL), u.team_load,
+                         u.run_load, c.day DESC, c.band
                 LIMIT 1
                 FOR UPDATE OF c SKIP LOCKED
             )
@@ -271,8 +325,12 @@ impl PgChunkStore {
                       next_chunk.was_reclaim
             "#,
             active = ACTIVE_STATUSES_SQL,
+            seedable = SEEDABLE_RUN_STATUSES_SQL,
         );
         let row = sqlx::query_as::<_, ClaimedRow>(&sql)
+            // Postgres can switch a cached statement to a generic plan after five runs. That plan
+            // loops over the candidates and reads every chunk of each, confirmed ones included.
+            .persistent(false)
             .bind(run_ids)
             .bind(claimant.as_str())
             .bind(lease.as_secs())
@@ -281,6 +339,9 @@ impl PgChunkStore {
             .bind(ChunkStatus::Produced.as_str())
             .bind(ChunkStatus::Pending.as_str())
             .bind(ChunkStatus::Failed.as_str())
+            .bind(RunKind::PersonProperty.as_str())
+            .bind(team_loads)
+            .bind(run_loads)
             .fetch_optional(&self.pool)
             .await?;
 
@@ -328,8 +389,9 @@ impl PgChunkStore {
     /// The `attempts >= max_attempts` half is the whole point: a `failed` chunk still under the cap
     /// is reclaimable by [`Self::claim_next`] and will retry, while a capped one never will. Only
     /// the capped ones are terminal, and only they wedge the run — the completion CAS demands every
-    /// chunk `confirmed`, so a run carrying one sits in `seeding` forever and holds its cohort's
-    /// uniqueness slot against every future run.
+    /// readiness chunk `confirmed`, so a run carrying one sits in `seeding` forever and holds its
+    /// cohort's uniqueness slot against every future run, and a `trailing` run carrying one never
+    /// completes.
     pub async fn runs_with_exhausted_chunks(
         &self,
         run_ids: &[RunId],
@@ -341,14 +403,18 @@ impl PgChunkStore {
         let run_ids = run_ids.iter().map(|run_id| run_id.0).collect::<Vec<_>>();
         let rows = sqlx::query_as::<_, ExhaustedRunRow>(
             r#"
-            SELECT DISTINCT ON (run_id)
-                   run_id,
-                   count(*) OVER (PARTITION BY run_id) AS exhausted,
-                   id::text AS chunk_id,
-                   last_error
-            FROM cohort_backfill_chunks
-            WHERE run_id = ANY($1) AND status = $2 AND attempts >= $3
-            ORDER BY run_id, id
+            SELECT DISTINCT ON (c.run_id)
+                   c.run_id,
+                   count(*) OVER (PARTITION BY c.run_id) AS exhausted,
+                   c.id::text AS chunk_id,
+                   c.last_error
+            FROM cohort_backfill_chunks c
+            JOIN cohort_backfill_runs r ON r.id = c.run_id
+            WHERE c.run_id = ANY($1) AND c.status = $2 AND c.attempts >= $3
+              -- Readiness does not wait for a trailing chunk, so its failure fails the run only
+              -- once the run has stamped readiness and is `trailing`.
+              AND (c.claimable_after IS NULL OR r.status = 'trailing')
+            ORDER BY c.run_id, c.id
             "#,
         )
         .bind(run_ids)
@@ -359,9 +425,9 @@ impl PgChunkStore {
         Ok(rows.into_iter().map(ExhaustedRun::from).collect())
     }
 
-    /// The person path's mark: seeds were already streamed to Kafka during the scan, so only the
-    /// count crosses the `scanning`→`produced` CAS.
-    pub async fn mark_produced_streamed(
+    /// The mark for both paths: every seed is already enqueued, so only the count sent crosses the
+    /// `scanning`→`produced` CAS.
+    pub async fn mark_produced(
         &self,
         chunk: StreamedChunk,
     ) -> Result<EnqueuedChunk, Halted<StreamedChunk, ChunkStoreError>> {
@@ -375,30 +441,6 @@ impl PgChunkStore {
             return Err(Halted::failed(chunk, error));
         }
         Ok(EnqueuedChunk::new(spec, seeds_produced))
-    }
-
-    pub async fn mark_produced(
-        &self,
-        chunk: ScannedChunk,
-    ) -> Result<EnqueuedChunk, Halted<ScannedChunk, ChunkStoreError>> {
-        let spec = chunk.spec();
-        let tiles_produced = match u64::try_from(chunk.tiles().len()) {
-            Ok(count) => count,
-            Err(_) => {
-                return Err(Halted::failed(
-                    chunk,
-                    ChunkStoreError::TilesProducedOutOfRange(u64::MAX),
-                ));
-            }
-        };
-        let volume = chunk.volume();
-        if let Err(error) = self
-            .mark_produced_raw(spec.lease, tiles_produced, volume)
-            .await
-        {
-            return Err(Halted::failed(chunk, error));
-        }
-        Ok(EnqueuedChunk::new(spec, tiles_produced))
     }
 
     pub async fn confirm(
@@ -466,6 +508,7 @@ impl PgChunkStore {
         fenced(updated, lease, ChunkOperation::Unclaim)
     }
 
+    /// Unconfirmed chunks the runs' readiness still waits for, which leaves out trailing chunks.
     pub async fn remaining_chunks(&self, run_ids: &[RunId]) -> Result<u64, ChunkStoreError> {
         if run_ids.is_empty() {
             return Ok(0);
@@ -475,7 +518,7 @@ impl PgChunkStore {
             r#"
             SELECT count(*)::bigint
             FROM cohort_backfill_chunks
-            WHERE run_id = ANY($1) AND status <> $2
+            WHERE run_id = ANY($1) AND status <> $2 AND claimable_after IS NULL
             "#,
         )
         .bind(run_ids)
@@ -485,13 +528,14 @@ impl PgChunkStore {
         u64::try_from(count).map_err(|_| ChunkStoreError::InvalidRemainingCount(count))
     }
 
+    /// Progress over the chunks the run's readiness waits for, which leaves out its trailing chunks.
     pub async fn chunk_progress(&self, run_id: RunId) -> Result<ChunkProgress, ChunkStoreError> {
         let row = sqlx::query_as::<_, ChunkProgressRow>(
             r#"
             SELECT count(*)::bigint AS total,
                    count(*) FILTER (WHERE status <> $2)::bigint AS remaining
             FROM cohort_backfill_chunks
-            WHERE run_id = $1
+            WHERE run_id = $1 AND claimable_after IS NULL
             "#,
         )
         .bind(run_id)
@@ -524,10 +568,11 @@ impl PgChunkStore {
             FROM cohort_backfill_runs r
             WHERE c.id = $1 AND c.claim_epoch = $2 AND c.claimed_by = $4
               AND c.status IN {active}
-              AND r.id = c.run_id AND r.status = 'seeding'
+              AND r.id = c.run_id AND r.status IN {seedable}
             RETURNING c.id
             "#,
             active = ACTIVE_STATUSES_SQL,
+            seedable = SEEDABLE_RUN_STATUSES_SQL,
         ))
         .bind(lease.chunk_id())
         .bind(lease.epoch())
@@ -710,6 +755,8 @@ pub enum ChunkStoreError {
     ScanBytesOutOfRange(u64),
     #[error("day index {0} is outside chrono's date range")]
     InvalidDay(DayIdx),
+    #[error("claim hold {0:?} is outside chrono's timestamp range")]
+    InvalidClaimableAfter(UtcMillis),
     #[error(transparent)]
     Band(#[from] BandSpecError),
     #[error(transparent)]
@@ -832,14 +879,33 @@ fn date_for_day(day: DayIdx) -> Option<NaiveDate> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::runs::RunStatus;
+
+    fn sql_fragment_names(fragment: &str) -> impl Iterator<Item = &str> {
+        fragment
+            .trim_matches(|c| c == '(' || c == ')')
+            .split(',')
+            .map(|token| token.trim().trim_matches('\''))
+    }
+
+    #[test]
+    fn seedable_run_statuses_sql_names_exactly_the_seed_phase_statuses() {
+        let named = sql_fragment_names(SEEDABLE_RUN_STATUSES_SQL)
+            .map(|status| status.parse::<RunStatus>())
+            .collect::<Result<Vec<_>, _>>()
+            .expect("SQL fragment names a non-vocabulary run status");
+        for status in RunStatus::ALL {
+            assert_eq!(
+                named.contains(&status),
+                status.seed_phase().is_some(),
+                "{status:?} disagrees between the SQL fragment and seed_phase()"
+            );
+        }
+    }
 
     #[test]
     fn hoisted_status_fragments_only_name_live_chunk_statuses() {
-        let statuses = ACTIVE_STATUSES_SQL
-            .trim_matches(|c| c == '(' || c == ')')
-            .split(',')
-            .map(|token| token.trim().trim_matches('\''));
-        for status in statuses {
+        for status in sql_fragment_names(ACTIVE_STATUSES_SQL) {
             assert!(
                 status.parse::<ChunkStatus>().is_ok(),
                 "SQL fragment names non-vocabulary status {status:?}"

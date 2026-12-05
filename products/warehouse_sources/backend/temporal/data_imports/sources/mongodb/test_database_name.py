@@ -1,48 +1,48 @@
 import pytest
 from unittest.mock import patch
 
+import dns.resolver
+import dns.exception
 from pymongo.errors import ConfigurationError, InvalidURI, OperationFailure, ServerSelectionTimeoutError
 
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.mixins import (
+    DATABASE_HOST_NOT_ALLOWED_ERROR,
+    DATABASE_HOST_NOT_ALLOWED_GUIDANCE,
+    HostNotAllowedError,
+)
 from products.warehouse_sources.backend.temporal.data_imports.sources.generated_configs.mongodb import (
     MongoDBSourceConfig,
 )
 from products.warehouse_sources.backend.temporal.data_imports.sources.mongodb.mongo import (
     DATABASE_NAME_REQUIRED_ERROR,
-    _parse_connection_string,
+    UNSUPPORTED_AUTH_OPTION_ERROR,
+    UNSUPPORTED_FILE_OPTION_ERROR,
+    UnsupportedAuthOptionError,
+    UnsupportedConnectionOptionError,
+    is_atlas_srv_name,
 )
 from products.warehouse_sources.backend.temporal.data_imports.sources.mongodb.source import (
     _DNS_RESOLUTION_FAILURE_MARKERS,
     _MONGO_AUTHENTICATION_FAILED_MESSAGE,
     _MONGO_CONNECT_FAILED_MESSAGE,
+    _MONGO_GSSAPI_UNSUPPORTED_MESSAGE,
     _MONGO_HOST_UNRESOLVED_MESSAGE,
     _MONGO_INVALID_CONNECTION_STRING_MESSAGE,
     _MONGO_NO_COLLECTIONS_MESSAGE,
     _MONGO_NOT_AUTHORIZED_MESSAGE,
+    _MONGO_PERCENT_ENCODED_HOST_MESSAGE,
+    _MONGO_SERVER_TOO_OLD_MESSAGE,
+    _MONGO_SRV_RECORD_MISSING_MESSAGE,
+    _MONGO_SRV_SCHEME_REQUIRED_MESSAGE,
     _MONGO_UNESCAPED_CREDENTIALS_MESSAGE,
     _MONGO_UNREACHABLE_MESSAGE,
+    _MONGO_UNSUPPORTED_AUTH_OPTION_MESSAGE,
+    _MONGO_UNSUPPORTED_FILE_OPTION_MESSAGE,
     MongoDBSource,
 )
 
 _SRV_NO_DB = "mongodb+srv://user:pass@cluster.abc.mongodb.net/?retryWrites=true&w=majority"
 _SRV_WITH_DB = "mongodb+srv://user:pass@cluster.abc.mongodb.net/realdb?retryWrites=true"
-
-
-class TestParseConnectionStringDatabaseOverride:
-    def test_uses_override_when_connection_string_omits_database(self):
-        # Atlas SRV strings routinely have no `/<db>` path — the separate field fills it.
-        params = _parse_connection_string(_SRV_NO_DB, database_override="mydb")
-        assert params["database"] == "mydb"
-
-    def test_connection_string_database_wins_over_override(self):
-        params = _parse_connection_string(_SRV_WITH_DB, database_override="ignored")
-        assert params["database"] == "realdb"
-
-    @pytest.mark.parametrize("override", [None, "", "   "])
-    def test_no_usable_override_leaves_database_empty(self, override):
-        # The trailing `/` makes the parsed path empty, so `database` is falsy
-        # (the downstream "is db missing" checks treat "" and None the same).
-        params = _parse_connection_string(_SRV_NO_DB, database_override=override)
-        assert not params["database"]
 
 
 class TestMongoValidateCredentialsDatabaseName:
@@ -92,6 +92,61 @@ class TestMongoValidateCredentialsDatabaseName:
         assert err == _MONGO_NO_COLLECTIONS_MESSAGE
 
 
+_HOST_CHECK_ERROR = "Couldn't resolve the host. Check that it's spelled correctly."
+_OTHER_HOST_CHECK_ERROR = "Enter a single hostname or IP address for the host."
+
+
+class TestMongoValidateCredentialsHostCheck:
+    @pytest.mark.parametrize(
+        "host, host_error, srv_lookup, expected_message, expect_probe",
+        [
+            ("cluster0.abcde.mongodb.net", _HOST_CHECK_ERROR, None, _MONGO_SRV_SCHEME_REQUIRED_MESSAGE, True),
+            ("Cluster0.ABCDE.MongoDB.net", _HOST_CHECK_ERROR, None, _MONGO_SRV_SCHEME_REQUIRED_MESSAGE, True),
+            ("cluster0.abcde.mongodb.net", _HOST_CHECK_ERROR, dns.resolver.NXDOMAIN(), _HOST_CHECK_ERROR, True),
+            ("cluster0.abcde.mongodb.net", _HOST_CHECK_ERROR, dns.exception.Timeout(), _HOST_CHECK_ERROR, True),
+            ("cluster0.abcde.mongodb.net", _OTHER_HOST_CHECK_ERROR, None, _OTHER_HOST_CHECK_ERROR, False),
+            ("cluster0.abcde.mongodb.net", None, None, None, False),
+            ("db.example.com", _HOST_CHECK_ERROR, None, _HOST_CHECK_ERROR, False),
+        ],
+    )
+    def test_failed_host_check_points_atlas_srv_names_at_the_srv_scheme(
+        self, host, host_error, srv_lookup, expected_message, expect_probe
+    ):
+        # nosemgrep: trailofbits.generic.mongodb-insecure-transport.mongodb-insecure-transport
+        config = MongoDBSourceConfig.from_dict({"connection_string": f"mongodb://user:pass@{host}/realdb"})
+
+        with (
+            patch.object(MongoDBSource, "is_database_host_valid", return_value=(False, host_error)),
+            patch("dns.resolver.resolve", side_effect=srv_lookup) as mock_resolve,
+        ):
+            ok, err = MongoDBSource().validate_credentials(config, team_id=1)
+
+        assert ok is False
+        assert err == expected_message
+        assert mock_resolve.called is expect_probe
+
+
+class TestIsAtlasSrvName:
+    @pytest.mark.parametrize(
+        "host",
+        [
+            "evil.example\\.mongodb.net",
+            "evil.example\\046.mongodb.net",
+            "cluster0.abcde.mongodb.net.",
+            "cluster0.abcde.mongodb.net.example.com",
+            "cluster0.abcde.notmongodb.net",
+            "mongodb.net",
+            "cluster0 .abcde.mongodb.net",
+            "cluster0.abcde.mongodb.net:27017",
+        ],
+    )
+    def test_names_outside_atlas_never_reach_the_resolver(self, host):
+        with patch("dns.resolver.resolve") as mock_resolve:
+            assert is_atlas_srv_name(host) is False
+
+        mock_resolve.assert_not_called()
+
+
 class TestMongoValidateCredentialsServerSelection:
     @pytest.mark.parametrize("marker", _DNS_RESOLUTION_FAILURE_MARKERS)
     @patch("products.warehouse_sources.backend.temporal.data_imports.sources.mongodb.source.get_collection_names")
@@ -108,6 +163,19 @@ class TestMongoValidateCredentialsServerSelection:
         assert ok is False
         assert err == _MONGO_HOST_UNRESOLVED_MESSAGE
         assert "Topology Description" not in (err or "")
+
+    @patch("products.warehouse_sources.backend.temporal.data_imports.sources.mongodb.source.get_collection_names")
+    def test_private_srv_members_return_host_guidance(self, mock_get_collections):
+        # An SRV URI skips the up-front host check, so the connect form only learns the members are
+        # private when the server selector refuses them. That must read as a host problem rather
+        # than the generic connect failure, which also reports to error tracking.
+        mock_get_collections.side_effect = HostNotAllowedError(f"{DATABASE_HOST_NOT_ALLOWED_ERROR}: internal IP")
+        config = MongoDBSourceConfig.from_dict({"connection_string": _SRV_WITH_DB})
+
+        ok, err = MongoDBSource().validate_credentials(config, team_id=1)
+
+        assert ok is False
+        assert err == DATABASE_HOST_NOT_ALLOWED_GUIDANCE
 
     @patch("products.warehouse_sources.backend.temporal.data_imports.sources.mongodb.source.get_collection_names")
     def test_unreachable_cluster_returns_allowlist_message(self, mock_get_collections):
@@ -189,6 +257,14 @@ class TestMongoValidateCredentialsErrorTrackingNoise:
                 False,
             ),
             (
+                InvalidURI(
+                    "Percent-encoding is only allowed in Unix domain socket paths and IPv6 zone indexes, "
+                    "not in hostnames"
+                ),
+                _MONGO_PERCENT_ENCODED_HOST_MESSAGE,
+                False,
+            ),
+            (
                 ServerSelectionTimeoutError(
                     "SSL handshake failed: <redacted-host>:27017: [SSL: TLSV1_ALERT_INTERNAL_ERROR] "
                     "tlsv1 alert internal error, Topology Description: <TopologyDescription ...>"
@@ -204,6 +280,32 @@ class TestMongoValidateCredentialsErrorTrackingNoise:
                 False,
             ),
             (
+                # dnspython's NoAnswer, wrapped by pymongo as ConfigurationError, when the host
+                # resolves but publishes no `_mongodb._tcp` SRV record at all.
+                ConfigurationError(
+                    "The DNS response does not contain an answer to the question: "
+                    "_mongodb._tcp.cluster.abc.mongodb.net. IN SRV"
+                ),
+                _MONGO_SRV_RECORD_MISSING_MESSAGE,
+                False,
+            ),
+            (
+                # pymongo's server-selection wording for a server below the driver's minimum wire version.
+                ConfigurationError(
+                    "Server at cluster.abc.mongodb.net:27017 reports wire version 7, but this version of "
+                    "PyMongo requires at least 8 (MongoDB 4.2)."
+                ),
+                _MONGO_SERVER_TOO_OLD_MESSAGE,
+                False,
+            ),
+            (
+                # pymongo's fixed message when authMechanism=GSSAPI is set but the optional
+                # pykerberos/winkerberos package isn't installed.
+                ConfigurationError('The "kerberos" module must be installed to use GSSAPI authentication.'),
+                _MONGO_GSSAPI_UNSUPPORTED_MESSAGE,
+                False,
+            ),
+            (
                 # An unrecognized ConfigurationError still falls back to capturing, same as any
                 # other unexpected exception.
                 ConfigurationError("some-unrecognized-configuration-problem"),
@@ -211,6 +313,16 @@ class TestMongoValidateCredentialsErrorTrackingNoise:
                 True,
             ),
             (Exception("some-internal-driver-detail"), _MONGO_CONNECT_FAILED_MESSAGE, True),
+            (
+                UnsupportedConnectionOptionError(UNSUPPORTED_FILE_OPTION_ERROR),
+                _MONGO_UNSUPPORTED_FILE_OPTION_MESSAGE,
+                False,
+            ),
+            (
+                UnsupportedAuthOptionError(UNSUPPORTED_AUTH_OPTION_ERROR),
+                _MONGO_UNSUPPORTED_AUTH_OPTION_MESSAGE,
+                False,
+            ),
         ],
     )
     @patch("products.warehouse_sources.backend.temporal.data_imports.sources.mongodb.source.capture_exception")

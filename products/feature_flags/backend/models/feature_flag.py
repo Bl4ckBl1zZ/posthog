@@ -3,32 +3,49 @@ from typing import TYPE_CHECKING, Any, Optional
 
 from django.contrib.auth.base_user import AbstractBaseUser
 from django.contrib.postgres.aggregates import ArrayAgg
+from django.contrib.postgres.fields import ArrayField
 from django.core.exceptions import ValidationError
-from django.db import DatabaseError, models
-from django.db.models import Func, IntegerField, Q, QuerySet
+from django.db import DatabaseError, models, router
+from django.db.models import BooleanField, F, Func, IntegerField, Q, QuerySet, Value
 from django.db.models.fields.json import KeyTransform
 from django.http import HttpRequest
 from django.utils import timezone
 
-from django_deprecate_fields import deprecate_field
-
 from posthog.constants import ENRICHED_DASHBOARD_INSIGHT_IDENTIFIER
+from posthog.migration_helpers import deprecate_field
 from posthog.models.activity_logging.model_activity import ModelActivityMixin
 from posthog.models.file_system.constants import DEFAULT_SURFACE
 from posthog.models.file_system.file_system_mixin import FileSystemSyncMixin
 from posthog.models.file_system.file_system_representation import FileSystemRepresentation
 from posthog.models.property import GroupTypeIndex
+from posthog.models.tagged_items_relation import Taggable
 from posthog.models.utils import RootTeamManager, RootTeamMixin, RootTeamQuerySet
 
 from products.cohorts.backend.models.cohort import Cohort, CohortOrEmpty
-from products.experiments.backend.models.experiment import live_experiment_exists
+from products.experiments.backend.facade.feature_flags import flag_ids_with_live_experiment
+from products.feature_flags.backend.facade.config import (
+    ConfigFormatError,
+    ConfigV1,
+    decode_config,
+    require_v1_config,
+    v2_config_lookup,
+)
+from products.feature_flags.backend.facade.references import InvalidIds, references
+from products.feature_flags.backend.facade.rules import (
+    ExperimentRuleError,
+    experiment_rule_variant_count_jsonpath,
+    experiment_rule_variant_counts,
+)
+from products.feature_flags.backend.reserved_variant_keys import non_string_variants, unheld_non_string_variant
 from products.feature_flags.backend.variant_rollout import format_variant_rollout_sum, variant_rollout_sum_is_100
 
 if TYPE_CHECKING:
     from django.db.models.fields.related_descriptors import RelatedManager
 
+    from posthog.models.activity_logging.activity_log import ActivityContextBase, Trigger
     from posthog.models.team import Team
 
+    from products.experiments.backend.facade.contracts import LinkedExperiment
     from products.feature_flags.backend.models.evaluation_context import FeatureFlagEvaluationContext
 
 
@@ -50,6 +67,10 @@ def build_scheduled_change_serializer_data(flag: "FeatureFlag", payload: dict[st
     Callers decide what ``None`` means: the gate declines to gate an uninterpretable change; the
     dispatcher raises. Apply-time-only validation (variant rollout sums, payload-key matching)
     stays in the dispatcher.
+
+    Raises ``ConfigFormatError`` when any operation other than ``update_status`` targets a flag
+    whose ``filters`` is not config version 1. ``update_status`` never reads ``filters``, so it
+    never raises.
     """
     operation = payload.get("operation")
     if operation is None or "value" not in payload:
@@ -60,6 +81,8 @@ def build_scheduled_change_serializer_data(flag: "FeatureFlag", payload: dict[st
         return {"active": value}
 
     current_filters = flag.get_filters()
+    # The merges below are v1 merges; a target in another format fails closed here.
+    require_v1_config(current_filters)
 
     if operation == "add_release_condition":
         new_groups = value.get("groups", []) if isinstance(value, dict) else []
@@ -98,6 +121,7 @@ def build_scheduled_change_serializer_data(flag: "FeatureFlag", payload: dict[st
 
 
 # The single flag-side rule for "this flag can back an experiment": multivariate with
+# 2-20 variants, or for a flag with rules (config version 2) an experiment rule with
 # 2-20 variants. No variant key is required — the baseline defaults to 'control' when
 # present, else the first variant (see get_baseline_variant_key). Enforced in three
 # matching shapes — experiment_eligibility_error (in-memory), FeatureFlagQuerySet.
@@ -109,25 +133,39 @@ EXPERIMENT_MAX_VARIANTS = 20
 
 def experiment_eligibility_error(variants: list[dict[str, Any]] | None) -> str | None:
     """Why these flag variants can't back an experiment, or None when they can."""
-    if not variants or len(variants) < EXPERIMENT_MIN_VARIANTS:
+    return experiment_variant_count_error(len(variants or []))
+
+
+def experiment_variant_count_error(variant_count: int) -> str | None:
+    """Why a flag or an experiment rule with this many variants can't back an experiment, or None when it can."""
+    if variant_count < EXPERIMENT_MIN_VARIANTS:
         return "Feature flag must have at least 2 variants (a baseline and at least one test variant)"
-    if len(variants) > EXPERIMENT_MAX_VARIANTS:
+    if variant_count > EXPERIMENT_MAX_VARIANTS:
         return f"Feature flag must have at most {EXPERIMENT_MAX_VARIANTS} variants"
     return None
 
 
 class FeatureFlagQuerySet(RootTeamQuerySet):
     def eligible_for_experiment(self) -> "FeatureFlagQuerySet":
-        """JSONB twin of experiment_eligibility_error: multivariate with 2-20 variants."""
+        """JSONB twin of FeatureFlag.is_eligible_for_experiment."""
         return self.annotate(
             _experiment_variant_count=Func(
                 KeyTransform("variants", KeyTransform("multivariate", "filters")),
                 function="jsonb_array_length",
                 output_field=IntegerField(),
-            )
+            ),
+            _has_eligible_experiment_rule=Func(
+                F("filters"),
+                Value(experiment_rule_variant_count_jsonpath(EXPERIMENT_MIN_VARIANTS, EXPERIMENT_MAX_VARIANTS)),
+                function="jsonb_path_exists",
+                output_field=BooleanField(),
+            ),
         ).filter(
-            _experiment_variant_count__gte=EXPERIMENT_MIN_VARIANTS,
-            _experiment_variant_count__lte=EXPERIMENT_MAX_VARIANTS,
+            Q(
+                _experiment_variant_count__gte=EXPERIMENT_MIN_VARIANTS,
+                _experiment_variant_count__lte=EXPERIMENT_MAX_VARIANTS,
+            )
+            | Q(_has_eligible_experiment_rule=True, **v2_config_lookup())
         )
 
 
@@ -136,10 +174,18 @@ class FeatureFlagManager(RootTeamManager):
         return FeatureFlagQuerySet(self.model, using=self._db).exclude(deleted=True)
 
 
-class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models.Model):
+class FeatureFlag(Taggable, FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models.Model):
     # Reverse relation from FeatureFlagEvaluationContext.feature_flag (related_name="flag_evaluation_contexts").
     if TYPE_CHECKING:
         flag_evaluation_contexts: RelatedManager[FeatureFlagEvaluationContext]
+
+    # Never persisted. A caller that rewrites the flag as a side effect of another action
+    # (for example the experiment exposure freeze) sets this before the gated write; the
+    # activity-log receiver reads it so the entry does not render as a manual edit.
+    _activity_trigger: "Trigger | None" = None
+    # Never persisted. The update serializer sets this before the write when the request carries a rollback reason,
+    # so the reason lands on the activity log entry of the same edit.
+    _activity_context: "ActivityContextBase | None" = None
 
     # When adding new fields, make sure to update organization_feature_flags.py::copy_flags
     key = models.CharField(max_length=400)
@@ -151,8 +197,8 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
     # DEPRECATED: rollout percentage now lives in filters["groups"][N]["rollout_percentage"]
     rollout_percentage = deprecate_field(models.IntegerField(null=True, blank=True))
 
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
-    created_by = models.ForeignKey("posthog.User", on_delete=models.SET_NULL, null=True)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
+    created_by = models.ForeignKey("posthog.User", on_delete=models.SET_NULL, null=True, related_name="+")
     created_at = models.DateTimeField(default=timezone.now)
     updated_at = models.DateTimeField(null=True, auto_now=True)
     deleted = models.BooleanField(default=False)
@@ -174,12 +220,13 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
     )
 
     ensure_experience_continuity = models.BooleanField(default=False, null=True, blank=True)
-    usage_dashboard = models.ForeignKey("dashboards.Dashboard", on_delete=models.SET_NULL, null=True, blank=True)
+    usage_dashboard = models.ForeignKey(
+        "dashboards.Dashboard", on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
     analytics_dashboards: models.ManyToManyField = models.ManyToManyField(
         "dashboards.Dashboard",
         through="FeatureFlagDashboards",
-        related_name="analytics_dashboards",
-        related_query_name="analytics_dashboard",
+        related_name="+",
     )
     # whether a feature is sending us rich analytics, like views & interactions.
     has_enriched_analytics = models.BooleanField(default=False, null=True, blank=True)
@@ -218,15 +265,31 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
     # when accessing evaluation context names for many flags at once.
     _evaluation_tag_names: Optional[list[str]] = None
 
-    # Cache projection: whether the flag backs an experiment. Annotated via a bulk
-    # Exists query (or read from cache) to avoid a per-flag experiment lookup.
+    # Cache projection: whether the flag backs an experiment, set by one bulk read after the flag read. It can be newer
+    # than the flags, and the `connect_experiment_changed` receivers rebuild the caches after every experiment write.
     _has_experiment: Optional[bool] = None
+
+    # The flag API sets this to the flag's experiments that are not deleted, loaded for all flags of a response in one
+    # query. When it is not set, the serializer queries the experiments of each flag.
+    _active_experiments: tuple["LinkedExperiment", ...]
 
     last_called_at = models.DateTimeField(
         null=True,
         blank=True,
         help_text="Last time this feature flag was called (from $feature_flag_called events)",
     )
+
+    # Set on a replica: the flag in another project that this flag replicates. Flag evaluation never reads it,
+    # so the flags cache and the local evaluation payload leave it out. db_index=False: the partial index in Meta
+    # serves the SET_NULL update that a hard delete of a source runs, and a full index build would lock the table.
+    # db_constraint=False keeps the migration off the locks on this table.
+    replica_of = models.ForeignKey(
+        "self", on_delete=models.SET_NULL, null=True, blank=True, related_name="+", db_constraint=False, db_index=False
+    )
+    # One stable ID per release condition, in the order of filters.groups. Only flags that replicate and their
+    # replicas have it. It lives outside filters because the Terraform provider fails on unknown keys inside it,
+    # and the flags cache and the local evaluation payload leave it out.
+    condition_ids = ArrayField(models.CharField(max_length=36), null=True, blank=True)
 
     objects = FeatureFlagManager()  # type: ignore
     objects_including_soft_deleted: models.Manager["FeatureFlag"] = RootTeamManager()
@@ -238,10 +301,35 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
             # regardless of which code path wrote it.
             models.CheckConstraint(condition=~Q(archived=True, active=True), name="archived_flag_must_be_disabled"),
         ]
+        indexes = [
+            # The hourly flag definitions v2 upkeep looks up the teams that hold a live config version 2 flag.
+            # The planner uses the index only while its query repeats this condition.
+            models.Index(
+                fields=["team"],
+                name="featureflag_live_v2_team_idx",
+                condition=Q(**v2_config_lookup()) & ~Q(deleted=True),
+            ),
+            models.Index(
+                fields=["replica_of"],
+                name="featureflag_replica_of_idx",
+                condition=Q(replica_of__isnull=False),
+            ),
+        ]
         db_table = "posthog_featureflag"
 
     def __str__(self):
         return f"{self.key} ({self.pk})"
+
+    def save(self, *args: Any, **kwargs: Any) -> None:
+        # Management commands, seeders and project copies write through the ORM and skip FeatureFlagSerializer.
+        # bulk_create, QuerySet.update and migrations do not call save(), so they skip this check.
+        update_fields = kwargs.get("update_fields")
+        if update_fields is not None:
+            # A caller may pass an iterator, which the membership test below would exhaust before Django reads it.
+            update_fields = kwargs["update_fields"] = list(update_fields)
+        if update_fields is None or "filters" in update_fields:
+            self._require_string_variant_keys()
+        super().save(*args, **kwargs)
 
     def _tombstone_suffix(self) -> str:
         # Soft-deleting a flag that's still referenced (e.g. by a stopped experiment)
@@ -265,15 +353,35 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
         return self.key
 
     def clean(self) -> None:
-        """Reject encrypted payloads on non-remote-config flags.
+        """Reject encrypted payloads on non-remote-config flags, and variants without a string key.
 
         Django does not invoke clean() from save(), so this fires only from
         admin and explicit full_clean() callers. The HTTP path is gated by
         FeatureFlagSerializer._validate_encrypted_payloads_require_remote_config.
+        save() also refuses a variant without a string key that the stored row does not hold. The check here lets
+        the admin show it as a form error.
         """
         super().clean()
         if self.has_encrypted_payloads and not self.is_remote_configuration:
             raise ValidationError("Encrypted payloads require the flag to be a remote configuration.")
+        self._require_string_variant_keys()
+
+    def _require_string_variant_keys(self) -> None:
+        if not non_string_variants(self.filters):
+            return
+        stored = None
+        if self.pk is not None:
+            # A variant that the stored row already holds passes. A row that holds one therefore stays editable and
+            # deletable.
+            stored = (
+                FeatureFlag.objects_including_soft_deleted.using(router.db_for_write(FeatureFlag, instance=self))
+                .filter(pk=self.pk)
+                .values_list("filters", flat=True)
+                .first()
+            )
+        path = unheld_non_string_variant(self.filters, held=stored)
+        if path is not None:
+            raise ValidationError({"filters": f"{path} must be a string."})
 
     @classmethod
     def get_file_system_unfiled(cls, team: "Team", surface: str = DEFAULT_SURFACE) -> QuerySet["FeatureFlag"]:
@@ -286,7 +394,7 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
             type="feature_flag",  # sync with APIScopeObject in scopes.py
             ref=str(self.id),
             name=self.key or "Untitled",
-            href=f"/feature_flags/{self.id}",
+            href=f"/feature-flags/{self.id}",
             meta={
                 "created_at": str(self.created_at),
                 "created_by": self.created_by_id,
@@ -295,38 +403,65 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
         )
 
     def get_analytics_metadata(self) -> dict:
+        try:
+            self._v1_filters()
+        except ConfigFormatError as exc:
+            return {
+                "feature_flag_id": self.id,
+                "created_at": self.created_at,
+                "config_format": exc.config_format.kind,
+            }
         filter_count = sum(len(condition.get("properties", [])) for condition in self.conditions)
         variants_count = len(self.variants)
         payload_count = len(self._payloads)
 
         return {
+            "feature_flag_id": self.id,
             "groups_count": len(self.conditions),
             "has_variants": variants_count > 0,
             "variants_count": variants_count,
             "has_filters": filter_count > 0,
             "has_rollout_percentage": any(condition.get("rollout_percentage") for condition in self.conditions),
+            "condition_rollout_percentages": [condition.get("rollout_percentage") for condition in self.conditions],
             "filter_count": filter_count,
             "created_at": self.created_at,
             "aggregating_by_groups": self.aggregation_group_type_index is not None,
             "payload_count": payload_count,
         }
 
+    def _v1_filters(self) -> dict:
+        """The stored document when it is config version 1; any other format raises ``ConfigFormatError``.
+
+        The accessors below read v1 keys. A document in another format must never reach
+        them and be read as a flag with no conditions and no variants; callers that can
+        meet such a row catch the error. ``get_filters()`` stays raw for readers that
+        classify the document themselves.
+        """
+        filters = self.get_filters()
+        require_v1_config(filters)
+        return filters
+
     @property
     def conditions(self):
         "Each feature flag can have multiple conditions to match, they are OR-ed together."
-        return self.get_filters().get("groups", []) or []
+        return self._v1_filters().get("groups", []) or []
 
     @property
     def has_feature_enrollment(self) -> bool:
-        return bool(self.get_filters().get("feature_enrollment", False))
+        return bool(self._v1_filters().get("feature_enrollment", False))
 
     @property
     def holdout(self):
-        return self.get_filters().get("holdout", None)
+        return self._v1_filters().get("holdout", None)
+
+    @property
+    def early_exit(self) -> bool:
+        "If True, evaluation stops at the first condition whose properties match, also when the user falls outside its rollout"
+        return bool(self._v1_filters().get("early_exit", False))
 
     @property
     def _payloads(self):
-        return self.get_filters().get("payloads", {}) or {}
+        return self._v1_filters().get("payloads", {}) or {}
 
     def get_payload(self, match_val: str) -> Optional[object]:
         return self._payloads.get(match_val, None)
@@ -334,12 +469,12 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
     @property
     def aggregation_group_type_index(self) -> Optional[GroupTypeIndex]:
         "If None, aggregating this feature flag by persons, otherwise by groups of given group_type_index"
-        return self.get_filters().get("aggregation_group_type_index", None)
+        return self._v1_filters().get("aggregation_group_type_index", None)
 
     @property
     def variants(self):
         # :TRICKY: .get("multivariate", {}) returns "None" if the key is explicitly set to "null" inside json filters
-        multivariate = self.get_filters().get("multivariate", None)
+        multivariate = self._v1_filters().get("multivariate", None)
         if isinstance(multivariate, dict):
             variants = multivariate.get("variants", None)
             if isinstance(variants, list):
@@ -348,7 +483,16 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
 
     @property
     def is_eligible_for_experiment(self) -> bool:
-        return experiment_eligibility_error(self.variants) is None
+        try:
+            return experiment_eligibility_error(self.variants) is None
+        except ConfigFormatError:
+            pass
+        # A flag with rules backs an experiment through one of its experiment rules.
+        try:
+            variant_counts = experiment_rule_variant_counts(self.filters or {})
+        except (ConfigFormatError, ExperimentRuleError):
+            return False
+        return any(experiment_variant_count_error(count) is None for count in variant_counts)
 
     @property
     def usage_dashboard_has_enriched_insights(self) -> bool:
@@ -391,6 +535,7 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
         seen_cohorts_cache: Optional[dict[int, CohortOrEmpty]] = None,
         sort_by_topological_order=False,
         stop_traversal_at_static: bool = False,
+        invalid_cohort_ids: InvalidIds | None = None,
     ) -> list[int]:
         from products.cohorts.backend.models.util import get_all_cohort_dependencies, sort_cohorts_topologically
 
@@ -398,39 +543,40 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
             seen_cohorts_cache = {}
 
         cohort_ids = set()
-        for condition in self.conditions:
-            props = condition.get("properties", [])
-            for prop in props:
-                if prop.get("type") == "cohort":
-                    cohort_id = int(prop.get("value"))
-                    try:
-                        if cohort_id in seen_cohorts_cache:
-                            cohort: CohortOrEmpty = seen_cohorts_cache[cohort_id]
-                            if not cohort:
-                                continue
-                        else:
-                            cohort = Cohort.objects.db_manager(using_database).get(
-                                pk=cohort_id,
-                                team__project_id=self.team.project_id,
-                                deleted=False,
-                            )
-                            seen_cohorts_cache[cohort_id] = cohort
-
-                        cohort_ids.add(cohort.pk)
-                        cohort_ids.update(
-                            [
-                                dependency_cohort.pk
-                                for dependency_cohort in get_all_cohort_dependencies(
-                                    cohort,
-                                    using_database=using_database,
-                                    seen_cohorts_cache=seen_cohorts_cache,
-                                    stop_traversal_at_static=stop_traversal_at_static,
-                                )
-                            ]
-                        )
-                    except Cohort.DoesNotExist:
-                        seen_cohorts_cache[cohort_id] = ""
+        # Unreadable formats raise. By default, v1 raises on a non-integer id. v2 skips it, as Rust does.
+        config = decode_config(self.get_filters())
+        if invalid_cohort_ids is None:
+            invalid_cohort_ids = "raise" if isinstance(config, ConfigV1) else "skip"
+        direct_ids = references(config, invalid_cohort_ids=invalid_cohort_ids).cohort_ids
+        for cohort_id in direct_ids:
+            try:
+                if cohort_id in seen_cohorts_cache:
+                    cohort: CohortOrEmpty = seen_cohorts_cache[cohort_id]
+                    if not cohort:
                         continue
+                else:
+                    cohort = Cohort.objects.db_manager(using_database).get(
+                        pk=cohort_id,
+                        team__project_id=self.team.project_id,
+                        deleted=False,
+                    )
+                    seen_cohorts_cache[cohort_id] = cohort
+
+                cohort_ids.add(cohort.pk)
+                cohort_ids.update(
+                    [
+                        dependency_cohort.pk
+                        for dependency_cohort in get_all_cohort_dependencies(
+                            cohort,
+                            using_database=using_database,
+                            seen_cohorts_cache=seen_cohorts_cache,
+                            stop_traversal_at_static=stop_traversal_at_static,
+                        )
+                    ]
+                )
+            except Cohort.DoesNotExist:
+                seen_cohorts_cache[cohort_id] = ""
+                continue
         if sort_by_topological_order:
             return sort_cohorts_topologically(cohort_ids, seen_cohorts_cache)
 
@@ -442,7 +588,7 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
         user: Optional[AbstractBaseUser] = None,
         scheduled_change_id: Optional[int] = None,
     ):
-        from products.feature_flags.backend.api.feature_flag import FeatureFlagSerializer
+        from products.feature_flags.backend.facade.api import update_flag
 
         if "operation" not in payload or "value" not in payload:
             raise Exception("Invalid payload")
@@ -456,11 +602,6 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
         # It's not the correct type, but it matches enough to get the job done
         http_request.user = user or self.created_by  # type: ignore
         http_request.method = "PATCH"  # This is a partial update, not a new creation
-        context = {
-            "request": http_request,
-            "team_id": self.team_id,
-            "project_id": self.team.project_id,
-        }
 
         # Apply-time-only validation for variant changes, before shaping the payload. The gate skips
         # these because an invalid change can't be approved into applying anyway; here they surface
@@ -493,9 +634,7 @@ class FeatureFlag(FileSystemSyncMixin, ModelActivityMixin, RootTeamMixin, models
         if serializer_data is None:
             raise Exception(f"Unrecognized operation: {payload['operation']}")
 
-        serializer = FeatureFlagSerializer(self, data=serializer_data, context=context, partial=True)
-        if serializer.is_valid(raise_exception=True):
-            serializer.save()
+        update_flag(self, serializer_data, team=self.team, user=http_request.user, request=http_request)
 
     @property
     def uses_cohorts(self) -> bool:
@@ -516,8 +655,8 @@ class FeatureFlagHashKeyOverride(models.Model):
     # DO_NOTHING: Person/Team deletion handled manually via FeatureFlagHashKeyOverride.objects.filter(...).delete()
     # in delete_bulky_postgres_data(). Django CASCADE doesn't work across separate databases.
     # db_constraint=False: No database FK constraint - FeatureFlagHashKeyOverride may live in separate database
-    person = models.ForeignKey("posthog.Person", on_delete=models.DO_NOTHING, db_constraint=False)
-    team = models.ForeignKey("posthog.Team", on_delete=models.DO_NOTHING, db_constraint=False)
+    person = models.ForeignKey("posthog.Person", on_delete=models.DO_NOTHING, db_constraint=False, related_name="+")
+    team = models.ForeignKey("posthog.Team", on_delete=models.DO_NOTHING, db_constraint=False, related_name="+")
     hash_key = models.CharField(max_length=400)
 
     class Meta:
@@ -535,9 +674,9 @@ class FeatureFlagHashKeyOverride(models.Model):
 # DEPRECATED: This model is no longer used, but it's not deleted to avoid downtime
 class FeatureFlagOverride(models.Model):
     feature_flag = models.ForeignKey("FeatureFlag", on_delete=models.CASCADE)
-    user = models.ForeignKey("posthog.User", on_delete=models.CASCADE)
+    user = models.ForeignKey("posthog.User", on_delete=models.CASCADE, related_name="+")
     override_value = models.JSONField()
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
 
     class Meta:
         constraints = [
@@ -588,10 +727,10 @@ def get_feature_flags(
             filter=Q(flag_evaluation_contexts__isnull=False),
             distinct=True,
         ),
-        has_experiment_agg=live_experiment_exists(),
     )
 
     all_feature_flags = list(qs)
+    live_experiment_flag_ids = flag_ids_with_live_experiment([flag.pk for flag in all_feature_flags], using=qs.db)
 
     # Transfer the aggregated tag names to the _evaluation_tag_names attribute
     # so the serializer can access them without additional queries. This is a
@@ -603,7 +742,7 @@ def get_feature_flags(
         except AttributeError:
             # evaluation_tag_names_agg field missing from aggregation query
             _flag._evaluation_tag_names = None
-        _flag._has_experiment = _flag.has_experiment_agg
+        _flag._has_experiment = _flag.pk in live_experiment_flag_ids
 
     return all_feature_flags
 
@@ -626,7 +765,7 @@ def serialize_feature_flags(flags: list[FeatureFlag]) -> list[dict[str, Any]]:
 
 class FeatureFlagDashboards(models.Model):
     feature_flag = models.ForeignKey("FeatureFlag", on_delete=models.CASCADE)
-    dashboard = models.ForeignKey("dashboards.Dashboard", on_delete=models.CASCADE)
+    dashboard = models.ForeignKey("dashboards.Dashboard", on_delete=models.CASCADE, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True, null=True)
     updated_at = models.DateTimeField(auto_now=True, null=True)
 

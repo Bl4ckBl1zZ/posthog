@@ -1,16 +1,23 @@
 """Shared attachment helpers for conversations channels (email, Slack, etc.)."""
 
 import re
-from io import BytesIO
 from typing import Any
+from urllib.parse import urlparse
 
 from django.conf import settings
 
 import structlog
-from PIL import Image
 
 from posthog.models.team import Team
-from posthog.models.uploaded_media import UploadedMedia, save_content_to_object_storage
+from posthog.models.uploaded_media import (
+    PRIVATE_MEDIA_PURPOSES,
+    UploadedMedia,
+    is_inline_safe_content_type,
+    save_content_to_object_storage,
+    sniff_image_content_type,
+)
+from posthog.storage import object_storage
+from posthog.storage.object_storage import ObjectStorageError
 
 logger = structlog.get_logger(__name__)
 
@@ -22,6 +29,14 @@ MAX_FILENAME_LENGTH = 255
 # and "!" so an attacker-controlled filename can't inject markdown link/image
 # syntax when we render it as `[name](url)` / `![name](url)`.
 _FILENAME_STRIP_RE = re.compile(r"[^\w\s\-.,()]+")
+_REHOSTED_MEDIA_URL_RE = re.compile(
+    r"/uploaded_media/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+)
+_UPLOADED_MEDIA_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
+class AttachmentStorageError(Exception):
+    """Raised instead of returning None when object storage rejects a write and the caller opted in."""
 
 
 def sanitize_attachment_filename(name: str | None) -> str:
@@ -37,18 +52,23 @@ def sanitize_attachment_filename(name: str | None) -> str:
     return name or "attachment"
 
 
-def is_valid_image(content: bytes) -> bool:
-    """Verify bytes are a real image (prevents serving disguised malicious content).
+def resolve_attachment_content_type(content: bytes, declared_content_type: str) -> str | None:
+    """Return the content type to store for an attachment, or None when its bytes are not a valid image.
 
-    Uses the same PIL open + transpose check as the frontend upload API.
+    The media endpoint serves only inline-safe types inline, so only those get a decode, which
+    prevents serving disguised content as an image. For them the stored type comes from the
+    decoded bytes, not from the sender's claim. The endpoint serves every other type, including
+    image types such as TIFF or HEIC, as an opaque download, so those keep their declared type
+    and are stored without a decode.
     """
-    try:
-        image = Image.open(BytesIO(content))
-        image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-        image.close()
-        return True
-    except Exception:
-        return False
+    if not is_inline_safe_content_type(declared_content_type):
+        return declared_content_type
+    return sniff_image_content_type(content)
+
+
+# Marks files that a support channel re-hosted. Ticket cleanup deletes only these, because a
+# team file can also have no created_by (its uploader was removed) and can be linked from a message.
+CONVERSATIONS_ATTACHMENT_MEDIA_PURPOSE = "conversations_attachment"
 
 
 def save_file_to_uploaded_media(
@@ -58,26 +78,59 @@ def save_file_to_uploaded_media(
     content: bytes,
     *,
     validate_images: bool = True,
+    raise_on_storage_error: bool = False,
 ) -> str | None:
     """Persist a file to object storage via UploadedMedia.
 
     Returns the absolute URL on success, None on failure.
-    For image content types, validates the bytes are a real image unless
-    validate_images is False.
+    """
+    uploaded_media = save_uploaded_media(
+        team,
+        file_name,
+        content_type,
+        content,
+        validate_images=validate_images,
+        raise_on_storage_error=raise_on_storage_error,
+    )
+    return uploaded_media.get_absolute_url() if uploaded_media else None
+
+
+def save_uploaded_media(
+    team: Team,
+    file_name: str,
+    content_type: str,
+    content: bytes,
+    *,
+    validate_images: bool = True,
+    raise_on_storage_error: bool = False,
+    pending: bool = False,
+) -> UploadedMedia | None:
+    """Persist a file to object storage via UploadedMedia, or return None on failure.
+
+    Unless validate_images is False, stores the type that resolve_attachment_content_type
+    returns, and rejects bytes that it finds invalid. With raise_on_storage_error, a failed
+    object storage write raises AttachmentStorageError instead, so a caller that can retry
+    (a historical import) does not lose the file. A pending file has no public URL until its
+    caller clears the flag, and the abandoned-upload sweep deletes it if that never happens.
     """
     if not settings.OBJECT_STORAGE_ENABLED:
         logger.warning("conversations_attachment_no_object_storage", team_id=team.id)
         return None
 
-    if validate_images and content_type.startswith("image/") and not is_valid_image(content):
-        logger.warning("conversations_attachment_invalid_image", team_id=team.id, file_name=file_name)
-        return None
+    if validate_images:
+        resolved_content_type = resolve_attachment_content_type(content, content_type)
+        if resolved_content_type is None:
+            logger.warning("conversations_attachment_invalid_image", team_id=team.id, file_name=file_name)
+            return None
+        content_type = resolved_content_type
 
     uploaded_media = UploadedMedia.objects.create(
         team=team,
         file_name=file_name,
         content_type=content_type,
         created_by=None,
+        purpose=CONVERSATIONS_ATTACHMENT_MEDIA_PURPOSE,
+        pending=pending,
     )
     try:
         save_content_to_object_storage(uploaded_media, content)
@@ -90,6 +143,8 @@ def save_file_to_uploaded_media(
             error=str(e),
         )
         uploaded_media.delete()
+        if raise_on_storage_error:
+            raise AttachmentStorageError("Object storage rejected the attachment") from None
         return None
 
     logger.info(
@@ -100,7 +155,7 @@ def save_file_to_uploaded_media(
         content_type=content_type,
         bytes_size=len(content),
     )
-    return uploaded_media.get_absolute_url()
+    return uploaded_media
 
 
 def attachment_link_label(attachment: dict[str, Any]) -> str:
@@ -164,3 +219,87 @@ def build_content_with_images(
             }
         )
     return content, rich_content
+
+
+def discard_rehosted_attachments(team: Team, attachments: list[dict[str, Any]]) -> None:
+    """Delete files that were re-hosted for a message that no ticket comment will reference."""
+    media_ids = {
+        match.group(1)
+        for attachment in attachments
+        if (match := _REHOSTED_MEDIA_URL_RE.search(attachment.get("url") or ""))
+    }
+    if not media_ids:
+        return
+    for media in UploadedMedia.objects.filter(
+        team_id=team.id, id__in=media_ids, purpose=CONVERSATIONS_ATTACHMENT_MEDIA_PURPOSE
+    ):
+        if media.media_location:
+            try:
+                object_storage.delete(media.media_location)
+            except ObjectStorageError:
+                logger.warning("conversations_attachment_discard_failed", team_id=team.id, media_id=str(media.id))
+                continue
+        media.delete()
+
+
+def _uploaded_media_id(src: str, media_bases: list[str]) -> str | None:
+    """The media ID when src is exactly `<base>/uploaded_media/<uuid>` for one of the bases, else None."""
+    try:
+        parsed = urlparse(src)
+    except ValueError:
+        return None
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or parsed.params or parsed.query or parsed.fragment:
+        return None
+    for base in media_bases:
+        prefix = f"{base.rstrip('/')}/uploaded_media/"
+        if src.lower().startswith(prefix.lower()):
+            media_id = src[len(prefix) :]
+            if _UPLOADED_MEDIA_ID_RE.fullmatch(media_id):
+                return media_id.lower()
+    return None
+
+
+def _rich_content_image_sources(node: Any) -> list[str]:
+    if isinstance(node, list):
+        return [src for child in node for src in _rich_content_image_sources(child)]
+    if not isinstance(node, dict):
+        return []
+    sources: list[str] = []
+    if node.get("type") == "image":
+        attrs = node.get("attrs")
+        src = attrs.get("src") if isinstance(attrs, dict) else None
+        # A missing src renders nothing, but any other value must pass the check.
+        if src is not None:
+            sources.append(src if isinstance(src, str) else repr(src))
+    sources.extend(_rich_content_image_sources(node.get("content")))
+    return sources
+
+
+def find_disallowed_image_sources(team_id: int, rich_content: Any) -> list[str]:
+    """Image sources in rich_content that are not live, public media of this team.
+
+    Channels send these images to the customer, so an external URL would put any content into a
+    support email. Media URLs use UPLOADED_MEDIA_PUBLIC_URL, or SITE_URL for images saved before it
+    was set.
+    """
+    media_bases = [base for base in (settings.UPLOADED_MEDIA_PUBLIC_URL, settings.SITE_URL) if base]
+    media_ids: dict[str, str] = {}
+    disallowed: list[str] = []
+    for src in _rich_content_image_sources(rich_content):
+        media_id = _uploaded_media_id(src, media_bases)
+        if media_id is None:
+            disallowed.append(src)
+        else:
+            media_ids[src] = media_id
+
+    if media_ids:
+        live_ids = {
+            str(media_id)
+            for media_id in UploadedMedia.objects.filter(
+                team_id=team_id, id__in=set(media_ids.values()), pending=False, serving_disabled_at__isnull=True
+            )
+            .exclude(purpose__in=PRIVATE_MEDIA_PURPOSES)
+            .values_list("id", flat=True)
+        }
+        disallowed.extend(src for src, media_id in media_ids.items() if media_id not in live_ids)
+    return list(dict.fromkeys(disallowed))

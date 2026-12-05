@@ -29,7 +29,6 @@ import structlog
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiResponse, extend_schema, extend_schema_field, extend_schema_serializer
 from rest_framework import mixins, serializers, status, viewsets
-from rest_framework.authentication import SessionAuthentication
 from rest_framework.decorators import action
 from rest_framework.exceptions import NotFound, PermissionDenied
 from rest_framework.permissions import IsAuthenticated
@@ -39,12 +38,19 @@ from rest_framework.response import Response
 from posthog.api.mixins import validated_request
 from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.api.shared import UserBasicSerializer
+from posthog.auth import SessionAuthentication
 from posthog.event_usage import report_user_action
 from posthog.models import User
 from posthog.models.organization import OrganizationMembership
 from posthog.permissions import DenyMCPBuiltInAgentOAuth
 
-from ..agents import BUILT_IN_AGENTS, built_in_agent_handles, get_built_in_agent_spec, sync_built_in_agents
+from ..agents import (
+    BUILT_IN_AGENTS,
+    built_in_agent_handles,
+    eligible_credential_owners,
+    get_built_in_agent_spec,
+    sync_built_in_agents,
+)
 from ..gateway import installation_for_agent_access, installation_for_agent_grant, members_can_manage_agent_access
 from ..models import (
     AGENT_GRANT_SCOPE_CHOICES,
@@ -65,7 +71,14 @@ from ..models import (
     MCPToolPolicy,
     TeamMCPGatewayConfig,
 )
-from ..policy import GatewayCaller, PolicyContext, is_destructive_tool, is_policy_state_allowed
+from ..policy import (
+    GatewayCaller,
+    PolicyContext,
+    is_destructive_tool,
+    is_policy_state_allowed,
+    is_read_only_connector_tool,
+)
+from .run_scope import DenyRunWithConnectionSelection
 
 logger = structlog.get_logger(__name__)
 
@@ -231,7 +244,7 @@ class GatewayAgentAccessSerializer(serializers.Serializer):
 def _installation_pending_oauth(installation: MCPServerInstallation) -> bool:
     if installation.auth_type != "oauth":
         return False
-    return not (installation.sensitive_configuration or {}).get("access_token")
+    return not installation.upstream_access_token()
 
 
 def _installation_needs_reauth(installation: MCPServerInstallation) -> bool:
@@ -303,6 +316,9 @@ class MCPGatewayServerSerializer(serializers.ModelSerializer):
     is_revoked_for_you = serializers.SerializerMethodField(
         help_text="True when an admin has turned this server off for the requesting user."
     )
+    is_team_enabled = serializers.SerializerMethodField(
+        help_text="True when this server is enabled and available to the project."
+    )
 
     class Meta:
         model = MCPGatewayServer
@@ -345,6 +361,10 @@ class MCPGatewayServerSerializer(serializers.ModelSerializer):
         if obj.template is not None:
             return obj.template.auth_type
         return obj.auth_type or None
+
+    @extend_schema_field(serializers.BooleanField())
+    def get_is_team_enabled(self, obj: MCPGatewayServer) -> bool:
+        return obj.is_team_enabled
 
     @extend_schema_field(serializers.IntegerField())
     def get_tool_count(self, obj: MCPGatewayServer) -> int:
@@ -482,6 +502,9 @@ class ResolvedToolPolicySerializer(serializers.Serializer):
     input_schema = MCPToolInputSchemaField(help_text="JSON Schema describing the tool's input arguments.")
     is_destructive = serializers.BooleanField(
         help_text="Whether the canonical gateway heuristic treats this tool as destructive."
+    )
+    is_read_only = serializers.BooleanField(
+        help_text="Whether the tool only reads data: the server marks it readOnlyHint and its name starts with a read verb and has no write or destructive verb."
     )
     policy_state = serializers.ChoiceField(choices=APPROVAL_STATES, help_text="Effective state for the scope.")
     team_state = serializers.ChoiceField(
@@ -690,7 +713,11 @@ class MCPServiceAccountSerializer(serializers.ModelSerializer):
     @extend_schema_field(MCPServiceAccountServerSerializer(many=True))
     def get_servers(self, obj: MCPServiceAccount) -> list[dict[str, Any]]:
         servers: list[dict[str, Any]] = []
-        for access in obj.server_access.all():
+        accesses = obj.server_access.all()
+        eligible_owner_ids = eligible_credential_owners(
+            {access.user_id for access in accesses if access.user_id is not None}, obj.team_id
+        )
+        for access in accesses:
             server = access.gateway_server
             installation = installation_for_agent_access(access)
             connection_state = "ready"
@@ -714,9 +741,13 @@ class MCPServiceAccountSerializer(serializers.ModelSerializer):
                     "icon_key": server.template.icon_key if server.template else "",
                     "icon_domain": server.template.icon_domain if server.template else "",
                     "connection_state": connection_state,
-                    # Mirrors the run-path predicate (reachable_agent_grants plus the
-                    # is_team_enabled filter), so pickers can hide grants a run cannot mount.
-                    "reachable": server.is_team_enabled and not getattr(access, "grant_owner_revoked", False),
+                    # Mirrors the run path's grant and server checks so
+                    # pickers can hide grants a run cannot mount.
+                    "reachable": (
+                        server.is_team_enabled
+                        and access.user_id in eligible_owner_ids
+                        and not getattr(access, "grant_owner_revoked", False)
+                    ),
                 }
             )
         return servers
@@ -930,7 +961,7 @@ class MCPGatewayServerViewSet(
     scope_object_read_actions = ["list", "retrieve", "tools"]
     scope_object_write_actions = ["update", "partial_update", "destroy", "policies", "set_template_enabled"]
     serializer_class = MCPGatewayServerSerializer
-    permission_classes = [IsAuthenticated, DenyMCPBuiltInAgentOAuth]
+    permission_classes = [IsAuthenticated, DenyMCPBuiltInAgentOAuth, DenyRunWithConnectionSelection]
     # Fail-closed manager raises if `.all()` runs at import; the real per-request
     # scoping happens in safely_get_queryset.
     queryset = MCPGatewayServer.objects.unscoped()
@@ -945,7 +976,10 @@ class MCPGatewayServerViewSet(
             .prefetch_related(
                 Prefetch(
                     "installations",
-                    queryset=MCPServerInstallation.objects.select_related("user").order_by("created_at"),
+                    # The token resolver reads the template of a link-backed installation.
+                    queryset=MCPServerInstallation.objects.select_related(
+                        "user", "template", "linked_user_integration"
+                    ).order_by("created_at"),
                 ),
                 Prefetch(
                     "agent_access",
@@ -1042,28 +1076,61 @@ class MCPGatewayServerViewSet(
             return "agent", None, account
         return "team", None, None
 
-    def _require_scope_permission(self, scope_type: str, scope_user: User | None, write: bool = False) -> None:
+    def _require_scope_permission(
+        self,
+        server: MCPGatewayServer,
+        scope_type: str,
+        scope_user: User | None,
+        scope_account: MCPServiceAccount | None,
+        write: bool = False,
+    ) -> None:
         """Members may view team defaults and manage their own member scope;
-        agent scopes follow the team's agent-access setting."""
+        agent scopes follow the team's agent-access setting. Agent policy covers
+        every member's share of the server, so a member may change it only
+        while holding a live share of their own."""
         if self._is_project_admin():
             return
         if scope_type == "member" and scope_user is not None and scope_user.id == self.request.user.id:
             return
         if scope_type == "agent" and self._can_manage_agent_access():
-            return
+            if not write or self._holds_live_agent_share(server, scope_account):
+                return
+            raise PermissionDenied(
+                "Share your connection to this server with the agent before changing its tool access."
+            )
         if scope_type == "team" and not write:
             return
         raise PermissionDenied("Only project admins can manage this scope.")
+
+    def _holds_live_agent_share(self, server: MCPGatewayServer, account: MCPServiceAccount | None) -> bool:
+        """The share must still carry the member's own credential. Revoked members
+        never get here, because `safely_get_queryset` hides the server from them."""
+        user_id = cast(User, self.request.user).id
+        return (
+            MCPServiceAccountServerAccess.objects.for_team(self.team_id)
+            .filter(
+                service_account=account,
+                gateway_server=server,
+                user_id=user_id,
+                installation__isnull=False,
+                installation__user_id=user_id,
+            )
+            .exists()
+        )
 
     def _member_installation(self, server: MCPGatewayServer, scope_user: User) -> MCPServerInstallation | None:
         """The credential this member calls the server through.
 
         Mirrors ``get_your_connection``: a personal row wins over a legacy
-        team-shared row the same user happens to own.
+        team-shared row the same user happens to own, and a member with no
+        connection of their own calls through the team's shared one.
         """
-        own = [installation for installation in server.installations.all() if installation.user_id == scope_user.id]
+        installations = server.installations.all()
+        own = [installation for installation in installations if installation.user_id == scope_user.id]
         own.sort(key=lambda installation: installation.scope != "personal")
-        return own[0] if own else None
+        if own:
+            return own[0]
+        return next((installation for installation in installations if installation.scope == "shared"), None)
 
     def _resolve_policies_for_scope(
         self,
@@ -1115,6 +1182,7 @@ class MCPGatewayServerViewSet(
                     "description": description,
                     "input_schema": input_schema,
                     "is_destructive": is_destructive_tool(tool_name, annotations),
+                    "is_read_only": is_read_only_connector_tool(tool_name, annotations),
                     "policy_state": resolved.state,
                     "team_state": resolved.team_state,
                     "locked": resolved.locked or (scope_type != "team" and resolved.team_state == "do_not_use"),
@@ -1136,7 +1204,7 @@ class MCPGatewayServerViewSet(
         self._require_project_admin()
         data = request.validated_data
         try:
-            template = MCPServerTemplate.objects.get(id=data["template_id"], is_active=True)
+            template = MCPServerTemplate.available_for_team(self.team_id).get(id=data["template_id"])
         except MCPServerTemplate.DoesNotExist:
             raise NotFound("Template not found.")
 
@@ -1182,7 +1250,7 @@ class MCPGatewayServerViewSet(
         """Tool catalog with the resolved policy for a scope."""
         server = self.get_object()
         scope_type, scope_user, scope_account = self._resolve_scope(request.validated_query_data)
-        self._require_scope_permission(scope_type, scope_user)
+        self._require_scope_permission(server, scope_type, scope_user, scope_account)
         rows = self._resolve_policies_for_scope(server, scope_type, scope_user, scope_account)
         return Response({"count": len(rows), "next": None, "previous": None, "results": rows})
 
@@ -1196,7 +1264,7 @@ class MCPGatewayServerViewSet(
         server = self.get_object()
         data = request.validated_data
         scope_type, scope_user, scope_account = self._resolve_scope(data)
-        self._require_scope_permission(scope_type, scope_user, write=True)
+        self._require_scope_permission(server, scope_type, scope_user, scope_account, write=True)
 
         if scope_type != "team":
             if scope_type == "agent" and scope_account is not None:
@@ -1700,7 +1768,7 @@ class MCPGatewayMemberViewSet(GatewayAdminMixin, TeamAndOrgViewSetMixin, viewset
             rows.append(
                 {
                     "user": UserBasicSerializer(membership.user).data,
-                    "is_org_admin": membership.level >= OrganizationMembership.Level.ADMIN,
+                    "is_org_admin": membership.effective_level >= OrganizationMembership.Level.ADMIN,
                     "connected_server_ids": connected.get(membership.user_id, []),
                     "revoked_server_ids": revoked.get(membership.user_id, []),
                 }

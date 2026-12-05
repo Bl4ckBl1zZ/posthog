@@ -1,58 +1,42 @@
 # .stamphog
 
-Declarative policy for the stamphog PR-approval merge gate (`products/stamphog/packages/pr-approval-agent/`).
-The engine loads these files from the checked-out working tree at run time.
-Engine and policy are vendored into other repos (see the note in the engine's README), so format changes here need those copies re-synced too.
+The PostHog monorepo's own stamphog configuration.
 
-## What lives here
+How the hosted product reads this directory: [`products/stamphog/README.md`](../products/stamphog/README.md#customize-the-review-for-your-repository).
+What each file contains and how per-folder overrides resolve: [the engine's "Policy files" section](../products/stamphog/packages/pr-approval-agent/README.md#policy-files).
 
-- `policy.yml` - the global machine policy: deny categories, allow-list, size gate, tier thresholds, dismiss-time triviality rules, the folder delegation contract, and the ownership source (the `hogli-resolver` input that feeds the reviewer's advisory team context via the shared hogli resolver). Trusted data. Each rule's `rationale` records why the rule became what it is (which false positives drove an exclusion, and when) - historical justification like a commit message, not a claim about the present.
-- `review-guidance.md` - the trusted review-norms prose injected into the reviewer's system prompt. Ordinary repo-formatted markdown. Editing it changes the production prompt directly, so update deliberately - the `stamphog_policy` deny guarantees a human reviews every change.
+## What this repository configures
 
-## Proposing a policy change
+`policy.yml` declares only what differs from the shipped default, which the engine merges it onto:
+
+- `infra_cicd` replaces its `paths` list. It also matches `.github/pr-deploy`, and of the workflows it keeps only the ones that the `master` branch ruleset requires `team-security` to review, so those stay denied for every author. Of the compose files it leaves out only the local-only ones that `dev_stack` matches, so the files a hobby deploy or an image build reads stay denied for every author.
+- `ci_workflows` is an extra, owner-only category. It matches every file under `.github/workflows/` and `.depot/workflows/`, and its `exempt_author_teams` lets stamphog approve there only for authors on `team-devex`.
+- `dev_stack` is an extra, owner-only category. It matches the compose files that only local runs start (`docker-compose.dev-full.yml`, `playwright` and `sandbox`), and its `exempt_author_teams` lets stamphog approve there only for authors on `team-devex`.
+- `stamphog_policy` extends its paths with `packages/owners-yaml/`, because the resolver there is a gate input. It also matches the dependency and revert proof workflows, the `tools/change-prover/` package with the prover and the scanner, and the `setup-uv` action they run, because an edit to them changes what a proof checks.
+- `ownership_files` is an extra, owner-only category. It matches every `product.yaml`, and every `owners.yaml` through `edit_paths`, so a PR that only adds lines to one, such as a new rule, is not denied. Its `exempt_author_teams` lets stamphog approve there only for authors on `team-devex`. It is not part of `stamphog_policy`, because that category exempts nobody. A PR that changes one of these files reads ownership at the merge base, so its own edit cannot make the author an owner.
+- `devex_guardrails` is an extra, owner-only category. It matches the semgrep rules, ratchet baselines, invariant tests and lint code that guard the house patterns, and its `exempt_author_teams` lets stamphog approve there only for authors on `team-devex`, so an edit to a guard from any other team gets a human review.
+- `request_boundaries` is an extra category. It matches the shared webhook verification and outbound request transport under `posthog/ingress/` and `posthog/egress/`, and it exempts nobody.
+- `agent_steering` is an extra, owner-only category. It matches the root `AGENTS.md`, the five topic guides moved out of it (`.agents/agent-automation.md`, `architecture.md`, `ci.md`, `code-style.md` and `feature-usage-tracking.md`), the PR template, the `writing-pr-descriptions` skill, `.claude/settings.json`, `.claude/hooks/` and `.mcp.json`, and its `exempt_author_teams` lets stamphog approve there only for authors on `team-devex`.
+- `workflows_delivery` is an extra, owner-only category. It matches the CDP, Workflows and Messaging API, models and plugin-server worker code, and its `exempt_author_teams` lets stamphog approve there only for authors on `team-workflows`.
+- `mcp_core` is an extra, owner-only category. It matches the MCP `exec` tool, the server instructions, the core instruction templates and the guidance rules, and its `exempt_author_teams` lets stamphog approve there only for authors on `team-context-and-mcp`. It replaces a required CODEOWNERS review, which also blocked the team on its own changes.
+- `deny_exceptions` lifts `auth` and `billing` for `products/warehouse_sources/backend/temporal/data_imports/sources/` and `products/warehouse_sources/sources/`, because connector code does OAuth and talks to the Stripe API without touching PostHog's auth system or its billing. It lifts `workflows_delivery` for the CDP and Messaging API test directories. It lifts the `k8s` pattern of `infra_cicd` for `.rs` files under `rust/`, because a Rust source file named after Kubernetes is not infra code. It lifts `auth` for the `.json` config files under `products/authorization/`, `migrations` for the Markdown under `.agents/skills/`, and the `certificate` pattern of `crypto_secrets` for the HTML templates under `posthog/templates/`, because those files match only on a folder or file name.
+- `allow` extends its path patterns with `.github/CODEOWNERS`.
+- `attestations` names the `Migration risk` check, pinned to the `tests-posthog` App, as the one that may lift `migrations` for the Django migration files it classified as Safe, their `max_migration.txt`, and an empty `__init__.py` next to them. It also names the `Dependency proof` check, pinned to the publish job of `.github/workflows/dependency-proof.yml`, which signs each result with its OIDC token, as the one that may lift `deps_toolchain` for the `package.json`, `pnpm-lock.yaml`, `pnpm-workspace.yaml`, `pyproject.toml`, `uv.lock` and `requirements*.txt` files it proved. Its `issuer` key points at `tools/change-prover/issuer.yml`, the prover's own list of the default-branch paths it runs from, so the policy holds only who the publisher is and what it may lift. It also names the `Revert proof` check, pinned the same way to the publish job of `.github/workflows/revert-proof.yml` and to the same manifest, as the one that may lift `public_api` for a PR titled `Revert` that cleanly reverts one recent merged PR. The entry's comment says why it lifts nothing else.
+- `bot_authors` names `renovate[bot]`, so stamphog reviews a Renovate PR and approves it only when the `Dependency proof` check proved every file in it.
+
+The repository uses the shipped default `review-guidance.md`.
+
+`steering.md` tells the reviewer to refuse a diff that adds a suppression or an exemption for one of those guards.
+A path rule cannot see these, because the marker sits in product code or in a busy file.
+That covers the isolation exemptions inside the product `turbo.json` files, which stay off the deny list because most of their edits are routine input additions.
+
+`ownership` comes from the shipped default, which declares one `hogli-resolver` source at the repo root, so stamphog reads the same merged view the reviewer auto-assigner builds.
+
+`overrides` comes from the shipped default and grants folders a ceiling of 75 files and 1500 lines.
+Two folders currently take it up: [`products/desktop/`](../products/desktop/AGENT_APPROVALS.md) and [`products/visual_review/`](../products/visual_review/AGENT_APPROVALS.md).
+
+## Proposing a change
 
 Open a PR that edits these files.
-Stamphog can never auto-approve it: the `stamphog_policy` deny category matches `.stamphog/**`, any `AGENT_APPROVALS.md`, and any `pr-approval-agent/**`, so every change to the gate's own policy or engine routes to a human reviewer.
-The loader also hard-fails if that self-governance entry is ever missing, so it cannot be dropped silently.
-
-## Per-folder overrides (`AGENT_APPROVALS.md`)
-
-A folder may carry an `AGENT_APPROVALS.md` with a `stamphog:` frontmatter block plus advisory prose.
-Resolution:
-
-- Every `AGENT_APPROVALS.md` at or above a changed file governs it: guidance accumulates outermost first, and a child file adds to its ancestors rather than replacing them.
-- For the delegated `size_gate.max_files` and `size_gate.max_lines`, the nearest file on the chain with a valid grant wins for its files (within the contract ceilings). Each key resolves on its own: a folder that grants only one key leaves its files to the nearest ancestor grant of the other key, or to the global pool when no ancestor grants it. Files whose chain grants nothing belong to the global pool.
-- The frontmatter is a positive allow-list: only keys named in the `overrides` contract in `policy.yml` are read, within their ceilings. Anything else (unknown key, out-of-bounds value, unparseable frontmatter) invalidates the whole file - frontmatter and prose. An invalid file contributes nothing itself, but it does not cancel its ancestors: files under it still ride an ancestor's grant, or fall to the global pool if the chain grants nothing. Rationale: an author who can write an invalid file could equally delete it, so treating invalid as absent grants no extra power, and every `AGENT_APPROVALS.md` edit is human-reviewed via the `stamphog_policy` deny anyway.
-- The prose is untrusted advisory guidance. It is sanitized, length-capped, and injected inside the reviewer prompt's untrusted region; it can never override the deny rules or the refusal criteria.
-
-### Mixed PRs get mixed leniency
-
-Each scope's files are counted against that scope's own ceiling, so a grant covers exactly the files that resolve to it (the nearest valid grant of that key on their chain) and nothing else.
-Example: a PR changing 30 files under `products/visual_review/` (ceiling 50) plus 19 files elsewhere (global ceiling 20) passes, because each budget fits.
-Add a 21st global file and the PR is denied for the global budget, no matter how much headroom the folder still has.
-Files whose chain grants nothing (no folder file, prose-only, or only invalid grants) count against the global budget, so splitting files across pseudo-scopes can never inflate the allowance.
-Lines follow the same rule: a scope's substantive lines are counted against that scope's own line ceiling, and the global pool's lines against the global line ceiling.
-The two ceilings are budgeted separately, so a folder that raises only the line ceiling still counts its files against the one global file budget.
-That keeps a one-key grant from opening a second budget for the key it never asked for.
-
-### The roof bounds the whole PR
-
-Per-scope budgets alone would let a PR's total grow with the number of scopes it touches.
-A folder granting 1000 lines next to the 800-line global pool would allow 1800, and every further granting folder would add its own budget on top.
-So each ceiling also carries a roof over the whole PR: the most generous ceiling in play for that key.
-A PR touching `products/desktop/` gets a 1000-line roof, whatever else it touches.
-
-The roof needs no separate number in `policy.yml`.
-Every grant is validated at or under the contract ceiling, and the global pool is always a scope, so the roof stays between the global default and the contract ceiling.
-With no grant in play it equals the global default, which is the single global total the gate applied before the ceilings became delegable.
-
-The roof takes no headroom away from a scope.
-The per-scope budgets still hold, so the extra lines a folder's grant unlocks are only spendable inside that folder.
-
-## Delegation contract
-
-The set of keys a folder file may override lives under `overrides` in `policy.yml` (currently `size_gate.max_files`, ceiling 50, and `size_gate.max_lines`, ceiling 1000).
-A ceiling therefore bounds two things: the largest value a folder may grant, and the highest a PR's roof can ever go for that key.
-It is not the limit every PR gets. A PR whose files reach no grant keeps the lower global roof.
-The loader rejects a ceiling under its own global default, which would otherwise bound nothing.
-deny, allow, dismiss, and tiers are non-delegable by construction - they are absent from the contract and cannot be granted from a folder file.
+Stamphog can never auto-approve it: the `stamphog_policy` deny category matches `.stamphog/**`, any `AGENT_APPROVALS.md`, and the engine itself, so every change routes to a human reviewer.
+The loader also hard-fails if that self-governance entry is missing or loses a shipped pattern, so it cannot be dropped silently.

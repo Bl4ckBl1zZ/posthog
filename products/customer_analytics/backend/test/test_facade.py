@@ -12,13 +12,16 @@ from django.utils import timezone
 
 from parameterized import parameterized
 
+from posthog.constants import AvailableFeature
 from posthog.models import Organization, OrganizationMembership, Team, User
 from posthog.models.activity_logging.activity_log import ActivityLog
 from posthog.models.tag import Tag
 from posthog.models.tagged_item import TaggedItem
+from posthog.paging import PageRequest
 
 from products.access_control.backend.facade.user_access_control import UserAccessControl
 from products.access_control.backend.models.access_control import AccessControl
+from products.authorization.backend.facade.contracts import Subject
 from products.customer_analytics.backend.facade import (
     api as facade,
     contracts,
@@ -96,7 +99,7 @@ class TestCustomerAnalyticsFacade(BaseTest):
         ignored_at = timezone.now()
         account = create_account(team_id=self.team.id, name="Acme Corp", external_id="acme-123", ignored_at=ignored_at)
         tag = Tag.objects.create(name="enterprise", team_id=self.team.id)
-        TaggedItem.objects.create(tag=tag, account=account)
+        account.tagged_items.create(tag=tag)
         notebook = Notebook.objects.create(
             team=self.team,
             created_by=self.user,
@@ -106,7 +109,7 @@ class TestCustomerAnalyticsFacade(BaseTest):
         ResourceNotebook.objects.create(notebook=notebook, account=account)
 
         data = facade.get_account_context_data(
-            self.team.id, account_id=str(account.id), user_access_control=self._uac()
+            self.team.id, account_id=str(account.id), subject=Subject(user_id=self.user.pk)
         )
 
         assert isinstance(data, contracts.AccountContextData)
@@ -117,27 +120,32 @@ class TestCustomerAnalyticsFacade(BaseTest):
 
     def test_get_account_context_data_missing(self):
         assert (
-            facade.get_account_context_data(self.team.id, external_id="missing", user_access_control=self._uac())
+            facade.get_account_context_data(self.team.id, external_id="missing", subject=Subject(user_id=self.user.pk))
             is None
         )
 
-    def test_get_account_context_data_denied_object_level_returns_none(self):
+    @parameterized.expand([("object",), ("resource",)])
+    def test_get_account_context_data_denied_returns_none(self, restriction):
         account = create_account(team_id=self.team.id, name="Acme Corp", external_id="acme-123")
-        uac = MagicMock()
-        uac.check_access_level_for_resource.return_value = True
-        uac.filter_queryset_by_access_level.side_effect = lambda qs: qs.none()
-
-        assert (
-            facade.get_account_context_data(self.team.id, account_id=str(account.id), user_access_control=uac) is None
+        self.organization.available_product_features = [{"key": AvailableFeature.ACCESS_CONTROL}]
+        self.organization.save(update_fields=["available_product_features"])
+        user = User.objects.create_and_join(self.organization, "limited-account@example.com", "testtest")
+        membership = OrganizationMembership.objects.get(organization=self.organization, user=user)
+        AccessControl.objects.create(
+            team=self.team,
+            organization_member=membership,
+            resource="account" if restriction == "object" else "customer_analytics",
+            resource_id=str(account.id) if restriction == "object" else None,
+            access_level="none",
         )
 
-    def test_get_account_context_data_denied_resource_level_returns_none(self):
-        account = create_account(team_id=self.team.id, name="Acme Corp", external_id="acme-123")
-        uac = MagicMock()
-        uac.check_access_level_for_resource.return_value = False
-
         assert (
-            facade.get_account_context_data(self.team.id, account_id=str(account.id), user_access_control=uac) is None
+            facade.get_account_context_data(
+                self.team.id,
+                account_id=str(account.id),
+                subject=Subject(user_id=user.pk),
+            )
+            is None
         )
 
     @parameterized.expand(
@@ -147,6 +155,10 @@ class TestCustomerAnalyticsFacade(BaseTest):
             ("known email", "AP@Billing-Provider.example", ["Acme Corp"]),
             ("email domain of an address", "someone@acme.example", ["Acme Corp"]),
             ("bare email domain", "acme.example", ["Acme Corp"]),
+            ("partial email domain", "acme.exa", ["Acme Corp"]),
+            ("email domain with a leading at sign", "@acme.example", ["Acme Corp"]),
+            ("partial website domain", "globex-corp.ex", ["Globex"]),
+            ("website url", "https://www.globex-corp.example/pricing", ["Globex"]),
             ("address nobody owns", "someone@elsewhere.example", []),
         ]
     )
@@ -157,7 +169,12 @@ class TestCustomerAnalyticsFacade(BaseTest):
             external_id="acme-123",
             properties={"email_domains": ["acme.example"], "known_emails": ["ap@billing-provider.example"]},
         )
-        create_account(team_id=self.team.id, name="Globex", external_id="globex-9")
+        create_account(
+            team_id=self.team.id,
+            name="Globex",
+            external_id="globex-9",
+            properties={"website_domain": "globex-corp.example"},
+        )
 
         rows, count = facade.search_accounts(self.team.id, query, self._uac(), limit=10)
 
@@ -242,7 +259,7 @@ class TestCustomerAnalyticsFacade(BaseTest):
             ).model_dump(mode="json"),
         )
         tag = Tag.objects.create(name="enterprise", team_id=self.team.id)
-        TaggedItem.objects.create(tag=tag, account=account)
+        account.tagged_items.create(tag=tag)
 
         result = facade.get_external_account(self.team.id, "acme-1")
 
@@ -415,7 +432,7 @@ class TestCustomerAnalyticsCRUDFacade(BaseTest):
         kwargs.setdefault("name", "Acme Corp")
         return contracts.CreateAccountInput(**kwargs)
 
-    def _create(self, **kwargs) -> contracts.AccountView:
+    def _create(self, **kwargs) -> contracts.AccountDetails:
         return facade.create_account_for_view(
             team=self.team,
             input=self._create_account_input(**kwargs),
@@ -428,7 +445,7 @@ class TestCustomerAnalyticsCRUDFacade(BaseTest):
     def test_create_account_returns_view_and_persists(self):
         view = self._create(name="Acme", external_id="acme-1", properties={"stripe_customer_id": "cus_1"})
 
-        assert isinstance(view, contracts.AccountView)
+        assert isinstance(view, contracts.AccountDetails)
         assert view.name == "Acme"
         assert view.external_id == "acme-1"
         assert view.properties == {"stripe_customer_id": "cus_1"}
@@ -444,7 +461,7 @@ class TestCustomerAnalyticsCRUDFacade(BaseTest):
     def test_create_account_sets_tags(self):
         view = self._create(name="Tagged", tags=["enterprise", "priority"])
         account = Account.objects.unscoped().get(id=str(view.id))
-        assert sorted(TaggedItem.objects.filter(account=account).values_list("tag__name", flat=True)) == [
+        assert sorted(TaggedItem.objects.for_object(account).values_list("tag__name", flat=True)) == [
             "enterprise",
             "priority",
         ]
@@ -534,11 +551,11 @@ class TestCustomerAnalyticsCRUDFacade(BaseTest):
     def test_list_accounts_for_view_filters_by_search(self, _name: str, search: str):
         self._create(name="Acme Corp", external_id="acme-1", properties={"email_domains": ["acme.example"]})
         self._create(name="Globex", external_id="glx-9")
-        page, count = facade.list_accounts_for_view(
-            team_id=self.team.id, user_access_control=self._uac(), offset=0, limit=10, search=search
+        page = facade.list_accounts_for_view(
+            team_id=self.team.id, user_access_control=self._uac(), page=PageRequest(limit=10), search=search
         )
-        assert count == 1
-        assert [a.name for a in page] == ["Acme Corp"]
+        assert page.count == 1
+        assert [a.name for a in page.results] == ["Acme Corp"]
 
     # --- CustomerJourney ---
 
@@ -876,13 +893,13 @@ class TestCustomPropertySourceFacade(TeamScopedTestMixin, BaseTest):
         assert result.values is None
 
     def test_get_definition_carries_source(self):
-        uac = UserAccessControl(user=self.user, team=self.team)
-        view = facade.get_custom_property_definition(self.team.id, self.definition.id, user_access_control=uac)
+        access = contracts.CustomPropertyAccess(subject=Subject(user_id=self.user.pk))
+        view = facade.get_custom_property_definition(self.team.id, self.definition.id, access=access)
         assert view is not None
         assert view.source is None
 
         source = self._create()
-        view = facade.get_custom_property_definition(self.team.id, self.definition.id, user_access_control=uac)
+        view = facade.get_custom_property_definition(self.team.id, self.definition.id, access=access)
         assert view is not None
         assert view.source is not None
         assert view.source.id == source.id

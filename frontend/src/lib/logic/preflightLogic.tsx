@@ -5,6 +5,7 @@ import posthog from 'posthog-js'
 
 import api from 'lib/api'
 import { getAppContext } from 'lib/utils/getAppContext'
+import { identifyInstanceInPostHog } from 'lib/utils/posthogIdentity'
 import { urls } from 'scenes/urls'
 
 import { PreflightStatus, Realm } from '~/types'
@@ -43,6 +44,7 @@ export interface preflightLogicValues {
     isCloudOrDev: boolean | undefined
     isDev: boolean | undefined
     isHobby: boolean
+    isReplayVisionAvailable: boolean
     isTest: boolean
     objectStorageAvailable: boolean
     preflight: PreflightStatus | null
@@ -105,6 +107,7 @@ export interface preflightLogicMeta {
         isCloudOrDev: (preflight: PreflightStatus | null) => boolean | undefined
         isTest: (preflight: PreflightStatus | null) => boolean
         isHobby: (isCloudOrDev: boolean | undefined, isTest: boolean) => boolean
+        isReplayVisionAvailable: (isHobby: boolean, preflight: PreflightStatus | null) => boolean
         isCloud: (preflight: PreflightStatus | null) => boolean | undefined
         isDev: (preflight: PreflightStatus | null) => boolean | undefined
         disableNavigationHooks: (preflight: PreflightStatus | null) => boolean | undefined
@@ -125,6 +128,7 @@ export const preflightLogic = kea<preflightLogicType>([
             null as PreflightStatus | null,
             {
                 loadPreflight: async () => {
+                    // nosemgrep: prefer-codegen-api -- Legacy raw API call to a route outside /api/, with an unchecked response type. No generated function can cover it until the route is in the OpenAPI schema.
                     const response = await api.get<PreflightStatus>('_preflight/')
                     return response
                 },
@@ -362,6 +366,12 @@ export const preflightLogic = kea<preflightLogicType>([
             (s) => [s.isCloudOrDev, s.isTest],
             (isCloudOrDev: boolean | undefined, isTest: boolean) => !isCloudOrDev && !isTest,
         ],
+        // The vision API refuses every request on a self-hosted install unless it opted into the Anthropic provider.
+        isReplayVisionAvailable: [
+            (s) => [s.isHobby, s.preflight],
+            (isHobby: boolean, preflight: PreflightStatus | null): boolean =>
+                !isHobby || !!preflight?.replay_vision_self_hosted,
+        ],
         isCloud: [
             (s) => [s.preflight],
             (preflight: PreflightStatus | null): boolean | undefined => {
@@ -401,10 +411,8 @@ export const preflightLogic = kea<preflightLogicType>([
                     commit_sha: appContext?.commit_sha,
                 })
 
-                if (values.preflight.site_url) {
-                    posthog.group('instance', values.preflight.site_url, {
-                        site_url: values.preflight.site_url,
-                    })
+                if (values.preflight.site_url && identifyInstanceInPostHog(posthog, values.preflight.site_url)) {
+                    posthog.reloadFeatureFlags()
                 }
             }
         },

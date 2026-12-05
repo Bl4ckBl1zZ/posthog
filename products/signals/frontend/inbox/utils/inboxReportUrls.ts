@@ -1,34 +1,74 @@
-import { combineUrl } from 'kea-router'
+import { useValues } from 'kea'
+import { combineUrl, router } from 'kea-router'
 
+import { removeProjectIdIfPresent } from 'lib/utils/kea-router'
 import { urls } from 'scenes/urls'
 
-import { InboxTabKey } from '../types'
+import { INBOX_TAB_LABEL } from '../types'
 
 /**
  * A report's detail URL, with an optional `back` path for surfaces outside the inbox that embed
- * report cards (the detail header reads it to label its back button). Under the redesign the
- * Reports list is one column of sections, so `tab` stays `reports` and back always lands where the
- * card was; the legacy layout addresses the report through the tab that listed it.
+ * report cards (the detail header reads it to label its back button). The Reports list is one
+ * column of sections, so back always lands where the card was.
  */
-export function inboxReportDetailUrl(reportId: string, backUrl?: string, tab: InboxTabKey = 'reports'): string {
+export function inboxReportDetailUrl(reportId: string, backUrl?: string): string {
     return backUrl
-        ? combineUrl(urls.inboxReport(tab, reportId), { back: backUrl }).url
-        : urls.inboxReport(tab, reportId)
+        ? combineUrl(urls.inboxReport('reports', reportId), { back: backUrl }).url
+        : urls.inboxReport('reports', reportId)
+}
+
+/** The current inbox page as a `back` path: no project prefix, with its search params. */
+export function inboxBackPath(location: { pathname: string; search: string }): string {
+    return removeProjectIdIfPresent(location.pathname) + location.search
 }
 
 /**
- * Where an `/inbox/<tab>` segment from the other inbox layout lands, or null for a segment the
- * current layout serves itself. Slack notifications, bookmarks, and links from other products
- * carry whichever segments were live when they were written, and the flag can flip between
- * visits, so each layout owns a redirect for the other's segments.
- *
- * Under the redesign the three old report lists (`pulls`, `archived`, `not-actionable`) are
- * sections of one list, so they all resolve to it. With the flag off, the redesign's Settings
- * tab is the Configuration tab.
+ * Report detail URLs that return to the page the reader is on, for report links on inbox surfaces
+ * other than the Reports list (a scout page with its pane and finding, findings, runs, scratchpad).
  */
-export function inboxTabRedirectPath(tab: string | undefined, redesign: boolean): string | null {
-    if (!redesign) {
-        return tab === 'settings' ? urls.inbox('config') : null
+export function useInboxReportDetailUrl(): (reportId: string) => string {
+    const { location } = useValues(router)
+    const backUrl = inboxBackPath(location)
+    return (reportId) => inboxReportDetailUrl(reportId, backUrl)
+}
+
+/** The report header's back button label for a `?back=` path, named for where it goes. */
+export function inboxReportBackLabel(backUrl: string): string {
+    if (backUrl.startsWith(urls.inboxTriage())) {
+        return 'Triage'
+    }
+    const path = backUrl.split(/[?#]/)[0]
+    switch (path) {
+        case urls.inbox('monitoring'):
+            return INBOX_TAB_LABEL.monitoring
+        case urls.inbox('scouts'):
+            return INBOX_TAB_LABEL.scouts
+        case urls.inboxFindings():
+            return 'Findings'
+        case urls.inboxRuns():
+            return 'Runs'
+        case urls.inboxScratchpad():
+            return 'Scratchpad'
+    }
+    return path.startsWith(`${urls.inbox('scouts')}/`) ? 'Scout' : 'Back'
+}
+
+/**
+ * Where an `/inbox/<tab>` segment from the old inbox layout lands, or null for a segment the inbox
+ * serves itself. Slack notifications, bookmarks, and links from other products carry whichever
+ * segments were live when they were written.
+ *
+ * The three old report lists (`pulls`, `archived`, `not-actionable`) are sections of one list, so
+ * they all resolve to it.
+ */
+export function inboxTabRedirectPath(
+    tab: string | undefined,
+    searchParams: Record<string, unknown> = {},
+    hashParams: Record<string, unknown> = {}
+): string | null {
+    // OAuth callbacks may still target the page where a source connection was started.
+    if (searchParams.setup === 'signal-sources' && (tab === undefined || tab === 'config' || tab === 'settings')) {
+        return urls.inbox('sources')
     }
     switch (tab) {
         case 'pulls':
@@ -38,8 +78,25 @@ export function inboxTabRedirectPath(tab: string | undefined, redesign: boolean)
         case 'runs':
             return urls.inboxRuns()
         case 'config':
-            return urls.inbox('settings')
+        case 'settings':
+            // Scout template links (`/inbox/config#createScout=`) open the create modal, which lives with the scouts.
+            return hashParams.createScout ? urls.inbox('scouts') : urls.settings('environment-self-driving')
         default:
             return null
     }
+}
+
+/**
+ * The hash to keep on a redirect from `inboxTabRedirectPath`. Bookmarks of the old settings tab
+ * carry `#steering`, and the settings page names that setting `self-driving-steering`.
+ */
+export function inboxRedirectHashParams(
+    redirectPath: string,
+    hashParams: Record<string, unknown> = {}
+): Record<string, unknown> {
+    if (redirectPath !== urls.settings('environment-self-driving') || !('steering' in hashParams)) {
+        return hashParams
+    }
+    const { steering, ...rest } = hashParams
+    return { ...rest, 'self-driving-steering': steering }
 }

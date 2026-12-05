@@ -172,8 +172,6 @@ _ORG_COLS = [
     "allow_publicly_shared_resources",
     "plugins_access_level",
     "for_internal_metrics",
-    "default_experiment_stats_method",
-    "is_hipaa",
     "customer_id",
     "available_product_features",
     "usage",
@@ -193,7 +191,6 @@ _ORG_BOOL_FIELDS = [
     "members_can_use_personal_api_keys",
     "allow_publicly_shared_resources",
     "for_internal_metrics",
-    "is_hipaa",
     "never_drop_data",
     "setup_section_2_completed",
     "is_platform",
@@ -229,8 +226,6 @@ def _organization_ddl() -> str:
             allow_publicly_shared_resources UInt8,
             plugins_access_level Int16,
             for_internal_metrics UInt8,
-            default_experiment_stats_method Nullable(String),
-            is_hipaa Nullable(UInt8),
             customer_id Nullable(String),
             available_product_features Nullable(String),  -- JSON stored as String
             usage Nullable(String),  -- JSON stored as String
@@ -272,8 +267,6 @@ _TEAM_COLS = [
     "autocapture_exceptions_opt_in",
     "autocapture_exceptions_errors_to_ignore",
     "person_processing_opt_out",
-    "secret_api_token",
-    "secret_api_token_backup",
     "session_recording_opt_in",
     "session_recording_sample_rate",
     "session_recording_minimum_duration_milliseconds",
@@ -316,6 +309,7 @@ _TEAM_COLS = [
     "modifiers",
     "correlation_config",
     "session_recording_retention_period_days",
+    "event_retention_months",
     "plugins_opt_in",
     "opt_out_capture",
     "event_names",
@@ -418,8 +412,6 @@ def _team_ddl() -> str:
             autocapture_exceptions_opt_in Nullable(UInt8),
             autocapture_exceptions_errors_to_ignore Nullable(String),  -- JSON stored as String
             person_processing_opt_out Nullable(UInt8),
-            secret_api_token Nullable(String),
-            secret_api_token_backup Nullable(String),
             session_recording_opt_in UInt8,
             session_recording_sample_rate Nullable(Decimal(3, 2)),
             session_recording_minimum_duration_milliseconds Nullable(Int32),
@@ -462,6 +454,7 @@ def _team_ddl() -> str:
             modifiers Nullable(String),  -- JSON stored as String
             correlation_config Nullable(String),  -- JSON stored as String
             session_recording_retention_period_days Nullable(Int32),
+            event_retention_months UInt16 DEFAULT 84,
             plugins_opt_in UInt8,
             opt_out_capture UInt8,
             event_names String,  -- JSON stored as String
@@ -859,7 +852,7 @@ def postgres_to_clickhouse_etl_job():
 
 postgres_to_clickhouse_hourly_schedule = ScheduleDefinition(
     job=postgres_to_clickhouse_etl_job,
-    cron_schedule="0 * * * *",
+    cron_schedule="17 * * * *",
     name="postgres_to_clickhouse_hourly",
     execution_timezone="UTC",
 )

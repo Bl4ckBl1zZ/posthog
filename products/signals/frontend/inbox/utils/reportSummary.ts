@@ -9,7 +9,7 @@
 
 import { fromMarkdown } from 'mdast-util-from-markdown'
 
-export type ReportSummarySectionKind = 'problem' | 'impact' | 'solution' | 'other'
+export type ReportSummarySectionKind = 'problem' | 'impact' | 'expected-impact' | 'solution' | 'other'
 
 export interface ReportSummarySection {
     kind: ReportSummarySectionKind
@@ -32,6 +32,7 @@ export interface ParsedReportSummary {
 const SECTION_LABELS: Record<Exclude<ReportSummarySectionKind, 'other'>, string> = {
     problem: 'Problem',
     impact: 'Impact',
+    'expected-impact': 'Expected impact',
     solution: 'Solution',
 }
 
@@ -40,12 +41,21 @@ const SECTION_KINDS: Record<string, Exclude<ReportSummarySectionKind, 'other'>> 
     problem: 'problem',
     'the problem': 'problem',
     impact: 'impact',
+    'expected impact': 'expected-impact',
     solution: 'solution',
     fix: 'solution',
     'the fix': 'solution',
     'proposed fix': 'solution',
     'recommended fix': 'solution',
     recommendation: 'solution',
+}
+
+// `_layer_summary` in products/signals/backend/stack_plan.py appends this section to every layer it
+// creates. Keep the two in sync, or layer pages show the plain-text sentence beside the plan block.
+const GENERATED_PLAN_SECTION_BODY = /^This is layer \d+ of \d+ of the plan '.*'\.$/
+
+export function isGeneratedPlanSection(section: ReportSummarySection): boolean {
+    return section.kind === 'other' && section.heading === 'Plan' && GENERATED_PLAN_SECTION_BODY.test(section.body)
 }
 
 function headingText(node: any): string {
@@ -140,4 +150,36 @@ export function parseReportSummary(summary: string | null | undefined): ParsedRe
         leadOffset: lead.text ? lead.offset : 0,
         sections,
     }
+}
+
+const PARAGRAPH_BREAK = /\n\s*\n/
+const TRAILING_CHART_LINK = /(?<=[.!?])\s*\[[^[\]]*\]\(chart:[^)[]*\)\.?(?=\s*$|\n)/gm
+const CHART_LINK = /\[([^[\]]*)\]\(chart:[^)[]*\)/g
+
+/**
+ * The summary's opening paragraph, without chart links. Mirrors the lead `report_sections` in
+ * products/signals/backend/report_sections.py serves on the report page, for a summary that changed
+ * after the page loaded.
+ */
+export function reportSummaryLead(summary: string | null | undefined): string {
+    const parsed = parseReportSummary(summary)
+    const opening = parsed.sections[0]
+    const openingBody = opening && (opening.kind === 'problem' || opening.kind === 'other') ? opening.body : ''
+    const source = parsed.lead || openingBody
+    const paragraph =
+        source
+            .split(PARAGRAPH_BREAK)
+            .find((part) => part.trim())
+            ?.trim() ?? ''
+    return paragraph.replace(TRAILING_CHART_LINK, '').replace(CHART_LINK, '$1').trim()
+}
+
+/**
+ * The Problem section, else the lead. A summary whose headings are all unrecognized has neither, so it
+ * shows whole rather than reading as missing. Null only for an empty summary.
+ */
+export function reportProblemMarkdown(summary: string | null | undefined): string | null {
+    const parsed = parseReportSummary(summary)
+    const problem = parsed.sections.find((section) => section.kind === 'problem')?.body
+    return problem || parsed.lead || summary?.trim() || null
 }

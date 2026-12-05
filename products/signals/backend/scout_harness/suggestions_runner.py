@@ -13,22 +13,19 @@ from collections.abc import Collection
 from typing import Literal
 
 import structlog
-import posthoganalytics
 from rest_framework import serializers
 
 from posthog.dataclasses import frozen
-from posthog.event_usage import groups
 from posthog.models.team.team import Team
 from posthog.sync import database_sync_to_async
 
 from products.signals.backend.agent_runtime import STEP_SCOUT_SUGGESTIONS, resolve_agent_runtime
-from products.signals.backend.quota import is_team_signals_quota_limited
 from products.signals.backend.scout_harness.config_registry import (
     MAX_RUN_INTERVAL_MINUTES,
     MIN_RUN_INTERVAL_MINUTES,
     cron_schedule_error,
 )
-from products.signals.backend.scout_harness.skill_loader import SIGNALS_SCOUT_SKILL_PREFIX
+from products.signals.backend.scout_harness.skill_loader import reserved_scout_name_error
 from products.signals.backend.scout_harness.suggestions import (
     MAX_DESCRIPTION_CHARS,
     MAX_DRAFT_BODY_CHARS,
@@ -38,20 +35,27 @@ from products.signals.backend.scout_harness.suggestions import (
     ScoutSuggestionItem,
     SuggestionSettings,
     build_suggestions_prompt,
+    capture_suggestions_generated,
     fleet_context,
     mark_generation_failed,
     persist_suggestion_batch,
 )
+from products.signals.backend.task_profiles import SCOUT_SUGGESTIONS
 from products.signals.backend.temporal.agentic import (
     SIGNALS_REPORT_RESEARCH_ENV_NAME,
     get_or_create_signals_sandbox_env,
     resolve_acting_user_id_for_team,
 )
-from products.skills.backend.api.skill_serializers import validate_skill_name_value
-from products.tasks.backend.facade import api as tasks_facade
-from products.tasks.backend.facade.agents import CustomPromptSandboxContext, MultiTurnSession
+from products.skills.backend.api.skill_serializers import validate_new_skill_name_value
+from products.tasks.backend.facade.agents import CustomPromptSandboxContext, MultiTurnSession, turn_failure_error_type
 
 logger = structlog.get_logger(__name__)
+
+SUGGESTIONS_JSON_RETRY_PROMPT = (
+    "Your last reply did not contain the JSON object the task asks for. "
+    "Reply now with only that JSON object, matching the ScoutSuggestionBatch schema in the task. "
+    "Keep the suggestions you already found. Do not add prose or code fences."
+)
 
 
 def _valid_cron(expression: str) -> bool:
@@ -60,13 +64,16 @@ def _valid_cron(expression: str) -> bool:
 
 
 def _valid_custom_name(name: str) -> bool:
-    if not name.startswith(SIGNALS_SCOUT_SKILL_PREFIX):
-        return False
+    # The same rule the scout create API applies, so a suggestion can never fail on the click.
+    # Any name that can name a new skill is a valid scout name. The producer prompt still asks for
+    # prefixed names, which is a prompt choice rather than a validity rule.
     try:
-        validate_skill_name_value(name)
+        validate_new_skill_name_value(name)
     except serializers.ValidationError:
         return False
-    return True
+    # The inbox-reserved names clear the generic contract but the create serializer refuses them,
+    # so a draft under one would fail on the click this validation exists to protect.
+    return reserved_scout_name_error(name) is None
 
 
 def validate_suggestion_items(
@@ -133,35 +140,29 @@ class SuggestionRunResult:
 
 
 def _gate_skip_reason(team: Team) -> str | None:
+    """No self-driving credits gate here: a scan opens no pull request, so it bills nothing, and
+    the coordinator stamps `last_requested_at` at dispatch — a skip would cost the team its whole
+    refresh window for a limit the scan never charges against.
+    """
     if team.organization.is_ai_data_processing_approved is not True:
         return "ai_data_processing_not_approved"
-    if is_team_signals_quota_limited(team.api_token):
-        return "quota_limited"
     return None
 
 
 def _capture_generated(
     team: Team, *, result: SuggestionRunResult, tier: int | None, model: str | None, triggered_by: str
 ) -> None:
-    try:
-        posthoganalytics.capture(
-            event="$scout_suggestions_generated",
-            distinct_id=str(team.uuid),
-            properties={
-                "team_id": team.id,
-                "status": result.status,
-                "skip_reason": result.skip_reason,
-                "suggestion_count": result.suggestion_count,
-                "runtime_s": round(result.runtime_s, 1),
-                "task_run_id": result.task_run_id,
-                "tier": tier,
-                "model": model,
-                "triggered_by": triggered_by,
-            },
-            groups=groups(team.organization, team),
-        )
-    except Exception:
-        logger.warning("scout_suggestions: failed to capture generated event", team_id=team.id)
+    capture_suggestions_generated(
+        team,
+        status=result.status,
+        skip_reason=result.skip_reason,
+        suggestion_count=result.suggestion_count,
+        runtime_s=result.runtime_s,
+        task_run_id=result.task_run_id,
+        tier=tier,
+        model=model,
+        triggered_by=triggered_by,
+    )
 
 
 async def arun_scout_suggestions(
@@ -221,7 +222,7 @@ async def arun_scout_suggestions(
     try:
         fleet = await database_sync_to_async(fleet_context, thread_sensitive=False)(team.id)
         sandbox_env_id = await database_sync_to_async(get_or_create_signals_sandbox_env, thread_sensitive=False)(
-            team.id, SIGNALS_REPORT_RESEARCH_ENV_NAME, tasks_facade.SandboxNetworkAccessLevel.TRUSTED
+            team.id, SIGNALS_REPORT_RESEARCH_ENV_NAME, SCOUT_SUGGESTIONS
         )
         runtime = await database_sync_to_async(resolve_agent_runtime, thread_sensitive=False)(
             team.id, STEP_SCOUT_SUGGESTIONS
@@ -243,23 +244,25 @@ async def arun_scout_suggestions(
             model=runtime.model,
             runtime_adapter=runtime.runtime_adapter,
             reasoning_effort=runtime.reasoning_effort,
+            service_tier=runtime.service_tier,
         )
         session, batch = await MultiTurnSession.start(
             prompt=build_suggestions_prompt(fleet),
             context=context,
             model=ScoutSuggestionBatch,
             step_name="scout_suggestions",
-            origin_product=tasks_facade.TaskOriginProduct.SIGNALS_SCOUT_SUGGESTIONS,
-            # Not a user's task: hidden from the task tracker and never mounts personal MCP grants.
-            internal=True,
+            profile=SCOUT_SUGGESTIONS,
             # Runs as the Scout agent with an empty server allowlist, so nothing from the MCP Store
             # is mounted; the scan needs only the PostHog MCP.
-            mcp_builtin_agent_key="scout",
             mcp_gateway_server_ids=[],
             ai_stage=SUGGESTIONS_AI_STAGE,
             max_poll_seconds=settings.max_runtime_s,
-            # No prose salvage: an unparseable close-out is a failed generation, since no human is
-            # there to repair it and the Create action needs the structured draft.
+            # A prose close-out usually still holds the scan's findings, so one follow-up turn on the
+            # same session asks for them as JSON before the generation fails.
+            json_retry_prompt=SUGGESTIONS_JSON_RETRY_PROMPT,
+            # No prose salvage: a close-out that is still unparseable after the retry is a failed
+            # generation, since no human is there to repair it and the Create action needs the
+            # structured draft.
             fallback_from_text=None,
         )
         task_run_id = str(session.task_run.id)
@@ -295,17 +298,17 @@ async def arun_scout_suggestions(
         raise
     except Exception as error:
         logger.warning("scout_suggestions: generation failed", team_id=team.id, error=str(error), exc_info=True)
-        await _end_failed(session, str(error))
+        await _end_failed(session, str(error), turn_failure_error_type(error))
         await database_sync_to_async(mark_generation_failed, thread_sensitive=False)(team.id, task_run_id=task_run_id)
         return _finish("failed", task_run_id=task_run_id)
     return _finish("completed", task_run_id=task_run_id, suggestion_count=len(items))
 
 
-async def _end_failed(session: MultiTurnSession | None, error: str) -> None:
+async def _end_failed(session: MultiTurnSession | None, error: str, error_type: str | None = None) -> None:
     if session is None:
         return
     # Shielded so the failure status still lands when a cancel re-fires mid-signal.
-    await asyncio.shield(session.end(status="failed", error=error))
+    await asyncio.shield(session.end(status="failed", error=error, error_type=error_type))
 
 
 __all__ = ["SuggestionRunResult", "arun_scout_suggestions", "validate_suggestion_items"]

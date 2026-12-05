@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import copy
+import time
 import uuid
+import dataclasses
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from enum import StrEnum
@@ -22,6 +24,7 @@ from posthog.hogql.constants import (
     MAX_SELECT_RETURNED_ROWS,
     HogQLGlobalSettings,
     LimitContext,
+    cap_flag_call_memory_settings,
     get_default_hogql_global_settings,
 )
 from posthog.hogql.database.database import Database
@@ -43,7 +46,8 @@ from posthog.exceptions import (
     ClickHouseQueryTimeOut,
 )
 from posthog.exceptions_capture import capture_exception
-from posthog.models import Filter, Team
+from posthog.models import Team
+from posthog.models.event.new_events_schema import events_read_settings
 from posthog.models.person.sql import (
     DELETE_PERSON_FROM_STATIC_COHORT,
     INSERT_COHORT_ALL_PEOPLE_THROUGH_PERSON_ID,
@@ -51,15 +55,20 @@ from posthog.models.person.sql import (
     PERSON_STATIC_COHORT_TABLE,
 )
 from posthog.models.property import Property, PropertyGroup
+from posthog.models.property.parse import expand_cohort_properties, parse_property_group_data
 from posthog.schema_enums import ChartDisplayType, ProductKey
 from posthog.schema_migrations.upgrade import upgrade
 
 from products.cohorts.backend.models.calculation_history import CohortCalculationHistory
 from products.cohorts.backend.models.cohort import Cohort, CohortOrEmpty
 from products.cohorts.backend.models.dependencies import get_cohort_dependents
-from products.cohorts.backend.models.sql import GET_COHORT_SIZE_SQL, RECALCULATE_COHORT_BY_ID
+from products.cohorts.backend.models.leaf_shape import walk_filter_leaves
+from products.cohorts.backend.models.sql import RECALCULATE_COHORT_BY_ID
 
 if TYPE_CHECKING:
+    from celery import Task
+    from celery.result import AsyncResult
+
     from posthog.personhog_client import ReadConsistency
 
 # temporary marker to denote when cohortpeople table started being populated
@@ -67,6 +76,21 @@ TEMP_PRECALCULATED_MARKER = parser.parse("2021-06-07T15:00:00+00:00")
 
 # Cohort query timeout settings
 COHORT_QUERY_TIMEOUT_SECONDS = 1200  # Max execution time for ClickHouse cohort calculation queries
+STATIC_COHORT_READ_BACK_WAITS_SECONDS = (0.25, 0.5, 1, 2, 4, 8)
+COHORT_QUERY_TIMEOUT_SETTINGS = {
+    "max_execution_time": COHORT_QUERY_TIMEOUT_SECONDS,
+    "send_timeout": COHORT_QUERY_TIMEOUT_SECONDS,
+    "receive_timeout": COHORT_QUERY_TIMEOUT_SECONDS,
+}
+
+# The cohorts ClickHouse user caps a query at 42 GiB. On ClickHouse 26.6 the ratio-based spill settings never
+# trigger under a per-query cap, so the ratios are zero and the byte thresholds (half the cap) govern.
+COHORT_QUERY_SPILL_SETTINGS = {
+    "max_bytes_before_external_group_by": 21 * 1024**3,
+    "max_bytes_before_external_sort": 21 * 1024**3,
+    "max_bytes_ratio_before_external_group_by": 0,
+    "max_bytes_ratio_before_external_sort": 0,
+}
 
 
 class CohortErrorCode(StrEnum):
@@ -74,12 +98,14 @@ class CohortErrorCode(StrEnum):
     INTERRUPTED = "interrupted"
     TIMEOUT = "timeout"
     MEMORY_LIMIT = "memory_limit"
+    DATA_LIMIT = "data_limit"
     QUERY_SIZE = "query_size"
     VALIDATION_ERROR = "validation_error"
     INVALID_REGEX = "invalid_regex"
     INCOMPATIBLE_TYPES = "incompatible_types"
     NO_PROPERTIES = "no_properties"
     FLAG_CHANGED = "flag_changed"
+    FLAG_EVALUATION_FAILED = "flag_evaluation_failed"
     UNKNOWN = "unknown"
 
 
@@ -92,19 +118,36 @@ ERROR_CODE_MESSAGES: dict[str, str] = {
     CohortErrorCode.INTERRUPTED: "Calculation was interrupted. It will automatically retry.",
     CohortErrorCode.TIMEOUT: "Cohort calculation was terminated for taking too long.",
     CohortErrorCode.MEMORY_LIMIT: "Cohort calculation was terminated for using too much memory.",
+    CohortErrorCode.DATA_LIMIT: "Cohort calculation was terminated for reading too much data. Narrow the matching criteria, for example to a shorter date range.",
     CohortErrorCode.QUERY_SIZE: "The matching criteria produced a query that was too large.",
     CohortErrorCode.INVALID_REGEX: "This cohort contains an invalid regular expression. Please check your regex syntax in the matching criteria.",
     CohortErrorCode.NO_PROPERTIES: "This cohort has no matching criteria defined. Please add at least one.",
     CohortErrorCode.VALIDATION_ERROR: UNEXPECTED_ERROR_MESSAGE,
     CohortErrorCode.INCOMPATIBLE_TYPES: UNEXPECTED_ERROR_MESSAGE,
     CohortErrorCode.FLAG_CHANGED: "The feature flag changed while this cohort was being calculated. Please run the calculation again.",
+    CohortErrorCode.FLAG_EVALUATION_FAILED: "We couldn't evaluate the feature flag for some people, so this cohort may be missing people who match it. Create a new cohort from the flag to try again.",
     CohortErrorCode.UNKNOWN: UNEXPECTED_ERROR_MESSAGE,
 }
 
 
-def get_friendly_error_message(error_code: str | None) -> str | None:
+# Each of these codes ends in an instruction a static cohort cannot follow. CAPACITY and
+# INTERRUPTED promise a retry that only the dynamic recalculation scheduler makes good on: the
+# periodic queue excludes static cohorts, and the stuck-cohort sweeper only matches one still
+# marked is_calculating. FLAG_CHANGED asks for the calculation to be run again, but a static
+# cohort is populated once from the source it was created with. A cohort that nothing will re-run
+# needs the same reason without the instruction.
+NO_RETRY_ERROR_CODE_MESSAGES: dict[str, str] = {
+    CohortErrorCode.CAPACITY: "The system was busy when this cohort was scheduled to calculate.",
+    CohortErrorCode.INTERRUPTED: "Calculation was interrupted before it finished.",
+    CohortErrorCode.FLAG_CHANGED: "The feature flag changed while this cohort was being populated. Create a new cohort from the flag to snapshot it again.",
+}
+
+
+def get_friendly_error_message(error_code: str | None, *, will_retry: bool = True) -> str | None:
     if error_code is None:
         return None
+    if not will_retry and error_code in NO_RETRY_ERROR_CODE_MESSAGES:
+        return NO_RETRY_ERROR_CODE_MESSAGES[error_code]
     return ERROR_CODE_MESSAGES.get(error_code, ERROR_CODE_MESSAGES[CohortErrorCode.UNKNOWN])
 
 
@@ -113,6 +156,7 @@ def get_friendly_error_message(error_code: str | None) -> str | None:
 _CLICKHOUSE_ERROR_MAPPING: dict[str, CohortErrorCode] = {
     "cannot_compile_regexp": CohortErrorCode.INVALID_REGEX,
     "memory_limit_exceeded": CohortErrorCode.MEMORY_LIMIT,
+    "too_many_bytes": CohortErrorCode.DATA_LIMIT,
     "timeout_exceeded": CohortErrorCode.TIMEOUT,
     "no_common_type": CohortErrorCode.INCOMPATIBLE_TYPES,
 }
@@ -134,7 +178,7 @@ def parse_error_code(e: Exception) -> CohortErrorCode:
         case PydanticValidationError() | ValidationError():
             return CohortErrorCode.VALIDATION_ERROR
 
-    code_name = getattr(e, "code_name", "").lower()
+    code_name = (getattr(e, "code_name", None) or "").lower()
     if code_name in _CLICKHOUSE_ERROR_MAPPING:
         return _CLICKHOUSE_ERROR_MAPPING[code_name]
 
@@ -144,6 +188,60 @@ def parse_error_code(e: Exception) -> CohortErrorCode:
 COHORT_STATS_COLLECTION_DELAY_SECONDS = 60  # Short delay to allow query_log to flush before collecting stats
 
 logger = structlog.get_logger(__name__)
+
+
+class StaticCohortReadBackIncomplete(Exception):
+    pass
+
+
+def _normalize_legacy_operators(properties: dict) -> None:
+    # Legacy groups store operators that filters validation rejects: person properties often omit
+    # `operator`, which every evaluator reads as exact, and cohort references use in/not_in where
+    # filters use `negation`.
+    for leaf in walk_filter_leaves(properties):
+        if leaf.get("type") in ("person", "person_metadata") and leaf.get("operator") is None:
+            leaf["operator"] = "exact"
+        elif leaf.get("type") == "cohort" and leaf.get("operator") in ("in", "not_in", None):
+            # Legacy readers negate when either `negation` or `not_in` is set, so the two never cancel out.
+            if leaf.pop("operator", None) == "not_in":
+                leaf["negation"] = True
+
+
+def legacy_groups_to_filters(groups: list[dict] | None) -> dict | None:
+    """Convert legacy `groups` into `filters`, or return None if they're empty or any group can't be converted.
+
+    Copies `groups` first, because `Cohort.properties` rewrites them in place.
+    """
+    if not groups:
+        return None
+    try:
+        dummy_cohort = Cohort(filters=None, groups=copy.deepcopy(groups))
+        prop_group = dummy_cohort.properties
+        if prop_group and prop_group.values:
+            properties = prop_group.to_dict()
+            # parse_property_group_data swallows an invalid group into an empty one, so reject any
+            # empty group rather than store filters that match nobody.
+            if not all(properties.get("values") or []):
+                return None
+            _normalize_legacy_operators(properties)
+            return {"properties": properties}
+    except Exception:
+        logger.warning("cohort_legacy_groups_conversion_failed", exc_info=True)
+    return None
+
+
+def close_open_population_attempts(
+    cohort_id: int, *, finished_at: datetime, started_before: datetime | None = None
+) -> int:
+    """Records the cohort's open calculation history rows as interrupted and returns how many it closed."""
+    attempts = CohortCalculationHistory.objects.filter(cohort_id=cohort_id, finished_at__isnull=True)
+    if started_before is not None:
+        attempts = attempts.filter(started_at__lte=started_before)
+    return attempts.update(
+        finished_at=finished_at,
+        error=get_friendly_error_message(CohortErrorCode.INTERRUPTED, will_retry=False),
+        error_code=CohortErrorCode.INTERRUPTED,
+    )
 
 
 def save_recovery_bookkeeping(save_fn: Callable[[], None], *, cohort_id: int, team_id: int | None = None) -> None:
@@ -168,6 +266,18 @@ def save_recovery_bookkeeping(save_fn: Callable[[], None], *, cohort_id: int, te
             # errors are captured, so it alerts rather than only living in structured logs.
             logger.warning("cohort_recalc_recovery_save_failed", cohort_id=cohort_id, team_id=team_id, exc_info=True)
             capture_exception(retry_error, additional_properties={"cohort_id": cohort_id, "team_id": team_id})
+
+
+def _schedule_cohort_stats_collection(
+    task: Task, args: list[Any], *, countdown: int, cohort_id: int
+) -> AsyncResult | None:
+    """Queue the optional stats task. A broker failure must not fail the cohort calculation."""
+    try:
+        return task.apply_async(args=args, countdown=countdown)
+    except Exception as e:
+        logger.warning("cohort_stats_collection_schedule_failed", cohort_id=cohort_id, exc_info=True)
+        capture_exception(e, additional_properties={"cohort_id": cohort_id})
+        return None
 
 
 def run_cohort_query(
@@ -206,9 +316,11 @@ def run_cohort_query(
         # Schedule delayed task to collect stats after query_log_archive is synced
         # Only if we have a history record to update and not in test mode
         if history and query and not (settings.TEST or settings.IN_EVAL_TESTING):
-            delayed_task = collect_cohort_query_stats.apply_async(
-                args=[cohort_tag, cohort_id, start_time.isoformat(), history.id, query],
+            delayed_task = _schedule_cohort_stats_collection(
+                collect_cohort_query_stats,
+                [cohort_tag, cohort_id, start_time.isoformat(), history.id, query],
                 countdown=COHORT_QUERY_TIMEOUT_SECONDS + COHORT_STATS_COLLECTION_DELAY_SECONDS,
+                cohort_id=cohort_id,
             )
 
     try:
@@ -218,13 +330,18 @@ def run_cohort_query(
         # If calculation succeeded and we scheduled a delayed task, cancel it and run immediately
         # This avoids waiting the full timeout when the query completed quickly
         if delayed_task and history and query and not settings.TEST:
-            if delayed_task.state in ["PENDING", "RECEIVED"]:
+            try:
                 delayed_task.revoke()  # Cancel the delayed task
+            except Exception as e:
+                logger.warning("cohort_stats_collection_revoke_failed", cohort_id=cohort_id, exc_info=True)
+                capture_exception(e, additional_properties={"cohort_id": cohort_id})
 
             # Run immediately since the query already completed
-            collect_cohort_query_stats.apply_async(
-                args=[cohort_tag, cohort_id, start_time.isoformat(), history.id, query],
+            _schedule_cohort_stats_collection(
+                collect_cohort_query_stats,
+                [cohort_tag, cohort_id, start_time.isoformat(), history.id, query],
                 countdown=COHORT_STATS_COLLECTION_DELAY_SECONDS,
+                cohort_id=cohort_id,
             )
 
         return result, end_time
@@ -320,7 +437,7 @@ def validate_actors_query_for_cohort(query_dict: dict[str, Any]) -> None:
     if not isinstance(insight, dict) or insight.get("kind") != "TrendsQuery":
         return
 
-    from posthog.hogql_queries.insights.trends.display import (  # noqa: PLC0415 — keeps posthog.schema off the startup path
+    from products.product_analytics.backend.facade.queries import (  # noqa: PLC0415 — keeps posthog.schema off the startup path
         TrendsDisplay,
     )
 
@@ -397,13 +514,36 @@ def _select_list_positions_are_known(select_list: list[ast.Expr]) -> bool:
     return True
 
 
+def _is_bounded(select_query: ast.SelectQuery) -> bool:
+    return select_query.limit is not None or select_query.offset is not None or select_query.limit_by is not None
+
+
+def _select_queries_under_bounded_set(query: ast.SelectQuery | ast.SelectSetQuery) -> set[int]:
+    """Return `id()` of every SELECT that sits beneath a set query with a LIMIT or OFFSET."""
+    found: set[int] = set()
+
+    def visit(node: ast.SelectQuery | ast.SelectSetQuery, bounded: bool) -> None:
+        if isinstance(node, ast.SelectQuery):
+            if bounded:
+                found.add(id(node))
+            return
+        bounded = bounded or node.limit is not None or node.offset is not None
+        visit(node.initial_select_query, bounded)
+        for subsequent in node.subsequent_select_queries:
+            visit(subsequent.select_query, bounded)
+
+    visit(query, False)
+    return found
+
+
 def _inline_positional_references(select_query: ast.SelectQuery) -> None:
     """Replace positional GROUP BY/ORDER BY/LIMIT BY ordinals with the SELECT expression they point at.
 
     In ClickHouse a bare integer in GROUP BY/ORDER BY/LIMIT BY (`GROUP BY 2`) is a 1-based reference
-    into the SELECT list. `print_cohort_hogql_query` collapses that list to a single actor column, so
-    any ordinal other than 1 would dangle afterwards. Resolving each ordinal against the original
-    SELECT list up front keeps the grouping/ordering semantics intact once the list shrinks.
+    into the SELECT list. The events and persons branches replace that SELECT list with a single
+    actor column, leaving any ordinal other than 1 dangling. Resolving each ordinal against the
+    original SELECT list up front keeps the grouping and ordering semantics intact if those
+    branches collapse the list.
 
     Ordinals nested inside GROUP BY GROUPING SETS are not resolved, because those entries are tuples
     of expressions rather than bare ordinals. Such a query keeps failing the way it does today.
@@ -436,6 +576,80 @@ def _inline_positional_references(select_query: ast.SelectQuery) -> None:
         select_query.limit_by.exprs = [resolve(expr) for expr in select_query.limit_by.exprs]
 
 
+def _select_expr_name(expr: ast.Expr) -> Optional[str]:
+    if isinstance(expr, ast.Alias):
+        return expr.alias
+    if isinstance(expr, ast.Field):
+        return str(expr.chain[-1])
+    return None
+
+
+def _wrap_select_query_with_column(
+    select_query: ast.SelectQuery,
+    source_column: str,
+    target_alias: str,
+    *,
+    keep_distinct: bool = False,
+) -> None:
+    """Wrap `select_query` in `SELECT <source_column> AS <target_alias> FROM (<select_query>)` in place.
+
+    Collapsing `select_query.select` to a single column in place strips sibling SELECT aliases and
+    grouping columns, which breaks queries whose GROUP BY, HAVING, WHERE, bounded ORDER BY, or
+    LIMIT BY clauses reference those columns or aliases. Wrapping in an outer SELECT preserves the
+    inner query's column list and semantics while projecting only the target column, and keeps CTEs
+    on the outer node so root CTEs remain visible across UNION branches.
+    """
+    inner = copy.copy(select_query)
+    if not (keep_distinct or _is_bounded(inner)):
+        inner.distinct = None
+    inner.ctes = None
+    # `print_cohort_hogql_query` picks the last select expression named `source_column`. A dotted field such
+    # as `person.id` has no output name the outer query can select, so only that expression gets a unique alias.
+    source_name = source_column
+    select = list(inner.select)
+    selected_index = max(i for i, expr in enumerate(select) if _select_expr_name(expr) == source_column)
+    selected = select[selected_index]
+    if isinstance(selected, ast.Field) and len(selected.chain) > 1:
+        source_name = f"__cohort_{source_column}"
+        taken = {_select_expr_name(expr) for expr in select}
+        while source_name in taken:
+            source_name = f"_{source_name}"
+        select[selected_index] = ast.Alias(alias=source_name, expr=selected)
+    inner.select = select
+
+    wrapper = ast.SelectQuery(
+        select=[ast.Alias(alias=target_alias, expr=ast.Field(chain=[source_name]))],
+        select_from=ast.JoinExpr(table=inner),
+        ctes=select_query.ctes,
+    )
+    for field in dataclasses.fields(ast.SelectQuery):
+        setattr(select_query, field.name, getattr(wrapper, field.name))
+
+
+def _select_columns(select_query: ast.SelectQuery) -> dict[str, ast.Expr]:
+    columns: dict[str, ast.Expr] = {}
+    for expr in select_query.select:
+        if isinstance(expr, ast.Alias):
+            columns[expr.alias] = expr.expr
+        elif isinstance(expr, ast.Field):
+            columns[str(expr.chain[-1])] = expr
+    return columns
+
+
+def _is_aggregating_or_multi_column(select_query: ast.SelectQuery) -> bool:
+    return bool(
+        select_query.group_by
+        or select_query.having
+        or select_query.group_by_mode == "all"
+        or len(select_query.select) > 1
+    )
+
+
+def _selects_distinct_id_only(select_query: ast.SelectQuery) -> bool:
+    columns = _select_columns(select_query)
+    return "distinct_id" in columns and not any(name in columns for name in ("person_id", "actor_id", "id"))
+
+
 def print_cohort_hogql_query(cohort: Cohort, hogql_context: HogQLContext, *, team: Team) -> str:
     from posthog.hogql_queries.query_runner import get_query_runner
 
@@ -450,59 +664,61 @@ def print_cohort_hogql_query(cohort: Cohort, hogql_context: HogQLContext, *, tea
     uses_distinct_id = False
     uses_actor_id = False
 
+    queries_under_bounded_set = _select_queries_under_bounded_set(query)
+
+    # Every branch of a UNION must resolve `distinct_id` the same way, so one grouped or multi-column
+    # `distinct_id` branch sends all `distinct_id` branches through the person_distinct_id2 lookup.
+    union_resolves_distinct_ids = any(
+        _selects_distinct_id_only(select_query) and _is_aggregating_or_multi_column(select_query)
+        for select_query in extract_select_queries(query)
+    )
+
     for select_query in extract_select_queries(query):
         # Positional GROUP BY/ORDER BY ordinals (e.g. `GROUP BY 2`) reference the Nth SELECT
-        # expression. We're about to collapse the SELECT list down to a single actor column,
-        # which leaves those ordinals pointing past the end of the new one-column list, so
+        # expression. The events and persons branches replace that SELECT list with a single actor
+        # column, which leaves those ordinals pointing past the end of the new one-column list, so
         # ClickHouse rejects the query with an out-of-bounds positional argument error. Inline
-        # the referenced expression now so the reference survives the collapse.
+        # the referenced expressions now so the references survive if those branches collapse the list.
         _inline_positional_references(select_query)
 
         # Ordering is meaningless for an unbounded cohort, and an ORDER BY that references a
-        # computed select alias (e.g. `ai_active_days`) would dangle once we collapse the
-        # SELECT to just the actor column below, breaking HogQL resolution. Drop it — but only
-        # when the query is unbounded. With a LIMIT/OFFSET the ordering decides which rows
-        # survive, so dropping it would silently make membership a non-deterministic subset;
-        # keep both so a bounded "top N" cohort stays deterministic.
-        is_bounded = (
-            select_query.limit is not None or select_query.offset is not None or select_query.limit_by is not None
-        )
-        if not is_bounded:
+        # computed select alias (e.g. `ai_active_days`) would dangle if the events or persons
+        # branch replaces the SELECT with just the actor column, breaking HogQL resolution. Drop
+        # it — but only when the query is unbounded. With a LIMIT/OFFSET the ordering decides
+        # which rows survive, so dropping it would silently make membership a non-deterministic
+        # subset; keep both so a bounded "top N" cohort stays deterministic.
+        if not _is_bounded(select_query):
             select_query.order_by = None
 
-        columns: dict[str, ast.Expr] = {}
-
-        for expr in select_query.select:
-            if isinstance(expr, ast.Alias):
-                columns[expr.alias] = expr.expr
-            elif isinstance(expr, ast.Field):
-                columns[str(expr.chain[-1])] = expr
-
-        column: ast.Expr | None = columns.get("person_id") or columns.get("actor_id") or columns.get("id")
-        if isinstance(column, ast.Alias):
-            select_query.select = [ast.Alias(expr=column.expr, alias="actor_id")]
-            uses_actor_id = True
-        elif isinstance(column, ast.Field):
-            select_query.select = [ast.Alias(expr=column, alias="actor_id")]
-            uses_actor_id = True
-        else:
-            # Support the most common use cases
-            table = select_query.select_from.table if select_query.select_from else None
-            if isinstance(table, ast.Field) and table.chain[-1] == "events":
-                select_query.select = [ast.Alias(expr=ast.Field(chain=["person", "id"]), alias="actor_id")]
-                uses_actor_id = True
-            elif isinstance(table, ast.Field) and table.chain[-1] == "persons":
-                select_query.select = [ast.Alias(expr=ast.Field(chain=["id"]), alias="actor_id")]
-                uses_actor_id = True
+        columns = _select_columns(select_query)
+        actor_column = next((name for name in ("person_id", "actor_id", "id") if name in columns), None)
+        distinct_id_column = columns.get("distinct_id")
+        table = select_query.select_from.table if select_query.select_from else None
+        is_aggregating_or_multi_column = _is_aggregating_or_multi_column(select_query)
+        if actor_column is not None:
+            if is_aggregating_or_multi_column:
+                _wrap_select_query_with_column(
+                    select_query, actor_column, "actor_id", keep_distinct=id(select_query) in queries_under_bounded_set
+                )
             else:
-                # Check if we have a distinct_id column
-                distinct_id_column = columns.get("distinct_id")
-                if distinct_id_column is not None:
-                    # Use distinct_id and mark that we need to resolve it to person_id
-                    select_query.select = [ast.Alias(expr=distinct_id_column, alias="distinct_id")]
-                    uses_distinct_id = True
-                else:
-                    raise ValueError("Could not find a person_id, actor_id, id, or distinct_id column in the query")
+                select_query.select = [ast.Alias(expr=columns[actor_column], alias="actor_id")]
+            uses_actor_id = True
+        elif distinct_id_column is not None and (is_aggregating_or_multi_column or union_resolves_distinct_ids):
+            _wrap_select_query_with_column(
+                select_query, "distinct_id", "distinct_id", keep_distinct=id(select_query) in queries_under_bounded_set
+            )
+            uses_distinct_id = True
+        elif isinstance(table, ast.Field) and table.chain[-1] == "events":
+            select_query.select = [ast.Alias(expr=ast.Field(chain=["person", "id"]), alias="actor_id")]
+            uses_actor_id = True
+        elif isinstance(table, ast.Field) and table.chain[-1] == "persons":
+            select_query.select = [ast.Alias(expr=ast.Field(chain=["id"]), alias="actor_id")]
+            uses_actor_id = True
+        elif distinct_id_column is not None:
+            select_query.select = [ast.Alias(expr=distinct_id_column, alias="distinct_id")]
+            uses_distinct_id = True
+        else:
+            raise ValueError("Could not find a person_id, actor_id, id, or distinct_id column in the query")
 
     # Check for mixed ID types in UNION queries
     if uses_distinct_id and uses_actor_id:
@@ -515,8 +731,10 @@ def print_cohort_hogql_query(cohort: Cohort, hogql_context: HogQLContext, *, tea
     hogql_context.limit_top_select = False
     create_default_modifiers_for_team(team, hogql_context.modifiers)
 
-    # Apply HogQL global settings to ensure consistency with regular queries
-    settings = HogQLGlobalSettings()
+    # The HogQL default of 0 would override the spill threshold the caller sets on the ClickHouse client.
+    settings = HogQLGlobalSettings(
+        max_execution_time=COHORT_QUERY_TIMEOUT_SECONDS, max_bytes_before_external_group_by=None
+    )
 
     # If we're using distinct_id, wrap the query to resolve to person_id
     if uses_distinct_id:
@@ -525,6 +743,9 @@ def print_cohort_hogql_query(cohort: Cohort, hogql_context: HogQLContext, *, tea
 
         # Format settings as key=value pairs
         settings_pairs = {k: str(v) for k, v in settings.model_dump().items() if v is not None}
+        settings_pairs.update(
+            {key: str(value) for key, value in events_read_settings(hogql_context.uses_new_events_schema()).items()}
+        )
         settings_clause = ""
         if settings_pairs:
             settings_str = ", ".join([f"{key}={value}" for key, value in settings_pairs.items()])
@@ -601,6 +822,11 @@ def _trim_trailing_settings(sql: str) -> str:
     return sql[: sql.rfind("SETTINGS")]
 
 
+# Every INSERT creates a new part. Callers that add a few people per call, such as a workflow step that runs once
+# per person, would create one part per person, so ClickHouse buffers small inserts into shared parts instead.
+STATIC_COHORT_ASYNC_INSERT_MAX_ROWS = 100
+
+
 def insert_static_cohort(person_uuids: Sequence[Optional[uuid.UUID]], cohort_id: int, *, team_id: int):
     tag_queries(
         product=ProductKey.COHORTS,
@@ -619,11 +845,23 @@ def insert_static_cohort(person_uuids: Sequence[Optional[uuid.UUID]], cohort_id:
         }
         for person_uuid in person_uuids
     ]
-    sync_execute(INSERT_PERSON_STATIC_COHORT, persons)
+    # wait_for_async_insert returns only after the buffer is flushed, so a failed write still raises and a
+    # following membership read sees the row.
+    insert_settings = (
+        {"async_insert": 1, "wait_for_async_insert": 1} if len(persons) <= STATIC_COHORT_ASYNC_INSERT_MAX_ROWS else None
+    )
+    sync_execute(INSERT_PERSON_STATIC_COHORT, persons, settings=insert_settings)
 
 
 def remove_person_from_static_cohort(person_uuid: uuid.UUID, cohort_id: int, *, team_id: int):
-    """Remove a person from a static cohort in ClickHouse.
+    remove_people_from_static_cohort([person_uuid], cohort_id, team_id=team_id)
+
+
+def remove_people_from_static_cohort(
+    person_uuids: Sequence[uuid.UUID], cohort_id: int, *, team_id: int, wait_for_local_replica: bool = False
+):
+    """Remove people from a static cohort in ClickHouse, in one mutation. A delete per person can pass the table's
+    limit on unfinished mutations.
 
     Uses DELETE FROM with mutations_sync=0 and lightweight_deletes_sync=0 to avoid replica
     synchronization issues when some replicas are inactive. In tests, uses synchronous mutations
@@ -644,6 +882,12 @@ def remove_person_from_static_cohort(person_uuid: uuid.UUID, cohort_id: int, *, 
             "mutations_sync": "2",
             "lightweight_deletes_sync": "2",
         }
+    elif wait_for_local_replica:
+        # A person added back right after a queued delete would be lost when the delete ran.
+        ch_settings = {
+            "mutations_sync": "1",
+            "lightweight_deletes_sync": "1",
+        }
     else:
         # Use async mutations in production to avoid replica sync issues
         ch_settings = {
@@ -654,7 +898,7 @@ def remove_person_from_static_cohort(person_uuid: uuid.UUID, cohort_id: int, *, 
     sync_execute(
         DELETE_PERSON_FROM_STATIC_COHORT,
         {
-            "person_id": str(person_uuid),
+            "person_ids": [str(person_uuid) for person_uuid in person_uuids],
             "cohort_id": cohort_id,
             "team_id": team_id,
         },
@@ -671,9 +915,7 @@ def get_static_cohort_size(
     return count_cohort_members(team_id=team_id, cohort_id=cohort_id, consistency=consistency)
 
 
-def recalculate_cohortpeople(
-    cohort: Cohort, pending_version: int, *, initiating_user_id: Optional[int]
-) -> Optional[int]:
+def recalculate_cohortpeople(cohort: Cohort, pending_version: int, *, initiating_user_id: Optional[int]) -> int:
     """
     Recalculate cohort people for all environments of the project.
     NOTE: Currently, this only returns the count for the team where the cohort was created. Instead, it should return for all teams.
@@ -685,13 +927,12 @@ def recalculate_cohortpeople(
         tag_queries(user_id=initiating_user_id)
     for team in relevant_teams:
         tag_queries(team_id=team.id)
-        _recalculate_cohortpeople_for_team(cohort, pending_version, team)
-        count: Optional[int]
+        # The count of a dynamic cohort is the number of rows its insert wrote. A second query that counts the
+        # rows can reach a replica that has not received them yet, and the cohort then publishes a count of 0.
+        count = _recalculate_cohortpeople_for_team(cohort, pending_version, team)
         if cohort.is_static:
             count = get_static_cohort_size(cohort_id=cohort.id, team_id=team.id)
-        else:
-            count = get_cohort_size(cohort, override_version=pending_version, team_id=team.id)
-        count_by_team_id[team.id] = count if count is not None else 0
+        count_by_team_id[team.id] = count
 
     return count_by_team_id[cohort.team_id]
 
@@ -727,11 +968,13 @@ def hogql_cohort_subquery_sql(
     *,
     team: Team,
     bypass_warehouse_access_control: bool = False,
+    bypass_property_access_control: bool = False,
 ) -> tuple[str, HogQLContext]:
     from posthog.hogql_queries.hogql_cohort_query import HogQLCohortQuery
 
     executor = HogQLCohortQuery(cohort=cohort, team=team).get_query_executor(
-        bypass_warehouse_access_control=bypass_warehouse_access_control
+        bypass_warehouse_access_control=bypass_warehouse_access_control,
+        bypass_property_access_control=bypass_property_access_control,
     )
     sql, hogql_context = executor.generate_clickhouse_sql()
 
@@ -742,6 +985,7 @@ def _recalculate_cohortpeople_for_team_hogql(
     cohort: Cohort, pending_version: int, team: Team, history: CohortCalculationHistory
 ) -> int:
     cohort_params: dict[str, Any]
+    hogql_context: HogQLContext | None = None
     if cohort.is_static:
         cohort_query, cohort_params = format_static_cohort_query(cohort, 0, prepend="")
     elif not cohort.properties.values:
@@ -752,14 +996,20 @@ def _recalculate_cohortpeople_for_team_hogql(
         history.save(update_fields=["finished_at", "count", "error", "error_code"])
         return 0
     else:
-        # SECURITY-SENSITIVE: recalculation always executes without warehouse access control.
+        # SECURITY-SENSITIVE: recalculation always executes without warehouse or property access control.
         # It is internal maintenance of a team-owned definition with no acting user - access is
         # enforced when the filters are saved (CohortSerializer), and failing here would only
         # silently freeze the cohort's membership.
-        cohort_query, hogql_context = hogql_cohort_subquery_sql(cohort, team=team, bypass_warehouse_access_control=True)
+        cohort_query, hogql_context = hogql_cohort_subquery_sql(
+            cohort, team=team, bypass_warehouse_access_control=True, bypass_property_access_control=True
+        )
         cohort_params = hogql_context.values
 
-    recalculate_cohortpeople_sql = RECALCULATE_COHORT_BY_ID.format(cohort_filter=cohort_query)
+    # Group the member IDs so that the number of rows the insert writes is the number of distinct people.
+    # A static cohort's count comes from personhog, so its insert is not grouped.
+    recalculate_cohortpeople_sql = RECALCULATE_COHORT_BY_ID.format(
+        cohort_filter=cohort_query, group_by="" if cohort.is_static else "GROUP BY id"
+    )
 
     def execute_query():
         tag_queries(
@@ -776,14 +1026,15 @@ def _recalculate_cohortpeople_for_team_hogql(
         settings.pop("readonly", None)
         settings.update(
             {
-                "max_execution_time": COHORT_QUERY_TIMEOUT_SECONDS,
-                "send_timeout": COHORT_QUERY_TIMEOUT_SECONDS,
-                "receive_timeout": COHORT_QUERY_TIMEOUT_SECONDS,
+                **COHORT_QUERY_TIMEOUT_SETTINGS,
                 "optimize_on_insert": 0,
-                "max_bytes_ratio_before_external_group_by": 0.5,
-                "max_bytes_ratio_before_external_sort": 0.5,
+                **COHORT_QUERY_SPILL_SETTINGS,
             }
         )
+        if hogql_context is not None:
+            settings.update(events_read_settings(hogql_context.uses_new_events_schema()))
+            if hogql_context.cap_flag_call_memory:
+                cap_flag_call_memory_settings(settings)
 
         return sync_execute(
             recalculate_cohortpeople_sql,
@@ -806,37 +1057,12 @@ def _recalculate_cohortpeople_for_team_hogql(
         query=recalculate_cohortpeople_sql,
     )
 
-    if history:
-        history.finished_at = query_end_time
-        if isinstance(result, list) and len(result) == 0:
-            history.count = 0
-        else:
-            history.count = result
-
-        history.save(update_fields=["finished_at", "count"])
-
-    return result
-
-
-def get_cohort_size(cohort: Cohort, override_version: Optional[int] = None, *, team_id: int) -> Optional[int]:
-    tag_queries(
-        product=ProductKey.COHORTS, name="get_cohort_size", feature=Feature.COHORT, cohort_id=cohort.pk, team_id=team_id
-    )
-    count_result = sync_execute(
-        GET_COHORT_SIZE_SQL,
-        {
-            "cohort_id": cohort.pk,
-            "version": override_version if override_version is not None else cohort.version,
-            "team_id": team_id,
-        },
-        workload=Workload.OFFLINE,
-        ch_user=ClickHouseUser.COHORTS,
-    )
-
-    if count_result and len(count_result) and len(count_result[0]):
-        return count_result[0][0]
-    else:
-        return None
+    # sync_execute returns the number of rows an insert wrote, or an empty list when it wrote none.
+    count = 0 if result == [] else result
+    history.finished_at = query_end_time
+    history.count = count
+    history.save(update_fields=["finished_at", "count"])
+    return count
 
 
 def simplified_cohort_filter_properties(cohort: Cohort, team: Team, is_negated=False) -> PropertyGroup:
@@ -894,7 +1120,7 @@ def simplified_cohort_filter_properties(cohort: Cohort, team: Team, is_negated=F
                 )
             # :TRICKY: We need to ensure we don't have infinite loops in here
             # guaranteed during cohort creation
-            return Filter(data={"properties": cohort.properties.to_dict()}, team=team).property_groups
+            return expand_cohort_properties(parse_property_group_data(cohort.properties.to_dict()), team)
 
     # We have person properties only
     # TODO: Handle negating a complete property group
@@ -1081,15 +1307,20 @@ def sort_cohorts_topologically(cohort_ids: set[int], seen_cohorts_cache: dict[in
     seen = set()
 
     # build graph (adjacency list)
-    def traverse(cohort):
+    def traverse(cohort: Cohort) -> None:
         # add parent
         dependency_graph[cohort.id] = []
         for prop in cohort.properties.flat:
             if prop.type == "cohort" and not isinstance(prop.value, list):
+                # Legacy and malformed filters can hold non-numeric values like "all"; skip them so one bad cohort can't fail the sort.
+                try:
+                    child_id = int(prop.value)
+                except (ValueError, TypeError):
+                    continue
                 # add child
-                dependency_graph[cohort.id].append(int(prop.value))
+                dependency_graph[cohort.id].append(child_id)
 
-                neighbor_cohort = seen_cohorts_cache.get(int(prop.value))
+                neighbor_cohort = seen_cohorts_cache.get(child_id)
                 if not neighbor_cohort:
                     continue
 
@@ -1137,9 +1368,19 @@ def insert_actors_into_cohort_by_query(
     context: HogQLContext,
     *,
     team_id: int,
-):
+) -> int:
+    """Return how many rows the insert wrote."""
     tag_queries(product=ProductKey.COHORTS, feature=Feature.COHORT)
-    sync_execute(
+    settings: dict[str, Any] = {
+        **COHORT_QUERY_TIMEOUT_SETTINGS,
+        **COHORT_QUERY_SPILL_SETTINGS,
+        # A SELECT compiled from cohort filters arrives without its SETTINGS clause (hogql_cohort_subquery_sql
+        # trims it so the query can be embedded), so the native read settings travel on the INSERT.
+        **events_read_settings(context.uses_new_events_schema()),
+    }
+    if context.cap_flag_call_memory:
+        cap_flag_call_memory_settings(settings)
+    written = sync_execute(
         INSERT_COHORT_ALL_PEOPLE_THROUGH_PERSON_ID.format(cohort_table=PERSON_STATIC_COHORT_TABLE, query=query),
         {
             "cohort_id": cohort.pk,
@@ -1148,15 +1389,21 @@ def insert_actors_into_cohort_by_query(
             **context.values,
             **params,
         },
+        settings=settings,
+        workload=Workload.OFFLINE,
+        ch_user=ClickHouseUser.COHORTS,
+        team_id=team_id,
     )
+    # sync_execute returns the written row count for an insert that wrote rows, and an empty result otherwise.
+    return written if isinstance(written, int) else 0
 
 
-def insert_cohort_query_actors_into_ch(cohort: Cohort, *, team: Team):
+def insert_cohort_query_actors_into_ch(cohort: Cohort, *, team: Team) -> int:
     # SECURITY-SENSITIVE: background population from the cohort's saved source query, with no
     # acting user - the query was run by its author when they created the cohort from it.
     context = HogQLContext(enable_select_queries=True, team_id=team.id, bypass_warehouse_access_control=True)
     query = print_cohort_hogql_query(cohort, context, team=team)
-    insert_actors_into_cohort_by_query(cohort, query, {}, context, team_id=team.id)
+    return insert_actors_into_cohort_by_query(cohort, query, {}, context, team_id=team.id)
 
 
 def build_static_cohort_filters_query(cohort: Cohort, *, team: Team) -> tuple[str, dict[str, Any], HogQLContext]:
@@ -1164,48 +1411,98 @@ def build_static_cohort_filters_query(cohort: Cohort, *, team: Team) -> tuple[st
     # it's being populated for the first time, so we evaluate the criteria rather than reading the
     # (still-empty) static cohort table — HogQLCohortQuery builds from cohort.properties regardless of is_static.
     # SECURITY-SENSITIVE: background population of a saved, team-owned definition with no acting
-    # user - warehouse access is enforced when the definition is saved (CohortSerializer).
-    cohort_query, hogql_context = hogql_cohort_subquery_sql(cohort, team=team, bypass_warehouse_access_control=True)
+    # user - warehouse and property access are enforced when the definition is saved (CohortSerializer).
+    cohort_query, hogql_context = hogql_cohort_subquery_sql(
+        cohort, team=team, bypass_warehouse_access_control=True, bypass_property_access_control=True
+    )
 
     # Params live on hogql_context.values, which the consumer already spreads — pass {} to avoid spreading twice.
     return f"SELECT id AS actor_id FROM ({cohort_query})", {}, hogql_context
 
 
-def insert_cohort_filter_actors_into_ch(cohort: Cohort, *, team: Team):
+def insert_cohort_filter_actors_into_ch(cohort: Cohort, *, team: Team) -> int:
     query, params, context = build_static_cohort_filters_query(cohort, team=team)
-    insert_actors_into_cohort_by_query(cohort, query, params, context, team_id=team.id)
+    return insert_actors_into_cohort_by_query(cohort, query, params, context, team_id=team.id)
 
 
-def insert_cohort_people_into_pg(cohort: Cohort, *, team_id: int):
+def insert_cohort_people_into_pg(
+    cohort: Cohort, *, team_id: int, min_rows: int = 0, written_since: str | None = None
+) -> None:
+    """Copy the cohort's ClickHouse rows to Postgres.
+
+    `min_rows` is how many rows the caller just wrote to ClickHouse. Each query can land on a different replica, and
+    a replica that has not received the write yet reads as a smaller cohort, so the copy repeats until it has seen them.
+    `written_since` is a `_timestamp` from before that write. Only rows at or after it count, because a cohort's
+    existing members can otherwise reach `min_rows` on a replica that has none of the new rows. Passing it also
+    clears the removal marks of the members those rows add back, so a repair, which must keep the marks, leaves it out.
+    """
+    try:
+        for wait_seconds in (*STATIC_COHORT_READ_BACK_WAITS_SECONDS, None):
+            new_rows_read = _copy_static_cohort_rows_to_pg(cohort, team_id=team_id, written_since=written_since)
+            if new_rows_read >= min_rows:
+                return
+            if wait_seconds is None:
+                raise StaticCohortReadBackIncomplete(
+                    f"Read {new_rows_read} of {min_rows} rows written to static cohort {cohort.pk}"
+                )
+            time.sleep(wait_seconds)
+    finally:
+        cohort._refresh_count(team_id=team_id)
+
+
+def _copy_static_cohort_rows_to_pg(cohort: Cohort, *, team_id: int, written_since: str | None) -> int:
+    """Return how many of the copied rows have a `_timestamp` at or after `written_since`."""
     from posthog.helpers.batch_iterators import CursorBatchIterator
+
+    from products.cohorts.backend.static_reconciliation import clear_static_cohort_member_removals_written_after
 
     tag_queries(product=ProductKey.COHORTS, feature=Feature.COHORT)
 
     CH_PAGE_SIZE = 10_000
+    new_rows_read = 0
 
     # Use cursor-based pagination to stream from ClickHouse in pages instead of
     # loading all rows into memory at once. Cursor-based avoids the O(n²) cost
     # of LIMIT/OFFSET where later pages must scan and discard all preceding rows.
     def fetch_batch(cursor: str, batch_size: int) -> tuple[list[str], str]:
+        nonlocal new_rows_read
         # nosemgrep: clickhouse-fstring-param-audit - table name from constant, values parameterized
         rows = sync_execute(
-            f"SELECT DISTINCT person_id FROM {PERSON_STATIC_COHORT_TABLE} WHERE team_id = %(team_id)s AND cohort_id = %(cohort_id)s AND person_id > %(cursor)s ORDER BY person_id LIMIT %(limit)s",
+            f"SELECT person_id, max(_timestamp) >= %(written_since)s, toUnixTimestamp(max(_timestamp)) FROM {PERSON_STATIC_COHORT_TABLE} WHERE team_id = %(team_id)s AND cohort_id = %(cohort_id)s AND person_id > %(cursor)s GROUP BY person_id ORDER BY person_id LIMIT %(limit)s",
             {
                 "cohort_id": cohort.pk,
                 "team_id": team_id,
                 "cursor": cursor,
                 "limit": batch_size,
+                "written_since": written_since or "1970-01-01 00:00:00",
             },
+            # The table is sorted by person_id within a cohort, so this streams the GROUP BY instead of
+            # holding every remaining person_id in a hash table.
+            settings={"optimize_aggregation_in_order": 1},
+            workload=Workload.OFFLINE,
+            ch_user=ClickHouseUser.COHORTS,
+            team_id=team_id,
         )
         if not rows:
             return [], cursor
+        new_rows_read += sum(1 for _, is_written_since, _ in rows if is_written_since)
+        if written_since is not None:
+            clear_static_cohort_member_removals_written_after(
+                cohort_id=cohort.pk, written_at={str(person_id): written_at for person_id, _, written_at in rows}
+            )
         items = [str(r[0]) for r in rows]
         return items, items[-1]
 
     batch_iterator = CursorBatchIterator(
         fetch_batch, CH_PAGE_SIZE, initial_cursor="00000000-0000-0000-0000-000000000000"
     )
-    cohort._insert_users_list_with_batching(batch_iterator, insert_in_clickhouse=False, team_id=team_id)
+    # raise_on_error hands a partial sync to the caller instead of reporting success, which is
+    # what lets the population tasks retry it. The caller also owns the cohort's state: a pass that
+    # read too few rows must not mark it finished while another pass is coming.
+    cohort._insert_users_list_with_batching(
+        batch_iterator, insert_in_clickhouse=False, team_id=team_id, raise_on_error=True, save_state=False
+    )
+    return new_rows_read
 
 
 # ── Cohort membership operations (Postgres / personhog) ───────────────
@@ -1380,6 +1677,51 @@ def delete_cohort_member(team_id: int, cohort_id: int, person_id: int) -> bool:
         "delete_cohort_member",
         lambda: _delete_cohort_member_via_personhog(cohort_id, person_id),
     )
+
+
+_GET_PERSONS_MAX_IDS = 250
+_REMOVE_MEMBERS_CHUNK_SIZE = 10_000
+
+
+def remove_static_cohort_members(team_id: int, cohort_id: int, person_ids: Sequence[int]) -> None:
+    """Remove people from a static cohort, from ClickHouse first and then Postgres.
+
+    Postgres keeps them until ClickHouse no longer does, so a retry after a failure finds them again.
+    """
+    from posthog.personhog_client.client import get_personhog_client, personhog_call
+    from posthog.personhog_client.proto import DeleteCohortMembersByPersonIdsRequest, GetPersonsRequest
+
+    from products.cohorts.backend.models.cohort import Cohort
+
+    if not person_ids or not Cohort.objects.filter(id=cohort_id, team_id=team_id).exists():
+        return
+
+    client = get_personhog_client()
+    if client is None:
+        raise RuntimeError("personhog client not configured")
+
+    def person_uuids() -> list[uuid.UUID]:
+        uuids: list[uuid.UUID] = []
+        for start in range(0, len(person_ids), _GET_PERSONS_MAX_IDS):
+            ids = list(person_ids[start : start + _GET_PERSONS_MAX_IDS])
+            response = client.get_persons(GetPersonsRequest(team_id=team_id, person_ids=ids))
+            uuids.extend(uuid.UUID(person.uuid) for person in response.persons)
+        return uuids
+
+    uuids = personhog_call("get_persons", person_uuids)
+    for start in range(0, len(uuids), _REMOVE_MEMBERS_CHUNK_SIZE):
+        remove_people_from_static_cohort(
+            uuids[start : start + _REMOVE_MEMBERS_CHUNK_SIZE], cohort_id, team_id=team_id, wait_for_local_replica=True
+        )
+
+    def delete_members() -> None:
+        for start in range(0, len(person_ids), _REMOVE_MEMBERS_CHUNK_SIZE):
+            ids = list(person_ids[start : start + _REMOVE_MEMBERS_CHUNK_SIZE])
+            client.delete_cohort_members_by_person_ids(
+                DeleteCohortMembersByPersonIdsRequest(cohort_id=cohort_id, person_ids=ids)
+            )
+
+    personhog_call("delete_cohort_members_by_person_ids", delete_members)
 
 
 _DELETE_BULK_MAX_ITERATIONS = 10_000

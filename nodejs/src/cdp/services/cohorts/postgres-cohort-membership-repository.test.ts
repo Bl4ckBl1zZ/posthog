@@ -38,25 +38,62 @@ describe('PostgresCohortMembershipRepository', () => {
         repository = new PostgresCohortMembershipRepository(postgres)
     })
 
-    it('returns the cohorts the person is currently in, scoped to the team', async () => {
-        const teamId = 2
-        const personUuid = new UUIDT().toString()
-        await insertCohortMemberships(postgres, [
-            { team_id: teamId, cohort_id: 101, person_id: personUuid, in_cohort: true },
-            { team_id: teamId, cohort_id: 102, person_id: personUuid, in_cohort: false }, // person left
-            { team_id: teamId + 1, cohort_id: 103, person_id: personUuid, in_cohort: true }, // another team, must not leak
-            { team_id: teamId, cohort_id: 104, person_id: personUuid, in_cohort: true },
-        ])
+    it.each([
+        ['every cohort', undefined, [101, 104]],
+        ['only the asked cohorts', [101, 102, 103, 999], [101]],
+    ])(
+        'returns the cohorts the person is currently in, scoped to the team, reading %s',
+        async (_name, cohortIds, expected) => {
+            const teamId = 2
+            const personUuid = new UUIDT().toString()
+            await insertCohortMemberships(postgres, [
+                { team_id: teamId, cohort_id: 101, person_id: personUuid, in_cohort: true },
+                { team_id: teamId, cohort_id: 102, person_id: personUuid, in_cohort: false }, // person left
+                { team_id: teamId + 1, cohort_id: 103, person_id: personUuid, in_cohort: true }, // another team, must not leak
+                { team_id: teamId, cohort_id: 104, person_id: personUuid, in_cohort: true },
+            ])
 
-        const result = await repository.getMemberCohortIds(teamId, personUuid)
+            const result = await repository.getMemberCohortIds(teamId, personUuid, cohortIds)
 
-        expect(result.sort()).toEqual([101, 104])
-    })
+            expect(result.sort()).toEqual(expected)
+        }
+    )
 
     it('returns an empty set for a person the pipeline never wrote a row for', async () => {
         const result = await repository.getMemberCohortIds(2, new UUIDT().toString())
 
         expect(result).toEqual([])
+    })
+
+    it.each([
+        ['in the cohort', 101, undefined, { inCohort: true, caughtUp: null }],
+        ['out of the cohort', 102, undefined, { inCohort: false, caughtUp: null }],
+        ['without a row in the cohort', 105, undefined, null],
+        ['in the cohort only for another team', 103, undefined, null],
+        ['whose row is at the asked version', 102, '2026-10-20 10:00:00.000000', { inCohort: false, caughtUp: true }],
+        [
+            'whose row is older than the asked version',
+            102,
+            '2026-10-20 10:00:00.000001',
+            { inCohort: false, caughtUp: false },
+        ],
+        ['whose row has no version stamp', 101, '2026-10-20 10:00:00.000000', { inCohort: true, caughtUp: null }],
+    ])('reads one cohort membership for a person %s', async (_name, cohortId, sinceVersion, expected) => {
+        const teamId = 2
+        const personUuid = new UUIDT().toString()
+        await insertCohortMemberships(postgres, [
+            { team_id: teamId, cohort_id: 101, person_id: personUuid, in_cohort: true },
+            {
+                team_id: teamId,
+                cohort_id: 102,
+                person_id: personUuid,
+                in_cohort: false,
+                version: '2026-10-20 10:00:00.000000',
+            },
+            { team_id: teamId + 1, cohort_id: 103, person_id: personUuid, in_cohort: true },
+        ])
+
+        expect(await repository.getCohortMembership(teamId, personUuid, cohortId, sinceVersion)).toEqual(expected)
     })
 
     it('rejects with a retriable timeout error when the lookup hangs', async () => {

@@ -15,7 +15,6 @@ import {
 } from 'kea'
 import { router, urlToAction } from 'kea-router'
 import { subscriptions } from 'kea-subscriptions'
-import { delay } from 'kea-test-utils'
 import posthog from 'posthog-js'
 import { ReplayPlugin, Replayer, playerConfig } from 'posthog-js/rrweb'
 import { EventType, IncrementalSource, eventWithTime } from 'posthog-js/rrweb-types'
@@ -25,25 +24,38 @@ import { RefObject } from 'react'
 import { lemonToast } from '@posthog/lemon-ui'
 import {
     AudioMuteReplayerPlugin,
+    BLOCKED_ELEMENT_STYLE_RULE,
     COMMON_REPLAYER_CONFIG,
+    speedDependentStyleRules,
     CanvasReplayerPlugin,
-    CorsPlugin,
+    createCorsPlugin,
     SnapshotStore,
     createHLSPlayerPlugin,
 } from '@posthog/replay-shared'
 
 import api from 'lib/api'
 import { exportsLogic } from 'lib/components/ExportButton/exportsLogic'
+import { preloadRichContent } from 'lib/components/RichContentEditor/LazyRichContent'
+import { FEATURE_FLAGS } from 'lib/constants'
 import { dayjs, now } from 'lib/dayjs'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
+import { preflightLogic } from 'lib/logic/preflightLogic'
 import { findLastIndex } from 'lib/utils/arrays'
-import { downloadFile } from 'lib/utils/dom'
+import { delay } from 'lib/utils/async'
+import { downloadFile, uuid } from 'lib/utils/dom'
 import { clamp } from 'lib/utils/numbers'
 import { objectsEqual } from 'lib/utils/objects'
+import { openAiPrompt } from 'lib/utils/openAiPrompt'
 import { openBillingPopupModal } from 'scenes/billing/BillingPopup'
-import { preflightLogic } from 'scenes/PreflightCheck/preflightLogic'
+import { maxGlobalLogic } from 'scenes/max/maxGlobalLogic'
 import { playerCommentModel } from 'scenes/session-recordings/player/commenting/playerCommentModel'
 import { sessionPlayerModalLogic } from 'scenes/session-recordings/player/modal/sessionPlayerModalLogic'
+import { debugReplayChatLogic } from 'scenes/session-recordings/player/player-meta/debugReplayChatLogic'
+import { buildDebugReplayData } from 'scenes/session-recordings/player/player-meta/debugReplayData'
+import {
+    buildDebugReplayDataContextItem,
+    debugReplayFileName,
+} from 'scenes/session-recordings/player/player-meta/debugReplayPrompt'
 import {
     isWithinIngestionGracePeriod,
     SessionRecordingDataCoordinatorLogicProps,
@@ -53,9 +65,21 @@ import { MatchingEventsMatchType } from 'scenes/session-recordings/playlist/sess
 import { urls } from 'scenes/urls'
 import { userLogic } from 'scenes/userLogic'
 
-import { AvailableFeature, ExporterFormat, RecordingSegment, SessionPlayerData, SessionPlayerState } from '~/types'
+import { MAX_SIDE_PANEL_ID, type PhaiViewMode } from '~/layout/ai/aiPanelIds'
+import { AttachedContextItem } from '~/layout/ai/attachedContext'
+import { attachedContextLogic } from '~/layout/ai/attachedContextLogic'
+import { runnerPanelLogic } from '~/layout/ai/runnerPanelLogic'
+import { sidePanelStateLogic } from '~/layout/navigation-3000/sidepanel/sidePanelStateLogic'
+import {
+    AvailableFeature,
+    ExporterFormat,
+    RecordingSegment,
+    SessionPlayerData,
+    SessionPlayerState,
+    SidePanelTab,
+} from '~/types'
 
-import { analysisNudgeLogic } from 'products/replay_vision/frontend/logics/analysisNudgeLogic'
+import { ATTACHMENT_MAX_SIZE_BYTES, composerAttachmentsLogic } from 'products/posthog_ai/frontend/api/logics'
 import {
     MAX_REPLAY_IFRAME_HTML_CHARS,
     ReplayIframeData,
@@ -63,6 +87,7 @@ import {
     persistReplayIframeData,
 } from 'products/web_analytics/frontend/heatmaps/replayIframeData'
 
+import type { PendingAttachment } from '../../../../../products/posthog_ai/frontend/utils/attachments'
 import type { FeatureFlagsSet } from '../../../lib/logic/featureFlagLogic'
 import type { PreflightStatus, SessionRecordingSnapshotSource, SessionRecordingType, UserType } from '../../../types'
 import { deletedRecordingsLogic } from '../deletedRecordingsLogic'
@@ -73,8 +98,10 @@ import {
     type playerCommentOverlayLogicType,
 } from './commenting/playerFrameCommentOverlayLogic'
 import { clipWindowSeconds } from './controller/clipRange'
+import { getPlayerFrameLoadDiagnostics } from './playerFrameLoadDiagnostics'
 import { playerSettingsLogic } from './playerSettingsLogic'
 import { snapshotDataLogic } from './snapshotDataLogic'
+import type { SnapshotLoadErrorKind } from './snapshotDataLogic'
 import {
     addAssetError,
     DoctorDiagnostics,
@@ -83,6 +110,7 @@ import {
     GroupedAssetErrors,
     ResourceErrorDetails,
 } from './utils/asset-error-grouping'
+import { parseDeepLinkTime } from './utils/deep-link-time'
 import { makeLogger, makeNoOpLogger } from './utils/player-logging'
 import { deleteRecording } from './utils/playerUtils'
 import { initialFrameState, resolveFrameTimestamp } from './utils/resolve-frame-timestamp'
@@ -93,6 +121,10 @@ const IS_TEST_MODE = process.env.NODE_ENV === 'test'
 export const PLAYBACK_SPEEDS = [0.5, 1, 1.5, 2, 3, 4, 8, 16]
 export const ONE_FRAME_MS = 100 // We don't really have frames but this feels granular enough
 export const ONE_SECOND_MS = 1000
+// A failed frame load is usually transient, so the frame gets a few more chances before the player
+// shows its error.
+const MAX_PLAYER_FRAME_LOAD_RETRIES = 2
+const PLAYER_FRAME_RETRY_DELAY_MS = 1000
 
 export type { ResourceErrorDetails, GroupedAssetErrors, DoctorDiagnostics } from './utils/asset-error-grouping'
 
@@ -105,6 +137,7 @@ export interface PlayerTimeTracking {
 }
 
 export interface RecordingViewedSummaryAnalytics {
+    recording_id?: string
     // how long was the player session mounted for
     viewed_time_ms?: number
     // how long was the video playing for
@@ -137,8 +170,182 @@ export interface Player {
 // WebKit can leave the replay iframe document without a <head> while rrweb rebuilds a full
 // snapshot. rrweb then throws synchronously ("null is not an object") when it sets an attribute
 // on the missing head. Detect that state so a seek can re-init the replayer instead of failing.
+// A gap keeps showing the last page of the window it falls in, or of the loaded window when it falls between windows.
+function windowDrawnAt(segment: RecordingSegment | null, replayerWindowId: number | undefined): number | undefined {
+    if (segment?.kind === 'window') {
+        return segment.windowId
+    }
+    return segment?.kind === 'gap' ? (segment.windowId ?? replayerWindowId) : undefined
+}
+
 function isReplayerDocumentUnavailable(replayer: Replayer | undefined): boolean {
     return !!replayer && !replayer.iframe?.contentDocument?.head
+}
+
+interface RenderedScrollDiagnostic {
+    rendered_doc_scroll_y: number | null
+    rendered_doc_scroll_x: number | null
+    rendered_max_scroll_y: number | null
+    rendered_max_scroll_x: number | null
+    rendered_scrolled_element_count: number | null
+    rendered_top_scroll_node_id: number | null
+    rendered_top_scroll_y: number | null
+    rendered_scroll_samples: string | null
+}
+
+const EMPTY_RENDERED_SCROLL: RenderedScrollDiagnostic = {
+    rendered_doc_scroll_y: null,
+    rendered_doc_scroll_x: null,
+    rendered_max_scroll_y: null,
+    rendered_max_scroll_x: null,
+    rendered_scrolled_element_count: null,
+    rendered_top_scroll_node_id: null,
+    rendered_top_scroll_y: null,
+    rendered_scroll_samples: null,
+}
+
+// The offset between two browsers starts small and grows as playback proceeds, so a single first-frame
+// reading would miss it. Sample across the timeline instead: throttle to one reading per interval and
+// cap the total, so diffing the two browsers' samples by playhead time shows the offset accumulate.
+const RENDERED_SAMPLE_INTERVAL_MS = 2000
+const RENDERED_SAMPLE_MAX = 40
+
+interface RenderedSampleCache {
+    renderedSampleCount?: number
+    lastRenderedSampleAt?: number
+    // Playhead buckets already sampled, so the 40-sample budget spreads across the whole recording
+    // instead of being spent in the first ~78s of playback by the wall-clock throttle alone.
+    renderedSamplePlayheadBuckets?: Set<number>
+    droppedFrames?: number
+    frameCount?: number
+    maxFrameTime?: number
+}
+
+// Reads the scroll offsets the player actually rendered in the replay iframe. The event-derived
+// 'recording anchor diagnostic' proves two browsers receive identical scroll events; this reads the
+// resulting DOM, so a browser that restores a nested scroll container to a different offset from the
+// same events shows up as a different rendered_top_scroll_y. Node ids come from the rrweb mirror, so
+// they line up with primary_scroll_node_id in the event-side diagnostic.
+function readRenderedScroll(replayer: Replayer | undefined): RenderedScrollDiagnostic {
+    try {
+        const doc = replayer?.iframe?.contentDocument
+        if (!doc) {
+            return EMPTY_RENDERED_SCROLL
+        }
+        const mirror = (replayer as unknown as { getMirror?: () => { getId?: (node: Node) => number } }).getMirror?.()
+        const docEl = doc.scrollingElement || doc.documentElement
+
+        const scrolled: { id: number; y: number; x: number; sh: number; ch: number }[] = []
+        const all = doc.querySelectorAll('*')
+        for (let i = 0; i < all.length; i++) {
+            const el = all[i] as HTMLElement
+            const y = el.scrollTop
+            const x = el.scrollLeft
+            if (y > 0 || x > 0) {
+                scrolled.push({ id: mirror?.getId?.(el) ?? -1, y, x, sh: el.scrollHeight, ch: el.clientHeight })
+            }
+        }
+        scrolled.sort((a, b) => b.y - a.y)
+        const top = scrolled[0]
+
+        return {
+            rendered_doc_scroll_y: docEl?.scrollTop ?? null,
+            rendered_doc_scroll_x: docEl?.scrollLeft ?? null,
+            rendered_max_scroll_y: scrolled.reduce((m, s) => Math.max(m, s.y), 0),
+            rendered_max_scroll_x: scrolled.reduce((m, s) => Math.max(m, s.x), 0),
+            rendered_scrolled_element_count: scrolled.length,
+            rendered_top_scroll_node_id: top ? top.id : null,
+            rendered_top_scroll_y: top ? top.y : null,
+            // Bounded so the payload stays small on pages with many scroll containers
+            rendered_scroll_samples: JSON.stringify(scrolled.slice(0, 12)),
+        }
+    } catch {
+        return EMPTY_RENDERED_SCROLL
+    }
+}
+
+// A recorded scroll replayed with behavior:'smooth' is neutralized to instant when the OS asks for
+// reduced motion, so a viewer with this setting on cannot reproduce the drift.
+function prefersReducedMotion(): boolean | null {
+    try {
+        return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    } catch {
+        return null
+    }
+}
+
+// TODO: temporary diagnostic for the cross-browser rendered-scroll investigation. Emits one sample per
+// interval, tagged with the playhead so the two browsers' samples line up in time. The runtime fields
+// (speed, skip-inactivity, reduced-motion, frame timing) explain why the offset is per-viewer rather
+// than per-browser. Remove this and readRenderedScroll once the cause is found.
+function captureRenderedScrollSample(args: {
+    replayer: Replayer | undefined
+    recordingId: string
+    timestamp: number | undefined
+    rrwebPlayerTime: number | null | undefined
+    recordingDurationMs: number | undefined
+    speed: number | undefined
+    skippingInactivity: boolean | undefined
+    cache: RenderedSampleCache
+}): void {
+    const { replayer, recordingId, timestamp, rrwebPlayerTime, recordingDurationMs, speed, skippingInactivity, cache } =
+        args
+    try {
+        if ((cache.renderedSampleCount ?? 0) >= RENDERED_SAMPLE_MAX) {
+            return
+        }
+        // Reading scroll before the replay iframe document exists yields an empty sample that would
+        // still burn a slot; skip without counting so the first real frame gets sampled instead.
+        if (!replayer || isReplayerDocumentUnavailable(replayer)) {
+            return
+        }
+        // Reserve one sample per playhead bucket so coverage spans the whole recording, not just the start.
+        const playheadBucket =
+            rrwebPlayerTime != null && recordingDurationMs && recordingDurationMs > 0
+                ? Math.max(
+                      0,
+                      Math.min(
+                          RENDERED_SAMPLE_MAX - 1,
+                          Math.floor((rrwebPlayerTime / recordingDurationMs) * RENDERED_SAMPLE_MAX)
+                      )
+                  )
+                : null
+        if (playheadBucket !== null) {
+            cache.renderedSamplePlayheadBuckets ??= new Set()
+            if (cache.renderedSamplePlayheadBuckets.has(playheadBucket)) {
+                return
+            }
+        }
+        const nowMs = performance.now()
+        if (
+            cache.lastRenderedSampleAt !== undefined &&
+            nowMs - cache.lastRenderedSampleAt < RENDERED_SAMPLE_INTERVAL_MS
+        ) {
+            return
+        }
+        cache.lastRenderedSampleAt = nowMs
+        cache.renderedSampleCount = (cache.renderedSampleCount ?? 0) + 1
+        if (playheadBucket !== null) {
+            cache.renderedSamplePlayheadBuckets?.add(playheadBucket)
+        }
+        posthog.capture('recording anchor diagnostic rendered', {
+            recording_id: recordingId,
+            is_brave: !!(navigator as unknown as { brave?: unknown }).brave,
+            sample_index: cache.renderedSampleCount,
+            rrweb_player_time: rrwebPlayerTime ?? null,
+            current_timestamp: timestamp ?? null,
+            // Runtime knobs that explain a per-viewer, not per-browser, difference
+            player_speed: speed ?? null,
+            skipping_inactivity: skippingInactivity ?? null,
+            prefers_reduced_motion: prefersReducedMotion(),
+            dropped_frames: cache.droppedFrames ?? null,
+            frame_count: cache.frameCount ?? null,
+            max_frame_time_ms: cache.maxFrameTime ?? null,
+            ...readRenderedScroll(replayer),
+        })
+    } catch {
+        // diagnostics must never break playback
+    }
 }
 
 export enum SessionRecordingPlayerMode {
@@ -167,14 +374,24 @@ export interface SessionRecordingPlayerLogicProps extends SessionRecordingDataCo
     pinned?: boolean
     setPinned?: (pinned: boolean) => void
     playNextRecording?: (automatic: boolean) => void
+    // The opener must pass playerRef too, because it mounts the logic before SessionRecordingPlayer renders.
+    keepFullScreenAcrossRecordings?: boolean
     skipToFirstMatchingEvent?: boolean
+    // The experiment whose recordings list the player was opened from. Its first in-session exposure
+    // becomes a target for the initial skip, alongside any filtered events.
+    exposureSkipExperimentId?: number
+    // Only the replay playlist offers the watch layout. Embedded, modal and single-recording players keep the classic chrome.
+    watchLayout?: boolean
 }
+
+export type MatchingEventSkipTarget = 'filtered-event' | 'experiment-exposure'
 
 // Positions less than this far before the next FullSnapshot are treated as
 // renderable: recordings routinely start a few ms before their first
 // FullSnapshot (the recording start is min(event start, snapshot start)) and
-// rrweb handles that fine — clamping would only add telemetry noise and an
-// extra seek on nearly every playback.
+// rrweb handles that during playback, while pausedRenderTimestamp covers paused
+// seeks — clamping would only add telemetry noise and an extra seek on nearly
+// every playback.
 const MIN_CLAMPABLE_DEAD_ZONE_MS = 1000
 
 // a leading unplayable region longer than this is worth surfacing to the user (banner + scrubber
@@ -183,6 +400,12 @@ const LATE_FULL_SNAPSHOT_THRESHOLD_MS = 20000
 
 // Safety-net cadence for re-running syncPlayerState while buffering, since neither backed-off source polling nor the non-reactive wall-clock grace check re-triggers verdict re-evaluation on its own.
 const BUFFERING_REEVALUATION_INTERVAL_MS = 120000
+
+// a stretch of the recording playback cannot render
+export interface UnplayableSpan {
+    startTimestamp: number
+    endTimestamp: number
+}
 
 export type SeekRenderability =
     // a FullSnapshot exists at or before the timestamp for its window
@@ -205,19 +428,6 @@ export type SeekRenderability =
 export function isAwaitingMoreData(renderability: SeekRenderability): boolean {
     return renderability.kind === 'waitingForData' || renderability.kind === 'waitingForIngestion'
 }
-
-// weights should add up to 1
-const smoothingWeights = [
-    0.07,
-    0.08,
-    0.1,
-    0.12,
-    0.26, // center point
-    0.12,
-    0.1,
-    0.08,
-    0.07,
-]
 
 const trackingStateMap: Record<SessionPlayerState, PlayerTimeTracking['state']> = {
     [SessionPlayerState.PLAY]: 'playing',
@@ -259,26 +469,6 @@ function rejectHeatmapSnapshot(reason: keyof typeof SNAPSHOT_REJECTION_PROBLEM, 
         `${SNAPSHOT_REJECTION_PROBLEM[reason]} Try a different moment, or create a heatmap from the page URL instead.`
     )
 }
-
-/**
- * returns the relative second in the recording
- * e.g. if the player starts at 1000ms and the snapshot is at 2000ms or 1500ms, the relative second is 1
- */
-function toRelativeSecondInRecording(timestamp: number, playerStartTime: number): number {
-    return Math.trunc((timestamp - playerStartTime) / 1000)
-}
-
-const INCREMENTAL_SNAPSHOT_EVENT_TYPE = 3
-const ACTIVE_SOURCES = [
-    IncrementalSource.MouseMove,
-    IncrementalSource.MouseInteraction,
-    IncrementalSource.Scroll,
-    IncrementalSource.ViewportResize,
-    IncrementalSource.Input,
-    IncrementalSource.TouchMove,
-    IncrementalSource.MediaInteraction,
-    IncrementalSource.Drag,
-]
 
 /** Find events in allSnapshots that aren't already in currentEvents, using timestamp-count matching. */
 export function findNewEvents(allSnapshots: eventWithTime[], currentEvents: eventWithTime[]): eventWithTime[] {
@@ -339,13 +529,6 @@ export function findSegmentForTimestamp(segments: RecordingSegment[], timestamp?
         } as RecordingSegment
     }
     return null
-}
-
-function isUserActivity(snapshot: eventWithTime): boolean {
-    return (
-        snapshot.type === INCREMENTAL_SNAPSHOT_EVENT_TYPE &&
-        ACTIVE_SOURCES.indexOf(snapshot.data?.source as IncrementalSource) !== -1
-    )
 }
 
 type MetaSnapshotWithResolution = eventWithTime & {
@@ -538,8 +721,11 @@ function scheduleDiagnosticsFlush(
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface sessionRecordingPlayerLogicValues {
+    sidePanelAttachments: PendingAttachment[] // composerAttachmentsLogic
     hasReachedExportFullVideoLimit: boolean // exportsLogic
     featureFlags: FeatureFlagsSet // featureFlagLogic
+    effectivePhaiView: PhaiViewMode // maxGlobalLogic
+    ambientBackground: boolean // playerSettingsLogic
     playerControlsOverlay: boolean // playerSettingsLogic
     showMetadataFooter: boolean // playerSettingsLogic
     skipInactivitySetting: boolean // playerSettingsLogic
@@ -548,8 +734,6 @@ export interface sessionRecordingPlayerLogicValues {
     createExportJSON: () => ExportedSessionRecordingFileV2 // sessionRecordingDataCoordinatorLogic
     customRRWebEvents: customEvent[] // sessionRecordingDataCoordinatorLogic
     fullyLoaded: boolean // sessionRecordingDataCoordinatorLogic
-    hasOversizedMutations: boolean // sessionRecordingDataCoordinatorLogic
-    playableSnapshotsByWindowId: Record<number, eventWithTime[]> // sessionRecordingDataCoordinatorLogic
     recordingTooLargeToPlay: boolean // sessionRecordingDataCoordinatorLogic
     sessionPlayerData: SessionPlayerData // sessionRecordingDataCoordinatorLogic
     sessionPlayerMetaData: SessionRecordingType | null // sessionRecordingDataCoordinatorLogic
@@ -560,24 +744,16 @@ export interface sessionRecordingPlayerLogicValues {
         url: string
     }[] // sessionRecordingDataCoordinatorLogic
     allSourcesLoaded: boolean // snapshotDataLogic
-    isSnapshotUnauthorized: boolean // snapshotDataLogic
+    isLoadingSnapshots: boolean // snapshotDataLogic
+    replayProxyToken: string | null // snapshotDataLogic
+    snapshotLoadErrorKind: SnapshotLoadErrorKind | null // snapshotDataLogic
     snapshotSources: SessionRecordingSnapshotSource[] | null // snapshotDataLogic
     snapshotStore: SnapshotStore // snapshotDataLogic
     snapshotsLoaded: boolean // snapshotDataLogic
     snapshotsLoading: boolean // snapshotDataLogic
     storeVersion: number // snapshotDataLogic
-    hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number | undefined) => boolean // userLogic
+    hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean // userLogic
     user: UserType | null // userLogic
-    activityPerSecond: {
-        durationSeconds: number
-        maxY: number
-        smoothedPoints: Record<
-            number,
-            {
-                y: number
-            }
-        >
-    }
     clickCount: number
     currentPlayerState:
         | SessionPlayerState.READY
@@ -593,6 +769,7 @@ export interface sessionRecordingPlayerLogicValues {
     currentTimestamp: number | undefined
     currentURL: string | undefined
     dataBufferedUntilTimestamp: number | null
+    debugRecordingPreparing: boolean
     debugSettings: {
         incrementalSources: IncrementalSource[]
         types: EventType[]
@@ -603,9 +780,10 @@ export interface sessionRecordingPlayerLogicValues {
     errorCount: number
     explorerMode: SessionRecordingPlayerExplorerProps | null
     forceShowPlayerChrome: boolean
-    fromRRWebPlayerTime: (time?: number | undefined) => number | undefined
+    fromRRWebPlayerTime: (time?: number) => number | undefined
     hasLateFullSnapshot: boolean
     hasSnapshots: boolean
+    hasUnrenderableWindow: boolean
     hoverModeIsEnabled: boolean
     isBuffering: boolean
     isCommenting: boolean
@@ -618,18 +796,27 @@ export interface sessionRecordingPlayerLogicValues {
     isSkippingToMatchingEvent: boolean
     isWaitingForIngestion: boolean
     jumpTimeMs: number
+    leadingRecoveryTimestamp: number | null
     leadingUnplayableMs: number
     logicProps: SessionRecordingPlayerLogicProps
     maskingWindow: boolean
+    matchingEventSkipTarget: MatchingEventSkipTarget
     pauseForced: boolean
+    pausedRenderTimestamp: (timestamp: number) => number
     playNextAnimationInterrupted: boolean
     playNextRecording: ((automatic: boolean) => void) | undefined
     player: Player | null
     playerError: string | null
+    playerFrameDocumentFailed: boolean
+    playerFrameLoadFailures: number
+    playerFrameLoadRestarts: number
+    playerFrameLoadRetries: number
+    playerFrameLoadStopped: boolean
     playerSpeed: number
     playingState: SessionPlayerState.PLAY | SessionPlayerState.PAUSE
     playingTimeTracking: PlayerTimeTracking
     quickEmojiIsOpen: boolean
+    replayerWindowId: number | undefined
     reportedReplayerErrors: Set<string>
     resolution: {
         height: number
@@ -643,8 +830,9 @@ export interface sessionRecordingPlayerLogicValues {
         seconds: number
     } | null
     seekRenderability: (timestamp: number) => SeekRenderability
-    segmentForTimestamp: (timestamp?: number | undefined) => RecordingSegment | null
+    segmentForTimestamp: (timestamp?: number) => RecordingSegment | null
     sessionRecordingId: string
+    showAmbientBackground: boolean
     showPlayerChrome: boolean
     showingClipParams: boolean
     skipToFirstMatchingEvent: boolean
@@ -653,11 +841,36 @@ export interface sessionRecordingPlayerLogicValues {
         timestampMatchesPrevious: number
     }
     toRRWebPlayerTime: (timestamp: number) => number | undefined
+    unrenderableWindowMs: number
+    unrenderableWindowSpans: UnplayableSpan[]
     wasMarkedViewed: boolean
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface sessionRecordingPlayerLogicActions {
+    deregisterContext: (providerId: string) => {
+        providerId: string
+    } // attachedContextLogic
+    registerContext: (
+        providerId: string,
+        items: AttachedContextItem[]
+    ) => {
+        items: AttachedContextItem[]
+        providerId: string
+    } // attachedContextLogic
+    removeAttachments: (ids: string[]) => {
+        ids: string[]
+    } // composerAttachmentsLogic
+    debugChatRequestFailed: (requestId: string) => {
+        requestId: string
+    } // debugReplayChatLogic
+    debugChatRequested: (
+        sessionRecordingId: string,
+        requestId?: string | undefined
+    ) => {
+        requestId: string | undefined
+        sessionRecordingId: string
+    } // debugReplayChatLogic
     addDeletedRecordings: (ids: string[]) => {
         ids: string[]
     } // deletedRecordingsLogic
@@ -682,16 +895,19 @@ export interface sessionRecordingPlayerLogicActions {
         mode: SessionRecordingPlayerMode | undefined
         options:
             | {
-                  css_selector?: string | undefined
-                  filename?: string | undefined
-                  height?: number | undefined
-                  skip_inactivity?: boolean | undefined
-                  width?: number | undefined
+                  css_selector?: string
+                  filename?: string
+                  height?: number
+                  skip_inactivity?: boolean
+                  width?: number
               }
             | undefined
         sessionRecordingId: string
         timestamp: number | undefined
     } // exportsLogic
+    setAmbientBackground: (ambientBackground: boolean) => {
+        ambientBackground: boolean
+    } // playerSettingsLogic
     setPlayerControlsOverlay: (playerControlsOverlay: boolean) => {
         playerControlsOverlay: boolean
     } // playerSettingsLogic
@@ -701,6 +917,12 @@ export interface sessionRecordingPlayerLogicActions {
     setSpeed: (speed: number) => {
         speed: number
     } // playerSettingsLogic
+    clearActiveCreation: () => {
+        value: true
+    } // runnerPanelLogic
+    setHistoryExpanded: (expanded: boolean) => {
+        expanded: boolean
+    } // runnerPanelLogic
     loadRecordingData: () => {
         value: true
     } // sessionRecordingDataCoordinatorLogic
@@ -723,9 +945,23 @@ export interface sessionRecordingPlayerLogicActions {
     reportNextRecordingTriggered: (automatic: boolean) => {
         automatic: boolean
     } // sessionRecordingEventUsageLogic
-    reportRecordingExportedToFile: () => {
-        value: true
+    reportRecordingDebuggedWithAI: (
+        playerTimeSeconds: number,
+        promptEdited: boolean
+    ) => {
+        playerTimeSeconds: number
+        promptEdited: boolean
     } // sessionRecordingEventUsageLogic
+    reportRecordingExportedToFile: (format: 'json' | 'mp4') => {
+        format: 'json' | 'mp4'
+    } // sessionRecordingEventUsageLogic
+    openSidePanel: (
+        tab: SidePanelTab,
+        options?: string | undefined
+    ) => {
+        options: string | undefined
+        tab: SidePanelTab
+    } // sidePanelStateLogic
     loadAllSources: () => {
         value: true
     } // snapshotDataLogic
@@ -790,6 +1026,13 @@ export interface sessionRecordingPlayerLogicActions {
     ) => {
         config: Record<string, any>
         integrationId: number
+    }
+    debugRecordingWithAI: (
+        prompt: string,
+        promptEdited: boolean
+    ) => {
+        prompt: string
+        promptEdited: boolean
     }
     deleteRecording: () => {
         value: true
@@ -864,10 +1107,22 @@ export interface sessionRecordingPlayerLogicActions {
     playerErrorSeen: (error: any) => {
         error: any
     }
+    playerFrameDocumentLoadFailed: (iframe: HTMLIFrameElement | null) => {
+        iframe: HTMLIFrameElement | null
+    }
+    playerFrameDocumentLoaded: (iframe: HTMLIFrameElement | null) => {
+        iframe: HTMLIFrameElement | null
+    }
     restartIframePlayback: () => {
         value: true
     }
+    restartPlayerFrameLoad: () => {
+        value: true
+    }
     retryLoadingSnapshots: () => {
+        value: true
+    }
+    retryPlayerFrameLoad: () => {
         value: true
     }
     schedulePlayerTimeTracking: () => {
@@ -897,10 +1152,13 @@ export interface sessionRecordingPlayerLogicActions {
         timestamp: number
     }
     setCurrentSegment: (segment: RecordingSegment) => {
-        segment: RecordingSegment
+        segment: import('@posthog/replay-shared').RecordingSegment
     }
     setCurrentTimestamp: (timestamp: number) => {
         timestamp: number
+    }
+    setDebugRecordingPreparing: (preparing: boolean) => {
+        preparing: boolean
     }
     setDebugSnapshotIncrementalSources: (incrementalSources: IncrementalSource[]) => {
         incrementalSources: IncrementalSource[]
@@ -965,8 +1223,12 @@ export interface sessionRecordingPlayerLogicActions {
     setSkippingInactivity: (isSkippingInactivity: boolean) => {
         isSkippingInactivity: boolean
     }
-    setSkippingToMatchingEvent: (isSkippingToMatchingEvent: boolean) => {
+    setSkippingToMatchingEvent: (
+        isSkippingToMatchingEvent: boolean,
+        target?: MatchingEventSkipTarget
+    ) => {
         isSkippingToMatchingEvent: boolean
+        target: MatchingEventSkipTarget
     }
     setWasMarkedViewed: (wasMarkedViewed: boolean) => {
         wasMarkedViewed: boolean
@@ -992,6 +1254,9 @@ export interface sessionRecordingPlayerLogicActions {
         value: true
     }
     stopAnimation: () => {
+        value: true
+    }
+    stopRetryingPlayerFrameLoad: () => {
         value: true
     }
     syncPlayerSpeed: () => {
@@ -1026,23 +1291,11 @@ export interface sessionRecordingPlayerLogicActions {
 export interface sessionRecordingPlayerLogicMeta {
     key: string
     __keaTypeGenInternalSelectorTypes: {
+        playerFrameDocumentFailed: (playerFrameLoadFailures: number, playerFrameLoadStopped: boolean) => boolean
         sessionRecordingId: (sessionRecordingId: string) => string
         logicProps: (arg: any) => SessionRecordingPlayerLogicProps
         playNextRecording: (arg: any) => ((automatic: boolean) => void) | undefined
         hasSnapshots: (sessionPlayerData: SessionPlayerData) => boolean
-        activityPerSecond: (
-            sessionPlayerData: SessionPlayerData,
-            hasSnapshots: boolean
-        ) => {
-            durationSeconds: number
-            maxY: number
-            smoothedPoints: Record<
-                number,
-                {
-                    y: number
-                }
-            >
-        }
         roughAnimationFPS: (playerSpeed: number) => number
         currentPlayerState: (
             playingState: SessionPlayerState.PLAY | SessionPlayerState.PAUSE,
@@ -1052,7 +1305,8 @@ export interface sessionRecordingPlayerLogicMeta {
             isSkippingInactivity: boolean,
             isSkippingToMatchingEvent: boolean,
             snapshotsLoaded: boolean,
-            snapshotsLoading: boolean
+            snapshotsLoading: boolean,
+            playerFrameDocumentFailed: boolean
         ) =>
             | SessionPlayerState.READY
             | SessionPlayerState.BUFFER
@@ -1064,37 +1318,49 @@ export interface sessionRecordingPlayerLogicMeta {
         dataBufferedUntilTimestamp: (sessionPlayerData: SessionPlayerData) => number | null
         currentPlayerTime: (currentTimestamp: number | undefined, sessionPlayerData: SessionPlayerData) => number
         currentPlayerTimeSeconds: (currentPlayerTime: number) => number
+        replayerWindowId: (player: Player | null, currentSegment: null | RecordingSegment) => number | undefined
         toRRWebPlayerTime: (
-            playableSnapshotsByWindowId: Record<number, eventWithTime[]>,
-            currentSegment: null | import('@posthog/replay-shared').RecordingSegment
+            sessionPlayerData: SessionPlayerData,
+            replayerWindowId: number | undefined
         ) => (timestamp: number) => number | undefined
+        pausedRenderTimestamp: (
+            sessionPlayerData: SessionPlayerData,
+            replayerWindowId: number | undefined
+        ) => (timestamp: number) => number
         fromRRWebPlayerTime: (
-            playableSnapshotsByWindowId: Record<number, eventWithTime[]>,
-            currentSegment: null | import('@posthog/replay-shared').RecordingSegment
-        ) => (time?: number | undefined) => number | undefined
+            sessionPlayerData: SessionPlayerData,
+            currentSegment: null | RecordingSegment
+        ) => (time?: number) => number | undefined
         jumpTimeMs: (speed: number) => number
         playerSpeed: (
             speed: number,
             isSkippingInactivity: boolean,
-            currentSegment: null | import('@posthog/replay-shared').RecordingSegment,
+            currentSegment: null | RecordingSegment,
             currentTimestamp: number | undefined,
             arg: any
         ) => number
-        segmentForTimestamp: (
-            sessionPlayerData: SessionPlayerData
-        ) => (timestamp?: number | undefined) => RecordingSegment | null
+        segmentForTimestamp: (sessionPlayerData: SessionPlayerData) => (timestamp?: number) => RecordingSegment | null
         seekRenderability: (
-            segmentForTimestamp: (timestamp?: number | undefined) => RecordingSegment | null,
+            segmentForTimestamp: (timestamp?: number) => RecordingSegment | null,
             snapshotStore: SnapshotStore,
             allSourcesLoaded: boolean,
             sessionPlayerData: SessionPlayerData,
+            replayerWindowId: number | undefined,
             storeVersion: number
         ) => (timestamp: number) => SeekRenderability
-        leadingUnplayableMs: (
+        leadingRecoveryTimestamp: (
             sessionPlayerData: SessionPlayerData,
             seekRenderability: (timestamp: number) => SeekRenderability
-        ) => number
-        hasLateFullSnapshot: (leadingUnplayableMs: number) => boolean
+        ) => number | null
+        leadingUnplayableMs: (sessionPlayerData: SessionPlayerData, leadingRecoveryTimestamp: number | null) => number
+        hasLateFullSnapshot: (sessionPlayerData: SessionPlayerData, leadingRecoveryTimestamp: number | null) => boolean
+        unrenderableWindowSpans: (
+            sessionPlayerData: SessionPlayerData,
+            seekRenderability: (timestamp: number) => SeekRenderability,
+            leadingRecoveryTimestamp: number | null
+        ) => UnplayableSpan[]
+        unrenderableWindowMs: (unrenderableWindowSpans: UnplayableSpan[]) => number
+        hasUnrenderableWindow: (unrenderableWindowMs: number) => boolean
         isWaitingForIngestion: (
             seekRenderability: (timestamp: number) => SeekRenderability,
             currentTimestamp: number | undefined
@@ -1117,7 +1383,7 @@ export interface sessionRecordingPlayerLogicMeta {
         resolution: (
             sessionPlayerData: SessionPlayerData,
             currentTimestamp: number | undefined,
-            currentSegment: null | import('@posthog/replay-shared').RecordingSegment
+            currentSegment: null | RecordingSegment
         ) => {
             height: number
             width: number
@@ -1129,6 +1395,7 @@ export interface sessionRecordingPlayerLogicMeta {
             showingClipParams: boolean,
             playerControlsOverlay: boolean
         ) => boolean
+        showAmbientBackground: (ambientBackground: boolean, logicProps: SessionRecordingPlayerLogicProps) => boolean
         showPlayerChrome: (
             isKioskMode: boolean,
             hoverModeIsEnabled: boolean,
@@ -1145,6 +1412,116 @@ export type sessionRecordingPlayerLogicType = MakeLogicType<
     sessionRecordingPlayerLogicMeta
 >
 
+function encodeRecording(recording: ExportedSessionRecordingFileV2): string[] {
+    let output = [
+        `{"version":"${recording.version}",`,
+        `"data":{"id":"${recording.data.id}",`,
+        `"person":${JSON.stringify(recording.data.person)},`,
+        `"snapshots":[`,
+    ]
+
+    // Stringify the snapshots one-by-one to allow exports to work for very large recordings
+    for (const snapshot of recording.data.snapshots) {
+        output.push(JSON.stringify(snapshot))
+        output.push(',')
+    }
+    if (recording.data.snapshots.length > 0) {
+        output.pop()
+    }
+    output.push(']}}')
+
+    return output
+}
+
+async function loadAllSnapshots(
+    values: Pick<sessionRecordingPlayerLogicValues, 'sessionPlayerData' | 'isLoadingSnapshots'>,
+    actions: { loadAllSources: () => void; loadNextSnapshotSource: () => void }
+): Promise<void> {
+    actions.loadAllSources()
+
+    const delayTime = 1000
+    const maxStallIterations = 15
+    // One request fetches a whole batch of sources, so a slow request adds no snapshots for a long time.
+    // A request in flight gets this higher limit, which still stops the export when a request never answers.
+    const maxLoadingStallIterations = 120
+    let stallCount = 0
+    let loadingStallCount = 0
+    let lastSnapshotCount = 0
+    while (!values.sessionPlayerData.fullyLoaded) {
+        const currentCount = values.sessionPlayerData.snapshotsByWindowId
+            ? Object.values(values.sessionPlayerData.snapshotsByWindowId).reduce((sum, snaps) => sum + snaps.length, 0)
+            : 0
+        if (currentCount > lastSnapshotCount) {
+            stallCount = 0
+            loadingStallCount = 0
+            lastSnapshotCount = currentCount
+        } else if (values.isLoadingSnapshots) {
+            loadingStallCount++
+        } else {
+            stallCount++
+        }
+        if (stallCount >= maxStallIterations || loadingStallCount >= maxLoadingStallIterations) {
+            throw new Error('Timeout waiting for recording to load')
+        }
+        actions.loadNextSnapshotSource()
+        await delay(delayTime)
+    }
+}
+
+function discardDebugHandoff(
+    props: SessionRecordingPlayerLogicProps,
+    requestId: string,
+    contextItems: AttachedContextItem[]
+): void {
+    debugReplayChatLogic.findMounted()?.actions.debugChatRequestFailed(requestId)
+    const providerId = debugReplayContextProviderId(props)
+    const context = attachedContextLogic.findMounted()
+    if (context?.values.providers[providerId] === contextItems) {
+        context.actions.deregisterContext(providerId)
+    }
+}
+
+// Safari on iPhone has no Fullscreen API for elements, and an iframe without the fullscreen permission cannot use it.
+function canUseFullscreenApi(element: HTMLElement): boolean {
+    return !!document.fullscreenEnabled && typeof element.requestFullscreen === 'function'
+}
+
+// The popover attribute does not identify a player, because other code can use a popover.
+const PLAYER_FILLS_WINDOW_ATTRIBUTE = 'data-replay-player-fills-window'
+
+// The browser hides an element that has the popover attribute and is not shown, so only a shown element has it.
+function fillWindowWithElement(element: HTMLElement): void {
+    if (typeof element.showPopover !== 'function' || element.hasAttribute('popover')) {
+        return
+    }
+    element.setAttribute('popover', 'manual')
+    try {
+        element.showPopover()
+        element.setAttribute(PLAYER_FILLS_WINDOW_ATTRIBUTE, '')
+    } catch {
+        element.removeAttribute('popover')
+    }
+}
+
+function elementFillsWindow(element: HTMLElement): boolean {
+    return element.hasAttribute('popover')
+}
+
+function stopFillingWindowWithElement(element: HTMLElement): void {
+    element.removeAttribute('popover')
+    element.removeAttribute(PLAYER_FILLS_WINDOW_ATTRIBUTE)
+}
+
+// document.fullscreenElement stays null while a player fills the window as a popover, so a parent that must not
+// remount a full screen player calls this function too.
+export function isPlayerFillingWindow(): boolean {
+    return document.querySelector(`[${PLAYER_FILLS_WINDOW_ATTRIBUTE}]`) !== null
+}
+
+function debugReplayContextProviderId(props: SessionRecordingPlayerLogicProps): string {
+    return `replay-debug-${props.playerKey}-${props.sessionRecordingId}`
+}
+
 export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>([
     path((key) => ['scenes', 'session-recordings', 'player', 'sessionRecordingPlayerLogic', key]),
     props({} as SessionRecordingPlayerLogicProps),
@@ -1153,13 +1530,15 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         values: [
             snapshotDataLogic(props),
             [
+                'replayProxyToken',
                 'snapshotsLoaded',
                 'snapshotsLoading',
                 'snapshotSources',
                 'snapshotStore',
                 'allSourcesLoaded',
                 'storeVersion',
-                'isSnapshotUnauthorized',
+                'snapshotLoadErrorKind',
+                'isLoadingSnapshots',
             ],
             sessionRecordingDataCoordinatorLogic(props),
             [
@@ -1172,11 +1551,9 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 'fullyLoaded',
                 'trackedWindow',
                 'recordingTooLargeToPlay',
-                'hasOversizedMutations',
-                'playableSnapshotsByWindowId',
             ],
             playerSettingsLogic,
-            ['speed', 'skipInactivitySetting', 'showMetadataFooter', 'playerControlsOverlay'],
+            ['speed', 'skipInactivitySetting', 'showMetadataFooter', 'playerControlsOverlay', 'ambientBackground'],
             userLogic,
             ['user', 'hasAvailableFeature'],
             preflightLogic,
@@ -1185,6 +1562,10 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             ['featureFlags'],
             exportsLogic,
             ['hasReachedExportFullVideoLimit'],
+            composerAttachmentsLogic({ attachmentsKey: MAX_SIDE_PANEL_ID }),
+            ['attachments as sidePanelAttachments'],
+            maxGlobalLogic,
+            ['effectivePhaiView'],
         ],
         actions: [
             snapshotDataLogic(props),
@@ -1203,9 +1584,19 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             sessionRecordingDataCoordinatorLogic(props),
             ['loadRecordingData', 'loadRecordingMetaSuccess', 'snapshotProcessingFailed'],
             playerSettingsLogic,
-            ['setSpeed', 'setSkipInactivitySetting', 'setPlayerControlsOverlay'],
+            ['setSpeed', 'setSkipInactivitySetting', 'setPlayerControlsOverlay', 'setAmbientBackground'],
             sessionRecordingEventUsageLogic,
-            ['reportNextRecordingTriggered', 'reportRecordingExportedToFile'],
+            ['reportNextRecordingTriggered', 'reportRecordingExportedToFile', 'reportRecordingDebuggedWithAI'],
+            sidePanelStateLogic,
+            ['openSidePanel'],
+            attachedContextLogic,
+            ['registerContext', 'deregisterContext'],
+            composerAttachmentsLogic({ attachmentsKey: MAX_SIDE_PANEL_ID }),
+            ['removeAttachments'],
+            runnerPanelLogic({ panelId: MAX_SIDE_PANEL_ID }),
+            ['clearActiveCreation', 'setHistoryExpanded'],
+            debugReplayChatLogic,
+            ['debugChatRequested', 'debugChatRequestFailed'],
             exportsLogic,
             ['startReplayExport'],
             deletedRecordingsLogic,
@@ -1226,7 +1617,10 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         clearPlayerError: true,
         retryLoadingSnapshots: true,
         setSkippingInactivity: (isSkippingInactivity: boolean) => ({ isSkippingInactivity }),
-        setSkippingToMatchingEvent: (isSkippingToMatchingEvent: boolean) => ({ isSkippingToMatchingEvent }),
+        setSkippingToMatchingEvent: (
+            isSkippingToMatchingEvent: boolean,
+            target: MatchingEventSkipTarget = 'filtered-event'
+        ) => ({ isSkippingToMatchingEvent, target }),
         syncPlayerSpeed: true,
         setCurrentTimestamp: (timestamp: number) => ({ timestamp }),
         setScale: (scale: number) => ({ scale }),
@@ -1251,6 +1645,8 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         flushDoctorDiagnostics: (diagnostics: DoctorDiagnostics) => ({ diagnostics }),
         syncSnapshotsWithPlayer: true,
         exportRecordingToFile: true,
+        debugRecordingWithAI: (prompt: string, promptEdited: boolean) => ({ prompt, promptEdited }),
+        setDebugRecordingPreparing: (preparing: boolean) => ({ preparing }),
         deleteRecording: true,
         openExplorer: true,
         takeScreenshot: true,
@@ -1270,6 +1666,11 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         incrementClickCount: true,
         // the error is emitted from code we don't control in rrweb, so we can't guarantee it's really an Error
         playerErrorSeen: (error: any) => ({ error }),
+        playerFrameDocumentLoadFailed: (iframe: HTMLIFrameElement | null) => ({ iframe }),
+        playerFrameDocumentLoaded: (iframe: HTMLIFrameElement | null) => ({ iframe }),
+        retryPlayerFrameLoad: true,
+        stopRetryingPlayerFrameLoad: true,
+        restartPlayerFrameLoad: true,
         fingerprintReported: (fingerprint: string) => ({ fingerprint }),
         setDebugSnapshotTypes: (types: EventType[]) => ({ types }),
         setDebugSnapshotIncrementalSources: (incrementalSources: IncrementalSource[]) => ({ incrementalSources }),
@@ -1295,6 +1696,12 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         }),
     }),
     reducers(({ props }) => ({
+        debugRecordingPreparing: [
+            false as boolean,
+            {
+                setDebugRecordingPreparing: (_, { preparing }) => preparing,
+            },
+        ],
         // used in visual regression testing to make sure the player is paused
         pauseForced: [
             false as boolean,
@@ -1427,6 +1834,15 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             false,
             { setSkippingToMatchingEvent: (_, { isSkippingToMatchingEvent }) => isSkippingToMatchingEvent },
         ],
+        // Held past the skip so the overlay keeps naming the right target while the skip animates.
+        // Only a start carries a target; the matching stop leaves the last one in place.
+        matchingEventSkipTarget: [
+            'filtered-event' as MatchingEventSkipTarget,
+            {
+                setSkippingToMatchingEvent: (state, { isSkippingToMatchingEvent, target }) =>
+                    isSkippingToMatchingEvent ? target : state,
+            },
+        ],
         scale: [
             1,
             {
@@ -1434,7 +1850,11 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             },
         ],
         playingState: [
-            SessionPlayerState.PLAY as SessionPlayerState.PLAY | SessionPlayerState.PAUSE,
+            // The first syncPlayerState plays whatever this default holds, so a player that opts out
+            // of autoplay has to start paused. An unset autoPlay keeps the playing default.
+            (props.autoPlay === false ? SessionPlayerState.PAUSE : SessionPlayerState.PLAY) as
+                | SessionPlayerState.PLAY
+                | SessionPlayerState.PAUSE,
             {
                 setPlay: () => SessionPlayerState.PLAY,
                 setPause: () => SessionPlayerState.PAUSE,
@@ -1456,6 +1876,22 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             },
         ],
         isBuffering: [true, { startBuffer: () => true, endBuffer: () => false }],
+        // A restart from the error state gives the frame its full set of retries again.
+        playerFrameLoadFailures: [
+            0,
+            { playerFrameDocumentLoadFailed: (failures) => failures + 1, restartPlayerFrameLoad: () => 0 },
+        ],
+        // The failure count starts again on a restart, so the reports carry this to tell a viewer's retry apart.
+        playerFrameLoadRestarts: [0, { restartPlayerFrameLoad: (restarts) => restarts + 1 }],
+        // PlayerFrame keys the frame on this and adds it to the frame's src, so each retry loads a new frame element.
+        playerFrameLoadRetries: [
+            0,
+            { retryPlayerFrameLoad: (retries) => retries + 1, restartPlayerFrameLoad: (retries) => retries + 1 },
+        ],
+        playerFrameLoadStopped: [
+            false,
+            { stopRetryingPlayerFrameLoad: () => true, restartPlayerFrameLoad: () => false },
+        ],
         playerError: [
             null as string | null,
             {
@@ -1530,6 +1966,12 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         ],
     })),
     selectors({
+        // Nothing resets this, because the frame's src stops changing once the retries run out.
+        playerFrameDocumentFailed: [
+            (s) => [s.playerFrameLoadFailures, s.playerFrameLoadStopped],
+            (playerFrameLoadFailures: number, playerFrameLoadStopped: boolean): boolean =>
+                playerFrameLoadStopped || playerFrameLoadFailures > MAX_PLAYER_FRAME_LOAD_RETRIES,
+        ],
         // Prop references for use by other logics
         sessionRecordingId: [(_, p) => [p.sessionRecordingId], (sessionRecordingId: string) => sessionRecordingId],
         logicProps: [() => [(_, props) => props], (props): SessionRecordingPlayerLogicProps => props],
@@ -1545,79 +1987,6 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             },
         ],
 
-        activityPerSecond: [
-            (s) => [s.sessionPlayerData, s.hasSnapshots],
-            (
-                sessionPlayerData: SessionPlayerData,
-                hasSnapshots: boolean
-            ): { smoothedPoints: Record<number, { y: number }>; maxY: number; durationSeconds: number } => {
-                const start = sessionPlayerData.start
-                if (start === null || !hasSnapshots) {
-                    return { smoothedPoints: {}, maxY: 0, durationSeconds: (sessionPlayerData?.durationMs ?? 0) / 1000 }
-                }
-
-                // First add a 0 for every second in the recording
-                const rawActivity: Record<number, { y: number }> = {}
-                Array.from({ length: Math.ceil(sessionPlayerData.durationMs / 1000 + 1) }, (_, i) => i).forEach(
-                    (second) => {
-                        rawActivity[second] = { y: 0 }
-                    }
-                )
-
-                Object.entries(sessionPlayerData.snapshotsByWindowId).forEach(([_, snapshots]) => {
-                    snapshots.forEach((snapshot) => {
-                        const timestamp = toRelativeSecondInRecording(snapshot.timestamp, start.valueOf())
-
-                        if (!rawActivity[timestamp]) {
-                            rawActivity[timestamp] = { y: 0 }
-                        }
-
-                        if (isUserActivity(snapshot)) {
-                            rawActivity[timestamp].y += 5000
-                        } else if (
-                            snapshot.type === EventType.IncrementalSnapshot &&
-                            'source' in snapshot.data &&
-                            snapshot.data.source === IncrementalSource.Mutation
-                        ) {
-                            rawActivity[timestamp].y +=
-                                (snapshot.data.adds?.length || 0) +
-                                (snapshot.data.removes?.length || 0) +
-                                (snapshot.data.attributes?.length || 0) +
-                                (snapshot.data.texts?.length || 0)
-                        }
-                    })
-                })
-
-                // Apply smoothing
-                const sortedSeconds = Object.keys(rawActivity)
-                    .map(Number)
-                    .sort((a, b) => a - b)
-
-                const smoothedActivity: typeof rawActivity = {}
-
-                let maxY = 0
-                sortedSeconds.forEach((second) => {
-                    let smoothedY = 0
-                    for (let i = -4; i <= 4; i++) {
-                        const neighborSecond = second + i
-                        if (rawActivity[neighborSecond]) {
-                            smoothedY += rawActivity[neighborSecond].y * smoothingWeights[i + 4]
-                        }
-                    }
-                    smoothedActivity[second] = {
-                        y: smoothedY,
-                    }
-                    maxY = Math.max(maxY, smoothedY)
-                })
-
-                return {
-                    smoothedPoints: smoothedActivity,
-                    maxY,
-                    durationSeconds: (sessionPlayerData?.durationMs ?? 0) / 1000,
-                }
-            },
-        ],
-
         roughAnimationFPS: [(s) => [s.playerSpeed], (playerSpeed: number) => playerSpeed * (1000 / 60)],
         currentPlayerState: [
             (s) => [
@@ -1629,6 +1998,7 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 s.isSkippingToMatchingEvent,
                 s.snapshotsLoaded,
                 s.snapshotsLoading,
+                s.playerFrameDocumentFailed,
             ],
             (
                 playingState: SessionPlayerState.PLAY | SessionPlayerState.PAUSE,
@@ -1638,9 +2008,13 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 isSkippingInactivity: boolean,
                 isSkippingToMatchingEvent: boolean,
                 snapshotsLoaded: boolean,
-                snapshotsLoading: boolean
+                snapshotsLoading: boolean,
+                playerFrameDocumentFailed: boolean
             ) => {
                 switch (true) {
+                    // The frame failure stays out of playerError, because playback clears that whenever it buffers.
+                    case playerFrameDocumentFailed:
+                        return SessionPlayerState.ERROR
                     case isScrubbing:
                         // If scrubbing, playingState takes precedence
                         return playingState
@@ -1681,7 +2055,8 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                     return 0
                 }
                 const time = currentTimestamp - sessionPlayerData.start.valueOf()
-                return clamp(time, 0, sessionPlayerData.durationMs || Infinity)
+                // durationMs is 0 until the recording loads; the clock must read 0 then, not run unbounded
+                return clamp(time, 0, sessionPlayerData.durationMs)
             },
         ],
 
@@ -1691,16 +2066,22 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         ],
 
         // The relative time for the player, i.e. the offset between the current timestamp, and the window start for the current segment
+        // rrweb offsets only mean something relative to the window loaded in the replayer, and a gap between windows has no window of its own.
+        replayerWindowId: [
+            (s) => [s.player, s.currentSegment],
+            (player: Player | null, currentSegment: RecordingSegment | null): number | undefined =>
+                player?.windowId ?? currentSegment?.windowId,
+        ],
+
         toRRWebPlayerTime: [
-            (s) => [s.playableSnapshotsByWindowId, s.currentSegment],
-            (playableSnapshotsByWindowId: Record<number, eventWithTime[]>, currentSegment: RecordingSegment | null) => {
+            (s) => [s.sessionPlayerData, s.replayerWindowId],
+            (sessionPlayerData: SessionPlayerData, windowId: number | undefined) => {
                 return (timestamp: number): number | undefined => {
-                    if (!currentSegment || !currentSegment.windowId) {
+                    if (!windowId) {
                         return
                     }
 
-                    // The replayer's time base is the first event it was fed, so use the filtered set
-                    const snapshots = playableSnapshotsByWindowId[currentSegment.windowId]
+                    const snapshots = sessionPlayerData.snapshotsByWindowId[windowId]
                     if (!snapshots?.length) {
                         return
                     }
@@ -1710,15 +2091,34 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             },
         ],
 
+        // A paused rrweb seek draws only a FullSnapshot at or before its target, so a target just before the window's first one would leave the previous page on screen.
+        pausedRenderTimestamp: [
+            (s) => [s.sessionPlayerData, s.replayerWindowId],
+            (sessionPlayerData: SessionPlayerData, windowId: number | undefined) => {
+                const firstFullSnapshot =
+                    windowId === undefined
+                        ? undefined
+                        : sessionPlayerData.snapshotsByWindowId[windowId]?.find(
+                              (snapshot) => snapshot.type === EventType.FullSnapshot
+                          )?.timestamp
+                return (timestamp: number): number =>
+                    firstFullSnapshot !== undefined &&
+                    timestamp < firstFullSnapshot &&
+                    firstFullSnapshot - timestamp < MIN_CLAMPABLE_DEAD_ZONE_MS
+                        ? firstFullSnapshot
+                        : timestamp
+            },
+        ],
+
         // The relative time for the player, i.e. the offset between the current timestamp, and the window start for the current segment
         fromRRWebPlayerTime: [
-            (s) => [s.playableSnapshotsByWindowId, s.currentSegment],
-            (playableSnapshotsByWindowId: Record<number, eventWithTime[]>, currentSegment: RecordingSegment | null) => {
+            (s) => [s.sessionPlayerData, s.currentSegment],
+            (sessionPlayerData: SessionPlayerData, currentSegment: RecordingSegment | null) => {
                 return (time?: number): number | undefined => {
                     if (time === undefined || !currentSegment?.windowId) {
                         return
                     }
-                    const snapshots = playableSnapshotsByWindowId[currentSegment.windowId]
+                    const snapshots = sessionPlayerData.snapshotsByWindowId[currentSegment.windowId]
                     if (!snapshots?.length) {
                         return
                     }
@@ -1766,12 +2166,20 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         seekRenderability: [
             // storeVersion is what makes store mutations visible here (#53893): `snapshotStore` is a
             // reference-stable mutable object and cannot drive re-evaluation on its own.
-            (s) => [s.segmentForTimestamp, s.snapshotStore, s.allSourcesLoaded, s.sessionPlayerData, s.storeVersion],
+            (s) => [
+                s.segmentForTimestamp,
+                s.snapshotStore,
+                s.allSourcesLoaded,
+                s.sessionPlayerData,
+                s.replayerWindowId,
+                s.storeVersion,
+            ],
             (
                 segmentForTimestamp: (timestamp?: number) => RecordingSegment | null,
                 snapshotStore: SnapshotStore,
                 allSourcesLoaded: boolean,
                 sessionPlayerData: SessionPlayerData,
+                replayerWindowId: number | undefined,
                 _storeVersion: number
             ) => {
                 // Whether any segment containing the FullSnapshot's timestamp belongs to its window; boundary timestamps are shared with the preceding (micro-)gap, whose inferred windowId must not veto a usable recovery point.
@@ -1790,9 +2198,23 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                     const segment = segmentForTimestamp(timestamp)
                     if (segment?.kind !== 'window' || segment.windowId === undefined) {
                         // Gap and buffer positions render once their underlying source has loaded; until then they are still waiting on data.
-                        return snapshotStore.isRangeLoaded(timestamp, timestamp) === false
-                            ? { kind: 'waitingForData' }
-                            : { kind: 'renderable' }
+                        if (snapshotStore.isRangeLoaded(timestamp, timestamp) === false) {
+                            return { kind: 'waitingForData' }
+                        }
+                        // A gap shows the last DOM of the window it draws, so an unloaded source since that window's last loaded FullSnapshot may hold a newer page than rrweb would draw.
+                        const gapWindowId = windowDrawnAt(segment, replayerWindowId)
+                        const gapIndex = snapshotStore.getSourceIndexForTimestamp(timestamp)
+                        if (
+                            gapWindowId !== undefined &&
+                            gapIndex !== null &&
+                            snapshotStore.getUnloadedIndicesInRange(
+                                snapshotStore.findNearestFullSnapshot(timestamp, gapWindowId)?.sourceIndex ?? 0,
+                                gapIndex
+                            ).length > 0
+                        ) {
+                            return { kind: 'waitingForData' }
+                        }
+                        return { kind: 'renderable' }
                     }
                     const targetIndex = snapshotStore.getSourceIndexForTimestamp(timestamp)
                     if (targetIndex === null) {
@@ -1853,35 +2275,203 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             },
         ],
 
-        // The leading span playback can't render — when the initial full snapshot was lost or arrived
-        // late, this is the offset from start to the FullSnapshot the player clamps the playhead to.
-        // Derived from seekRenderability so the scrubber marker matches where playback actually starts,
-        // window-aware and excluding the no-full-snapshot-anywhere case (handled by the unplayable takeover).
-        // The `clampToFullSnapshot` verdict already requires the data before the recovery point to be
-        // loaded (and so can't later flip to `renderable`), so it gates itself — surfacing the marker as
-        // soon as playback would clamp rather than waiting for the whole recording to finish loading.
-        leadingUnplayableMs: [
+        // Where the leading span playback can't render hands over — when the initial full snapshot was
+        // lost or arrived late, this is the FullSnapshot the player clamps the playhead to, or null when
+        // there is no such span. Derived from seekRenderability so the scrubber marker matches where
+        // playback actually starts, window-aware and excluding the no-full-snapshot-anywhere case
+        // (handled by the unplayable takeover). The `clampToFullSnapshot` verdict already requires the
+        // data before the recovery point to be loaded (and so can't later flip to `renderable`), so it
+        // gates itself — surfacing the marker as soon as playback would clamp rather than waiting for the
+        // whole recording to finish loading.
+        leadingRecoveryTimestamp: [
             (s) => [s.sessionPlayerData, s.seekRenderability],
             (
                 sessionPlayerData: SessionPlayerData,
                 seekRenderability: (timestamp: number) => SeekRenderability
-            ): number => {
-                const start = sessionPlayerData.start?.valueOf()
-                if (start == null) {
-                    return 0
+            ): number | null => {
+                if (sessionPlayerData.start == null) {
+                    return null
                 }
                 const firstWindowSegment = sessionPlayerData.segments.find((segment) => segment.kind === 'window')
                 if (!firstWindowSegment) {
-                    return 0
+                    return null
                 }
                 const renderability = seekRenderability(firstWindowSegment.startTimestamp)
-                return renderability.kind === 'clampToFullSnapshot' ? Math.max(0, renderability.timestamp - start) : 0
+                if (renderability.kind !== 'clampToFullSnapshot') {
+                    return null
+                }
+                // A backdated `sessionIdle` Custom event pulls `start` back over the idle span, and the SDK
+                // drops everything else while idle, so a Custom-only span is empty rather than lost.
+                // Anything else before the recovery point means the FullSnapshot was dropped.
+                const recoveryTimestamp = renderability.timestamp
+                for (const events of Object.values(sessionPlayerData.snapshotsByWindowId)) {
+                    for (const event of events) {
+                        if (event.timestamp >= recoveryTimestamp) {
+                            break
+                        }
+                        if (event.type !== EventType.Custom) {
+                            return recoveryTimestamp
+                        }
+                    }
+                }
+                return null
             },
         ],
 
+        leadingUnplayableMs: [
+            (s) => [s.sessionPlayerData, s.leadingRecoveryTimestamp],
+            (sessionPlayerData: SessionPlayerData, leadingRecoveryTimestamp: number | null): number => {
+                const start = sessionPlayerData.start?.valueOf()
+                if (start == null || leadingRecoveryTimestamp == null) {
+                    return 0
+                }
+                // `durationMs` is capped by the metadata duration, so a skewed start can put the recovery
+                // point past the end of the timeline. A span longer than the recording it belongs to is
+                // impossible, so report at most the whole recording.
+                return Math.min(leadingRecoveryTimestamp - start, sessionPlayerData.durationMs)
+            },
+        ],
+
+        // The threshold reads the unclamped offset, not `leadingUnplayableMs`. The clamped span can
+        // never exceed the recording length, so a recording no longer than the threshold would always
+        // fall under it and silence its own warning, which is the worst case rather than a mild one.
         hasLateFullSnapshot: [
-            (s) => [s.leadingUnplayableMs],
-            (leadingUnplayableMs: number): boolean => leadingUnplayableMs > LATE_FULL_SNAPSHOT_THRESHOLD_MS,
+            (s) => [s.sessionPlayerData, s.leadingRecoveryTimestamp],
+            (sessionPlayerData: SessionPlayerData, leadingRecoveryTimestamp: number | null): boolean => {
+                const start = sessionPlayerData.start?.valueOf()
+                if (start == null || leadingRecoveryTimestamp == null) {
+                    return false
+                }
+                return leadingRecoveryTimestamp - start > LATE_FULL_SNAPSHOT_THRESHOLD_MS
+            },
+        ],
+
+        // Spans of a window that opened without ever sending its initial DOM. rrweb draws its own
+        // cursor from the incremental mouse events, so the viewer sees a pointer moving over a blank
+        // document. `leadingUnplayableMs` owns the stretch the player clamps past, so these are the
+        // spans after it, where nothing clamps and nothing explains the blank frame.
+        // One check per window is enough: once a window has a FullSnapshot, rrweb keeps its DOM for
+        // every later segment of that window.
+        unrenderableWindowSpans: [
+            (s) => [s.sessionPlayerData, s.seekRenderability, s.leadingRecoveryTimestamp],
+            (
+                sessionPlayerData: SessionPlayerData,
+                seekRenderability: (timestamp: number) => SeekRenderability,
+                leadingRecoveryTimestamp: number | null
+            ): UnplayableSpan[] => {
+                // A recording where no window ever rendered belongs to the unplayable takeover, which
+                // replaces the player instead of warning over it. Leaving it out also keeps this
+                // countable against `recording_window_missing_full_snapshot`, which skips the same
+                // recordings.
+                const someWindowHasFullSnapshot = Object.values(sessionPlayerData.snapshotsByWindowId).some((events) =>
+                    events.some((event) => event.type === EventType.FullSnapshot)
+                )
+                if (!someWindowHasFullSnapshot) {
+                    return []
+                }
+
+                const lastEndByWindow = new Map<number, number>()
+                for (const segment of sessionPlayerData.segments) {
+                    if (segment.kind === 'window' && segment.windowId !== undefined) {
+                        lastEndByWindow.set(segment.windowId, segment.endTimestamp)
+                    }
+                }
+
+                const firstWindowSegment = sessionPlayerData.segments.find((segment) => segment.kind === 'window')
+                // The leading span hands over at its recovery point, which can be another window's
+                // FullSnapshot, so the first window can go blank again after it and still needs a span.
+                const handoverTimestamp = leadingRecoveryTimestamp ?? sessionPlayerData.start?.valueOf() ?? 0
+                const spans: UnplayableSpan[] = []
+                const checkedWindows = new Set<number>()
+                for (const segment of sessionPlayerData.segments) {
+                    if (segment.kind !== 'window' || segment.windowId === undefined) {
+                        continue
+                    }
+                    const windowId = segment.windowId
+                    if (windowId === firstWindowSegment?.windowId && segment.startTimestamp < handoverTimestamp) {
+                        continue
+                    }
+                    if (checkedWindows.has(windowId)) {
+                        continue
+                    }
+                    if (segment.endTimestamp <= segment.startTimestamp) {
+                        // a zero-length segment shows nothing, and its start is shared with the preceding gap
+                        continue
+                    }
+                    checkedWindows.add(windowId)
+                    // Probe one millisecond in: a segment's start is also the preceding gap's end, and a gap
+                    // renders from whatever the last window left on screen. Both verdicts mean no FullSnapshot
+                    // renders this position and everything before it has loaded, so the gap in the data is
+                    // definitive rather than still arriving.
+                    const verdict = seekRenderability(segment.startTimestamp + 1)
+                    if (verdict.kind !== 'clampToFullSnapshot' && verdict.kind !== 'unplayable') {
+                        continue
+                    }
+                    const windowEvents = sessionPlayerData.snapshotsByWindowId[windowId] ?? []
+                    const recovery = windowEvents.find(
+                        (event) => event.type === EventType.FullSnapshot && event.timestamp >= segment.startTimestamp
+                    )
+                    const endTimestamp = recovery?.timestamp ?? lastEndByWindow.get(windowId) ?? segment.endTimestamp
+                    // A window that only carries Custom events over the span (e.g. a backdated
+                    // `sessionIdle`) has no content to lose, so it renders nothing either way.
+                    const hasLostContent = windowEvents.some(
+                        (event) =>
+                            event.timestamp >= segment.startTimestamp &&
+                            event.timestamp < endTimestamp &&
+                            event.type !== EventType.Custom
+                    )
+                    if (!hasLostContent) {
+                        continue
+                    }
+                    // Windows interleave when a viewer moves between tabs, so this range can hold
+                    // another window's segments, which play normally. Only the damaged window's own
+                    // segments stay blank, together with the gaps that hold it on screen.
+                    let openSpanIndex = -1
+                    for (const blankSegment of sessionPlayerData.segments) {
+                        if (blankSegment.startTimestamp >= endTimestamp) {
+                            break
+                        }
+                        if (blankSegment.endTimestamp <= segment.startTimestamp) {
+                            continue
+                        }
+                        if (blankSegment.windowId !== windowId) {
+                            continue
+                        }
+                        // The leading span already claims every millisecond before the handover, so a
+                        // blank stretch that starts earlier keeps only the part after it. Without this
+                        // the banner and the telemetry report the same lost time twice.
+                        const spanStart = Math.max(
+                            blankSegment.startTimestamp,
+                            segment.startTimestamp,
+                            handoverTimestamp
+                        )
+                        const spanEnd = Math.min(blankSegment.endTimestamp, endTimestamp)
+                        if (spanEnd <= spanStart) {
+                            continue
+                        }
+                        // consecutive segments of the damaged window read as one blank stretch
+                        if (openSpanIndex >= 0 && spans[openSpanIndex].endTimestamp === spanStart) {
+                            spans[openSpanIndex].endTimestamp = spanEnd
+                        } else {
+                            openSpanIndex = spans.length
+                            spans.push({ startTimestamp: spanStart, endTimestamp: spanEnd })
+                        }
+                    }
+                }
+                return spans
+            },
+            { resultEqualityCheck: objectsEqual },
+        ],
+
+        unrenderableWindowMs: [
+            (s) => [s.unrenderableWindowSpans],
+            (unrenderableWindowSpans: UnplayableSpan[]): number =>
+                unrenderableWindowSpans.reduce((total, span) => total + span.endTimestamp - span.startTimestamp, 0),
+        ],
+
+        hasUnrenderableWindow: [
+            (s) => [s.unrenderableWindowMs],
+            (unrenderableWindowMs: number): boolean => unrenderableWindowMs > LATE_FULL_SNAPSHOT_THRESHOLD_MS,
         ],
 
         // True while the player is buffering on a position whose FullSnapshot hasn't been
@@ -2015,6 +2605,14 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 )
             },
         ],
+        // Screenshot and video exports feed rendering and analysis, which want the recording on plain bars.
+        showAmbientBackground: [
+            (s) => [s.ambientBackground, s.logicProps],
+            (ambientBackground: boolean, logicProps: SessionRecordingPlayerLogicProps): boolean =>
+                ambientBackground &&
+                logicProps.mode !== SessionRecordingPlayerMode.Screenshot &&
+                logicProps.mode !== SessionRecordingPlayerMode.Video,
+        ],
         showPlayerChrome: [
             (s) => [s.isKioskMode, s.hoverModeIsEnabled, s.isHovering, s.forceShowPlayerChrome],
             (
@@ -2088,10 +2686,69 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         },
         setIsCommenting: ({ isCommenting }) => {
             if (isCommenting) {
+                preloadRichContent()
                 actions.setPause()
             } else {
                 actions.setPlay()
             }
+        },
+        playerFrameDocumentLoadFailed: ({ iframe }) => {
+            // The load timeout and a late load event both fire after the player gave up, and the viewer
+            // already has the error, so the failure is reported once per player.
+            if (values.playerFrameLoadStopped) {
+                return
+            }
+            const report = {
+                sessionRecordingId: props.sessionRecordingId,
+                attempt: values.playerFrameLoadFailures,
+                restarts: values.playerFrameLoadRestarts,
+                // The playback loop keeps running without a frame, so this tells whether it ran during the failure.
+                playingState: values.playingState,
+                ...getPlayerFrameLoadDiagnostics(iframe),
+            }
+            // A load retried while offline fails again, and a connection can stay away for the rest of the
+            // session. An offline browser stops retrying at once, so the viewer sees the error instead of a
+            // blank player that waits for the network.
+            if (values.playerFrameDocumentFailed || !navigator.onLine) {
+                actions.stopRetryingPlayerFrameLoad()
+                posthog.captureException(new Error('Replay player frame loaded without its mount node'), {
+                    feature: 'session-recording-player-frame',
+                    ...report,
+                })
+                return
+            }
+            posthog.capture('replay player frame load retried', report)
+            const delayMs = PLAYER_FRAME_RETRY_DELAY_MS * values.playerFrameLoadFailures
+            cache.disposables.add(
+                () => {
+                    const timer = setTimeout(() => actions.retryPlayerFrameLoad(), delayMs)
+                    return () => clearTimeout(timer)
+                },
+                'playerFrameLoadRetry',
+                // The default pause clears this timer when the tab hides and starts the full delay again on
+                // show, so a frame that failed in a hidden tab would never get its retry.
+                { pauseOnPageHidden: false }
+            )
+        },
+        playerFrameDocumentLoaded: ({ iframe }) => {
+            // Only a frame that loaded after a failure, so its report can be compared with the failures.
+            if (!values.playerFrameLoadRetries) {
+                return
+            }
+            posthog.capture('replay player frame load recovered', {
+                sessionRecordingId: props.sessionRecordingId,
+                attempt: values.playerFrameLoadFailures,
+                restarts: values.playerFrameLoadRestarts,
+                playingState: values.playingState,
+                ...getPlayerFrameLoadDiagnostics(iframe),
+            })
+        },
+        restartPlayerFrameLoad: () => {
+            posthog.capture('replay player frame load restarted', {
+                sessionRecordingId: props.sessionRecordingId,
+                restarts: values.playerFrameLoadRestarts,
+                browserOnline: navigator.onLine,
+            })
         },
         playerErrorSeen: ({ error }) => {
             const fingerprint = encodeURIComponent(error.message + error.filename + error.lineno + error.colno)
@@ -2134,8 +2791,8 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             if (
                 !values.rootFrame ||
                 windowId === undefined ||
-                !values.playableSnapshotsByWindowId[windowId] ||
-                values.playableSnapshotsByWindowId[windowId].length < 2
+                !values.sessionPlayerData.snapshotsByWindowId[windowId] ||
+                values.sessionPlayerData.snapshotsByWindowId[windowId].length < 2
             ) {
                 actions.setPlayer(null)
                 return
@@ -2146,11 +2803,12 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
 
             // We don't want non-cloud products to talk to our proxy as it likely won't work, but we _do_ want local testing to work
             if (values.preflight?.cloud || window.location.hostname === 'localhost') {
-                plugins.push(CorsPlugin)
+                plugins.push(createCorsPlugin(() => values.replayProxyToken))
             }
 
-            const canvasPlugin = CanvasReplayerPlugin(values.playableSnapshotsByWindowId[windowId], (error) =>
-                posthog.captureException(error)
+            const canvasPlugin = CanvasReplayerPlugin(
+                values.sessionPlayerData.snapshotsByWindowId[windowId],
+                (error, context) => posthog.captureException(error, context)
             )
             plugins.push(canvasPlugin)
             plugins.push(AudioMuteReplayerPlugin(values.isMuted))
@@ -2188,15 +2846,8 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 ...COMMON_REPLAYER_CONFIG,
                 insertStyleRules: [
                     ...(COMMON_REPLAYER_CONFIG.insertStyleRules || []),
-                    // At high speeds, CSS animations/transitions aren't sped up by rrweb,
-                    // causing visual artifacts. Snap them to their end state instead of suppressing
-                    // them entirely — `animation: none` left content stuck at its pre-animation state
-                    // (e.g. opacity: 0) on sites that use keyframes for content reveal.
-                    ...(values.speed >= 2
-                        ? [
-                              '*, *::before, *::after { animation-duration: 1ms !important; animation-delay: 0s !important; animation-iteration-count: 1 !important; animation-fill-mode: forwards !important; transition-duration: 0s !important; transition-delay: 0s !important; }',
-                          ]
-                        : []),
+                    BLOCKED_ELEMENT_STYLE_RULE,
+                    ...speedDependentStyleRules(values.speed),
                 ],
                 // these two settings are attempts to improve performance of running two Replayers at once
                 // the main player and a preview player
@@ -2215,7 +2866,7 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                     // the config.onError callback only covers its async internal errors. Without this
                     // catch the throw escapes the listener and the player buffers forever.
                     try {
-                        const replayer = new Replayer(values.playableSnapshotsByWindowId[windowId], config)
+                        const replayer = new Replayer(values.sessionPlayerData.snapshotsByWindowId[windowId], config)
                         const iframeCleanups: (() => void)[] = []
 
                         replayer.on('fullsnapshot-rebuilded', () => {
@@ -2325,7 +2976,9 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 actions.syncPlayerSpeed()
                 // Ensure we respect the persisted playing state when the player is reinitialized
                 if (values.playingState === SessionPlayerState.PAUSE && values.currentTimestamp !== undefined) {
-                    values.player?.replayer?.pause(values.toRRWebPlayerTime(values.currentTimestamp))
+                    values.player?.replayer?.pause(
+                        values.toRRWebPlayerTime(values.pausedRenderTimestamp(values.currentTimestamp))
+                    )
                 }
             }
         },
@@ -2364,7 +3017,8 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             if (!values.player || values.player.windowId !== segment.windowId) {
                 // Only reinitialize if we have valid data for this segment's window
                 const canReinit =
-                    segment.windowId !== undefined && values.playableSnapshotsByWindowId[segment.windowId]?.length >= 2
+                    segment.windowId !== undefined &&
+                    values.sessionPlayerData.snapshotsByWindowId[segment.windowId]?.length >= 2
 
                 if (canReinit) {
                     values.player?.replayer?.pause()
@@ -2426,13 +3080,10 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 values.player?.replayer?.pause()
                 actions.startBuffer()
                 actions.clearPlayerError()
-                // Re-target the (window-blind) loader with the segment's windowId, or it may consider a seek satisfied by another window's FullSnapshot and never load what this position needs.
-                if (
-                    renderability.kind === 'waitingForData' &&
-                    segment?.kind === 'window' &&
-                    segment.windowId !== undefined
-                ) {
-                    actions.setTargetTimestamp(timestamp, segment.windowId)
+                // Re-target the (window-blind) loader with the window this position draws, or it may consider a seek satisfied by another window's FullSnapshot and never load what this position needs.
+                const drawnWindowId = windowDrawnAt(segment, values.replayerWindowId)
+                if (renderability.kind === 'waitingForData' && drawnWindowId !== undefined) {
+                    actions.setTargetTimestamp(timestamp, drawnWindowId)
                 }
                 // Also the only revival path for a loading chain killed by repeated fetch failures.
                 actions.loadNextSnapshotSource()
@@ -2470,7 +3121,7 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                     // NOTE: when we show a preview pane, this branch runs
                     // in very large recordings this call to pause
                     // can consume 100% CPU and freeze the entire page
-                    values.player?.replayer?.pause(values.toRRWebPlayerTime(timestamp))
+                    values.player?.replayer?.pause(values.toRRWebPlayerTime(values.pausedRenderTimestamp(timestamp)))
                 } else {
                     values.player?.replayer?.play(values.toRRWebPlayerTime(timestamp))
                     actions.updateAnimation()
@@ -2493,6 +3144,9 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             cache.groupedAssetErrors = null
             cache.rrwebWarningSummary = null
             cache.rrwebWarningCount = 0
+            cache.renderedSampleCount = 0
+            cache.renderedSamplePlayheadBuckets = new Set()
+            cache.lastRenderedSampleAt = undefined
             if (cache.diagnosticsFlushTimer) {
                 clearTimeout(cache.diagnosticsFlushTimer)
                 cache.diagnosticsFlushTimer = null
@@ -2507,13 +3161,17 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                     if (searchParams.fullscreen) {
                         actions.setIsFullScreen(true)
                     }
-                    const timestampParam = Number(searchParams.timestamp)
-                    const tParam = Number(searchParams.t) * 1000
-                    if (searchParams.timestamp && Number.isFinite(timestampParam)) {
-                        actions.seekToTimestamp(timestampParam, true)
-                    } else if (searchParams.t && Number.isFinite(tParam)) {
-                        actions.seekToTime(tParam)
+                    const deepLinkTime = parseDeepLinkTime(searchParams.timestamp, searchParams.t)
+                    if (deepLinkTime?.kind === 'timestamp') {
+                        actions.seekToTimestamp(deepLinkTime.valueMs, true)
+                    } else if (deepLinkTime?.kind === 'offset') {
+                        actions.seekToTime(deepLinkTime.valueMs)
                     } else {
+                        if (searchParams.timestamp || searchParams.t) {
+                            lemonToast.warning(
+                                "Couldn't read the time in this link, so the recording starts from the beginning."
+                            )
+                        }
                         actions.setSkipToFirstMatchingEvent(true)
                     }
                 }
@@ -2540,8 +3198,8 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 return
             }
 
-            if (values.currentSegment?.windowId !== undefined) {
-                const allSnapshots = values.playableSnapshotsByWindowId[values.currentSegment?.windowId] ?? []
+            if (values.replayerWindowId !== undefined) {
+                const allSnapshots = values.sessionPlayerData.snapshotsByWindowId[values.replayerWindowId] ?? []
                 // NOTE: not `push(...array)` — spreading an unbounded snapshot array into a call
                 // blows the argument stack (RangeError) on very large recordings
                 for (const event of findNewEvents(allSnapshots, currentEvents)) {
@@ -2572,6 +3230,11 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                         breakpoint()
                         lastYield = performance.now()
                     }
+                }
+                if (eventsToAdd.length > 0) {
+                    // rrweb's addEvent queues each event in a microtask, so a re-sync before they land redraws a paused frame without them.
+                    await Promise.resolve()
+                    breakpoint()
                 }
             }
 
@@ -2620,26 +3283,20 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         loadSnapshotsForSourceFailure: () => {
             if (Object.keys(values.sessionPlayerData.snapshotsByWindowId).length === 0) {
                 console.error('PostHog Recording Playback Error: No snapshots loaded')
-                actions.setPlayerError(
-                    values.isSnapshotUnauthorized ? 'snapshotUnauthorized' : 'loadSnapshotsForSourceFailure'
-                )
+                actions.setPlayerError(values.snapshotLoadErrorKind ?? 'loadSnapshotsForSourceFailure')
             }
         },
         loadSnapshotSourcesFailure: () => {
             if (Object.keys(values.sessionPlayerData.snapshotsByWindowId).length === 0) {
                 console.error('PostHog Recording Playback Error: No snapshots loaded')
-                actions.setPlayerError(
-                    values.isSnapshotUnauthorized ? 'snapshotUnauthorized' : 'loadSnapshotSourcesFailure'
-                )
+                actions.setPlayerError(values.snapshotLoadErrorKind ?? 'loadSnapshotSourcesFailure')
             }
         },
         // Both are terminal give-ups: unlike the per-attempt failures above they fire even when other
         // data already loaded, because the missing range would otherwise buffer forever with no error.
         snapshotSourceLoadExhausted: () => {
             console.error('PostHog Recording Playback Error: A snapshot source repeatedly failed to load')
-            actions.setPlayerError(
-                values.isSnapshotUnauthorized ? 'snapshotUnauthorized' : 'snapshotSourceLoadExhausted'
-            )
+            actions.setPlayerError(values.snapshotLoadErrorKind ?? 'snapshotSourceLoadExhausted')
         },
         snapshotProcessingFailed: () => {
             console.error('PostHog Recording Playback Error: Snapshot processing repeatedly failed')
@@ -2710,7 +3367,6 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 analyzed: true,
                 player_metadata: values.sessionPlayerMetaData,
             })
-            analysisNudgeLogic.findMounted()?.actions.recordingAnalyzed(props.sessionRecordingId)
         },
         setPause: () => {
             actions.stopAnimation()
@@ -2995,6 +3651,23 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 // The normal loop. Progress the player position and continue the loop
                 actions.setCurrentTimestamp(newTimestamp)
 
+                // Flag-gated so only targeted viewers run the DOM read; everyone else skips the block entirely
+                if (
+                    props.mode !== SessionRecordingPlayerMode.Preview &&
+                    values.featureFlags[FEATURE_FLAGS.REPLAY_BROWSER_SCROLL_BUG]
+                ) {
+                    captureRenderedScrollSample({
+                        replayer: values.player?.replayer,
+                        recordingId: props.sessionRecordingId,
+                        timestamp: newTimestamp,
+                        rrwebPlayerTime,
+                        recordingDurationMs: values.sessionPlayerData?.durationMs,
+                        speed: values.speed,
+                        skippingInactivity: values.isSkippingInactivity,
+                        cache,
+                    })
+                }
+
                 // Throttled position update for loading scheduler (every 5s)
                 if (shouldUpdatePlaybackPosition(newTimestamp, cache.lastPlaybackPositionUpdate)) {
                     cache.lastPlaybackPositionUpdate = newTimestamp
@@ -3050,6 +3723,67 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             cache.pausedMediaElements = []
         },
 
+        debugRecordingWithAI: async ({ prompt, promptEdited }) => {
+            if (!values.sessionRecordingId || values.debugRecordingPreparing || cache.debugHandoffInFlight) {
+                return
+            }
+            actions.setDebugRecordingPreparing(true)
+            try {
+                await loadAllSnapshots(values, actions)
+            } catch {
+                lemonToast.error(
+                    "Couldn't load the recording data for PostHog AI. Wait for the recording to finish loading, then try again."
+                )
+                return
+            } finally {
+                actions.setDebugRecordingPreparing(false)
+            }
+            const exportedRecording = values.createExportJSON()
+            // Registered before the panel opens so that the auto-submitted prompt carries the data.
+            const debugReplayContextItems = [buildDebugReplayDataContextItem(buildDebugReplayData(exportedRecording))]
+            actions.registerContext(debugReplayContextProviderId(props), debugReplayContextItems)
+
+            // An open run in the panel would take the prompt as a follow-up. Start a new chat for it.
+            actions.clearActiveCreation()
+            actions.setHistoryExpanded(false)
+            const fileName = debugReplayFileName(props.sessionRecordingId)
+            const recordingFile = new File(encodeRecording(exportedRecording), fileName, { type: 'application/json' })
+            actions.removeAttachments(
+                values.sidePanelAttachments.filter(({ file }) => file.name === fileName).map(({ id }) => id)
+            )
+            if (values.effectivePhaiView !== 'new') {
+                lemonToast.warning(
+                    'This version of PostHog AI chat cannot take file attachments. It gets a summary of the recording instead.'
+                )
+            } else if (recordingFile.size > ATTACHMENT_MAX_SIZE_BYTES) {
+                lemonToast.warning(
+                    'This recording is too large to attach as a file. PostHog AI gets a summary of it instead.'
+                )
+            }
+            const requestId = uuid()
+            if (values.effectivePhaiView === 'new') {
+                // The legacy chat does not create a task, so it leaves no chat to reopen.
+                actions.debugChatRequested(values.sessionRecordingId, requestId)
+            }
+            // The side panel renders behind a fullscreen player.
+            actions.setIsFullScreen(false)
+            const disposables = cache.disposables
+            const opened = openAiPrompt(prompt, {
+                isCancelled: () => disposables.isDisposed,
+                requestId,
+                files: recordingFile.size <= ATTACHMENT_MAX_SIZE_BYTES ? [recordingFile] : undefined,
+            })
+            actions.reportRecordingDebuggedWithAI(values.currentPlayerTimeSeconds, promptEdited)
+            cache.debugHandoffInFlight = true
+            try {
+                if (!(await opened)) {
+                    discardDebugHandoff(props, requestId, debugReplayContextItems)
+                }
+            } finally {
+                cache.debugHandoffInFlight = false
+            }
+        },
+
         exportRecordingToFile: async () => {
             if (!values.sessionPlayerData) {
                 return
@@ -3064,54 +3798,9 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 return
             }
 
-            const encodeRecording = (recording: ExportedSessionRecordingFileV2): string[] => {
-                let output = [
-                    `{"version":"${recording.version}",`,
-                    `"data":{"id":"${recording.data.id}",`,
-                    `"person":${JSON.stringify(recording.data.person)},`,
-                    `"snapshots":[`,
-                ]
-
-                // Stringify the snapshots one-by-one to allow exports to work for very large recordings
-                for (const snapshot of recording.data.snapshots) {
-                    output.push(JSON.stringify(snapshot))
-                    output.push(',')
-                }
-                if (recording.data.snapshots.length > 0) {
-                    output.pop()
-                }
-                output.push(']}}')
-
-                return output
-            }
-
             const doExport = async (): Promise<void> => {
                 actions.setPause()
-                actions.loadAllSources()
-
-                const delayTime = 1000
-                const maxStallIterations = 15
-                let stallCount = 0
-                let lastSnapshotCount = 0
-                while (!values.sessionPlayerData.fullyLoaded) {
-                    const currentCount = values.sessionPlayerData.snapshotsByWindowId
-                        ? Object.values(values.sessionPlayerData.snapshotsByWindowId).reduce(
-                              (sum, snaps) => sum + snaps.length,
-                              0
-                          )
-                        : 0
-                    if (currentCount > lastSnapshotCount) {
-                        stallCount = 0
-                        lastSnapshotCount = currentCount
-                    } else {
-                        stallCount++
-                    }
-                    if (stallCount >= maxStallIterations) {
-                        throw new Error('Timeout waiting for recording to load')
-                    }
-                    actions.loadNextSnapshotSource()
-                    await delay(delayTime)
-                }
+                await loadAllSnapshots(values, actions)
 
                 const exportedRecording = values.createExportJSON()
 
@@ -3122,7 +3811,7 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
                 )
 
                 downloadFile(recordingFile)
-                actions.reportRecordingExportedToFile()
+                actions.reportRecordingExportedToFile('json')
             }
 
             await lemonToast.promise(doExport(), {
@@ -3248,13 +3937,25 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
         },
 
         setIsFullScreen: async ({ isFullScreen }) => {
+            const playerElement = props.playerRef?.current
             if (isFullScreen) {
+                if (playerElement && document.fullscreenElement === playerElement) {
+                    // The browser refuses a request without a user gesture even for the element it already shows in
+                    // fullscreen, and auto-advance to the next recording has no gesture.
+                    return
+                }
+                if (playerElement && !canUseFullscreenApi(playerElement)) {
+                    fillWindowWithElement(playerElement)
+                    return
+                }
                 try {
-                    await props.playerRef?.current?.requestFullscreen()
+                    await playerElement?.requestFullscreen()
                 } catch (e) {
                     console.warn('Failed to enable native full-screen mode:', e)
                 }
-            } else if (document.fullscreenElement === props.playerRef?.current) {
+            } else if (playerElement && elementFillsWindow(playerElement)) {
+                stopFillingWindowWithElement(playerElement)
+            } else if (document.fullscreenElement === playerElement) {
                 await document.exitFullscreen()
             }
         },
@@ -3316,13 +4017,6 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
     })),
 
     subscriptions(({ actions, values }) => ({
-        hasOversizedMutations: (detected: boolean) => {
-            if (detected) {
-                posthog.capture('recording player skipped oversized mutations', {
-                    watchedSessionId: values.sessionRecordingId,
-                })
-            }
-        },
         sessionPlayerData: (value, oldValue) => {
             const hasSnapshotChanges = value?.snapshotsByWindowId !== oldValue?.snapshotsByWindowId
 
@@ -3384,6 +4078,7 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
 
         actions.setPlayer(null)
         actions.setRootFrame(null)
+        actions.deregisterContext(debugReplayContextProviderId(props))
 
         if (props.mode === SessionRecordingPlayerMode.Preview) {
             return
@@ -3391,6 +4086,7 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
 
         const playTimeMs = values.playingTimeTracking.watchTime || 0
         const summaryAnalytics: RecordingViewedSummaryAnalytics = {
+            recording_id: props.sessionRecordingId,
             viewed_time_ms: cache.openTime !== undefined ? performance.now() - cache.openTime : undefined,
             play_time_ms: playTimeMs,
             buffer_time_ms: values.playingTimeTracking.bufferTime || 0,
@@ -3432,6 +4128,19 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
             document.addEventListener('fullscreenchange', fullScreenListener)
             return () => document.removeEventListener('fullscreenchange', fullScreenListener)
         }, 'fullscreenListener')
+        // The browser sends no fullscreenchange event for an element that stays in fullscreen, so a new logic for
+        // the next recording reads the state once. Comparing with the player's own element keeps a page that is
+        // in fullscreen for another reason, such as a fullscreen dashboard, from turning the player fullscreen.
+        const playerElement = props.playerRef?.current
+        if (
+            props.keepFullScreenAcrossRecordings &&
+            playerElement &&
+            (document.fullscreenElement === playerElement || elementFillsWindow(playerElement))
+        ) {
+            actions.setIsFullScreen(true)
+        } else if (playerElement && elementFillsWindow(playerElement)) {
+            stopFillingWindowWithElement(playerElement)
+        }
 
         // Safety net: re-evaluate the buffering verdict at least this often. A recording stuck
         // buffering on a still-ingesting position (waitingForIngestion) flips to the terminal
@@ -3454,21 +4163,28 @@ export const sessionRecordingPlayerLogic = kea<sessionRecordingPlayerLogicType>(
     }),
 
     urlToAction(({ actions, values }) => ({
-        '*': (_, searchParams, hashParams) => {
+        '*': (_, searchParams, hashParams, { pathname, search, hash }, previousLocation) => {
             const shouldPause = searchParams.pause || hashParams.pause
             if (shouldPause && !values.pauseForced) {
                 actions.forcePause()
             }
-            if (searchParams.timestamp) {
-                const desiredStartTime = Number(searchParams.timestamp)
-                if (!isNaN(desiredStartTime)) {
-                    actions.seekToTimestamp(desiredStartTime, true)
-                }
-            } else if (searchParams.t) {
-                const desiredStartTime = Number(searchParams.t) * 1000
-                if (!isNaN(desiredStartTime)) {
-                    actions.seekToTime(desiredStartTime)
-                }
+            // Unrelated param changes (inspector toggle, sidebar tab) keep `t`. Seek only when the
+            // linked time changed, or the same URL was pushed again so a repeat click still seeks.
+            const linkedTimeUnchanged =
+                previousLocation.searchParams.timestamp === searchParams.timestamp &&
+                previousLocation.searchParams.t === searchParams.t
+            const sameUrl =
+                previousLocation.pathname === pathname &&
+                previousLocation.search === search &&
+                previousLocation.hash === hash
+            if (linkedTimeUnchanged && !sameUrl) {
+                return
+            }
+            const deepLinkTime = parseDeepLinkTime(searchParams.timestamp, searchParams.t)
+            if (deepLinkTime?.kind === 'timestamp') {
+                actions.seekToTimestamp(deepLinkTime.valueMs, true)
+            } else if (deepLinkTime?.kind === 'offset') {
+                actions.seekToTime(deepLinkTime.valueMs)
             }
         },
     })),

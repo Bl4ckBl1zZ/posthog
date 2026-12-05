@@ -2,12 +2,20 @@ from typing import TYPE_CHECKING, Optional, cast
 
 from sshtunnel import BaseSSHTunnelForwarderError
 
+from products.warehouse_sources.backend.facade.codebase_detection import detect
+from products.warehouse_sources.backend.models.ssh_tunnel import (
+    SSH_GATEWAY_CLOSED_BEFORE_BANNER_SETUP_MESSAGE,
+    SSHGatewayClosedBeforeBannerError,
+)
+
 if TYPE_CHECKING:
     from products.warehouse_sources.backend.models.external_data_source import ExternalDataSource
 
-from posthog.schema import (
+from posthog.exceptions_capture import capture_exception
+
+from products.data_warehouse.backend.facade.api import reconcile_mysql_schemas
+from products.warehouse_sources.backend.facade.source_config import (
     DataWarehouseSourceCategory,
-    ExternalDataSourceType as SchemaExternalDataSourceType,
     SourceConfig,
     SourceFieldInputConfig,
     SourceFieldInputConfigType,
@@ -16,23 +24,34 @@ from posthog.schema import (
     SourceFieldSelectConfigOption,
     SourceFieldSSHTunnelConfig,
 )
-
-from posthog.exceptions_capture import capture_exception
-
-from products.data_warehouse.backend.facade.api import reconcile_mysql_schemas
-from products.warehouse_sources.backend.temporal.data_imports.sources.common.base import FieldType
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.base import FieldType, ResumableSource
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.mixins import (
+    HostNotAllowedError,
     SSHTunnelMixin,
+    TemporaryHostResolutionError,
     ValidateDatabaseHostMixin,
 )
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.registry import SourceRegistry
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.resumable import ResumableSourceManager
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.schema import SourceSchema
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.sql.base import SQLSource
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.sql.keyset import KeysetResumeState
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.tls import (
+    CERTIFICATE_ERRORS,
+    TLS_CONFIGURATION_ERRORS,
+    TLSConfigurationError,
+    ca_certificate_field,
+    client_certificate_fields,
+)
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.typings import SourceInputs, SourceResponse
 from products.warehouse_sources.backend.temporal.data_imports.sources.generated_configs.mysql import MySQLSourceConfig
 from products.warehouse_sources.backend.temporal.data_imports.sources.mysql.mysql import (
+    _PROXY_BACKEND_CONNECTION_REFUSED_ERROR,
     _SSH_HANDSHAKE_EOF_ERROR,
     UNAVOIDABLE_FILESORT_LOST_CONNECTION_ERROR,
     MySQLImplementation,
+    _is_transient_connect_closed,
+    _is_transient_connect_error,
     get_connection_metadata as get_mysql_connection_metadata,
 )
 from products.warehouse_sources.backend.types import ExternalDataSourceType
@@ -49,6 +68,7 @@ _MYSQL_IMPLEMENTATION = MySQLImplementation()
 # get_non_retryable_errors — which the sync path also consults for retry
 # classification — so connection-error retry behaviour is unchanged.
 _VALIDATE_CONNECTION_HINTS: list[tuple[str, str]] = [
+    *CERTIFICATE_ERRORS.items(),
     (
         "Name or service not known",
         "Host could not be resolved. Check the host is spelled correctly and reachable from PostHog.",
@@ -76,6 +96,45 @@ _VALIDATE_CONNECTION_HINTS: list[tuple[str, str]] = [
     ("Unknown database", "Database does not exist. Check the database name is correct."),
 ]
 
+_CANT_CONNECT_ERROR = "Can't connect to MySQL server on"
+
+_CONNECTION_CLOSED_DURING_CONNECT_ERROR = (
+    "Your MySQL server closed the connection while PostHog was connecting. "
+    "Check that the server accepts connections from PostHog's IP addresses and is not overloaded, then try again."
+)
+
+# The OS details of a 2003 error that do not change between attempts: the server refused the port,
+# no route reaches it, or its name does not exist.
+_UNREACHABLE_HOST_CONNECT_DETAILS = (
+    "Connection refused",
+    "No route to host",
+    "Network is unreachable",
+    "Name or service not known",
+    "nodename nor servname provided",
+)
+
+_UNREACHABLE_HOST_ERROR = (
+    "PostHog couldn't connect to your MySQL server. Check that the host and port are "
+    "correct and that the database is reachable from the public internet, with PostHog's "
+    "egress IP addresses allowed through your firewall. For a database that can't be "
+    "exposed publicly, use the SSH tunnel option, then re-enable the sync."
+)
+
+_PROXY_BACKEND_CONNECTION_REFUSED_MESSAGE = (
+    "PostHog reached your MySQL/MariaDB endpoint, but it reported that it couldn't connect to its "
+    "own backend database (connection refused). This usually means a proxy, load balancer, or "
+    "gateway in front of your database is up, but the actual database server behind it is down or "
+    "misconfigured. Check that the backend database is running and that the host and port "
+    "configured in front of it are correct, then retry the sync."
+)
+
+_CANT_CONNECT_EXHAUSTED_MESSAGE = (
+    "PostHog couldn't connect to your MySQL server, and it kept failing on every retry. Check that "
+    "the server is running and reachable from the public internet, and that PostHog's egress IP "
+    "addresses are allowed through your firewall. For a database that can't be exposed publicly, "
+    "use the SSH tunnel option. This sync is still enabled and will run again on its next schedule."
+)
+
 # Error 1045 is the same failure the Postgres, Supabase, and Neon sources already word this
 # way. Keeping one wording means a wrong password reads the same whichever database it is.
 _INVALID_CREDENTIALS_ERROR = (
@@ -88,21 +147,129 @@ _HOST_IS_URL_ERROR = (
     "port, or path."
 )
 
+# sshtunnel raises this once the SSH session is up but no forwarded tunnel came up with it: the
+# bastion could not open a channel to the database host and port, or it refuses port forwarding
+# altogether. What sits on the other end of this channel is the customer's database, the same
+# kind of endpoint the unreachable-host and lost-connection entries above already treat as capable
+# of a brief, self-recovering outage. `_connected_ssh_tunnel`'s own ~14 second retry only rules out
+# the shortest blips, so this stays retryable rather than disabling an otherwise healthy sync —
+# mirrors the Postgres source's handling of the same sshtunnel error.
+_SSH_FORWARD_FAILED_ERROR = "An error occurred while opening tunnels."
+_SSH_FORWARD_FAILED_GUIDANCE = (
+    "PostHog signed in to your SSH server but couldn't reach the database through it. Check that "
+    "the database host and port are reachable from the SSH server, and that the server allows port "
+    "forwarding"
+)
+_SSH_FORWARD_FAILED_MESSAGE = f"{_SSH_FORWARD_FAILED_GUIDANCE}."
+_SSH_FORWARD_FAILED_EXHAUSTED_MESSAGE = (
+    f"{_SSH_FORWARD_FAILED_GUIDANCE}, and this kept happening on every retry. This sync is still "
+    "enabled and will run again on its next schedule."
+)
+
 
 @SourceRegistry.register
-class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabaseHostMixin):
+class MySQLSource(
+    SQLSource[MySQLSourceConfig],
+    ResumableSource[MySQLSourceConfig, KeysetResumeState],
+    SSHTunnelMixin,
+    ValidateDatabaseHostMixin,
+):
+    codebase_detection = detect(
+        env=("^MYSQL_", "^MYSQLHOST$", "^MYSQLPORT$", "^MYSQLUSER$", "^MYSQLPASSWORD$", "^MYSQLDATABASE$"),
+        npm=(
+            "mysql",
+            "mysql2",
+            "@mysql/xdevapi",
+            "serverless-mysql",
+            "promise-mysql",
+            "@types/mysql",
+            "@fastify/mysql",
+            "@sequelize/mysql",
+            "@mikro-orm/mysql",
+            "@databases/mysql",
+        ),
+        pypi=(
+            "pymysql",
+            "mysqlclient",
+            "mysql-connector-python",
+            "aiomysql",
+            "asyncmy",
+            "mysql-connector",
+            "mysql-connector-python-rf",
+            "mysqlx-connector-python",
+            "mysql-python",
+            "mysql-replication",
+            "django-mysql",
+            "flask-mysqldb",
+            "flask-mysql",
+        ),
+        cargo=("mysql", "mysql_async", "sqlx-mysql"),
+        cocoapods=("OHMySQL",),
+        go=(
+            "github.com/go-sql-driver/mysql",
+            "gorm.io/driver/mysql",
+            "github.com/go-mysql-org/go-mysql",
+            "github.com/siddontang/go-mysql",
+            "github.com/ziutek/mymysql",
+        ),
+        hex=("myxql", "mysql", "mariaex"),
+        maven=(
+            "com.mysql:mysql-connector-j",
+            "mysql:mysql-connector-java",
+            "io.asyncer:r2dbc-mysql",
+            "dev.miku:r2dbc-mysql",
+            "io.vertx:vertx-mysql-client",
+            "com.github.jasync-sql:jasync-mysql",
+            "org.flywaydb:flyway-mysql",
+            "org.testcontainers:mysql",
+            "org.testcontainers:testcontainers-mysql",
+        ),
+        pub=("mysql1", "mysql_client"),
+        rubygems=("mysql2", "trilogy", "activerecord-trilogy-adapter", "mysql", "ruby-mysql"),
+        swiftpm=("github.com/vapor/mysql-kit", "github.com/vapor/mysql-nio", "github.com/vapor/fluent-mysql-driver"),
+    )
+
+    def resume_covers_run(
+        self,
+        *,
+        incremental_or_append: bool,
+        schema_name: str | None = None,
+    ) -> bool:
+        # Keyset seeking is a full-load path, and it is the default one here. An incremental run
+        # resumes from its watermark like any non-resumable source's does, so it takes the
+        # incremental retry budget rather than the much larger resumable one.
+        return not incremental_or_append
+
     @property
     def get_implementation(self) -> MySQLImplementation:
         return _MYSQL_IMPLEMENTATION
+
+    def get_resumable_source_manager(self, inputs: SourceInputs) -> ResumableSourceManager[KeysetResumeState]:
+        return ResumableSourceManager[KeysetResumeState](inputs, KeysetResumeState)
+
+    def source_for_pipeline(  # type: ignore[override]
+        self,
+        config: MySQLSourceConfig,
+        resumable_source_manager: ResumableSourceManager[KeysetResumeState],
+        inputs: SourceInputs,
+    ) -> SourceResponse:
+        # A reset must not resume from a stale checkpoint — the full load restarts from the top.
+        if inputs.reset_pipeline:
+            resumable_source_manager.clear_state()
+        return self.get_implementation.build_pipeline(config, inputs, resumable_source_manager=resumable_source_manager)
 
     @property
     def source_type(self) -> ExternalDataSourceType:
         return ExternalDataSourceType.MYSQL
 
     @property
+    def credential_kind(self) -> str | None:
+        return "mysql"
+
+    @property
     def get_source_config(self) -> SourceConfig:
         return SourceConfig(
-            name=SchemaExternalDataSourceType.MY_SQL,
+            name=ExternalDataSourceType.MYSQL,
             category=DataWarehouseSourceCategory.DATABASES,
             featured=True,
             keywords=["sql", "mariadb", "rds", "aws rds", "amazon rds", "aurora"],
@@ -160,6 +327,7 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
                     ),
                     SourceFieldInputConfig(
                         name="schema",
+                        sync_setting=True,
                         label="Schema",
                         type=SourceFieldInputConfigType.TEXT,
                         required=False,
@@ -177,6 +345,25 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
                             SourceFieldSelectConfigOption(label="No", value="false"),
                         ],
                     ),
+                    SourceFieldSelectConfig(
+                        name="verify_server_certificate",
+                        label="Verify the server certificate?",
+                        required=True,
+                        defaultValue="false",
+                        converter=SourceFieldSelectConfigConverter.STR_TO_BOOL,
+                        caption=(
+                            "Check that your database's TLS certificate comes from a trusted authority. "
+                            "A self-signed certificate or a private authority passes only when you add its "
+                            "certificate authority below. Through an SSH tunnel we check the certificate chain but not the "
+                            "hostname, because the tunnel presents your database on a local address."
+                        ),
+                        options=[
+                            SourceFieldSelectConfigOption(label="Yes", value="true"),
+                            SourceFieldSelectConfigOption(label="No", value="false"),
+                        ],
+                    ),
+                    ca_certificate_field(),
+                    *client_certificate_fields(),
                     SourceFieldSSHTunnelConfig(name="ssh_tunnel", label="Use SSH tunnel?"),
                 ],
             ),
@@ -184,19 +371,24 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
 
     def get_non_retryable_errors(self) -> dict[str, str | None]:
         return {
-            # pymysql collapses every connect-level failure (wrong host/port, closed firewall,
-            # unreachable host, a connect timeout that outlasts the in-process retry budget) into
-            # error 2003, "Can't connect to MySQL server on '<host>' (<os detail>)". Non-retryable
-            # for the same reason as the Postgres source's connect-timeout entry: a persistently
-            # unreachable host won't recover on retry. Give the actionable reachability guidance the
-            # raw driver tuple lacks; the volatile host/os-detail are excluded from the match. The
-            # create-time `_VALIDATE_CONNECTION_HINTS` above stay more granular.
-            "Can't connect to MySQL server on": (
-                "PostHog couldn't connect to your MySQL server. Check that the host and port are "
-                "correct and that the database is reachable from the public internet, with PostHog's "
-                "egress IP addresses allowed through your firewall. For a database that can't be "
-                "exposed publicly, use the SSH tunnel option, then re-enable the sync."
-            ),
+            # pymysql wraps a TLS failure in the generic 2003 error below, so these must come first.
+            **CERTIFICATE_ERRORS,
+            **TLS_CONFIGURATION_ERRORS,
+            # pymysql collapses every connect-level failure into error 2003, "Can't connect to MySQL
+            # server on '<host>' (<os detail>)". Only the OS details that name a wrong host, port or
+            # route stop the sync. A timeout, reset or temporary DNS failure is in the same error
+            # code, but the next run often succeeds with no change, so those stay retryable through
+            # `_CANT_CONNECT_ERROR` in `get_retryable_errors`. The create-time
+            # `_VALIDATE_CONNECTION_HINTS` above stay more granular.
+            **dict.fromkeys(_UNREACHABLE_HOST_CONNECT_DETAILS, _UNREACHABLE_HOST_ERROR),
+            # A proxy/gateway in front of the real database (e.g. ProxySQL) can accept our
+            # connection and then relay its own ECONNREFUSED reaching its backend as a genuine
+            # MySQL error packet, arriving as pymysql error 2013 rather than the 2003 "Can't
+            # connect" shape the other entries above match. Same root cause as "Connection
+            # refused" above — the backend behind the proxy is down or misconfigured — so it is
+            # just as deterministic and non-retryable. Excluded from `_is_transient_connect_drop`
+            # in mysql.py for the same reason.
+            _PROXY_BACKEND_CONNECTION_REFUSED_ERROR: _PROXY_BACKEND_CONNECTION_REFUSED_MESSAGE,
             "No primary key defined for table": (
                 "This table needs a primary key to sync incrementally, but none is set. Choose a primary "
                 "key for the table in its sync settings, or switch it to full table replication, then "
@@ -207,6 +399,26 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
             # source — so the user fixes credentials instead of the generic "check connection
             # details" message sending them to check the host/port.
             "Access denied for user": _INVALID_CREDENTIALS_ERROR,
+            # TiDB Cloud's own ER_ACCESS_DENIED_ERROR (also 1105) wording, distinct from the
+            # standard MySQL "Access denied for user" text above: it points the user at TiDB
+            # Cloud's docs on the cluster-tier username prefix a Serverless cluster requires
+            # (e.g. `<prefix>.root`). Same root cause — wrong credentials, or a username missing
+            # that prefix — so it's non-retryable for the same reason, but needs its own key since
+            # neither existing "Access denied" phrase appears in it. Match the stable sentence,
+            # excluding TiDB's own docs URL that follows it.
+            "Access denied. Please check your user name and password": (
+                "TiDB Cloud rejected the username or password. If you're connecting to a TiDB "
+                "Cloud Serverless cluster, make sure your username includes the required cluster "
+                "prefix (see TiDB Cloud's connection docs). Otherwise check the user and password "
+                "for this source and try again."
+            ),
+            # MySQL/MariaDB error 4151 (ER_ACCOUNT_HAS_BEEN_LOCKED): a DB admin locked the connecting
+            # account (`ALTER USER ... ACCOUNT LOCK`, or an automatic lock after too many failed
+            # logins under `failed_login_attempts`/`password_lock_time`). Only a DB admin can unlock
+            # it, and every retry authenticates as the same locked account, so it fails identically
+            # forever. Match the locale-independent error code (the message text is translated on
+            # non-English servers).
+            "(4151,": "Your MySQL/MariaDB user account is locked (error 4151). Ask your database admin to unlock it (for example with 'ALTER USER ... ACCOUNT UNLOCK'), then retry the sync.",
             # MySQL/MariaDB error 1049 (ER_BAD_DB_ERROR): the configured database doesn't exist on
             # the server — it was renamed or dropped after the source was set up, or the connection
             # was reconfigured to point at a different server. `validate_credentials` already
@@ -278,6 +490,19 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
             # is a deterministic config mismatch, not the transient connection-drop that 2013
             # usually signals — so match only the stable SSL token, never the generic 2013 text.
             "[SSL: WRONG_VERSION_NUMBER]": "We couldn't establish an SSL connection to your MySQL server — it responded as if SSL is not enabled. If your server (or a proxy in front of it) doesn't support SSL, set 'Use SSL?' to No; otherwise check that you're connecting to an SSL-enabled host and port.",
+            # Apache Doris FE (its MySQL-protocol-compatible frontend) rejects the handshake with
+            # its own ER_UNKNOWN_ERROR (1105) wording when the client requests TLS/SSL but the FE
+            # has SSL turned off — the same deterministic config mismatch as the generic
+            # WRONG_VERSION_NUMBER case above, just reported in Doris's own text instead of a raw
+            # OpenSSL error. Every retry requests the same SSL handshake and gets rejected
+            # identically. Match the stable Doris-specific phrase (code 1105 is MySQL's generic
+            # catch-all, shared with unrelated Vitess/TiProxy payloads already handled elsewhere).
+            "Doris FE MySQL SSL is disabled": "Your Apache Doris server has SSL disabled, but this source requested an SSL connection. Set 'Use SSL?' to No in your source settings, then re-enable the sync — or enable SSL on your Doris FE server.",
+            # MySQL error 3159 (ER_SECURE_TRANSPORT_REQUIRED): the server runs with
+            # `require_secure_transport=ON` but the source has SSL turned off, so every connect is
+            # rejected before auth. Match the locale-independent code, as the message is translated
+            # on non-English servers.
+            "(3159,": "Your MySQL server only accepts encrypted connections, but SSL is turned off for this source. Set 'Use SSL?' to Yes in your source settings, then re-enable the sync.",
             # Raised from the shared `_decimal_array_from_values` fallback in
             # `pipelines/core/arrow_utils.py` when a numeric/decimal value exceeds Delta Lake's
             # decimal budget (precision > 76 or scale > 32). Fixed source-data shape — retrying
@@ -304,8 +529,11 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
             # PostHog's connecting host, so the handshake is rejected before any credentials are
             # checked. Only a DB admin can fix this server-side (GRANT for the host, or allow our
             # egress / SSH-tunnel host) — retrying connects from the same host fails identically.
-            # Match the stable tail phrase, not the volatile host in the message prefix.
-            "is not allowed to connect to this MySQL server": "Your MySQL/MariaDB server isn't allowing connections from PostHog's host (error 1130). Ask your database admin to grant access for the connecting host (or allow our IP / SSH-tunnel host), then retry the sync.",
+            # Match the stable tail phrase, not the volatile host in the message prefix, and not the
+            # vendor name that follows it: MariaDB renders this same error as "...this MariaDB
+            # server", not "...this MySQL server", so anchoring on the vendor name missed every
+            # MariaDB server.
+            "is not allowed to connect to this": "Your MySQL/MariaDB server isn't allowing connections from PostHog's host (error 1130). Ask your database admin to grant access for the connecting host (or allow our IP / SSH-tunnel host), then retry the sync.",
             # MySQL/MariaDB error 1226 (ER_USER_LIMIT_REACHED): the connecting user account has a
             # `MAX_CONNECTIONS_PER_HOUR` resource limit set (via `CREATE USER`/`GRANT ... WITH
             # MAX_CONNECTIONS_PER_HOUR`), and this hour's quota is used up. The counter only resets
@@ -339,6 +567,16 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
             # fails identically. Match the locale-independent error code (the trailing message
             # text is translated on non-English servers).
             "(3024,": "Your MySQL/MariaDB server's maximum statement execution time was exceeded while ordering this table by its incremental field (error 3024). We try to avoid the sort by forcing the incremental field's index, but this table has no usable index on that field. Add an index on the incremental field, raise the server's 'max_execution_time', or switch this table to a full re-sync, then resync.",
+            # MariaDB error 1969 (ER_STATEMENT_TIMEOUT): MariaDB's own `max_statement_time` cap
+            # killed the `ORDER BY <incremental_field>` query before the filesort could finish —
+            # the same symptom as 3024 above, just MariaDB's variant of the setting. We already
+            # try to dodge the sort with the in-activity FORCE INDEX fallback (see
+            # `_is_bad_plan_error`); this only escapes once that fallback can't apply — no usable
+            # index on the incremental field. Both `max_statement_time` and the missing index are
+            # static server-side state, so every retry filesorts the same rows and fails
+            # identically. Match the locale-independent error code (the trailing message text is
+            # translated on non-English servers).
+            "(1969,": "Your MariaDB server's maximum statement execution time was exceeded while ordering this table by its incremental field (error 1969). We try to avoid the sort by forcing the incremental field's index, but this table has no usable index on that field. Add an index on the incremental field, raise the server's 'max_statement_time', or switch this table to a full re-sync, then resync.",
             # MySQL/MariaDB error 2013 (lost connection during query) that escapes the in-activity
             # FORCE INDEX fallback because the incremental field has no usable index (see
             # `MySQLUnavoidableFilesortError` in mysql.py). The un-indexed full-table sort re-times-out
@@ -382,6 +620,25 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
             # branch never comes back, so every retry fails identically. Match the stable phrase,
             # excluding the volatile branch id that follows it.
             "branch is missing or sleeping": "The PlanetScale (or Vitess) branch this source connects to has been deleted or put to sleep. Wake it from the PlanetScale dashboard (or resolve any billing issue), or point this source at a database that exists, then resync.",
+            # MySQL/MariaDB error 3032 (ER_SERVER_OFFLINE_MODE): a DB admin put the server into
+            # offline mode (`SET GLOBAL offline_mode = ON`), typically to drain non-admin clients
+            # ahead of maintenance. An already-open connection is allowed to finish its current
+            # statement but gets this error on the next one — which is exactly the streaming read
+            # this source is mid-way through when it hits this. Only an admin with CONNECTION_ADMIN/
+            # SUPER can turn it back off, and every retry reconnects as the same non-admin user, so it
+            # fails identically until they do — the same "wait for an admin action" class as the
+            # locked-account (4151) and host-blocked (1129) entries above. Match the locale-independent
+            # error code (the message text is translated on non-English servers).
+            "(3032,": "Your MySQL/MariaDB server is in offline mode (error 3032), which a database admin turned on to block non-admin connections, usually ahead of maintenance. Ask your database admin to turn it back off ('SET GLOBAL offline_mode = OFF'), then retry the sync.",
+            # Error 6400 isn't standard MySQL/MariaDB numbering — it's a vendor extension some
+            # MySQL-wire-protocol servers (e.g. SingleStore) use for their own health monitor putting
+            # the server into offline mode automatically, most often because it's low on disk space.
+            # Unlike the admin-triggered (3032,) case above, no person flips this switch, but the
+            # effect on the sync is identical: every retry reconnects to the same offline server and
+            # fails the same way until the triggering resource problem is resolved. Match the
+            # locale-independent code — the reason text and the timestamp that follow it are volatile
+            # and vendor-specific.
+            "(6400,": "Your database server put itself into offline mode (error 6400) because its own health monitor flagged a resource problem, most often low disk space. Free up disk space (or resolve whatever resource issue the server reported) on your database server — it should come back online on its own once the condition clears — then retry the sync.",
         }
 
     def get_retryable_errors(self) -> set[str]:
@@ -405,6 +662,7 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
         # stable phrase here as a backstop — Temporal's own activity retry lands on the newly promoted
         # primary once the reparent completes.
         return {
+            _CANT_CONNECT_ERROR,
             "Lost connection to MySQL server during query",
             "Too many connections",
             "Can't create a new thread",
@@ -415,6 +673,39 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
             # the rare case where it exhausts that budget so Temporal's own activity retry
             # can recover it rather than surfacing it as error-tracking noise.
             "TiProxy fails to connect to TiDB",
+            # A TiDB-fronting gateway's own 1105 wording for the same "no backend reachable"
+            # condition as the TiProxy case above — it found zero TiDB instances to route to
+            # rather than failing to reach one it knew about. `_connect_with_transient_retry`
+            # already retries it in-process (see `_is_transient_no_available_tidb_instances` in
+            # mysql.py); this is the backstop for the rare case where it exhausts that budget.
+            "No available TiDB instances, please make sure TiDB is available",
+            # A Vitess/PlanetScale vtgate found zero serving tablet endpoints for the target
+            # keyspace/shard/tablet-type — the same gRPC `Unavailable` status as `code =
+            # Unavailable` above, phrased differently. Both `_connect_with_transient_retry` and
+            # `_retry_on_transient_tablet_unavailable` already retry it in-process (see
+            # `_is_transient_vitess_no_endpoints` in mysql.py); this is the backstop for the rare
+            # case where it exhausts that budget.
+            "vtgate connection error: no endpoints",
+            # Vitess/PlanetScale vtgate error 1105 raised while a streaming query is in flight:
+            # vtgate's own gRPC client to the backend vttablet was already closing (a tablet
+            # swap during a failover, reparent, or health-check-triggered pool recycle) when the
+            # query's RPC was submitted. Same transient, self-healing class as `code = Unavailable`
+            # and "reparent operation in progress" above, but hits mid-stream — a path with no
+            # in-process retry wrapper of its own — so there's nothing to backstop; this entry is
+            # the only classification. Match the stable gRPC-go message, excluding the volatile
+            # keyspace/shard/tablet-type target prefix that precedes it.
+            "grpc: the client connection is closing",
+            # `_SSH_FORWARD_FAILED_ERROR` reaches here once `_connected_ssh_tunnel`'s own ~14 second
+            # retry gives up opening the port forward to the database behind the bastion. See its
+            # definition above for why that stays retryable rather than disabling the schema.
+            _SSH_FORWARD_FAILED_ERROR,
+        }
+
+    def get_retry_exhausted_errors(self) -> dict[str, str]:
+        # Without this, the job stores pymysql's raw tuple, which repeats the customer's host.
+        return {
+            _CANT_CONNECT_ERROR: _CANT_CONNECT_EXHAUSTED_MESSAGE,
+            _SSH_FORWARD_FAILED_ERROR: _SSH_FORWARD_FAILED_EXHAUSTED_MESSAGE,
         }
 
     def reconcile_schema_metadata(
@@ -431,7 +722,7 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
     ) -> dict[str, object]:
         # `require_ssl` keeps signature parity with Postgres; MySQL SSL is governed by
         # `config.using_ssl` inside `connect`.
-        with self.get_implementation.connect(config) as conn:
+        with self.get_implementation.connect(config, team_id=team_id) as conn:
             return get_mysql_connection_metadata(conn, database=config.database)
 
     def validate_credentials(
@@ -464,12 +755,23 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
 
         try:
             self.get_schemas(config, team_id, api_version=api_version)
+        except (HostNotAllowedError, TemporaryHostResolutionError, TLSConfigurationError) as e:
+            # The host policy refused the host, its lookup never answered, or the TLS fields contradict
+            # each other. Each carries its own user-facing wording and none is a PostHog defect, so they
+            # are not captured.
+            return False, str(e)
         except BaseSSHTunnelForwarderError as e:
             # sshtunnel surfaces raw library strings (e.g. "Could not establish session to SSH
             # gateway"); map them to the friendly guidance in `get_non_retryable_errors` — which the
             # generic `except Exception` branch below already applies — instead of leaking the
             # internal wording to the wizard.
             ssh_error = e.value or ""
+            if isinstance(e, SSHGatewayClosedBeforeBannerError):
+                return False, SSH_GATEWAY_CLOSED_BEFORE_BANNER_SETUP_MESSAGE
+            if _SSH_FORWARD_FAILED_ERROR in ssh_error:
+                # Stays out of `get_non_retryable_errors` — see that constant's definition — so it
+                # needs its own check here rather than falling out of the loop below.
+                return False, _SSH_FORWARD_FAILED_MESSAGE
             for pattern, friendly_error in self.get_non_retryable_errors().items():
                 if friendly_error and pattern in ssh_error:
                     return False, friendly_error
@@ -495,6 +797,15 @@ class MySQLSource(SQLSource[MySQLSourceConfig], SSHTunnelMixin, ValidateDatabase
                         friendly_error
                         or f"Could not connect to {self.get_source_config.name}. Please check all connection details are valid.",
                     )
+            # `get_retryable_errors` holds these patterns, not `get_non_retryable_errors`, because a
+            # sync retries them. They still are not PostHog defects, so they are not captured.
+            if _is_transient_connect_closed(e):
+                return False, _CONNECTION_CLOSED_DURING_CONNECT_ERROR
+            if _is_transient_connect_error(e):
+                return (
+                    False,
+                    f"Could not connect to {self.get_source_config.name}. Please check all connection details are valid.",
+                )
 
             capture_exception(e)
             return (

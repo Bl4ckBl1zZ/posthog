@@ -11,8 +11,18 @@ import * as zod from 'zod'
 
 export const createBodyNameMax = 64
 
+export const createBodyMemberNoticeOneMessageMax = 1000
+
+export const createBodyMemberNoticeOneActionOneLabelMax = 40
+
+export const createBodyMemberNoticeOneActionOneUrlMax = 2000
+
+export const createBodyIpRestrictionsItemMax = 64
+
+export const createBodyIpRestrictionsMax = 100
+
 export const CreateBody = /* @__PURE__ */ zod.object({
-    name: zod.string().max(createBodyNameMax),
+    name: zod.string().max(createBodyNameMax).describe('Name of the organization.'),
     logo_media_id: zod.uuid().nullish(),
     enforce_2fa: zod.boolean().nullish(),
     enforce_verified_domains: zod
@@ -42,21 +52,41 @@ export const CreateBody = /* @__PURE__ */ zod.object({
         .describe(
             "When True, requests through the PostHog MCP server can read but not change this organization's data."
         ),
+    member_notice: zod
+        .union([
+            zod.object({
+                message: zod
+                    .string()
+                    .max(createBodyMemberNoticeOneMessageMax)
+                    .describe(
+                        'HTML shown in the banner. Supports formatting tags and links (<b>, <strong>, <i>, <em>, <u>, <s>, <code>, <br>, <p>, <span>, <ul>, <ol>, <li>, <a href>). Other tags, styles and scripts are removed.'
+                    ),
+                action: zod
+                    .union([
+                        zod.object({
+                            label: zod
+                                .string()
+                                .max(createBodyMemberNoticeOneActionOneLabelMax)
+                                .describe('Text on the button shown next to the notice.'),
+                            url: zod
+                                .url()
+                                .max(createBodyMemberNoticeOneActionOneUrlMax)
+                                .describe('Link the button opens in a new tab. Must use http or https.'),
+                        }),
+                        zod.null(),
+                    ])
+                    .optional()
+                    .describe('Optional link button shown on the right of the banner.'),
+            }),
+            zod.null(),
+        ])
+        .optional()
+        .describe('Notice shown in a banner to every member of the organization. Set to null to remove it.'),
     is_ai_data_processing_approved: zod.boolean().nullish(),
     is_ai_training_opted_in: zod
         .boolean()
         .nullish()
         .describe('When True, this organization allows its data to be used to train PostHog AI models.'),
-    default_experiment_stats_method: zod
-        .union([
-            zod.enum(['bayesian', 'frequentist']).describe('\* `bayesian` - Bayesian\n\* `frequentist` - Frequentist'),
-            zod.enum(['']),
-            zod.null(),
-        ])
-        .optional()
-        .describe(
-            'Default statistical method for new experiments in this organization.\n\n\* `bayesian` - Bayesian\n\* `frequentist` - Frequentist'
-        ),
     default_anonymize_ips: zod
         .boolean()
         .optional()
@@ -65,12 +95,31 @@ export const CreateBody = /* @__PURE__ */ zod.object({
         .uuid()
         .nullish()
         .describe('ID of the role to automatically assign to new members joining the organization'),
+    ip_restrictions: zod
+        .array(zod.string().max(createBodyIpRestrictionsItemMax))
+        .max(createBodyIpRestrictionsMax)
+        .optional()
+        .describe('IP addresses and CIDR blocks allowed to access this organization. Empty means every IP is allowed.'),
+    ip_restrictions_enabled: zod
+        .boolean()
+        .optional()
+        .describe('When False, the IP allowlist is kept but not enforced.'),
 })
 
 export const updateBodyNameMax = 64
 
+export const updateBodyMemberNoticeOneMessageMax = 1000
+
+export const updateBodyMemberNoticeOneActionOneLabelMax = 40
+
+export const updateBodyMemberNoticeOneActionOneUrlMax = 2000
+
+export const updateBodyIpRestrictionsItemMax = 64
+
+export const updateBodyIpRestrictionsMax = 100
+
 export const UpdateBody = /* @__PURE__ */ zod.object({
-    name: zod.string().max(updateBodyNameMax),
+    name: zod.string().max(updateBodyNameMax).describe('Name of the organization.'),
     logo_media_id: zod.uuid().nullish(),
     enforce_2fa: zod.boolean().nullish(),
     enforce_verified_domains: zod
@@ -100,21 +149,41 @@ export const UpdateBody = /* @__PURE__ */ zod.object({
         .describe(
             "When True, requests through the PostHog MCP server can read but not change this organization's data."
         ),
+    member_notice: zod
+        .union([
+            zod.object({
+                message: zod
+                    .string()
+                    .max(updateBodyMemberNoticeOneMessageMax)
+                    .describe(
+                        'HTML shown in the banner. Supports formatting tags and links (<b>, <strong>, <i>, <em>, <u>, <s>, <code>, <br>, <p>, <span>, <ul>, <ol>, <li>, <a href>). Other tags, styles and scripts are removed.'
+                    ),
+                action: zod
+                    .union([
+                        zod.object({
+                            label: zod
+                                .string()
+                                .max(updateBodyMemberNoticeOneActionOneLabelMax)
+                                .describe('Text on the button shown next to the notice.'),
+                            url: zod
+                                .url()
+                                .max(updateBodyMemberNoticeOneActionOneUrlMax)
+                                .describe('Link the button opens in a new tab. Must use http or https.'),
+                        }),
+                        zod.null(),
+                    ])
+                    .optional()
+                    .describe('Optional link button shown on the right of the banner.'),
+            }),
+            zod.null(),
+        ])
+        .optional()
+        .describe('Notice shown in a banner to every member of the organization. Set to null to remove it.'),
     is_ai_data_processing_approved: zod.boolean().nullish(),
     is_ai_training_opted_in: zod
         .boolean()
         .nullish()
         .describe('When True, this organization allows its data to be used to train PostHog AI models.'),
-    default_experiment_stats_method: zod
-        .union([
-            zod.enum(['bayesian', 'frequentist']).describe('\* `bayesian` - Bayesian\n\* `frequentist` - Frequentist'),
-            zod.enum(['']),
-            zod.null(),
-        ])
-        .optional()
-        .describe(
-            'Default statistical method for new experiments in this organization.\n\n\* `bayesian` - Bayesian\n\* `frequentist` - Frequentist'
-        ),
     default_anonymize_ips: zod
         .boolean()
         .optional()
@@ -123,12 +192,31 @@ export const UpdateBody = /* @__PURE__ */ zod.object({
         .uuid()
         .nullish()
         .describe('ID of the role to automatically assign to new members joining the organization'),
+    ip_restrictions: zod
+        .array(zod.string().max(updateBodyIpRestrictionsItemMax))
+        .max(updateBodyIpRestrictionsMax)
+        .optional()
+        .describe('IP addresses and CIDR blocks allowed to access this organization. Empty means every IP is allowed.'),
+    ip_restrictions_enabled: zod
+        .boolean()
+        .optional()
+        .describe('When False, the IP allowlist is kept but not enforced.'),
 })
 
 export const partialUpdateBodyNameMax = 64
 
+export const partialUpdateBodyMemberNoticeOneMessageMax = 1000
+
+export const partialUpdateBodyMemberNoticeOneActionOneLabelMax = 40
+
+export const partialUpdateBodyMemberNoticeOneActionOneUrlMax = 2000
+
+export const partialUpdateBodyIpRestrictionsItemMax = 64
+
+export const partialUpdateBodyIpRestrictionsMax = 100
+
 export const PartialUpdateBody = /* @__PURE__ */ zod.object({
-    name: zod.string().max(partialUpdateBodyNameMax).optional(),
+    name: zod.string().max(partialUpdateBodyNameMax).optional().describe('Name of the organization.'),
     logo_media_id: zod.uuid().nullish(),
     enforce_2fa: zod.boolean().nullish(),
     enforce_verified_domains: zod
@@ -158,21 +246,41 @@ export const PartialUpdateBody = /* @__PURE__ */ zod.object({
         .describe(
             "When True, requests through the PostHog MCP server can read but not change this organization's data."
         ),
+    member_notice: zod
+        .union([
+            zod.object({
+                message: zod
+                    .string()
+                    .max(partialUpdateBodyMemberNoticeOneMessageMax)
+                    .describe(
+                        'HTML shown in the banner. Supports formatting tags and links (<b>, <strong>, <i>, <em>, <u>, <s>, <code>, <br>, <p>, <span>, <ul>, <ol>, <li>, <a href>). Other tags, styles and scripts are removed.'
+                    ),
+                action: zod
+                    .union([
+                        zod.object({
+                            label: zod
+                                .string()
+                                .max(partialUpdateBodyMemberNoticeOneActionOneLabelMax)
+                                .describe('Text on the button shown next to the notice.'),
+                            url: zod
+                                .url()
+                                .max(partialUpdateBodyMemberNoticeOneActionOneUrlMax)
+                                .describe('Link the button opens in a new tab. Must use http or https.'),
+                        }),
+                        zod.null(),
+                    ])
+                    .optional()
+                    .describe('Optional link button shown on the right of the banner.'),
+            }),
+            zod.null(),
+        ])
+        .optional()
+        .describe('Notice shown in a banner to every member of the organization. Set to null to remove it.'),
     is_ai_data_processing_approved: zod.boolean().nullish(),
     is_ai_training_opted_in: zod
         .boolean()
         .nullish()
         .describe('When True, this organization allows its data to be used to train PostHog AI models.'),
-    default_experiment_stats_method: zod
-        .union([
-            zod.enum(['bayesian', 'frequentist']).describe('\* `bayesian` - Bayesian\n\* `frequentist` - Frequentist'),
-            zod.enum(['']),
-            zod.null(),
-        ])
-        .optional()
-        .describe(
-            'Default statistical method for new experiments in this organization.\n\n\* `bayesian` - Bayesian\n\* `frequentist` - Frequentist'
-        ),
     default_anonymize_ips: zod
         .boolean()
         .optional()
@@ -181,6 +289,15 @@ export const PartialUpdateBody = /* @__PURE__ */ zod.object({
         .uuid()
         .nullish()
         .describe('ID of the role to automatically assign to new members joining the organization'),
+    ip_restrictions: zod
+        .array(zod.string().max(partialUpdateBodyIpRestrictionsItemMax))
+        .max(partialUpdateBodyIpRestrictionsMax)
+        .optional()
+        .describe('IP addresses and CIDR blocks allowed to access this organization. Empty means every IP is allowed.'),
+    ip_restrictions_enabled: zod
+        .boolean()
+        .optional()
+        .describe('When False, the IP allowlist is kept but not enforced.'),
 })
 
 export const MembersUpdateBody = /* @__PURE__ */ zod.object({
@@ -195,6 +312,15 @@ export const MembersPartialUpdateBody = /* @__PURE__ */ zod.object({
         .union([zod.literal(1), zod.literal(8), zod.literal(15)])
         .optional()
         .describe('\* `1` - member\n\* `8` - administrator\n\* `15` - owner'),
+})
+
+export const OrganizationPersonalApiKeysRollAllBody = /* @__PURE__ */ zod.object({
+    skip_rolled_since: zod.iso
+        .datetime({ offset: true })
+        .nullish()
+        .describe(
+            "Leave keys alone that were rolled at or after this time. To retry a roll of all keys without rolling its keys again, pass the 'started_at' that the earlier attempt returned."
+        ),
 })
 
 /**
@@ -274,7 +400,7 @@ export const advancedActivityLogsExportCreateBodyUserEmailMax = 254
 export const advancedActivityLogsExportCreateBodyTeamIdMin = 0
 export const advancedActivityLogsExportCreateBodyTeamIdMax = 2147483647
 
-export const advancedActivityLogsExportCreateBodyClientMax = 32
+export const advancedActivityLogsExportCreateBodyClientMax = 256
 
 export const advancedActivityLogsExportCreateBodyActivityMax = 79
 
@@ -287,6 +413,12 @@ export const AdvancedActivityLogsExportCreateBody = /* @__PURE__ */ zod.object({
         id: zod.number(),
         uuid: zod.uuid(),
         distinct_id: zod.string().max(advancedActivityLogsExportCreateBodyUserDistinctIdMax).nullish(),
+        type: zod
+            .enum(['human', 'service_account'])
+            .describe('\* `human` - Human\n\* `service_account` - Service account')
+            .describe(
+                'Whether this user is a human or a service account.\n\n\* `human` - Human\n\* `service_account` - Service account'
+            ),
         first_name: zod.string().max(advancedActivityLogsExportCreateBodyUserFirstNameMax).optional(),
         last_name: zod.string().max(advancedActivityLogsExportCreateBodyUserLastNameMax).optional(),
         email: zod.email().max(advancedActivityLogsExportCreateBodyUserEmailMax),
@@ -481,7 +613,7 @@ export const CommentsPartialUpdateBody = /* @__PURE__ */ zod.object({
 })
 
 /**
- * Mirror this discussion thread to a Slack channel. Posts the comment (and its existing replies) as a new Slack thread; later replies on either side sync across. A discussion mirrors to exactly one Slack thread: re-calling with the same channel returns the existing mirror; a different channel is a 400 naming the existing one. 409 while a concurrent send is in flight. 404 when the feature is not enabled for the team.
+ * Mirror this discussion thread to a Slack channel. Posts the comment (and its existing replies) as a new Slack thread; later replies on either side sync across. A discussion mirrors to exactly one Slack thread: re-calling with the same channel returns the existing mirror; a different channel is a 400 naming the existing one. 409 while a concurrent send is in flight. 404 when the feature is not enabled for the team. Only the person who started a ticket discussion can send it (403), and it cannot go to a channel shared with another Slack workspace (400). 429 when the Slack integration has made too many channel lookups in the last minute.
  */
 export const commentsSendToSlackCreateBodyChannelIdMax = 255
 
@@ -492,6 +624,40 @@ export const CommentsSendToSlackCreateBody = /* @__PURE__ */ zod.object({
         .max(commentsSendToSlackCreateBodyChannelIdMax)
         .describe(
             "Slack channel ID to create the mirrored thread in. The bot must be a member of the channel. The channel's display name is resolved server-side."
+        ),
+})
+
+/**
+ * Start a discussion from a Slack thread that already exists. The thread's first message becomes the discussion's opening comment, and its replies are imported shortly after. From then on, replies on either side sync across, as for a discussion sent with send_to_slack. A Slack thread can back only one discussion, so linking a thread that already syncs is a 400. 404 when the feature is not enabled for the team.
+ */
+export const commentsLinkSlackThreadCreateBodyScopeMax = 79
+
+export const commentsLinkSlackThreadCreateBodyItemIdMax = 72
+
+export const commentsLinkSlackThreadCreateBodyUrlMax = 2048
+
+export const commentsLinkSlackThreadCreateBodyUrlRegExp = new RegExp(
+    '^\\s\*https:\/\/([A-Za-z0-9-]+\\.)\*slack\\.com\/archives\/[A-Z0-9]+\/p\\d{16}\/?([?#]\\S\*)?\\s\*$'
+)
+
+export const CommentsLinkSlackThreadCreateBody = /* @__PURE__ */ zod.object({
+    scope: zod
+        .string()
+        .max(commentsLinkSlackThreadCreateBodyScopeMax)
+        .describe('Resource type the discussion is attached to (e.g. Ticket).'),
+    item_id: zod
+        .string()
+        .max(commentsLinkSlackThreadCreateBodyItemIdMax)
+        .describe('ID of the resource the discussion is attached to.'),
+    integration_id: zod
+        .number()
+        .describe("ID of the Slack integration (kind='slack') whose bot reads and replies in the thread."),
+    url: zod
+        .string()
+        .max(commentsLinkSlackThreadCreateBodyUrlMax)
+        .regex(commentsLinkSlackThreadCreateBodyUrlRegExp)
+        .describe(
+            "Slack message link (Copy link in Slack) to the thread's first message or any reply in it. The bot must be a member of the channel."
         ),
 })
 

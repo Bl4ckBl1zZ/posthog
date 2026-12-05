@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 
-import { createQueryWrapper } from '@/tools/query-wrapper-factory'
-import type { Context } from '@/tools/types'
+import { buildToolResultPayload } from '@/lib/build-tool-result'
+import { MCP_TOOL_OUTPUT_CHAR_BUDGET } from '@/lib/constants'
+import { PostHogValidationError } from '@/lib/errors'
+import { GENERATED_TOOLS as QUERY_WRAPPER_TOOLS } from '@/tools/generated/query-wrappers'
+import { GENERATED_TOOLS as WEB_ANALYTICS_TOOLS } from '@/tools/generated/web_analytics'
+import { createCombinedQueryWrapper, createQueryWrapper } from '@/tools/query-wrapper-factory'
+import type { Context, ToolBase, ZodObjectAny } from '@/tools/types'
 import { POSTHOG_FORMATTED_RESULTS_OVERRIDE_KEY, POSTHOG_META_KEY } from '@/tools/types'
 
 describe('createQueryWrapper _meta', () => {
@@ -292,6 +297,30 @@ describe('createQueryWrapper output_format handling', () => {
         expect(result[POSTHOG_FORMATTED_RESULTS_OVERRIDE_KEY]).toBe('formatted-text')
     })
 
+    it('passes warehouse_suggestions through to the agent', async () => {
+        const note = {
+            id: 'suggestion-1',
+            kind: 'materialize',
+            view_name: 'orders',
+            message: 'Materializing `orders` would save people about 40 minutes of waiting a month (estimated).',
+            url: 'http://localhost:8010/project/1/models/view-1?lookup=saved_query',
+            can_act: true,
+        }
+        const runQuery = vi.fn().mockResolvedValue({ results: [], warehouse_suggestions: [note] })
+        const tool = createQueryWrapper({
+            name: 'test',
+            schema: schemaWithOutputFormat,
+            kind: 'TrendsQuery',
+            outputFormat: 'json',
+        })()
+
+        const result = (await tool.handler(createMockContext(runQuery), {
+            series: [{ kind: 'EventsNode', event: '$pageview' }],
+        })) as any
+
+        expect(result.warehouse_suggestions).toEqual([note])
+    })
+
     it('skips formatted_results when caller requests output_format: json', async () => {
         const runQuery = vi.fn().mockResolvedValue({ results: [], formatted_results: 'formatted-text' })
         const context = createMockContext(runQuery)
@@ -414,13 +443,76 @@ describe('createQueryWrapper filterTestAccounts project default', () => {
     })
 })
 
-describe('createQueryWrapper trace compaction', () => {
-    const schema = z.object({ kind: z.string() })
+describe('createQueryWrapper complete-period comparison', () => {
+    const schema = z.object({
+        dateRange: z.object({ date_from: z.string(), date_to: z.string().nullable().optional() }).optional(),
+        compareFilter: z.object({ compare: z.boolean().optional() }).optional(),
+    })
 
-    function contextWithResults(results: unknown): Context {
+    function createMockContext(runQuery: ReturnType<typeof vi.fn>): Context {
         return {
             api: {
-                query: vi.fn().mockReturnValue({ runQuery: vi.fn().mockResolvedValue({ results }) }),
+                query: vi.fn().mockReturnValue({ runQuery }),
+                getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+            },
+            stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+        } as unknown as Context
+    }
+
+    it.each([
+        [
+            'clips an open-ended compare to complete days',
+            'WebOverviewQuery',
+            { dateRange: { date_from: '-7d' }, compareFilter: { compare: true } },
+            { date_from: '-7d', excludeIncompletePeriods: true },
+        ],
+        [
+            'clips the default range when compare is on without a dateRange',
+            'WebStatsTableQuery',
+            { compareFilter: { compare: true } },
+            { excludeIncompletePeriods: true },
+        ],
+        [
+            'leaves an explicit date_to alone',
+            'WebOverviewQuery',
+            { dateRange: { date_from: '-7d', date_to: '2025-01-28' }, compareFilter: { compare: true } },
+            { date_from: '-7d', date_to: '2025-01-28' },
+        ],
+        [
+            'does nothing without a comparison',
+            'WebOverviewQuery',
+            { dateRange: { date_from: '-7d' } },
+            { date_from: '-7d' },
+        ],
+        [
+            'keeps a rolling hour window whole',
+            'WebOverviewQuery',
+            { dateRange: { date_from: '-48h' }, compareFilter: { compare: true } },
+            { date_from: '-48h' },
+        ],
+        [
+            'does nothing for other query kinds',
+            'TrendsQuery',
+            { dateRange: { date_from: '-7d' }, compareFilter: { compare: true } },
+            { date_from: '-7d' },
+        ],
+    ])('%s', async (_name, kind, input, expectedDateRange) => {
+        const runQuery = vi.fn().mockResolvedValue({ results: [] })
+        const tool = createQueryWrapper({ name: 'test', schema, kind })()
+
+        await tool.handler(createMockContext(runQuery), tool.schema.parse(input))
+
+        expect(runQuery.mock.calls[0]![0].query.dateRange).toEqual(expectedDateRange)
+    })
+})
+
+describe('createQueryWrapper trace redaction and compaction', () => {
+    const schema = z.object({ kind: z.string() })
+
+    function contextWithResults(results: unknown, warnings?: string[]): Context {
+        return {
+            api: {
+                query: vi.fn().mockReturnValue({ runQuery: vi.fn().mockResolvedValue({ results, warnings }) }),
                 getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
             },
             stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
@@ -431,6 +523,8 @@ describe('createQueryWrapper trace compaction', () => {
         id: 'trace-1',
         events: [{ properties: { $ai_input: 'x'.repeat(20_000) } }],
     }
+
+    const fullDetailParams = { kind: 'TraceQuery', detail: 'full' } as { kind: string }
 
     it('compacts oversized string values for TraceQuery results', async () => {
         const tool = createQueryWrapper({ name: 'test', schema, kind: 'TraceQuery' })()
@@ -446,6 +540,192 @@ describe('createQueryWrapper trace compaction', () => {
         const result = (await tool.handler(contextWithResults([oversizedTrace]), { kind: 'HogQLQuery' })) as any
 
         expect(result.results[0].events[0].properties.$ai_input).toBe('x'.repeat(20_000))
+    })
+
+    it.each(['optimized', 'json'] as const)(
+        'bounds the entire %s response without changing the executed query',
+        async (outputFormat) => {
+            const tool = createQueryWrapper({
+                name: 'query-llm-trace',
+                schema: schema.extend({ properties: z.array(z.record(z.string(), z.unknown())) }),
+                kind: 'TraceQuery',
+                urlPrefix: '/ai-observability/traces',
+                outputFormat,
+            })()
+            const params = {
+                kind: 'TraceQuery',
+                properties: [
+                    { key: '$ai_input', type: 'event', operator: 'not_icontains', value: 'filter'.repeat(15_000) },
+                ],
+            }
+            const context = contextWithResults([oversizedTrace], ['warning'.repeat(15_000)])
+
+            const result = await tool.handler(context, params)
+            const payload = buildToolResultPayload({
+                handlerResult: result,
+                toolMeta: tool._meta,
+                toolName: tool.name,
+                params,
+            })
+
+            expect(JSON.stringify(payload.content).length).toBeLessThanOrEqual(MCP_TOOL_OUTPUT_CHAR_BUDGET)
+            expect(result).toMatchObject({ _posthogUrl: 'http://localhost:8010/project/1/ai-observability/traces' })
+            expect(context.api.query({ projectId: '1' }).runQuery).toHaveBeenCalledWith({
+                query: { ...params, eventsLimit: 1_000 },
+            })
+        }
+    )
+
+    it.each(['TraceQuery', 'TracesQuery'])('%s preserves the AI payload unless summary is requested', async (kind) => {
+        const tool = createQueryWrapper({ name: 'test', schema, kind })()
+        const trace = {
+            id: 'trace-1',
+            inputState: 'input'.repeat(1_000),
+            events: [{ properties: { $ai_input: 'x'.repeat(5_000), $ai_model: 'gpt-4' } }],
+        }
+
+        const byDefault = (await tool.handler(contextWithResults([trace]), tool.schema.parse({ kind }))) as any
+        const full = (await tool.handler(
+            contextWithResults([trace]),
+            tool.schema.parse({ kind, detail: 'full' })
+        )) as any
+        const summary = (await tool.handler(
+            contextWithResults([trace]),
+            tool.schema.parse({ kind, detail: 'summary' })
+        )) as any
+
+        expect(byDefault.results).toEqual([trace])
+        expect(full.results).toEqual(byDefault.results)
+        expect(summary.results[0]._detail.mode).toBe('summary')
+        expect(summary.results[0].inputState).toBeUndefined()
+        expect(summary.results[0].events[0].properties.$ai_model).toBe('gpt-4')
+        expect(summary.results[0].events[0].properties.$ai_input).toBeUndefined()
+    })
+
+    it.each([
+        ['TraceQuery', 'full'],
+        ['TraceQuery', 'summary'],
+        ['TracesQuery', 'full'],
+        ['TracesQuery', 'summary'],
+    ] as const)('%s at %s detail returns no property outside the allowlist', async (kind, detail) => {
+        const secret = 'sk-test-INVENTEDCREDENTIAL0000'
+        const trace = {
+            id: 'trace-1',
+            person: { uuid: 'p1', distinct_id: 'd1', properties: { email: 'invented@example.com' } },
+            events: [{ properties: { $ai_model: 'gpt-4', authorization_header: secret } }],
+        }
+        const context = contextWithResults([trace])
+        const tool = createQueryWrapper({ name: 'test', schema, kind, outputFormat: 'optimized' })()
+
+        const result = (await tool.handler(context, tool.schema.parse({ kind, detail }))) as any
+
+        const serialized = JSON.stringify(result)
+        expect(serialized).not.toContain(secret)
+        expect(serialized).not.toContain('invented@example.com')
+        expect(result.results[0].events[0]._redactedKeys).toEqual(['authorization_header'])
+    })
+
+    it('never surfaces the formatted string, which the backend renders before redaction', async () => {
+        const secret = 'sk-test-INVENTEDCREDENTIAL0000'
+        const context = {
+            api: {
+                query: vi.fn().mockReturnValue({
+                    runQuery: vi.fn().mockResolvedValue({
+                        results: [{ id: 'trace-1', events: [] }],
+                        formatted_results: `api_key: ${secret}`,
+                    }),
+                }),
+                getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+            },
+            stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+        } as unknown as Context
+        const tool = createQueryWrapper({ name: 'test', schema, kind: 'TraceQuery', outputFormat: 'optimized' })()
+
+        const result = (await tool.handler(context, fullDetailParams)) as any
+
+        expect(result[POSTHOG_FORMATTED_RESULTS_OVERRIDE_KEY]).toBeUndefined()
+    })
+
+    it.each([
+        ['TraceQuery', { kind: 'TraceQuery', eventsLimit: 1_000 }],
+        ['TracesQuery', { kind: 'TracesQuery' }],
+    ])('%s strips detail and caps only single-trace events', async (kind, expectedQuery) => {
+        const runQuery = vi.fn().mockResolvedValue({ results: [] })
+        const context = {
+            api: {
+                query: vi.fn().mockReturnValue({ runQuery }),
+                getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+            },
+            stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+        } as unknown as Context
+
+        const tool = createQueryWrapper({ name: 'test', schema, kind })()
+        await tool.handler(context, { kind, detail: 'full' } as { kind: string })
+
+        expect(runQuery).toHaveBeenCalledWith({ query: expectedQuery })
+    })
+
+    it('reports the events cap only when the backend left events out', async () => {
+        const tool = createQueryWrapper({ name: 'test', schema, kind: 'TraceQuery' })()
+        const run = async (hasMore: boolean): Promise<any> => {
+            const context = {
+                api: {
+                    query: vi.fn().mockReturnValue({
+                        runQuery: vi.fn().mockResolvedValue({ results: [{ id: 'trace-1', events: [] }], hasMore }),
+                    }),
+                    getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+                },
+                stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+            } as unknown as Context
+            return tool.handler(context, fullDetailParams)
+        }
+
+        expect(await run(true)).toMatchObject({
+            _eventsLimit: { limit: 1_000, note: expect.stringContaining('properties.$ai_trace_id') },
+        })
+        expect(await run(false)).not.toHaveProperty('_eventsLimit')
+    })
+
+    describe('when the backend rejects the query', () => {
+        const runAgainst = (detail: string): { runQuery: ReturnType<typeof vi.fn>; result: Promise<unknown> } => {
+            const runQuery = vi
+                .fn()
+                .mockRejectedValueOnce(
+                    new PostHogValidationError({
+                        detail: `JSON parse error - ${detail}`,
+                        attr: undefined,
+                        code: 'parse_error',
+                        extra: undefined,
+                        url: '/api/environments/1/query/',
+                        method: 'POST',
+                    })
+                )
+                .mockResolvedValue({ results: [] })
+            const context = {
+                api: {
+                    query: vi.fn().mockReturnValue({ runQuery }),
+                    getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+                },
+                stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+            } as unknown as Context
+            const tool = createQueryWrapper({ name: 'test', schema, kind: 'TraceQuery' })()
+            return { runQuery, result: tool.handler(context, fullDetailParams) }
+        }
+
+        it('retries once without the cap when an older backend rejects eventsLimit', async () => {
+            const { runQuery, result } = runAgainst('query.TraceQuery.eventsLimit\n  Extra inputs are not permitted')
+
+            await result
+            expect(runQuery).toHaveBeenCalledTimes(2)
+            expect(runQuery).toHaveBeenLastCalledWith({ query: { kind: 'TraceQuery' } })
+        })
+
+        it('rethrows a validation error about another field', async () => {
+            const { runQuery, result } = runAgainst('query.TraceQuery.traceId\n  Field required')
+
+            await expect(result).rejects.toBeInstanceOf(PostHogValidationError)
+            expect(runQuery).toHaveBeenCalledTimes(1)
+        })
     })
 })
 
@@ -515,5 +795,163 @@ describe('createQueryWrapper warnings', () => {
         const result = (await tool.handler(contextWithRunQuery({ results: [] }), { kind: 'HogQLQuery' })) as any
 
         expect(result).not.toHaveProperty('warnings')
+        expect(result).not.toHaveProperty('disclaimer')
+    })
+
+    it('forwards the disclaimer the backend attaches to the results', async () => {
+        const disclaimer = 'These are suggestions. Review each one before you act on it.'
+        const tool = createQueryWrapper({ name: 'test', schema, kind: 'MarketingAnalyticsRecommendationsQuery' })()
+
+        const result = (await tool.handler(contextWithRunQuery({ results: [], disclaimer }), {
+            kind: 'MarketingAnalyticsRecommendationsQuery',
+        })) as any
+
+        expect(result.disclaimer).toBe(disclaimer)
+    })
+})
+
+describe('createQueryWrapper cursor pagination', () => {
+    const schema = z.object({ kind: z.string(), after: z.string().optional() })
+
+    it('forwards has_next and next_cursor, and sends after on the next request', async () => {
+        const runQuery = vi
+            .fn()
+            .mockResolvedValueOnce({ results: [{ id: 'a' }], has_next: true, next_cursor: 'cursor-1' })
+            .mockResolvedValueOnce({ results: [{ id: 'b' }], has_next: false, next_cursor: null })
+        const context = {
+            api: {
+                query: vi.fn().mockReturnValue({ runQuery }),
+                getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+            },
+            stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+        } as unknown as Context
+        const tool = createQueryWrapper({ name: 'test', schema, kind: 'RecordingsQuery' })()
+
+        const first = (await tool.handler(context, { kind: 'RecordingsQuery' })) as any
+        expect(first).toMatchObject({ has_next: true, next_cursor: 'cursor-1' })
+
+        const second = (await tool.handler(context, { kind: 'RecordingsQuery', after: first.next_cursor })) as any
+        expect(runQuery.mock.calls[1]?.[0].query.after).toBe('cursor-1')
+        expect(second).toMatchObject({ results: [{ id: 'b' }], has_next: false, next_cursor: null })
+    })
+
+    it('omits the keys for queries that do not paginate by cursor', async () => {
+        const context = {
+            api: {
+                query: vi.fn().mockReturnValue({ runQuery: vi.fn().mockResolvedValue({ results: [] }) }),
+                getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+            },
+            stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+        } as unknown as Context
+        const tool = createQueryWrapper({ name: 'test', schema, kind: 'HogQLQuery' })()
+
+        const result = (await tool.handler(context, { kind: 'HogQLQuery' })) as any
+
+        expect(result).not.toHaveProperty('has_next')
+        expect(result).not.toHaveProperty('next_cursor')
+    })
+})
+
+describe('createQueryWrapper columns', () => {
+    const schema = z.object({ breakdownBy: z.string() })
+
+    function contextWithRunQuery(data: Record<string, unknown>): Context {
+        return {
+            api: {
+                query: vi.fn().mockReturnValue({ runQuery: vi.fn().mockResolvedValue(data) }),
+                getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+            },
+            stateManager: { getProjectId: vi.fn().mockResolvedValue('1') },
+        } as unknown as Context
+    }
+
+    it('forwards the column names that label each positional web stats row', async () => {
+        const columns = [
+            'context.columns.breakdown_value',
+            'context.columns.visitors',
+            'context.columns.views',
+            'context.columns.avg_time_on_page',
+            'context.columns.bounce_rate',
+            'context.columns.ui_fill_fraction',
+            'context.columns.cross_sell',
+        ]
+        const results = [['/pricing', [120, null], [300, null], [42.5, null], [0.35, null], 0.6, '']]
+        const tool = createQueryWrapper({ name: 'query-web-stats', schema, kind: 'WebStatsTableQuery' })()
+
+        const result = (await tool.handler(contextWithRunQuery({ columns, results }), { breakdownBy: 'Page' })) as any
+
+        expect(result.columns).toEqual(columns)
+        expect(result.results).toEqual(results)
+    })
+
+    it('omits the key when the backend returns no columns', async () => {
+        const tool = createQueryWrapper({ name: 'test', schema, kind: 'TrendsQuery' })()
+
+        const result = (await tool.handler(contextWithRunQuery({ results: [] }), { breakdownBy: 'Page' })) as any
+
+        expect(result).not.toHaveProperty('columns')
+    })
+})
+
+describe('createCombinedQueryWrapper', () => {
+    const trends = QUERY_WRAPPER_TOOLS['query-trends']!
+    const webOverview = WEB_ANALYTICS_TOOLS['query-web-overview']!
+    const tool = createCombinedQueryWrapper({ name: 'query-analytics', combines: [trends, webOverview] })()
+    const trendsQuery = { kind: 'TrendsQuery', series: [{ kind: 'EventsNode', event: '$pageview' }] }
+    const webOverviewQuery = { kind: 'WebOverviewQuery' }
+
+    function createMockContext(runQuery: ReturnType<typeof vi.fn>): Context {
+        return {
+            api: {
+                query: vi.fn().mockReturnValue({ runQuery }),
+                getProjectBaseUrl: vi.fn().mockReturnValue('http://localhost:8010/project/1'),
+            },
+            stateManager: {
+                getProjectId: vi.fn().mockResolvedValue('1'),
+                getCachedOrFetchProject: vi.fn().mockResolvedValue({}),
+            },
+        } as unknown as Context
+    }
+
+    async function payload(
+        target: ToolBase<ZodObjectAny>,
+        params: Record<string, unknown>
+    ): Promise<ReturnType<typeof buildToolResultPayload>> {
+        const runQuery = vi
+            .fn()
+            .mockResolvedValue({ results: [{ day: '2026-12-01', count: 3 }], formatted_results: 'formatted-text' })
+        const validated = target.schema.parse(params)
+        return buildToolResultPayload({
+            handlerResult: await target.handler(createMockContext(runQuery), validated),
+            toolMeta: target._meta,
+            toolName: target.name,
+            params: validated,
+        })
+    }
+
+    it.each([
+        ['TrendsQuery', trends(), trendsQuery],
+        ['WebOverviewQuery', webOverview(), webOverviewQuery],
+    ])('answers %s the way the tool that owns the kind does', async (_kind, direct, query) => {
+        const combinedPayload = await payload(tool, { query })
+
+        expect(combinedPayload.content).toEqual((await payload(direct, query)).content)
+    })
+
+    it('passes a top-level output_format to the kind it runs', async () => {
+        const combinedPayload = await payload(tool, { query: trendsQuery, output_format: 'json' })
+
+        expect(combinedPayload.content).toEqual(
+            (await payload(trends(), { ...trendsQuery, output_format: 'json' })).content
+        )
+    })
+
+    it('accepts query params in either casing, like the tool that owns the kind', async () => {
+        const result = (await tool.handler(createMockContext(vi.fn().mockResolvedValue({ results: [] })), {
+            query: { ...trendsQuery, date_range: { date_from: '-7d' } },
+        })) as { _posthogUrl: string }
+
+        const insight = JSON.parse(decodeURIComponent(result._posthogUrl.split('#q=')[1]!))
+        expect(insight.source.dateRange).toEqual({ date_from: '-7d' })
     })
 })

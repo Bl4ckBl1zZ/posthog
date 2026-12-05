@@ -1,15 +1,10 @@
 import clsx from 'clsx'
 import { useMemo } from 'react'
 
-import {
-    type Series,
-    TimeSeriesLineChart,
-    type TimeSeriesLineChartConfig,
-    createXAxisTickCallback,
-} from '@posthog/quill-charts'
+import { type Series, TimeSeriesLineChart, type TimeSeriesLineChartConfig } from '@posthog/quill-charts'
 
 import { useChartConfig, useChartTheme } from 'lib/charts/hooks'
-import { dayjs } from 'lib/dayjs'
+import { useChartLegendSeriesMenu } from 'lib/components/ChartLegendSeriesMenu/useChartLegendSeriesMenu'
 
 import { AppMetricsTimeSeriesResponse } from './appMetricsLogic'
 
@@ -23,6 +18,8 @@ export interface AppMetricsTimeSeriesChartProps {
     className?: string
     /** Display label and color per series name. Unset colors fall back to the theme palette. */
     seriesOverrides?: Record<string, AppMetricsSeriesOverride>
+    /** What each series counts, keyed by series name. Shown when its legend row is hovered. */
+    seriesDescriptions?: Record<string, string>
     showLegend?: boolean
     /** Hide axes, ticks and grid lines for compact summary tiles. */
     minimal?: boolean
@@ -32,6 +29,7 @@ export function AppMetricsTimeSeriesChart({
     timeSeries,
     className,
     seriesOverrides,
+    seriesDescriptions,
     showLegend = false,
     minimal = false,
 }: AppMetricsTimeSeriesChartProps): JSX.Element {
@@ -51,27 +49,32 @@ export function AppMetricsTimeSeriesChart({
         [timeSeries.series, seriesOverrides]
     )
 
+    const renderLegendItem = useChartLegendSeriesMenu({
+        surface: 'app_metrics',
+        seriesCount: series.length,
+        seriesDescriptions,
+    })
+
     const labels = timeSeries.labels
-    const config = useChartConfig<TimeSeriesLineChartConfig>(() => {
-        // Labels arrive from appMetricsLogic pre-formatted in the team's timezone ('YYYY-MM-DD',
-        // or 'YYYY-MM-DD HH:mm' for sub-day intervals), so parse them as naive local strings.
-        const hasTimePart = labels.some((label) => label.includes(' '))
-        return {
+    const config = useChartConfig<TimeSeriesLineChartConfig>(
+        () => ({
             xAxis: {
                 hide: minimal,
-                tickFormatter: createXAxisTickCallback({ allDays: labels, timezone: 'UTC' }),
+                timezone: timeSeries.timezone,
+                interval: timeSeries.interval,
+                allDays: labels,
             },
             yAxis: { hide: minimal, showGrid: !minimal },
             ...(minimal ? { showAxisLines: { x: false, y: false } as const } : {}),
-            legend: { show: showLegend, position: 'top', interactive: true },
+            legend: { show: showLegend, position: 'top', interactive: true, renderItem: renderLegendItem },
             tooltip: {
                 placement: 'cursor',
                 pinnable: true,
                 sortedByValue: true,
-                labelFormatter: (label: string) => dayjs(label).format(hasTimePart ? 'MMM D, HH:mm' : 'MMM D, YYYY'),
             },
-        }
-    }, [labels, minimal, showLegend])
+        }),
+        [labels, minimal, renderLegendItem, showLegend, timeSeries.interval, timeSeries.timezone]
+    )
 
     return (
         <div className={clsx('relative flex h-full w-full flex-col', className)}>

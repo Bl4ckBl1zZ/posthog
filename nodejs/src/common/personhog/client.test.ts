@@ -1,6 +1,7 @@
 import { create } from '@bufbuild/protobuf'
-import { Code, ConnectError, type ServiceImpl, createRouterTransport } from '@connectrpc/connect'
+import { Code, ConnectError, type ServiceImpl, createClient, createRouterTransport } from '@connectrpc/connect'
 import { DateTime } from 'luxon'
+import * as http2 from 'node:http2'
 
 import { PersonHogService } from '~/common/generated/personhog/personhog/service/v1/service_pb'
 import { ConsistencyLevel } from '~/common/generated/personhog/personhog/types/v1/common_pb'
@@ -23,11 +24,12 @@ import type {
 
 import {
     PersonHogClient,
+    type PersonHogClientConfig,
+    createPersonhogTransport,
     parseRolloutTeamIds,
     resolveConsistencyHeader,
     resolvePersonRoutingKey,
     shouldUseGrpcForTeam,
-    shouldUseGrpcForTeamItems,
     shouldUseGrpcForTeams,
 } from './client'
 
@@ -72,8 +74,6 @@ function makeProtoPerson(
         uuid: string
         teamId: bigint
         properties: Uint8Array
-        propertiesLastUpdatedAt: Uint8Array
-        propertiesLastOperation: Uint8Array
         createdAt: bigint
         version: bigint
         isIdentified: boolean
@@ -86,8 +86,6 @@ function makeProtoPerson(
         uuid: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
         teamId: 1n,
         properties: jsonBytes({ name: 'Test User', email: 'test@example.com' }),
-        propertiesLastUpdatedAt: jsonBytes({ name: '2024-06-15T12:00:00Z' }),
-        propertiesLastOperation: jsonBytes({ name: 'set' }),
         createdAt: CREATED_AT_MS,
         version: 3n,
         isIdentified: true,
@@ -122,23 +120,44 @@ const SERVICE_DEFAULTS: ServiceImpl<typeof PersonHogService> = {
     getDistinctIdsForPerson: () => ({ distinctIds: [] }),
     getDistinctIdsForPersons: () => ({ personDistinctIds: [] }),
     getHashKeyOverrideContext: () => ({ results: [] }),
+    getFlagContext: () => ({ cohortMemberships: [], groups: [], hashKeyOverrides: [] }),
+    resolvePersonIds: () => ({ results: [] }),
     upsertHashKeyOverrides: () => ({}),
     deleteHashKeyOverridesByTeams: () => ({}),
     checkCohortMembership: () => ({ memberships: [] }),
     countCohortMembers: () => ({ count: 0n }),
     deleteCohortMember: () => ({ deleted: false }),
     deleteCohortMembersBulk: () => ({ deletedCount: 0n }),
+    deleteCohortMembersByPersonIds: () => ({ deletedCount: 0n }),
     insertCohortMembers: () => ({ insertedCount: 0n }),
     listCohortMemberIds: () => ({ personIds: [], nextCursor: 0n }),
     updatePersonProperties: () => ({}),
     deletePersons: () => ({ deletedCount: 0n }),
     deletePersonsBatchForTeam: () => ({ deletedCount: 0n }),
+    deleteTombstonedPersons: () => ({
+        deletedCount: 0n,
+        skippedLiveCount: 0n,
+        blockedPersonUuids: [],
+        pendingPersonUuids: [],
+        rowsDeleted: 0n,
+    }),
+    getPersonTombstones: () => ({ tombstones: [] }),
+    ackPersonTombstones: () => ({ clearedCount: 0n }),
+    listPersonTombstoneQueue: () => ({ entries: [] }),
     splitPerson: () => ({ splits: [] }),
     setPersonDistinctIdVersionFloor: () => ({}),
-    setPersonVersionFloor: () => ({ updated: false }),
+    ensurePersonVersionFloors: () => ({ results: [] }),
+    getDistinctIdRows: () => ({ rows: [] }),
+    listPersonsForTeam: () => ({ persons: [] }),
+    raisePersonVersionFloors: () => ({ results: [] }),
+    restorePersons: () => ({ results: [] }),
+    writeDistinctIds: () => ({ results: [] }),
     fencePerson: () => ({}),
+    fencePersons: () => ({}),
     releaseFence: () => ({}),
+    releaseFences: () => ({}),
     foldPersonDocument: () => ({}),
+    raisePersonVersion: () => ({ raised: false }),
 }
 
 function createMockClient(overrides: Partial<ServiceImpl<typeof PersonHogService>> = {}): PersonHogClient {
@@ -219,24 +238,6 @@ describe('shouldUseGrpcForTeams', () => {
 
     it('returns false for empty team IDs array when rollout set is non-empty', () => {
         expect(shouldUseGrpcForTeams(new Set([1]), [], 100)).toBe(false)
-    })
-})
-
-describe('shouldUseGrpcForTeamItems', () => {
-    it('returns true when all items have team IDs in rollout set', () => {
-        expect(shouldUseGrpcForTeamItems(new Set([1, 5]), [{ teamId: 1 }, { teamId: 5 }, { teamId: 1 }], 0)).toBe(true)
-    })
-
-    it('returns false when any item has a team ID not in rollout set', () => {
-        expect(shouldUseGrpcForTeamItems(new Set([1]), [{ teamId: 1 }, { teamId: 99 }], 100)).toBe(false)
-    })
-
-    it('returns false for empty items when rollout set is non-empty', () => {
-        expect(shouldUseGrpcForTeamItems(new Set([1]), [], 100)).toBe(false)
-    })
-
-    it('falls back to percentage when rollout set is empty', () => {
-        expect(shouldUseGrpcForTeamItems(new Set(), [{ teamId: 1 }], 100)).toBe(true)
     })
 })
 
@@ -825,8 +826,6 @@ describe('PersonHogClient', () => {
                         uuid: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
                         team_id: 1,
                         properties: { name: 'Test User', email: 'test@example.com' },
-                        properties_last_updated_at: { name: '2024-06-15T12:00:00Z' },
-                        properties_last_operation: { name: 'set' },
                         created_at: DateTime.fromISO('2024-06-15T12:00:00.000Z', { zone: 'utc' }),
                         version: 3,
                         is_identified: true,
@@ -880,8 +879,6 @@ describe('PersonHogClient', () => {
                                 key: { teamId: 1n, distinctId: 'user' },
                                 person: makeProtoPerson({
                                     properties: new Uint8Array(0),
-                                    propertiesLastUpdatedAt: new Uint8Array(0),
-                                    propertiesLastOperation: new Uint8Array(0),
                                 }),
                             },
                         ],
@@ -891,8 +888,6 @@ describe('PersonHogClient', () => {
                 const result = await client.persons.fetchPersonsByDistinctIds([{ teamId: 1, distinctId: 'user' }])
 
                 expect(result[0].properties).toEqual({})
-                expect(result[0].properties_last_updated_at).toEqual({})
-                expect(result[0].properties_last_operation).toBeNull()
             })
 
             it('converts is_user_id correctly', async () => {
@@ -997,8 +992,6 @@ describe('PersonHogClient', () => {
                         uuid: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
                         team_id: 1,
                         properties: { name: 'Test User', email: 'test@example.com' },
-                        properties_last_updated_at: { name: '2024-06-15T12:00:00Z' },
-                        properties_last_operation: { name: 'set' },
                         created_at: DateTime.fromISO('2024-06-15T12:00:00.000Z', { zone: 'utc' }),
                         version: 3,
                         is_identified: true,
@@ -1258,5 +1251,75 @@ describe('PersonHogClient', () => {
                 expect(result[0].last_seen_at).toBeNull()
             })
         })
+    })
+})
+
+describe('PersonHogClient HTTP/2 windows', () => {
+    const NODE_DEFAULT_WINDOW = 65_535
+
+    async function observeAdvertisedWindows(
+        windows: Pick<PersonHogClientConfig, 'initialStreamWindowBytes' | 'initialConnectionWindowBytes'>,
+        expectedConnection: number
+    ): Promise<{ stream: number; connection: number }> {
+        const server = http2.createServer()
+        const sessions: http2.ServerHttp2Session[] = []
+        let deadlineTimer: ReturnType<typeof setTimeout> | undefined
+        const observed = new Promise<{ stream: number; connection: number }>((resolve, reject) => {
+            deadlineTimer = setTimeout(() => reject(new Error('no stream reached the server')), 4_000)
+            server.on('session', (session) => {
+                sessions.push(session)
+                session.on('stream', (stream) => {
+                    stream.respond(
+                        { ':status': 200, 'content-type': 'application/grpc', 'grpc-status': '12' },
+                        { endStream: true }
+                    )
+                    const deadline = Date.now() + 2_000
+                    const poll = (): void => {
+                        if (session.state.remoteWindowSize === expectedConnection || Date.now() > deadline) {
+                            resolve({
+                                stream: session.remoteSettings.initialWindowSize ?? -1,
+                                connection: session.state.remoteWindowSize ?? -1,
+                            })
+                        } else {
+                            setImmediate(poll)
+                        }
+                    }
+                    poll()
+                })
+                session.on('error', reject)
+            })
+        })
+        await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+        const address = server.address() as { port: number }
+        const { transport, stateMonitor } = createPersonhogTransport({
+            addr: `127.0.0.1:${address.port}`,
+            timeoutMs: 2_000,
+            ...windows,
+        })
+        try {
+            await createClient(PersonHogService, transport)
+                .getPerson({ teamId: 1n, personId: 1n })
+                .catch(() => undefined)
+            return await observed
+        } finally {
+            clearTimeout(deadlineTimer)
+            stateMonitor.close()
+            for (const session of sessions) {
+                session.destroy()
+            }
+            await new Promise<void>((resolve) => server.close(() => resolve()))
+        }
+    }
+
+    it.each([
+        ['defaults', {}, NODE_DEFAULT_WINDOW, NODE_DEFAULT_WINDOW],
+        [
+            'configured',
+            { initialStreamWindowBytes: 4 * 1024 * 1024, initialConnectionWindowBytes: 8 * 1024 * 1024 },
+            4 * 1024 * 1024,
+            8 * 1024 * 1024,
+        ],
+    ])('advertises the %s windows to the server', async (_label, windows, stream, connection) => {
+        await expect(observeAdvertisedWindows(windows, connection)).resolves.toEqual({ stream, connection })
     })
 })

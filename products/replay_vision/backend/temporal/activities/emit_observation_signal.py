@@ -1,20 +1,28 @@
+import time
+import asyncio
 from typing import Any
 from uuid import UUID
 
 import structlog
 from asgiref.sync import async_to_sync
-from temporalio import activity
 
+from products.replay_vision.backend.core.constants import VISION_SIGNALS_SOURCE_PRODUCT, VISION_SIGNALS_SOURCE_TYPE
+from products.replay_vision.backend.core.scanners.base import MIN_SIGNAL_CONFIDENCE
 from products.replay_vision.backend.models.replay_observation import ReplayObservation
-from products.replay_vision.backend.temporal.constants import VISION_SIGNALS_SOURCE_PRODUCT, VISION_SIGNALS_SOURCE_TYPE
-from products.replay_vision.backend.temporal.decorators import track_activity
 from products.replay_vision.backend.temporal.metrics import record_side_effect_failure
-from products.replay_vision.backend.temporal.scanners.base import MIN_SIGNAL_CONFIDENCE
 from products.replay_vision.backend.temporal.state import load_scanner_llm_inputs
-from products.replay_vision.backend.temporal.types import EmitObservationSignalInputs, ScannerLlmInputs, ScannerSnapshot
+from products.replay_vision.backend.temporal.types import (
+    EmitObservationSignalInputs,
+    EmittedSignal,
+    ScannerLlmInputs,
+    ScannerSnapshot,
+)
 from products.signals.backend.facade.api import emit_signal
 
 logger = structlog.get_logger(__name__)
+
+# Under finalize's own time limit, so a stalled emission cannot use it up before the billed result is written.
+SIGNAL_EMISSION_TIMEOUT_SECONDS = 120.0
 
 # Findings accumulate into a report across sessions; promotion (total_weight >= 1.0) needs corroboration.
 SIGNAL_WEIGHT = 0.5
@@ -25,10 +33,19 @@ def _load_llm_inputs(observation_id: UUID) -> ScannerLlmInputs | None:
     return async_to_sync(load_scanner_llm_inputs)(str(observation_id))
 
 
-@activity.defn
-@track_activity(side_effect="signal")
-def emit_observation_signal_activity(inputs: EmitObservationSignalInputs) -> int:
-    """Emit the observation's side-mission findings as PostHog Signals; fails soft, returns the emitted count."""
+async def _emit_within(timeout_s: float, **signal: Any) -> None:
+    await asyncio.wait_for(emit_signal(**signal), timeout_s)
+
+
+def emit_observation_signal_summaries(
+    inputs: EmitObservationSignalInputs, timeout_s: float = SIGNAL_EMISSION_TIMEOUT_SECONDS
+) -> list[EmittedSignal]:
+    """Emit the observation's side-mission findings as PostHog Signals; fails soft, returns each signal it
+    actually emitted, in emission order. Findings below the confidence floor and findings whose emission
+    fails are left out, so the caller's count and types stay in step. The highlight feed names the returned
+    signals on the card and weighs them by confidence when it ranks."""
+    # The caller cannot stop this thread, so the deadline is enforced here and the signals already sent are returned.
+    deadline = time.monotonic() + timeout_s
     try:
         observation = (
             ReplayObservation.objects.filter(pk=inputs.observation_id, team_id=inputs.team_id)
@@ -36,12 +53,12 @@ def emit_observation_signal_activity(inputs: EmitObservationSignalInputs) -> int
             .first()
         )
         if observation is None:
-            return 0
+            return []
         snapshot = ScannerSnapshot.load_for(inputs.observation_id, observation.scanner_snapshot)
         # The scanner's `emits_signals` flag is the per-source authorization — there's no separate
         # SignalSourceConfig to consult (the facade allows replay_vision/scanner_finding unconditionally).
         if not snapshot.emits_signals:
-            return 0
+            return []
         # Observation-wide metadata, shared by every finding. `scanner_name`/`scanner_type` come from the
         # frozen snapshot (what actually ran); `scanner_id`/`session_id` are immutable on the row. The
         # `recording_*` fields are the snapshot time bounds — `recording_start_time` is the REC_T=0 anchor,
@@ -71,13 +88,19 @@ def emit_observation_signal_activity(inputs: EmitObservationSignalInputs) -> int
             base_extra["recording_duration"] = meta.duration_seconds
             base_extra["recording_active_seconds"] = meta.active_seconds
 
-        emitted = 0
+        emitted: list[EmittedSignal] = []
         any_failed = False
         for index, signal in enumerate(inputs.signals):
             if signal.confidence < MIN_SIGNAL_CONFIDENCE:
                 continue
+            remaining_s = deadline - time.monotonic()
+            if remaining_s <= 0:
+                any_failed = True
+                logger.warning("replay_vision.signal_emission_timed_out", observation_id=str(inputs.observation_id))
+                break
             try:
-                async_to_sync(emit_signal)(
+                async_to_sync(_emit_within)(
+                    remaining_s,
                     team=observation.team,
                     source_product=VISION_SIGNALS_SOURCE_PRODUCT,
                     source_type=VISION_SIGNALS_SOURCE_TYPE,
@@ -96,9 +119,13 @@ def emit_observation_signal_activity(inputs: EmitObservationSignalInputs) -> int
                         "url": signal.url,
                     },
                 )
-                emitted += 1
-                # Findings go out one network call at a time, so beat between them.
-                activity.heartbeat({"emitted": emitted, "index": index})
+                emitted.append(
+                    EmittedSignal(
+                        problem_type=signal.problem_type,
+                        headline=signal.headline,
+                        confidence=signal.confidence,
+                    )
+                )
             except Exception:
                 # One bad finding never blocks the rest; signals are advisory.
                 any_failed = True
@@ -108,12 +135,11 @@ def emit_observation_signal_activity(inputs: EmitObservationSignalInputs) -> int
                     finding_index=index,
                 )
         if any_failed:
-            # Per activity, not per finding, so the counter is comparable to the other effects.
+            # Once per observation, not per finding, so the counter is comparable to the other effects.
             record_side_effect_failure("signal")
         return emitted
     except Exception:
-        # Never fail the observation over emission. Counted here because the swallow means
-        # track_activity sees a success.
+        # Never fail the observation over emission, and count it here because the caller sees a success.
         record_side_effect_failure("signal")
         logger.exception("replay_vision.signal_emission_failed", observation_id=str(inputs.observation_id))
-        return 0
+        return []

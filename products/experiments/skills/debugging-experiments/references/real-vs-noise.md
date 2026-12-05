@@ -1,7 +1,7 @@
 # Is a downstream effect real or noise?
 
 **Symptom:** a funnel step the feature doesn't touch (e.g. `event page → checkout`) shows a lift,
-often while the step it _does_ touch is flat. The customer suspects a measurement bug.
+often while the step it _does_ touch is flat. The user suspects a measurement bug.
 
 ## Why that leg isn't a clean comparison
 
@@ -13,7 +13,7 @@ because it's a smaller, more-selected denominator.
 
 **Trust the randomized endpoint — exposure → final step, counting everyone assigned — over any rate
 measured between two mid-funnel steps.** PostHog computes significance from the first step to the last
-step for exactly this reason (see `numbers-vs-sql.md` D2 in the `diagnosing-experiment-results`
+step for exactly this reason (see `numbers-vs-sql.md` D2 in the `diagnosing-experiment-health`
 library).
 
 ## Three checks — any one failing points to noise

@@ -22,7 +22,7 @@ function request(
     taskRunId: "r1",
     expectedCount: 10,
     currentCount: 5,
-    newEntries: [],
+    entryBatches: [],
     ...over,
   };
 }
@@ -33,33 +33,25 @@ describe("mergeCloudLogGapRequests", () => {
     expect(mergeCloudLogGapRequests(undefined, next)).toBe(next);
   });
 
-  it("widens the range and concatenates entries", () => {
+  it("widens the range and preserves batch positions", () => {
     const current = request({
       currentCount: 3,
       expectedCount: 8,
-      newEntries: [entry("a")],
-      logUrl: "old",
+      entryBatches: [{ endCount: 8, entries: [entry("a")] }],
     });
     const next = request({
       currentCount: 6,
       expectedCount: 12,
-      newEntries: [entry("b")],
-      logUrl: undefined,
+      entryBatches: [{ endCount: 12, entries: [entry("b")] }],
     });
 
     const merged = mergeCloudLogGapRequests(current, next);
     expect(merged.currentCount).toBe(3);
     expect(merged.expectedCount).toBe(12);
-    expect(merged.newEntries).toHaveLength(2);
-    expect(merged.logUrl).toBe("old");
-  });
-
-  it("prefers next.logUrl when present", () => {
-    const merged = mergeCloudLogGapRequests(
-      request({ logUrl: "old" }),
-      request({ logUrl: "new" }),
-    );
-    expect(merged.logUrl).toBe("new");
+    expect(merged.entryBatches).toEqual([
+      { endCount: 8, entries: [entry("a")] },
+      { endCount: 12, entries: [entry("b")] },
+    ]);
   });
 });
 

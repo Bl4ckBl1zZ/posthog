@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::values::HogMap;
 use base64::Engine as _;
 use chrono::{
-    DateTime, Datelike, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike,
+    DateTime, Datelike, FixedOffset, LocalResult, NaiveDate, NaiveDateTime, Offset, TimeZone,
+    Timelike,
 };
 use hmac::digest::KeyInit;
 use hmac::{Hmac, Mac};
@@ -22,9 +23,10 @@ use crate::{
     construct_free_standing,
     error::VmError,
     memory::{HeapReference, VmHeap},
+    print::{assert_repeats_fit, Cycles},
     print_hog_string_output,
     program::Module,
-    util::{get_json_nested, regex_extract, regex_match},
+    util::get_json_nested,
     values::{compare_values, HogLiteral, HogValue, Num, NumOp},
     vm::{HogVM, MAX_JSON_SERDE_DEPTH},
     ExportedFunction,
@@ -116,6 +118,9 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 1, "values")?;
                 let arg = args[0].deref(&vm.heap)?;
                 match arg {
+                    // A null array reads as empty, so the bytecode array helpers built on values()
+                    // see no elements instead of failing the whole program.
+                    HogLiteral::Null => Ok(HogLiteral::Array(vec![]).into()),
                     // Arrays and tuples both yield a plain array of their elements (reference: [...obj]).
                     HogLiteral::Array(a) | HogLiteral::Tuple(a) => {
                         Ok(HogLiteral::Array(a.clone()).into())
@@ -141,11 +146,13 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 1, "length")?;
                 let arg = args[0].deref(&vm.heap)?;
                 match arg {
+                    HogLiteral::Null => Ok(HogLiteral::Null.into()),
                     HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         Ok(HogLiteral::Number(arr.len().into()).into())
                     }
                     HogLiteral::Object(obj) => Ok(HogLiteral::Number(obj.len().into()).into()),
-                    HogLiteral::String(str) => Ok(HogLiteral::Number(str.len().into()).into()),
+                    // JavaScript `length` counts UTF-16 code units.
+                    HogLiteral::String(str) => Ok(HogLiteral::Number(utf16_len(str).into()).into()),
                     _ => Err(VmError::NativeCallFailed(
                         "length() only supports arrays, objects and strings".to_string(),
                     )),
@@ -160,14 +167,12 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 let array = args[0].deref(&vm.heap)?;
                 let value = args[1].clone();
                 match array {
-                    HogLiteral::Array(arr) => {
+                    HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         let mut arr = arr.clone();
                         arr.push(value);
                         Ok(HogLiteral::Array(arr).into())
                     }
-                    _ => Err(VmError::NativeCallFailed(
-                        "arrayPushBack() only supports arrays".to_string(),
-                    )),
+                    _ => Ok(HogLiteral::Array(vec![value]).into()),
                 }
             }),
         ),
@@ -178,14 +183,12 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 let array = args[0].deref(&vm.heap)?;
                 let value = args[1].clone();
                 match array {
-                    HogLiteral::Array(arr) => {
+                    HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         let mut arr = arr.clone();
                         arr.insert(0, value);
                         Ok(HogLiteral::Array(arr).into())
                     }
-                    _ => Err(VmError::NativeCallFailed(
-                        "arrayPushFront() only supports arrays".to_string(),
-                    )),
+                    _ => Ok(HogLiteral::Array(vec![value]).into()),
                 }
             }),
         ),
@@ -195,14 +198,13 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 1, "arrayPopBack")?;
                 let array = args[0].deref(&vm.heap)?;
                 match array {
-                    HogLiteral::Array(arr) => {
+                    HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         let mut arr = arr.clone();
                         arr.pop();
                         Ok(HogLiteral::Array(arr).into())
                     }
-                    _ => Err(VmError::NativeCallFailed(
-                        "arrayPopBack() only supports arrays".to_string(),
-                    )),
+                    // A non-array reads as empty, matching the Node VM.
+                    _ => Ok(HogLiteral::Array(vec![]).into()),
                 }
             }),
         ),
@@ -212,16 +214,15 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 1, "arrayPopFront")?;
                 let array = args[0].deref(&vm.heap)?;
                 match array {
-                    HogLiteral::Array(arr) => {
+                    HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         let mut arr = arr.clone();
                         if !arr.is_empty() {
                             arr.remove(0);
                         }
                         Ok(HogLiteral::Array(arr).into())
                     }
-                    _ => Err(VmError::NativeCallFailed(
-                        "arrayPopFront() only supports arrays".to_string(),
-                    )),
+                    // A non-array reads as empty, matching the Node VM.
+                    _ => Ok(HogLiteral::Array(vec![]).into()),
                 }
             }),
         ),
@@ -231,13 +232,12 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 1, "arraySort")?;
                 let array = args[0].deref(&vm.heap)?;
                 match array {
-                    HogLiteral::Array(arr) => {
+                    HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         let nums = collect_sorted_nums(&vm.heap, arr, "arraySort")?;
                         Ok(HogLiteral::Array(nums.into_iter().map(|n| n.into()).collect()).into())
                     }
-                    _ => Err(VmError::NativeCallFailed(
-                        "arraySort() only supports arrays".to_string(),
-                    )),
+                    // A non-array reads as empty, matching the Node VM.
+                    _ => Ok(HogLiteral::Array(vec![]).into()),
                 }
             }),
         ),
@@ -247,14 +247,13 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 1, "arrayReverse")?;
                 let array = args[0].deref(&vm.heap)?;
                 match array {
-                    HogLiteral::Array(arr) => {
+                    HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         let mut arr = arr.clone();
                         arr.reverse();
                         Ok(HogLiteral::Array(arr).into())
                     }
-                    _ => Err(VmError::NativeCallFailed(
-                        "arrayReverse() only supports arrays".to_string(),
-                    )),
+                    // A non-array reads as empty, matching the Node VM.
+                    _ => Ok(HogLiteral::Array(vec![]).into()),
                 }
             }),
         ),
@@ -264,14 +263,13 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 1, "arrayReverseSort")?;
                 let array = args[0].deref(&vm.heap)?;
                 match array {
-                    HogLiteral::Array(arr) => {
+                    HogLiteral::Array(arr) | HogLiteral::Tuple(arr) => {
                         let mut nums = collect_sorted_nums(&vm.heap, arr, "arrayReverseSort")?;
                         nums.reverse();
                         Ok(HogLiteral::Array(nums.into_iter().map(|n| n.into()).collect()).into())
                     }
-                    _ => Err(VmError::NativeCallFailed(
-                        "arrayReverseSort() only supports arrays".to_string(),
-                    )),
+                    // A non-array reads as empty, matching the Node VM.
+                    _ => Ok(HogLiteral::Array(vec![]).into()),
                 }
             }),
         ),
@@ -281,14 +279,18 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 2, "arrayStringConcat")?;
                 let vals = args[0].deref(&vm.heap)?;
                 let sep = args[1].deref(&vm.heap)?.try_as::<str>()?;
-                let HogLiteral::Array(vals) = vals else {
-                    return Err(VmError::NativeCallFailed(
-                        "arrayStringConcat() only supports arrays".to_string(),
-                    ));
+                let (HogLiteral::Array(vals) | HogLiteral::Tuple(vals)) = vals else {
+                    return Ok(HogLiteral::from(String::new()).into());
                 };
+                let separators = sep.len().saturating_mul(vals.len().saturating_sub(1));
+                vm.heap.assert_can_allocate(separators)?;
                 let mut parts = Vec::with_capacity(vals.len());
+                let mut bytes = separators;
                 for val in vals.iter() {
-                    parts.push(to_string(&vm.heap, val, 0)?);
+                    let part = to_string(&vm.heap, val, 0)?;
+                    bytes = bytes.saturating_add(part.len());
+                    vm.heap.assert_can_allocate(bytes)?;
+                    parts.push(part);
                 }
                 Ok(HogLiteral::from(parts.join(sep)).into())
             }),
@@ -300,10 +302,11 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 // haystack (string, object, null, …) is never a member, yielding false.
                 assert_argc(&args, 2, "has")?;
                 let needle = &args[1];
+                vm.assert_membership_fits(&args[0], needle)?;
                 match args[0].deref(&vm.heap)? {
                     HogLiteral::Array(vals) => {
                         for val in vals.iter() {
-                            if *needle.equals(val, &vm.heap)?.try_as()? {
+                            if vm.values_equal(needle, val)? {
                                 return Ok(HogLiteral::Boolean(true).into());
                             }
                         }
@@ -319,10 +322,11 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 assert_argc(&args, 2, "indexOf")?;
                 let haystack = &args[0].deref(&vm.heap)?;
                 let needle = &args[1];
+                vm.assert_membership_fits(&args[0], needle)?;
                 match haystack {
                     HogLiteral::Array(vals) => {
                         for (i, val) in vals.iter().enumerate() {
-                            if *needle.equals(val, &vm.heap)?.try_as()? {
+                            if vm.values_equal(needle, val)? {
                                 return Ok((i as i64).saturating_add(1).into());
                             }
                         }
@@ -352,7 +356,7 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 if !value.truthy() || !regex.truthy() {
                     return Ok(HogLiteral::Boolean(false).into());
                 }
-                Ok(HogLiteral::Boolean(regex_match(value.try_as::<str>()?, regex.try_as::<str>()?, true)?).into())
+                Ok(HogLiteral::Boolean(vm.regexes().regex_match(value.try_as::<str>()?, regex.try_as::<str>()?, true)?).into())
             }),
         ),
         (
@@ -383,7 +387,7 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 }
                 let haystack = args[0].deref(&vm.heap)?.try_as::<str>()?;
                 let pattern = args[1].deref(&vm.heap)?.try_as::<str>()?;
-                Ok(HogLiteral::from(regex_extract(haystack, pattern)?).into())
+                Ok(HogLiteral::from(vm.regexes().regex_extract(haystack, pattern)?).into())
             })),
         ),
         (
@@ -421,6 +425,7 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
         // `if(isNull(...), false, …)` guard yield `false` rather than erroring.
         ("toDateTime", native_func(err_to_null(to_datetime))),
         ("toDate", native_func(err_to_null(to_date))),
+        ("extract", native_func(extract)),
         (
             "multiSearchAnyCaseInsensitive",
             native_func(|vm, args| {
@@ -467,7 +472,10 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 let mut out = String::new();
                 for arg in &args {
                     if !matches!(arg.deref(&vm.heap)?, HogLiteral::Null) {
-                        out.push_str(&print_hog_string_output(&vm.heap, arg)?);
+                        let part = print_hog_string_output(&vm.heap, arg)?;
+                        vm.heap
+                            .assert_can_allocate(out.len().saturating_add(part.len()))?;
+                        out.push_str(&part);
                     }
                 }
                 Ok(HogLiteral::from(out).into())
@@ -491,7 +499,11 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
             "upper",
             native_func(|vm, args| {
                 assert_argc(&args, 1, "upper")?;
-                let s: &str = args[0].deref(&vm.heap)?.try_as()?;
+                let subject = args[0].deref(&vm.heap)?;
+                if matches!(subject, HogLiteral::Null) {
+                    return Ok(HogLiteral::Null.into());
+                }
+                let s: &str = subject.try_as()?;
                 Ok(HogLiteral::from(s.to_uppercase()).into())
             }),
         ),
@@ -500,6 +512,7 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
             native_func(|vm, args| {
                 assert_argc(&args, 1, "reverse")?;
                 match args[0].deref(&vm.heap)? {
+                    HogLiteral::Null => Ok(HogLiteral::Null.into()),
                     HogLiteral::String(s) => {
                         Ok(HogLiteral::from(s.chars().rev().collect::<String>()).into())
                     }
@@ -549,6 +562,7 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                     !args.is_empty(),
                     "jsonStringify requires at least one argument",
                 )?;
+                assert_repeats_fit(&vm.heap, &args[0], MAX_JSON_SERDE_DEPTH, Cycles::Allowed)?;
                 let s = json_stringify(&vm.heap, &args[0], &mut Vec::new(), 0)?;
                 Ok(HogLiteral::from(s).into())
             }),
@@ -732,6 +746,12 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                         args[1].deref(&vm.heap)?.try_as::<Num>()?.to_integer(),
                     )
                 };
+                // Budget the Vec before collect, because walk_emplacing charges the heap only after it exists.
+                let len = usize::try_from(end.saturating_sub(start).max(0)).unwrap_or(usize::MAX);
+                let bytes = len
+                    .checked_mul(std::mem::size_of::<HogValue>())
+                    .ok_or_else(|| VmError::OutOfResource("Heap Memory".to_string()))?;
+                vm.heap.assert_can_allocate(bytes)?;
                 let arr = (start..end)
                     .map(|i| HogLiteral::Number(Num::Integer(i)).into())
                     .collect();
@@ -746,32 +766,45 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                         "substring takes 2 or 3 arguments".to_string(),
                     ));
                 }
-                let chars: Vec<char> = match args[0].deref(&vm.heap)? {
-                    HogLiteral::String(s) => s.chars().collect(),
+                // JavaScript `slice` indexes UTF-16 code units, and a surrogate pair that the slice splits becomes U+FFFD.
+                let units: Vec<u16> = match args[0].deref(&vm.heap)? {
+                    HogLiteral::String(s) => s.encode_utf16().collect(),
                     _ => return Ok(HogLiteral::from(String::new()).into()),
                 };
+                let total = units.len() as i64;
                 // start is 1-based.
-                let start_idx = args[1].deref(&vm.heap)?.try_as::<Num>()?.to_integer() - 1;
-                let length = if args.len() > 2 {
-                    args[2].deref(&vm.heap)?.try_as::<Num>()?.to_integer()
-                } else {
-                    chars.len() as i64 - start_idx
+                let start_idx = args[1]
+                    .deref(&vm.heap)?
+                    .try_as::<Num>()?
+                    .to_integer()
+                    .saturating_sub(1);
+                let length = match args.get(2).map(|a| a.deref(&vm.heap)).transpose()? {
+                    Some(HogLiteral::Number(n)) => n.to_integer(),
+                    _ => total.saturating_sub(start_idx),
                 };
-                if start_idx < 0 || length < 0 || start_idx >= chars.len() as i64 {
+                if start_idx < 0 || length < 0 || start_idx >= total {
                     return Ok(HogLiteral::from(String::new()).into());
                 }
-                let s_u = start_idx as usize;
-                let e_u = ((start_idx + length) as usize).min(chars.len());
-                Ok(HogLiteral::from(chars[s_u..e_u].iter().collect::<String>()).into())
+                let end = start_idx.saturating_add(length).min(total) as usize;
+                Ok(HogLiteral::from(String::from_utf16_lossy(&units[start_idx as usize..end])).into())
             }),
         ),
         (
             "replaceOne",
             native_func(|vm, args| {
                 assert_argc(&args, 3, "replaceOne")?;
-                let s: &str = args[0].deref(&vm.heap)?.try_as()?;
+                let subject = args[0].deref(&vm.heap)?;
+                if matches!(subject, HogLiteral::Null) {
+                    return Ok(HogLiteral::Null.into());
+                }
+                let s: &str = subject.try_as()?;
                 let from: &str = args[1].deref(&vm.heap)?.try_as()?;
                 let to: &str = args[2].deref(&vm.heap)?.try_as()?;
+                let bytes = match s.find(from) {
+                    Some(_) => (s.len() - from.len()).saturating_add(to.len()),
+                    None => s.len(),
+                };
+                vm.heap.assert_can_allocate(bytes)?;
                 Ok(HogLiteral::from(s.replacen(from, to, 1)).into())
             }),
         ),
@@ -779,9 +812,24 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
             "replaceAll",
             native_func(|vm, args| {
                 assert_argc(&args, 3, "replaceAll")?;
-                let s: &str = args[0].deref(&vm.heap)?.try_as()?;
+                let subject = args[0].deref(&vm.heap)?;
+                if matches!(subject, HogLiteral::Null) {
+                    return Ok(HogLiteral::Null.into());
+                }
+                let s: &str = subject.try_as()?;
                 let from: &str = args[1].deref(&vm.heap)?.try_as()?;
                 let to: &str = args[2].deref(&vm.heap)?.try_as()?;
+                // An empty pattern matches between every character, so the result can be |s| * |to|.
+                let matches = if from.is_empty() {
+                    s.chars().count() + 1
+                } else {
+                    s.matches(from).count()
+                };
+                let bytes = matches
+                    .checked_mul(to.len())
+                    .and_then(|added| (s.len() - matches * from.len()).checked_add(added))
+                    .ok_or_else(|| VmError::OutOfResource("Heap Memory".to_string()))?;
+                vm.heap.assert_can_allocate(bytes)?;
                 Ok(HogLiteral::from(s.replace(from, to)).into())
             }),
         ),
@@ -794,20 +842,42 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                     ));
                 }
                 // splitByString(separator, string[, max])
+                if matches!(args[1].deref(&vm.heap)?, HogLiteral::Null) {
+                    return Ok(HogLiteral::Null.into());
+                }
                 let sep: &str = args[0].deref(&vm.heap)?.try_as()?;
                 let s: &str = args[1].deref(&vm.heap)?.try_as()?;
-                let parts: Vec<HogValue> = if args.len() > 2 {
+                let max = if args.len() > 2 {
                     let max = args[2].deref(&vm.heap)?.try_as::<Num>()?.to_integer();
-                    let max = if max < 0 { 0 } else { max as usize };
-                    s.split(sep)
-                        .take(max)
-                        .map(|p| HogLiteral::from(p.to_string()).into())
-                        .collect()
+                    if max < 0 {
+                        0
+                    } else {
+                        max as usize
+                    }
                 } else {
-                    s.split(sep)
-                        .map(|p| HogLiteral::from(p.to_string()).into())
-                        .collect()
+                    usize::MAX
                 };
+                // JavaScript `split('')` gives one element per UTF-16 unit, which would split a surrogate pair.
+                let pieces = || -> Box<dyn Iterator<Item = &str> + '_> {
+                    if sep.is_empty() {
+                        let chars = s.char_indices().map(|(i, c)| &s[i..i + c.len_utf8()]);
+                        Box::new(chars.take(max))
+                    } else {
+                        Box::new(s.split(sep).take(max))
+                    }
+                };
+                // The pieces are counted before any is stored, because one element per character is many times the string.
+                let (count, text) = pieces().fold((0usize, 0usize), |(count, text), piece| {
+                    (count + 1, text + piece.len())
+                });
+                vm.heap.assert_can_allocate(
+                    count
+                        .saturating_mul(std::mem::size_of::<HogValue>())
+                        .saturating_add(text),
+                )?;
+                let parts: Vec<HogValue> = pieces()
+                    .map(|p| HogLiteral::from(p.to_string()).into())
+                    .collect();
                 Ok(HogLiteral::Array(parts).into())
             }),
         ),
@@ -1188,6 +1258,61 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
             }),
         ),
         (
+            "sha256HmacBase64Key",
+            native_func(|vm, args| {
+                if args.len() < 2 || args.len() > 3 {
+                    return Err(VmError::NativeCallFailed(
+                        "sha256HmacBase64Key takes 2 or 3 arguments".to_string(),
+                    ));
+                }
+                let key: &str = args[0].deref(&vm.heap)?.try_as()?;
+                let data: &str = args[1].deref(&vm.heap)?.try_as()?;
+                let mut mac = <HmacSha256 as Mac>::new_from_slice(&base64_decode_bytes(key)?)
+                    .map_err(|e| VmError::NativeCallFailed(e.to_string()))?;
+                mac.update(data.as_bytes());
+                let digest = mac.finalize().into_bytes().to_vec();
+                let encoding = encoding_arg(vm, &args, 2)?;
+                Ok(HogLiteral::from(encode_digest(&digest, &encoding)?).into())
+            }),
+        ),
+        (
+            "ed25519Verify",
+            native_func(|vm, args| {
+                if args.len() < 3 || args.len() > 4 {
+                    return Err(VmError::NativeCallFailed(
+                        "ed25519Verify takes 3 or 4 arguments".to_string(),
+                    ));
+                }
+                let encoding = match args.get(3).map(|v| v.deref(&vm.heap)).transpose()? {
+                    None | Some(HogLiteral::Null) => "hex".to_string(),
+                    Some(HogLiteral::String(s)) => s.to_string(),
+                    Some(other) => {
+                        return Err(VmError::NativeCallFailed(format!(
+                            "ed25519Verify: encoding must be 'hex' or 'base64', got {other:?}"
+                        )))
+                    }
+                };
+                if encoding != "hex" && encoding != "base64" {
+                    return Err(VmError::NativeCallFailed(format!(
+                        "ed25519Verify: encoding must be 'hex' or 'base64', got '{encoding}'"
+                    )));
+                }
+                let (
+                    HogLiteral::String(message),
+                    HogLiteral::String(signature),
+                    HogLiteral::String(public_key),
+                ) = (
+                    args[0].deref(&vm.heap)?,
+                    args[1].deref(&vm.heap)?,
+                    args[2].deref(&vm.heap)?,
+                )
+                else {
+                    return Ok(HogLiteral::Boolean(false).into());
+                };
+                Ok(HogLiteral::Boolean(ed25519_verify(message, signature, public_key, &encoding)).into())
+            }),
+        ),
+        (
             "base64Encode",
             native_func(|vm, args| {
                 assert_argc(&args, 1, "base64Encode")?;
@@ -1423,10 +1548,11 @@ pub fn stl() -> Vec<(String, NativeFunction)> {
                 // `in(val, arr)` — array/tuple membership only (the function form, like `has`).
                 assert_argc(&args, 2, "in")?;
                 let needle = &args[0];
+                vm.assert_membership_fits(&args[1], needle)?;
                 match args[1].deref(&vm.heap)? {
                     HogLiteral::Array(vals) | HogLiteral::Tuple(vals) => {
                         for val in vals.iter() {
-                            if *needle.equals(val, &vm.heap)?.try_as()? {
+                            if vm.values_equal(needle, val)? {
                                 return Ok(HogLiteral::Boolean(true).into());
                             }
                         }
@@ -1602,6 +1728,113 @@ fn to_date(vm: &HogVM, args: Vec<HogValue>) -> Result<HogValue, VmError> {
         json!({ "__hogDate__": true, "year": dt.year(), "month": dt.month(), "day": dt.day() }),
         0,
     )
+}
+
+/// `extract(part, value)` → one calendar field of a Hog Date or DateTime, read in the DateTime's
+/// own zone. A value with no wall-clock yields NaN, as an invalid luxon DateTime does in the
+/// reference.
+fn extract(vm: &HogVM, args: Vec<HogValue>) -> Result<HogValue, VmError> {
+    assert_argc(&args, 2, "extract")?;
+    let part = print_hog_string_output(&vm.heap, &args[0])?;
+    let field: fn(&NaiveDateTime) -> i64 = match part.as_str() {
+        "year" => |dt| dt.year().into(),
+        "month" => |dt| dt.month().into(),
+        "day" => |dt| dt.day().into(),
+        "hour" => |dt| dt.hour().into(),
+        "minute" => |dt| dt.minute().into(),
+        "second" => |dt| dt.second().into(),
+        _ => {
+            return Err(VmError::NativeCallFailed(format!(
+                "Unknown extract part: {part}"
+            )))
+        }
+    };
+    let number = match extract_wall_clock(vm, &args[1])? {
+        Some(dt) => Num::Integer(field(&dt)),
+        None => Num::Float(f64::NAN),
+    };
+    Ok(HogLiteral::Number(number).into())
+}
+
+// None where the reference's luxon DateTime is invalid. Luxon also reads values this VM cannot
+// (zones such as `UTC+5`, ISO forms such as `2024`, numbers as strings, years past 262142); those
+// return NotImplemented, which the transformation executor turns into a Node VM fallback
+// (`isUnsupportedByRustVm` in nodejs/src/cdp/hog-transformations/rust-vm.ts).
+fn extract_wall_clock(vm: &HogVM, value: &HogValue) -> Result<Option<NaiveDateTime>, VmError> {
+    let heap = &vm.heap;
+    let unsupported = || {
+        Err(VmError::NotImplemented(
+            "extract of a value only luxon reads".to_string(),
+        ))
+    };
+    match value.deref(heap)? {
+        HogLiteral::Object(obj) if obj_marker(heap, obj, "__hogDateTime__")? => {
+            let Some(secs) = obj_number(heap, obj, "dt")? else {
+                return unsupported();
+            };
+            // Past the JavaScript Date range of ±8.64e15 ms, luxon marks the instant invalid.
+            if !secs.is_finite() || (secs * 1000.0).abs() > 8.64e15 {
+                return Ok(None);
+            }
+            let Some(tz) =
+                obj_string(heap, obj, "zone")?.and_then(|zone| zone.parse::<chrono_tz::Tz>().ok())
+            else {
+                return unsupported();
+            };
+            // luxon adds the zone offset to the millisecond timestamp, then truncates toward zero
+            // as a JavaScript Date does.
+            let utc_ms = (secs * 1000.0).trunc() as i64;
+            let Some(utc) = DateTime::from_timestamp(utc_ms.div_euclid(1000), 0) else {
+                return unsupported();
+            };
+            let offset_secs = tz
+                .offset_from_utc_datetime(&utc.naive_utc())
+                .fix()
+                .local_minus_utc();
+            let local_ms = (secs * 1000.0 + f64::from(offset_secs) * 1000.0).trunc() as i64;
+            match DateTime::from_timestamp(local_ms.div_euclid(1000), 0) {
+                Some(local) => Ok(Some(local.naive_utc())),
+                None => unsupported(),
+            }
+        }
+        HogLiteral::Object(obj) if obj_marker(heap, obj, "__hogDate__")? => {
+            let (Some(year), Some(month), Some(day)) = (
+                obj_number(heap, obj, "year")?,
+                obj_number(heap, obj, "month")?,
+                obj_number(heap, obj, "day")?,
+            ) else {
+                return unsupported();
+            };
+            // Luxon rejects a fractional calendar field instead of truncating it.
+            if [year, month, day].iter().any(|f| f.fract() != 0.0) {
+                return Ok(None);
+            }
+            Ok(
+                NaiveDate::from_ymd_opt(year as i32, month as u32, day as u32)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0)),
+            )
+        }
+        HogLiteral::String(s) => {
+            // Luxon anchors its ISO grammar; every form starts with a digit or a sign.
+            let could_be_luxon_iso = s.trim() == s.as_str()
+                && s.starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-');
+            if !could_be_luxon_iso {
+                return Ok(None);
+            }
+            // A `t` or space separator and a lowercase `z` parse here but not in luxon.
+            let shared_iso_form =
+                s.as_bytes().get(10).is_none_or(|sep| *sep == b'T') && !s.ends_with('z');
+            match parse_datetime_to_seconds(s, None) {
+                Ok(_) if !shared_iso_form => Ok(None),
+                Ok(secs) => {
+                    Ok(DateTime::from_timestamp(secs.floor() as i64, 0).map(|dt| dt.naive_utc()))
+                }
+                Err(_) => unsupported(),
+            }
+        }
+        HogLiteral::Null | HogLiteral::Boolean(_) => Ok(None),
+        _ => unsupported(),
+    }
 }
 
 /// The shared "date-like string" grammar, implemented identically by all three HogVMs. This is the
@@ -1858,9 +2091,7 @@ fn json_stringify(
     }
     let lit = value.deref(heap)?;
     let container_ptr = match value {
-        HogValue::Ref(ptr) if matches!(lit, HogLiteral::Array(_) | HogLiteral::Object(_)) => {
-            Some(*ptr)
-        }
+        HogValue::Ref(ptr) if lit.is_container() => Some(*ptr),
         _ => None,
     };
     if let Some(ptr) = container_ptr {
@@ -1948,7 +2179,9 @@ fn like_impl(
     let string: &str = args[0].deref(&vm.heap)?.try_as()?;
     let pattern: &str = args[1].deref(&vm.heap)?.try_as()?;
     let regex = like_to_regex(pattern);
-    let matched = regex_match(string, &regex, !case_insensitive)?;
+    let matched = vm
+        .regexes()
+        .regex_match(string, &regex, !case_insensitive)?;
     Ok(HogLiteral::Boolean(matched ^ negate).into())
 }
 
@@ -1986,7 +2219,7 @@ fn position_impl(
         (s, n)
     };
     match s.find(&n) {
-        Some(byte_idx) => Ok(s[..byte_idx].chars().count() as i64 + 1),
+        Some(byte_idx) => Ok(utf16_len(&s[..byte_idx]) as i64 + 1),
         None => Ok(0),
     }
 }
@@ -2005,7 +2238,11 @@ fn trim_impl(vm: &HogVM, args: Vec<HogValue>, side: TrimSide) -> Result<HogValue
             "trim takes 1 or 2 arguments".to_string(),
         ));
     }
-    let s: &str = args[0].deref(&vm.heap)?.try_as()?;
+    let subject = args[0].deref(&vm.heap)?;
+    if matches!(subject, HogLiteral::Null) {
+        return Ok(HogLiteral::Null.into());
+    }
+    let s: &str = subject.try_as()?;
     let result = if args.len() == 2 {
         let chars: Vec<char> = match args[1].deref(&vm.heap)? {
             HogLiteral::String(c) => c.chars().collect(),
@@ -2584,6 +2821,49 @@ fn encoding_arg(vm: &HogVM, args: &[HogValue], idx: usize) -> Result<String, VmE
     }
 }
 
+fn decode_verify_arg(value: &str, encoding: &str, expected_bytes: usize) -> Option<Vec<u8>> {
+    let value = value.trim();
+    // Hex is the longest valid form, so anything longer is rejected before the input is scanned.
+    if value.len() > expected_bytes * 2 {
+        return None;
+    }
+    let bytes = if encoding == "hex" {
+        if !value.len().is_multiple_of(2) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        (0..value.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&value[i..i + 2], 16))
+            .collect::<Result<Vec<u8>, _>>()
+            .ok()?
+    } else {
+        // Same rule as the TS and Python runtimes: the standard alphabet, then at most two padding characters.
+        let data = value.trim_end_matches('=');
+        if value.len() - data.len() > 2
+            || !data
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        {
+            return None;
+        }
+        base64_decode_bytes(value).ok()?
+    };
+    (bytes.len() == expected_bytes).then_some(bytes)
+}
+
+// Returns false for a malformed key or signature, so a bad webhook reads as unverified, not as a crash.
+fn ed25519_verify(message: &str, signature: &str, public_key: &str, encoding: &str) -> bool {
+    let (Some(signature), Some(public_key)) = (
+        decode_verify_arg(signature, encoding, 64),
+        decode_verify_arg(public_key, encoding, 32),
+    ) else {
+        return false;
+    };
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(message.as_bytes(), &signature)
+        .is_ok()
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -2595,17 +2875,20 @@ fn to_hex(bytes: &[u8]) -> String {
 }
 
 // Node's `Buffer.from(s, 'base64').toString()` — lenient about padding, UTF-8 decode lossily.
-fn base64_decode_to_string(s: &str) -> Result<String, VmError> {
+fn base64_decode_bytes(s: &str) -> Result<Vec<u8>, VmError> {
     let engine = base64::engine::GeneralPurpose::new(
         &base64::alphabet::STANDARD,
         base64::engine::GeneralPurposeConfig::new()
             .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent)
             .with_decode_allow_trailing_bits(true),
     );
-    let bytes = engine
+    engine
         .decode(s.trim())
-        .map_err(|e| VmError::NativeCallFailed(format!("base64 decode failed: {e}")))?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|e| VmError::NativeCallFailed(format!("base64 decode failed: {e}")))
+}
+
+fn base64_decode_to_string(s: &str) -> Result<String, VmError> {
+    Ok(String::from_utf8_lossy(&base64_decode_bytes(s)?).into_owned())
 }
 
 // JS `encodeURIComponent`: keep the unreserved set, percent-encode every other UTF-8 byte.
@@ -2753,6 +3036,7 @@ fn is_hog_empty(lit: &HogLiteral) -> bool {
 // Strictness applies across types, not within them: the int and float variants of a number unify,
 // which matches the reference `===` where every number is f64.
 fn strict_equals(vm: &HogVM, a: &HogValue, b: &HogValue) -> Result<bool, VmError> {
+    vm.assert_equality_fits(a, b)?;
     Ok(a.deref(&vm.heap)? == b.deref(&vm.heap)?)
 }
 
@@ -2781,6 +3065,13 @@ fn assert(test: bool, msg: impl AsRef<str>) -> Result<(), VmError> {
             msg.as_ref()
         )))
     }
+}
+
+fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        return s.len();
+    }
+    s.chars().map(char::len_utf16).sum()
 }
 
 fn assert_argc(args: &[HogValue], count: usize, name: impl AsRef<str>) -> Result<(), VmError> {

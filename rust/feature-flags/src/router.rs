@@ -1,3 +1,4 @@
+use crate::api::api_key_usage::ApiKeyKind;
 use std::{
     future::ready,
     panic::{catch_unwind, AssertUnwindSafe},
@@ -9,8 +10,10 @@ use crate::billing::{BillingAggregator, FeatureFlagsLimiter, SessionReplayLimite
 use crate::database_pools::DatabasePools;
 use axum::{
     error_handling::HandleErrorLayer,
-    extract::{DefaultBodyLimit, Extension},
-    http::{Method, StatusCode},
+    extract::{DefaultBodyLimit, Extension, Request},
+    http::{header, HeaderValue, Method, StatusCode},
+    middleware::Next,
+    response::Response,
     routing::{any, get, post},
     Router,
 };
@@ -39,9 +42,11 @@ use crate::{
         body_read_metrics::{record_body_read, MAX_FLAGS_BODY_BYTES},
         concurrency_metrics::{record_concurrency_enter, record_concurrency_wait},
         endpoint, flag_definitions,
+        flag_definitions::DefinitionsBillableCache,
         flag_definitions_rate_limiter::{FlagDefinitionsRateLimiter, RemoteConfigRateLimiter},
         flags_rate_limiter::{FlagsRateLimiter, IpRateLimiter},
         remote_config,
+        request_outcome::{precreate_request_outcome_counters, record_request_outcome},
     },
     cohorts::{cohort_cache_manager::CohortCacheManager, membership::CohortMembershipProvider},
     config::{Config, ServiceMode, TeamIdCollection},
@@ -65,6 +70,9 @@ use crate::{
     rayon_dispatcher::RayonDispatcher,
     utils::bot_detection,
 };
+
+/// `/flags` and its legacy `/decide` alias, with and without a trailing slash.
+pub(crate) const FLAGS_ROUTES: [&str; 4] = ["/flags", "/flags/", "/decide", "/decide/"];
 
 #[derive(Clone)]
 pub struct FlagsEndpointRateLimiters<C = clock::DefaultClock>
@@ -92,7 +100,10 @@ pub struct State {
     pub feature_flags_billing_limiter: FeatureFlagsLimiter,
     pub session_replay_billing_limiter: SessionReplayLimiter,
     pub cookieless_manager: Arc<CookielessManager>,
-    pub(crate) flag_definitions_limiter: FlagDefinitionsRateLimiter,
+    pub(crate) flag_definitions_full_limiter: FlagDefinitionsRateLimiter,
+    /// Per-team limiter for flag definitions requests with an ETag in If-None-Match.
+    /// Separate budget so ETag revalidation polls don't consume the full-response budget.
+    pub(crate) flag_definitions_conditional_limiter: FlagDefinitionsRateLimiter,
     /// Per-credential limiter (keyed on the personal API key id) for the remote_config endpoint,
     /// mirroring Django's RemoteConfigThrottle. Separate budget from flag definitions.
     pub(crate) remote_config_limiter: RemoteConfigRateLimiter,
@@ -105,6 +116,12 @@ pub struct State {
     /// Pre-initialized HyperCacheReader for feature flags with cohorts (flags_with_cohorts.json)
     /// Used by the /flags/definitions endpoint
     pub flags_with_cohorts_hypercache_reader: Arc<HyperCacheReader>,
+    /// The definitions v2 entry (flags_with_cohorts_v2.json), read for `v=2` requests
+    pub flags_with_cohorts_v2_hypercache_reader: Arc<HyperCacheReader>,
+    /// Billable status of each team's current flag definitions, keyed by ETag, so a 304 on
+    /// /flags/definitions for survey-only or product-tour-only definitions goes unbilled
+    /// without a payload read on every poll
+    pub definitions_billable_cache: DefinitionsBillableCache,
     /// Pre-initialized HyperCacheReader for team metadata (full_metadata.json)
     /// Uses token-based lookup instead of team_id
     pub team_hypercache_reader: Arc<HyperCacheReader>,
@@ -135,6 +152,22 @@ pub struct State {
 }
 
 impl State {
+    /// The Redis cluster the flags namespace lives in: the dedicated flags cluster when its
+    /// client exists, and the shared cluster when it does not. `server.rs` repeats this
+    /// derivation inline for the flags.json, team_metadata, and remote-config readers and for
+    /// the auth token cache, because those are built before `State` exists.
+    ///
+    /// The client is absent for two different reasons. `FLAGS_REDIS_URL` can be unset, and the
+    /// dedicated cluster can be unreachable at process start (`create_dedicated_readwrite_client`
+    /// in `server.rs`, which logs that failure at error level). Only the first reason keeps this
+    /// process and Django on one cluster. The second sends every caller here to the shared
+    /// cluster for the life of the process, while Django keeps using the dedicated one.
+    pub(crate) fn flags_namespace_redis_client(&self) -> Arc<dyn RedisClient + Send + Sync> {
+        self.dedicated_redis_client
+            .clone()
+            .unwrap_or_else(|| self.redis_client.clone())
+    }
+
     /// Builds a `FlagService` from shared state. Centralized so every endpoint gets the
     /// same caching/fallback config instead of copying the constructor per handler.
     pub(crate) fn flag_service(&self) -> FlagService {
@@ -149,19 +182,28 @@ impl State {
         )
     }
 
-    /// Records personal-API-key usage (`last_used_at`), gated on `skip_writes`. Centralized so the
-    /// personal-key auth paths (`flag_definitions`, `remote_config`) share one set of gating and
+    /// Records API key usage (`last_used_at`), gated on `skip_writes`. Centralized so the
+    /// API key auth paths (`flag_definitions`, `remote_config`) share one set of gating and
     /// client choices instead of copying them per handler. Advisory: uses the shared Redis client
     /// (not the flags cache) and the non-persons writer, and the DB write only fires when the
     /// Redis debounce key is newly set.
-    pub(crate) async fn record_pak_last_used(&self, pak_id: String) {
+    pub(crate) async fn record_api_key_last_used(&self, kind: ApiKeyKind, key_id: String) {
         if *self.config.skip_writes {
             return;
         }
         let redis = self.redis_client.clone();
         let pg_writer: Arc<dyn common_database::Client + Send + Sync> =
             self.database_pools.non_persons_writer.clone();
-        drop(crate::api::pak_usage::record_pak_last_used(redis, pg_writer, pak_id).await);
+        drop(
+            crate::api::api_key_usage::record_api_key_last_used(redis, pg_writer, kind, key_id)
+                .await,
+        );
+    }
+
+    /// Stamps the project secret API key a `phs_` token resolved to (#66179).
+    pub(crate) async fn record_project_secret_key_usage(&self, key_id: String) {
+        self.record_api_key_last_used(ApiKeyKind::ProjectSecret, key_id)
+            .await;
     }
 }
 
@@ -181,6 +223,7 @@ pub fn router(
     flags_hypercache_reader: Arc<HyperCacheReader>,
     flag_definitions_cache: Arc<FlagDefinitionsCache>,
     flags_with_cohorts_hypercache_reader: Arc<HyperCacheReader>,
+    flags_with_cohorts_v2_hypercache_reader: Arc<HyperCacheReader>,
     team_hypercache_reader: Arc<HyperCacheReader>,
     config_hypercache_reader: Arc<HyperCacheReader>,
     rayon_dispatcher: RayonDispatcher,
@@ -205,6 +248,7 @@ pub fn router(
         flags_hypercache_reader,
         flag_definitions_cache,
         flags_with_cohorts_hypercache_reader,
+        flags_with_cohorts_v2_hypercache_reader,
         team_hypercache_reader,
         config_hypercache_reader,
         rayon_dispatcher,
@@ -233,6 +277,7 @@ pub(crate) fn router_with_rate_limiter_clock<C>(
     flags_hypercache_reader: Arc<HyperCacheReader>,
     flag_definitions_cache: Arc<FlagDefinitionsCache>,
     flags_with_cohorts_hypercache_reader: Arc<HyperCacheReader>,
+    flags_with_cohorts_v2_hypercache_reader: Arc<HyperCacheReader>,
     team_hypercache_reader: Arc<HyperCacheReader>,
     config_hypercache_reader: Arc<HyperCacheReader>,
     rayon_dispatcher: RayonDispatcher,
@@ -247,7 +292,7 @@ where
     C: clock::Clock + Clone + Send + Sync + 'static,
 {
     // Initialize flag definitions rate limiter with default and custom team rates
-    let flag_definitions_limiter = FlagDefinitionsRateLimiter::new(
+    let flag_definitions_full_limiter = FlagDefinitionsRateLimiter::new(
         config.flag_definitions_default_rate_per_minute,
         config.flag_definitions_rate_limits.0.clone(),
         config.rate_limiting_allow_list_teams.0.clone(),
@@ -255,7 +300,20 @@ where
         FLAG_DEFINITIONS_RATE_LIMITED_COUNTER,
         FLAG_DEFINITIONS_RATE_LIMIT_BYPASSED_COUNTER,
     )
-    .expect("Failed to initialize flag definitions rate limiter");
+    .expect("Failed to initialize flag definitions rate limiter")
+    .with_labels(&[("budget", "full")]);
+
+    // Both limiters share metric names, so dashboards that sum the counters still see every request.
+    let flag_definitions_conditional_limiter = FlagDefinitionsRateLimiter::new(
+        config.flag_definitions_conditional_rate_per_minute,
+        config.flag_definitions_conditional_rate_limits.0.clone(),
+        config.rate_limiting_allow_list_teams.0.clone(),
+        FLAG_DEFINITIONS_REQUESTS_COUNTER,
+        FLAG_DEFINITIONS_RATE_LIMITED_COUNTER,
+        FLAG_DEFINITIONS_RATE_LIMIT_BYPASSED_COUNTER,
+    )
+    .expect("Failed to initialize flag definitions conditional rate limiter")
+    .with_labels(&[("budget", "conditional")]);
 
     // Per-credential limiter for the remote_config endpoint (mirrors Django's
     // RemoteConfigThrottle, which buckets per hashed bearer token). The team allowlist is
@@ -319,7 +377,8 @@ where
     spawn_rate_limiter_cleanup_task(
         flags_rate_limiter.clone(),
         ip_rate_limiter.clone(),
-        flag_definitions_limiter.clone(),
+        flag_definitions_full_limiter.clone(),
+        flag_definitions_conditional_limiter.clone(),
         remote_config_limiter.clone(),
         config.rate_limiter_cleanup_interval_secs,
     );
@@ -371,16 +430,22 @@ where
         feature_flags_billing_limiter,
         session_replay_billing_limiter,
         cookieless_manager,
-        flag_definitions_limiter,
+        flag_definitions_full_limiter,
+        flag_definitions_conditional_limiter,
         remote_config_limiter,
         config: config.clone(),
         flags_hypercache_reader,
         flag_definitions_cache,
         flags_with_cohorts_hypercache_reader,
+        flags_with_cohorts_v2_hypercache_reader,
         team_hypercache_reader,
         config_hypercache_reader,
         rayon_dispatcher,
         team_negative_cache,
+        definitions_billable_cache: DefinitionsBillableCache::new(
+            config.definitions_billable_cache_capacity,
+            std::time::Duration::from_secs(config.definitions_billable_cache_ttl_seconds),
+        ),
         cohort_membership_provider,
         auth_token_cache,
         billing_aggregator,
@@ -407,9 +472,12 @@ where
         .route("/", get(index))
         .route(
             "/_readiness",
-            get(move || {
+            get({
                 let r = readiness.clone();
-                async move { r.check().await }
+                move || {
+                    let r = r.clone();
+                    async move { r.check().await }
+                }
             }),
         )
         .route(
@@ -425,8 +493,9 @@ where
         );
 
     // Layer ordering (outermost to innermost, last `.layer()` is outermost):
-    //   HandleErrorLayer → TimeoutLayer → record_concurrency_enter →
-    //   ConcurrencyLimitLayer → record_concurrency_wait → (per-sub-router).
+    //   record_request_outcome → HandleErrorLayer → TimeoutLayer →
+    //   record_concurrency_enter → ConcurrencyLimitLayer →
+    //   record_concurrency_wait → (per-sub-router).
     //
     // The body-read shim and `DefaultBodyLimit` are per-sub-router and only
     // attached to `/flags|/decide`. `/flags/definitions` is GET-only and
@@ -436,11 +505,10 @@ where
     // body is being buffered. Both are required.
     let mut flags_endpoints: Router<State> = Router::new();
     if matches!(config.service_mode, ServiceMode::All | ServiceMode::Flags) {
+        for route in FLAGS_ROUTES {
+            flags_endpoints = flags_endpoints.route(route, any(endpoint::flags::<C>));
+        }
         flags_endpoints = flags_endpoints
-            .route("/flags", any(endpoint::flags::<C>))
-            .route("/flags/", any(endpoint::flags::<C>))
-            .route("/decide", any(endpoint::flags::<C>))
-            .route("/decide/", any(endpoint::flags::<C>))
             .layer(axum::middleware::from_fn(record_body_read))
             .layer(DefaultBodyLimit::max(MAX_FLAGS_BODY_BYTES))
             .layer(Extension(rate_limiters));
@@ -523,7 +591,9 @@ where
         .layer(axum::middleware::from_fn(record_concurrency_wait))
         .layer(ConcurrencyLimitLayer::new(config.max_concurrency))
         // Stamps `Instant::now()` after timeout-deadline propagation but
-        // before permit acquisition.
+        // before permit acquisition. The flags handler caps the persons DB
+        // deadline relative to this instant. That cap holds only while this
+        // layer sits directly inside `TimeoutLayer`.
         .layer(axum::middleware::from_fn(record_concurrency_enter))
         .layer(
             ServiceBuilder::new()
@@ -543,7 +613,9 @@ where
                 .layer(TimeoutLayer::new(Duration::from_millis(
                     config.request_timeout_ms,
                 ))),
-        );
+        )
+        // Outside the timeout, so it also counts the requests that the timeout drops.
+        .layer(axum::middleware::from_fn(record_request_outcome));
 
     let router = Router::new()
         .merge(status_router)
@@ -551,6 +623,10 @@ where
         .merge(internal_endpoints)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(
+            readiness,
+            close_connection_unless_ready,
+        ))
         .with_state(state);
 
     // Don't install metrics unless asked to
@@ -558,11 +634,14 @@ where
     // In other words, only turn these on in production
     if config.enable_metrics {
         common_metrics::set_label_filter(team_id_label_filter(config.team_ids_to_track.clone()));
-        setup_metrics_routes_for_product_with_overrides(
+        let router = setup_metrics_routes_for_product_with_overrides(
             router,
             "feature_flags",
             &bucket_overrides(),
-        )
+        );
+        // After the recorder exists.
+        precreate_request_outcome_counters();
+        router
     } else {
         router
     }
@@ -598,7 +677,8 @@ fn resolve_rate_limit_capacities(
 fn spawn_rate_limiter_cleanup_task<C>(
     flags_rate_limiter: FlagsRateLimiter<C>,
     ip_rate_limiter: IpRateLimiter<C>,
-    flag_definitions_limiter: FlagDefinitionsRateLimiter,
+    flag_definitions_full_limiter: FlagDefinitionsRateLimiter,
+    flag_definitions_conditional_limiter: FlagDefinitionsRateLimiter,
     remote_config_limiter: RemoteConfigRateLimiter,
     cleanup_interval_secs: u64,
 ) where
@@ -613,21 +693,25 @@ fn spawn_rate_limiter_cleanup_task<C>(
                 // Remove stale entries and reclaim memory
                 flags_rate_limiter.cleanup();
                 ip_rate_limiter.cleanup();
-                flag_definitions_limiter.cleanup();
+                flag_definitions_full_limiter.cleanup();
+                flag_definitions_conditional_limiter.cleanup();
                 remote_config_limiter.cleanup();
 
                 // Report metrics for monitoring
                 gauge!("flags_rate_limiter_token_entries").set(flags_rate_limiter.len() as f64);
                 gauge!("flags_rate_limiter_ip_entries").set(ip_rate_limiter.len() as f64);
-                gauge!("flags_rate_limiter_definitions_entries")
-                    .set(flag_definitions_limiter.len() as f64);
+                gauge!("flags_rate_limiter_definitions_entries", "budget" => "full")
+                    .set(flag_definitions_full_limiter.len() as f64);
+                gauge!("flags_rate_limiter_definitions_entries", "budget" => "conditional")
+                    .set(flag_definitions_conditional_limiter.len() as f64);
                 gauge!("flags_rate_limiter_remote_config_entries")
                     .set(remote_config_limiter.len() as f64);
 
                 tracing::debug!(
                     token_entries = flags_rate_limiter.len(),
                     ip_entries = ip_rate_limiter.len(),
-                    definitions_entries = flag_definitions_limiter.len(),
+                    definitions_full_entries = flag_definitions_full_limiter.len(),
+                    definitions_conditional_entries = flag_definitions_conditional_limiter.len(),
                     remote_config_entries = remote_config_limiter.len(),
                     "Rate limiter cleanup completed"
                 );
@@ -643,24 +727,45 @@ fn spawn_rate_limiter_cleanup_task<C>(
     });
 }
 
-/// Tests a single database pool by acquiring a connection and optionally running a test query.
+/// Opens `min_connections` connections in a pool (at least one) and optionally runs a test
+/// query on one of them.
+///
+/// A lazy sqlx pool with an `idle_timeout` does not open `min_connections` at startup. It
+/// tops up only after it reaps an idle connection, so a pool that stays busy never reaches
+/// its minimum. Holding all connections at once makes the pool open each of them.
 ///
 /// When `skip_query` is true (because `test_before_acquire` is enabled), only connection
 /// acquisition is tested since sqlx already validates connections on acquire.
-async fn test_pool_connection(pool: &PgPool, name: &str, skip_query: bool) -> Result<(), String> {
-    let mut conn = pool
-        .acquire()
+async fn warm_pool_connections(pool: &PgPool, name: &str, skip_query: bool) -> Result<(), String> {
+    let count = pool.options().get_min_connections().max(1) as usize;
+    let mut conns = futures::future::try_join_all((0..count).map(|_| pool.acquire()))
         .await
         .map_err(|e| format!("{name} pool unavailable: {e}"))?;
 
     if !skip_query {
         sqlx::query("SELECT 1")
-            .execute(&mut *conn)
+            .execute(&mut *conns[0])
             .await
             .map_err(|e| format!("{name} connection test failed: {e}"))?;
     }
 
     Ok(())
+}
+
+/// Asks HTTP/1.1 clients to close the connection after this response once the pod is not
+/// ready, so their next request opens a new connection through the Service to a pod that stays.
+async fn close_connection_unless_ready(
+    axum::extract::State(readiness): axum::extract::State<ReadinessHandler>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let mut response = next.run(request).await;
+    if !readiness.is_ready() {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 pub async fn index() -> &'static str {
@@ -690,19 +795,19 @@ pub async fn startup(database_pools: Arc<DatabasePools>) -> &'static str {
     // Best-effort warmup: try all pools in parallel, log failures, never block startup
     let skip_query = database_pools.test_before_acquire;
     let (reader_result, writer_result, persons_reader_result, persons_writer_result) = tokio::join!(
-        test_pool_connection(
+        warm_pool_connections(
             &database_pools.non_persons_reader,
             "non_persons_reader",
             skip_query
         ),
-        test_pool_connection(
+        warm_pool_connections(
             &database_pools.non_persons_writer,
             "non_persons_writer",
             skip_query
         ),
         async {
             if persons_reader_is_distinct {
-                test_pool_connection(&database_pools.persons_reader, "persons_reader", skip_query)
+                warm_pool_connections(&database_pools.persons_reader, "persons_reader", skip_query)
                     .await
             } else {
                 Ok(()) // Already warmed via non_persons_reader
@@ -710,7 +815,7 @@ pub async fn startup(database_pools: Arc<DatabasePools>) -> &'static str {
         },
         async {
             if persons_writer_is_distinct {
-                test_pool_connection(&database_pools.persons_writer, "persons_writer", skip_query)
+                warm_pool_connections(&database_pools.persons_writer, "persons_writer", skip_query)
                     .await
             } else {
                 Ok(()) // Already warmed via non_persons_writer
@@ -749,36 +854,32 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_pool_connection_success() {
-        let database_url = std::env::var("DATABASE_URL")
-            .unwrap_or("postgres://posthog:posthog@localhost:5432/test_database".to_string());
+    async fn test_warm_pool_connections_success() {
+        let database_url = crate::config::Config::default_test_config().read_database_url;
 
         let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
+            .min_connections(3)
+            .max_connections(5)
+            .idle_timeout(std::time::Duration::from_secs(300))
             .connect_lazy(&database_url)
             .expect("Failed to create pool");
 
-        let result = test_pool_connection(&pool, "test_pool", false).await;
+        warm_pool_connections(&pool, "test_pool", false)
+            .await
+            .expect("warmup should succeed");
 
-        // If database is available, connection test should succeed
-        // If not, it will fail - both are acceptable in test environment
-        match result {
-            Ok(()) => {}
-            Err(e) => {
-                assert!(e.contains("test_pool"));
-            }
-        }
+        assert_eq!(pool.size(), 3);
     }
 
     #[tokio::test]
-    async fn test_pool_connection_failure_includes_pool_name() {
+    async fn test_warm_pool_connections_failure_includes_pool_name() {
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .acquire_timeout(std::time::Duration::from_millis(100))
             .connect_lazy("postgres://invalid:invalid@localhost:54321/nonexistent")
             .expect("Failed to create pool");
 
-        let result = test_pool_connection(&pool, "test_pool", false).await;
+        let result = warm_pool_connections(&pool, "test_pool", false).await;
 
         assert!(result.is_err());
         let err = result.unwrap_err();

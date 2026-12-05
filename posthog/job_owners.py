@@ -8,6 +8,7 @@ class JobOwners(str, Enum):
     importing anything under `posthog.dags` runs that package's Django bootstrap.
     """
 
+    TEAM_ANALYTICS = "team-analytics"
     TEAM_ANALYTICS_PLATFORM = "team-analytics-platform"
     TEAM_BILLING = "team-billing"
     TEAM_CLICKHOUSE = "team-clickhouse"
@@ -15,6 +16,8 @@ class JobOwners(str, Enum):
     TEAM_DATA_STACK = "team-data-stack"
     TEAM_DATA_TOOLS = "team-data-tools"
     TEAM_ERROR_TRACKING = "team-error-tracking"
+    TEAM_EXPERIMENTS = "team-experiments"
+    TEAM_FEATURE_FLAGS = "team-feature-flags"
     TEAM_GROWTH = "team-growth"
     TEAM_INGESTION = "team-ingestion"
     TEAM_LOGS = "team-logs"
@@ -22,7 +25,7 @@ class JobOwners(str, Enum):
     TEAM_MANAGED_WAREHOUSE = "team-managed-warehouse"
     TEAM_POSTHOG_AI = "team-posthog-ai"
     TEAM_QUERY_PERFORMANCE = "team-query-performance"
+    TEAM_REPLAY = "team-replay"
     TEAM_SECURITY = "team-security"
     TEAM_SELF_DRIVING = "team-self-driving"
     TEAM_WAREHOUSE_SOURCES = "team-warehouse-sources"
-    TEAM_WEB_ANALYTICS = "team-web-analytics"

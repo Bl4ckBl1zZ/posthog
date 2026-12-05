@@ -4,6 +4,8 @@ import { JSONContent, RichContentNode, RichContentNodeType } from 'lib/component
 
 import { UserBasicType, WithAccessControl } from '~/types'
 
+import type { NotebookApi } from 'products/notebooks/frontend/generated/api.schemas'
+
 import type { NotebookNodeLogicProps } from './Nodes/notebookNodeLogic'
 
 export type NotebookListItemType = {
@@ -29,7 +31,8 @@ export type NotebookParentResource = {
     id: string
 }
 
-export type NotebookType = NotebookListItemType &
+export type NotebookType = Pick<NotebookApi, 'app_draft' | 'app_published'> &
+    NotebookListItemType &
     WithAccessControl & {
         content: JSONContent | null
         version: number
@@ -50,12 +53,9 @@ export enum NotebookNodeType {
     Dashboard = 'ph-dashboard-widget',
     Action = 'ph-action',
     Workflow = 'ph-workflow',
-    Python = 'ph-python',
-    // The revamped Python cell: runs in the notebook's sandbox kernel via the SQLV2 run
-    // path, unlike the legacy ph-python node's in-browser kernel.
+    // Runs in the notebook's sandbox kernel via the SQLV2 run path. The "V2" suffix is a wire
+    // string: persisted notebooks carry `<PythonV2 />` / `<SQLV2 />` tags and `ph-*-v2` node types.
     PythonV2 = 'ph-python-v2',
-    DuckSQL = 'ph-duck-sql',
-    HogQLSQL = 'ph-hogql-sql',
     SQLV2 = 'ph-sql-v2',
     GeneratedWidget = 'ph-generated-widget',
     Recording = 'ph-recording',
@@ -151,6 +151,8 @@ export type NodeWrapperProps<T extends CustomNotebookNodeAttributes> = Omit<Note
         /** Expand the node if the component is clicked */
         expandOnClick?: boolean
         unmountWhenOutOfView?: boolean
+        /** Mount the content only once it nears the viewport, and keep it mounted afterwards */
+        deferUntilInView?: boolean
         settingsPlacement?: NotebookNodeSettingsPlacement
         defaultView?: PostHogWidgetDefaultView
         views?: PostHogWidgetViews<T>

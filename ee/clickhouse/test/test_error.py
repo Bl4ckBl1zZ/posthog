@@ -1,6 +1,7 @@
 import pytest
+from unittest.mock import MagicMock
 
-from clickhouse_driver.errors import ServerException
+from clickhouse_driver.errors import NetworkError, ServerException, SocketTimeoutError
 
 from posthog.clickhouse.client import sync_execute
 from posthog.errors import (
@@ -94,7 +95,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=499,
             ),
             "CHQueryErrorS3FileChangedDuringRead",
-            "A file backing a data warehouse table changed while the query was reading it (some-bucket/mongo/users.6.parquet). "
+            "A file backing a data warehouse table changed while the query was reading it. "
             "Retry the query. If you manage these files yourself, avoid overwriting files in place: "
             "upload new files and delete old ones instead.",
             499,
@@ -106,7 +107,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=117,
             ),
             "CHQueryErrorS3FileChangedDuringRead",
-            "A file backing a data warehouse table changed while the query was reading it (some-bucket/mongo/users.52.parquet). "
+            "A file backing a data warehouse table changed while the query was reading it. "
             "Retry the query. If you manage these files yourself, avoid overwriting files in place: "
             "upload new files and delete old ones instead.",
             117,
@@ -128,7 +129,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=467,
             ),
             "CHQueryErrorCannotParseBool",
-            "Cannot parse boolean value here: 'null', should be 'true' or 'false' controlled by setting bool_true_representation and bool_false_representation: while converting 'null' to Bool.",
+            "Cannot parse a boolean. Check for values other than true, false, 1, or 0.",
             467,
             "CHQueryErrorCannotParseBool",
         ),
@@ -138,7 +139,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=376,
             ),
             "CHQueryErrorCannotParseUuid",
-            "Cannot parse uuid 2026072018044213140: while converting '2026072018044213140' to UUID: while executing function equals.",
+            "Cannot parse a UUID. Check the format of the values converted to UUIDs.",
             376,
             "CHQueryErrorCannotParseUuid",
         ),
@@ -148,7 +149,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=43,
             ),
             "CHQueryErrorIllegalTypeOfArgument",
-            "Illegal type String of argument of function toInt64.",
+            "`toInt64` cannot use an argument of type String here. Check the argument order and cast it to a supported type.",
             43,
             "CHQueryErrorIllegalTypeOfArgument",
         ),
@@ -158,7 +159,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=386,
             ),
             "CHQueryErrorNoCommonType",
-            "There is no common type for types String, Int64.",
+            "ClickHouse couldn't find a common type for these expressions. Cast comparison operands, conditional branches, or UNION columns to the same type.",
             386,
             "CHQueryErrorNoCommonType",
         ),
@@ -168,7 +169,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=215,
             ),
             "CHQueryErrorNotAnAggregate",
-            "Column count is not an aggregate function.",
+            "A selected expression uses a column outside an aggregate. Add the column to GROUP BY or aggregate it.",
             215,
             "CHQueryErrorNotAnAggregate",
         ),
@@ -178,7 +179,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=46,
             ),
             "CHQueryErrorUnknownFunction",
-            "Unknown function foobar.",
+            "ClickHouse couldn't find a function used in this query. Check its spelling and the SQL function list.",
             46,
             "CHQueryErrorUnknownFunction",
         ),
@@ -188,7 +189,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=53,
             ),
             "CHQueryErrorTypeMismatch",
-            "Type mismatch in IN or VALUES section.",
+            "The types on the two sides of an expression don't match. Cast them to a common type before comparing or combining them.",
             53,
             "CHQueryErrorTypeMismatch",
         ),
@@ -198,7 +199,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=184,
             ),
             "CHQueryErrorIllegalAggregation",
-            "Aggregate function sum(count()) is found inside another aggregate function.",
+            "An aggregate is nested inside another aggregate or used in a clause that runs before grouping. Move the inner aggregate to a subquery or filter groups with HAVING.",
             184,
             "CHQueryErrorIllegalAggregation",
         ),
@@ -208,7 +209,7 @@ from posthog.exceptions import ClickHouseClusterMemoryLimitExceeded, ClickHouseQ
                 code=60,
             ),
             "CHQueryErrorUnknownTable",
-            "Unknown table expression identifier 'nonexistent'.",
+            "ClickHouse couldn't find a table used in this query. Check the table name in the schema and the scope of any table aliases.",
             60,
             "CHQueryErrorUnknownTable",
         ),
@@ -261,3 +262,27 @@ def test_memory_limit_wraps_by_which_ceiling_was_hit(message, expected_per_query
     if is_cluster:
         assert isinstance(wrapped, CH_TRANSIENT_ERRORS)
         assert classify_query_error(wrapped) == QueryErrorCategory.RATE_LIMITED
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        SocketTimeoutError("(clickhouse.example.com:9440)"),
+        NetworkError("Connection refused (clickhouse.example.com:9440)"),
+    ],
+)
+def test_failing_to_open_a_clickhouse_connection_is_transient(error):
+    assert isinstance(wrap_clickhouse_query_error(error), CH_TRANSIENT_ERRORS)
+
+
+def test_a_driver_error_the_wrapper_passes_through_is_not_its_own_cause():
+    error = SocketTimeoutError("(clickhouse.example.com:9440)")
+    client = MagicMock()
+    client.__enter__.return_value = client
+    client.execute.side_effect = error
+
+    with pytest.raises(SocketTimeoutError) as raised:
+        sync_execute("SELECT 1", sync_client=client)
+
+    assert raised.value is error
+    assert raised.value.__cause__ is None

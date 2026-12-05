@@ -1,7 +1,10 @@
 import json
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
-from typing import Any, Literal, Optional, Union
+from typing import TYPE_CHECKING, Any, Literal, Optional, Union
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -12,7 +15,7 @@ from drf_spectacular.utils import extend_schema_field, extend_schema_serializer
 from rest_framework import serializers
 
 from posthog.clickhouse.client import sync_execute
-from posthog.kafka_client.client import ClickhouseProducer
+from posthog.kafka_client.client import ClickhouseProducer, ProduceResult
 from posthog.kafka_client.topics import KAFKA_EVENTS_JSON
 from posthog.models.element.element import Element, chain_to_elements, elements_to_string
 from posthog.models.event.sql import BULK_INSERT_EVENT_SQL, EVENTS_JSON_DATA_TABLE, INSERT_EVENT_SQL
@@ -21,9 +24,28 @@ from posthog.models.person.util import get_person_by_distinct_id
 from posthog.models.team import Team
 from posthog.settings import TEST
 
+if TYPE_CHECKING:
+    from posthog.models.group import Group
+
 ZERO_DATE = datetime(1970, 1, 1)
 CLICKHOUSE_JSON_MIN_INT = -(2**63)
 CLICKHOUSE_JSON_MAX_UINT = 2**64 - 1
+_events_only_in_active_schema: ContextVar[bool] = ContextVar("events_only_in_active_schema", default=False)
+
+
+@contextmanager
+def events_only_in_active_schema() -> Iterator[None]:
+    """Omit the legacy fixture copy in native tests so legacy reads cannot pass unnoticed.
+
+    Keep deferred event flushing inside the scope, or decorate the entire test.
+    """
+    if not TEST:
+        raise RuntimeError("This function is only meant for setting up tests")
+    token = _events_only_in_active_schema.set(True)
+    try:
+        yield
+    finally:
+        _events_only_in_active_schema.reset(token)
 
 
 def _normalize_clickhouse_json_value(value: Any) -> Any:
@@ -68,6 +90,7 @@ def create_event(
     group3_created_at: Optional[Union[datetime, str]] = None,
     group4_created_at: Optional[Union[datetime, str]] = None,
     person_mode: Literal["full", "propertyless", "force_upgrade"] = "full",
+    delivery_timeout_seconds: float | None = None,
 ) -> str:
     if properties is None:
         properties = {}
@@ -107,14 +130,20 @@ def create_event(
         "person_mode": person_mode,
     }
     p = ClickhouseProducer()
+    results: list[ProduceResult] = []
     if TEST and settings.CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA:
         json_data = {
             **data,
             "properties": _json_dumps_for_clickhouse(properties),
             "person_properties": _json_dumps_for_clickhouse(person_properties),
         }
-        p.produce(topic=KAFKA_EVENTS_JSON, sql=INSERT_EVENT_SQL(table_name=EVENTS_JSON_DATA_TABLE), data=json_data)
-    p.produce(topic=KAFKA_EVENTS_JSON, sql=INSERT_EVENT_SQL(), data=data)
+        results.append(
+            p.produce(topic=KAFKA_EVENTS_JSON, sql=INSERT_EVENT_SQL(table_name=EVENTS_JSON_DATA_TABLE), data=json_data)
+        )
+    if not (TEST and settings.CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA and _events_only_in_active_schema.get()):
+        results.append(p.produce(topic=KAFKA_EVENTS_JSON, sql=INSERT_EVENT_SQL(), data=data))
+    if delivery_timeout_seconds is not None:
+        p.wait_for_delivery(results, delivery_timeout_seconds)
 
     return str(event_uuid)
 
@@ -144,6 +173,7 @@ def _resolve_person_for_bulk_event(team_id: int, distinct_id: str) -> Optional[P
 def bulk_create_events(
     events: list[dict[str, Any]],
     person_mapping: Optional[dict[str, Person]] = None,
+    group_mapping: Optional[dict[tuple[int, str], "Group"]] = None,
 ) -> None:
     """
     TEST ONLY
@@ -154,6 +184,9 @@ def bulk_create_events(
         "team": team,
         "timestamp": "2022-01-01T12:00:00"
     }])
+
+    ``group_mapping`` holds every group the events name, by group type index and key, so no event looks
+    up its groups one by one. A key outside the mapping has no group.
     """
     if not TEST:
         raise Exception("This function is only meant for setting up tests")
@@ -172,6 +205,12 @@ def bulk_create_events(
             timestamp = timestamp.replace(tzinfo=ZoneInfo(team_timezone))
         # Format for ClickHouse
         timestamp = timestamp.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%d %H:%M:%S.%f")
+        created_at = event.get("created_at")
+        created_at = (
+            created_at.astimezone(UTC).strftime("%Y-%m-%d %H:%M:%S.%f")
+            if isinstance(created_at, datetime)
+            else timestamp
+        )
 
         elements_chain = ""
         if tentative_elements_chain := event.get("elements_chain"):
@@ -246,10 +285,13 @@ def bulk_create_events(
         for property_key, value in (event.get("properties") or {}).items():
             if property_key.startswith("$group_"):
                 group_type_index = property_key[-1]
-                try:
-                    group = get_group_by_key(team_id, int(group_type_index), value)
-                except Exception:
-                    group = None
+                if group_mapping is not None:
+                    group = group_mapping.get((int(group_type_index), value))
+                else:
+                    try:
+                        group = get_group_by_key(team_id, int(group_type_index), value)
+                    except Exception:
+                        group = None
                 if group is None:
                     continue
                 group_property_key = f"group{group_type_index}_properties"
@@ -274,7 +316,7 @@ def bulk_create_events(
             "team_id": team_id,
             "distinct_id": str(event["distinct_id"]),
             "elements_chain": elements_chain,
-            "created_at": timestamp,
+            "created_at": created_at,
             "person_id": event["person_id"] if event.get("person_id") else str(uuid.uuid4()),
             "person_properties": json.dumps(event["person_properties"]) if event.get("person_properties") else "{}",
             "person_created_at": (
@@ -320,9 +362,12 @@ def bulk_create_events(
             }
     if settings.CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA:
         sync_execute(
-            BULK_INSERT_EVENT_SQL(table_name=EVENTS_JSON_DATA_TABLE) + ", ".join(inserts), json_params, flush=False
+            BULK_INSERT_EVENT_SQL(table_name=EVENTS_JSON_DATA_TABLE, values=", ".join(inserts)),
+            json_params,
+            flush=False,
         )
-    sync_execute(BULK_INSERT_EVENT_SQL() + ", ".join(inserts), params, flush=False)
+    if not (settings.CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA and _events_only_in_active_schema.get()):
+        sync_execute(BULK_INSERT_EVENT_SQL() + ", ".join(inserts), params, flush=False)
 
 
 @extend_schema_serializer(component_name="EventElement")

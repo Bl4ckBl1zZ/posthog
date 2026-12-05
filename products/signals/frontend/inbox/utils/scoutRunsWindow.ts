@@ -5,13 +5,28 @@
 // fleet findings feed reads `loadRunsWindow` (a fixed lookback assembled by walking
 // the runs endpoint's `date_to` cursor past its 100-row page cap).
 
+import { scoutDisplayName } from '@posthog/agent-contracts/scout-names'
+
 import { humanFriendlyDuration } from 'lib/utils/durations'
-import { humanFriendlyCurrency } from 'lib/utils/numbers'
 import { pluralize } from 'lib/utils/strings'
 
-import type { SignalScoutConfigApi as SignalScoutConfig } from 'products/signals/frontend/generated/api.schemas'
+import type {
+    SignalScoutConfigApi as SignalScoutConfig,
+    SignalsScoutRunsListParams,
+} from 'products/signals/frontend/generated/api.schemas'
 
 import { SignalScoutRunStatus, SignalScoutRunSummary } from '../types'
+import { formatCredits, usdToCredits } from './credits'
+
+export {
+    prettifyScoutSkillName,
+    scoutDisplayName,
+    scoutNameForSkill,
+    scoutNamesBySkill,
+    SIGNALS_SCOUT_SKILL_PREFIX,
+    stripScoutPrefix,
+    withScoutNoun,
+} from '@posthog/agent-contracts/scout-names'
 
 /**
  * How many of each scout's most recent runs the per-scout stats describe — the count the
@@ -22,14 +37,14 @@ import { SignalScoutRunStatus, SignalScoutRunSummary } from '../types'
  * that gets shorter the busier the rest of the fleet is. Counting per scout gives each the same
  * depth whatever its cadence.
  */
-export const SCOUT_RUNS_PER_SCOUT = 25
+export const SCOUT_RUNS_PER_SCOUT = 100
 
-/** Label for per-scout stats, e.g. "last 25 runs". */
+/** Label for per-scout stats, e.g. "last 100 runs". */
 export const SCOUT_RUNS_PER_SCOUT_LABEL = `last ${SCOUT_RUNS_PER_SCOUT} runs`
 
 /**
  * The span every fleet-level number on the roster describes: runs, reports filed and edited, and
- * scratchpad entries learned. Per-scout depth is a run count, but summing "last 25 each" across a
+ * scratchpad entries learned. Per-scout depth is a run count, but summing "last 100 each" across a
  * fleet is bounded by fleet size, so the fleet headline needs a common time span - and a week is
  * the shortest one that gives a daily scout enough runs to say anything.
  */
@@ -43,6 +58,34 @@ export const SCOUT_ROSTER_WINDOW_LABEL = `last ${SCOUT_ROSTER_WINDOW_DAYS} days`
  * cutoff a given scout was judged against is not a number the client knows.
  */
 export const SCOUT_NO_RECENT_RUNS = 'No recent runs.'
+
+/**
+ * How many scouts one `recent-per-scout` response covers, mirroring the endpoint's
+ * `MAX_SCOUTS_PER_RUNS_QUERY`. A fleet past this is probed in part, so a scout the response holds
+ * no runs for may never have been read - which is not the same thing as never having run, and is
+ * how a paused scout came to show "No runs yet" beside a cost line proving it had run.
+ */
+export const SCOUT_RUNS_FLEET_COVERAGE_LIMIT = 2500
+
+/** Whether the per-scout run response can be read as every scout's history. */
+export function runResponseCoversFleet(scoutCount: number): boolean {
+    return scoutCount <= SCOUT_RUNS_FLEET_COVERAGE_LIMIT
+}
+
+/** Empty-state copy for a scout the run response could not speak for. */
+export const SCOUT_RUN_HISTORY_UNAVAILABLE =
+    "Run history isn't available for this scout right now. Refresh the page, and if it keeps happening contact support."
+
+/**
+ * What an empty run strip reads: still loading, genuinely empty, or empty only because the response
+ * stopped short of this scout.
+ */
+export function runStripEmptyLabel({ loadedOnce, coversFleet }: { loadedOnce: boolean; coversFleet: boolean }): string {
+    if (!loadedOnce) {
+        return '…'
+    }
+    return coversFleet ? 'No runs yet' : 'History unavailable'
+}
 
 /**
  * The time window the fleet-wide findings feed describes. Unlike the per-scout stats, that feed
@@ -80,24 +123,17 @@ export function mostRecentEmittedRuns(runs: SignalScoutRunSummary[]): SignalScou
 
 // ── Scout skill-name helpers ──────────────────────────────────────────────────
 
-/** The shared `signals-scout-*` skill-name prefix. The fleet prefix is noise inside the scouts surface. */
-export const SIGNALS_SCOUT_SKILL_PREFIX = 'signals-scout-'
+/** The prefix on a report-pipeline stage's writer identity, such as `pipeline:report-research`. A
+ * stage writes scout memory but is not a scout. */
+export const PIPELINE_WRITER_PREFIX = 'pipeline:'
 
-/** Strip the fleet prefix, leaving the bare scout code name verbatim. `signals-scout-apm` → `apm`. */
-export function stripScoutPrefix(skillName: string): string {
-    return skillName.startsWith(SIGNALS_SCOUT_SKILL_PREFIX)
-        ? skillName.slice(SIGNALS_SCOUT_SKILL_PREFIX.length)
-        : skillName
+/** Whether a writer identity belongs to a report-pipeline stage rather than to a scout. */
+export function isPipelineWriter(skillName: string): boolean {
+    return skillName.startsWith(PIPELINE_WRITER_PREFIX)
 }
 
-/** "signals-scout-error-tracking" → "Error tracking" */
-export function prettifyScoutSkillName(skillName: string): string {
-    const cleaned = stripScoutPrefix(skillName).replace(/[-_]/g, ' ').trim()
-    if (!cleaned) {
-        return skillName
-    }
-    return cleaned.charAt(0).toUpperCase() + cleaned.slice(1)
-}
+/** Mirrors `SignalScoutConfig.MAX_DISPLAY_NAME_LENGTH`, so the field reports the cap the server enforces. */
+export const MAX_SCOUT_DISPLAY_NAME_LENGTH = 200
 
 // ── Run status / outcome ─────────────────────────────────────────────────────
 
@@ -146,12 +182,8 @@ export function formatRunDuration(seconds: number | null): string {
     return humanFriendlyDuration(seconds, { maxUnits: 2 })
 }
 
-/**
- * What a run spent on model calls. A run costing less than a cent gets more digits, since at two
- * decimals it would read as "$0.00", which says the run was free.
- */
 export function formatRunCost(costUsd: number): string {
-    return humanFriendlyCurrency(costUsd, costUsd > 0 && costUsd < 0.01 ? 4 : 2)
+    return formatCredits(usdToCredits(costUsd))
 }
 
 /**
@@ -186,6 +218,32 @@ export function isRunStuck(run: SignalScoutRunSummary, now: Date): boolean {
     }
     const duration = runDurationSeconds(run, now)
     return duration !== null && duration >= STUCK_THRESHOLD_SECONDS
+}
+
+/** Mirrors `STALE_RUN_CUTOFF_S` in the scout harness: an unfinished run older than this blocks nothing. */
+const LIVE_RUN_CUTOFF_MS = 2 * (30 * 60 + 16 * 60) * 1000
+
+/**
+ * The run that holds the scout's lane, matched to the backend's `live_lane_runs`: queued or running,
+ * not a private trial, and inside the stale cutoff. This is the run the stop route cancels, and the
+ * run that makes the backend refuse Run now.
+ */
+export function liveLaneRun(runs: SignalScoutRunSummary[], now: Date): SignalScoutRunSummary | null {
+    const cutoff = now.getTime() - LIVE_RUN_CUTOFF_MS
+    let live: SignalScoutRunSummary | null = null
+    for (const run of runs) {
+        if (isSettledRun(run) || run.metadata?.scout_trial) {
+            continue
+        }
+        const createdAt = Math.min(new Date(run.created_at).getTime(), new Date(run.started_at).getTime())
+        if (!(createdAt >= cutoff)) {
+            continue
+        }
+        if (!live || run.created_at > live.created_at) {
+            live = run
+        }
+    }
+    return live
 }
 
 // ── Report channel (emit_report / edit_report) ───────────────────────────────
@@ -263,8 +321,8 @@ export type ScoutRunFilter = 'all' | 'emitted' | 'quiet' | 'failed'
 /**
  * Whether a run belongs under a given filter chip. Emitted/Quiet split completed runs by whether they
  * produced any output — a weak finding OR report-channel activity (authored/edited a report); Failed is
- * any failed/cancelled run. There is no server-side `status` filter yet (api gap 1), so the detail view
- * filters its window client-side.
+ * any failed/cancelled run. The detail view filters its polled window with this, and asks the runs list
+ * for older pages with `runFilterQuery`, which must keep the same meaning.
  */
 export function runMatchesFilter(run: SignalScoutRunSummary, filter: ScoutRunFilter): boolean {
     const status = normalizeRunStatus(run.status)
@@ -278,6 +336,38 @@ export function runMatchesFilter(run: SignalScoutRunSummary, filter: ScoutRunFil
         case 'failed':
             return status === 'failed'
     }
+}
+
+/** The runs list filters that return the same runs `runMatchesFilter` keeps for a chip. */
+export function runFilterQuery(filter: ScoutRunFilter): Pick<SignalsScoutRunsListParams, 'emitted' | 'status'> {
+    switch (filter) {
+        case 'all':
+            return {}
+        case 'emitted':
+            return { emitted: true }
+        case 'quiet':
+            return { emitted: false, status: 'completed' }
+        case 'failed':
+            return { status: 'failed' }
+    }
+}
+
+/**
+ * The oldest of these runs by `(created_at, run_id)`, the order the runs list pages in. Its two fields
+ * are the `date_to` / `before_id` cursor for the next older page.
+ */
+export function oldestRun(runs: SignalScoutRunSummary[]): SignalScoutRunSummary | null {
+    let oldest: SignalScoutRunSummary | null = null
+    for (const run of runs) {
+        if (
+            oldest === null ||
+            run.created_at < oldest.created_at ||
+            (run.created_at === oldest.created_at && run.run_id < oldest.run_id)
+        ) {
+            oldest = run
+        }
+    }
+    return oldest
 }
 
 export function scoutRunOutcomeLabel(run: SignalScoutRunSummary, now: Date): string {
@@ -308,6 +398,107 @@ export function scoutRunOutcomeLabel(run: SignalScoutRunSummary, now: Date): str
     }
 }
 
+/**
+ * How reports were touched, in the words the page uses everywhere else: "Filed 1 report",
+ * "Filed 1 · added to 4", "Added to 2 reports". Returns null when no report was touched.
+ *
+ * A report both filed and later edited counts once, as filed. The run rows and the header health
+ * strip both come through here, so the two cannot word the same activity differently.
+ */
+export function filedOrAddedLabel(authored: Iterable<string>, edited: Iterable<string>): string | null {
+    const authoredIds = new Set(authored)
+    const addedTo = [...edited].filter((id) => !authoredIds.has(id))
+    if (authoredIds.size === 0) {
+        return addedTo.length > 0 ? `Added to ${pluralize(addedTo.length, 'report')}` : null
+    }
+    if (addedTo.length === 0) {
+        return `Filed ${pluralize(authoredIds.size, 'report')}`
+    }
+    return `Filed ${authoredIds.size} · added to ${addedTo.length}`
+}
+
+/** What one run did in the report channel. */
+export function scoutRunReportLabel(run: SignalScoutRunSummary): string | null {
+    const { authored, edited } = runReportActivity(run)
+    return filedOrAddedLabel(authored, edited)
+}
+
+/**
+ * The first sentence of a run's close-out, for a folded failure group where a full markdown preview
+ * per run would bury the group. Falls back to the recorded failure reason, then to the run's
+ * duration, when it never wrote one.
+ */
+export function scoutRunFailureLine(run: SignalScoutRunSummary, now: Date): string {
+    const summary = run.summary?.trim()
+    if (summary) {
+        // Markdown headings and list bullets read as punctuation in a one-line preview, so drop them.
+        // An ordered item's marker goes separately, because its own period ends the sentence match
+        // below and the line collapses to "1.". The trailing space is required, so a version or a
+        // decimal in ordinary prose is left alone.
+        const firstLine =
+            summary
+                .split('\n')
+                .find((line) => line.trim().length > 0)
+                ?.replace(/^[#>\-*\s]+/, '')
+                .replace(/^\d+[.)]\s+/, '') ?? ''
+        const firstSentence = firstLine.match(/^.*?[.!?](?=\s|$)/)?.[0] ?? firstLine
+        if (firstSentence.trim()) {
+            return firstSentence.trim()
+        }
+    }
+    // `failure_reason` is the first line of the task's error message, or a placeholder the
+    // serializer derives when the task recorded none — and `error` is null in exactly that case. A
+    // run hard-killed at the deadline is the common failure here, and its elapsed time says more
+    // than "failed (no error message recorded)", so only a reason with a message behind it wins.
+    const reason = run.error ? run.failure_reason?.trim() : undefined
+    if (reason) {
+        return reason
+    }
+    const duration = formatRunDuration(runDurationSeconds(run, now))
+    return duration ? `Ended after ${duration} without a close-out.` : 'Ended without a close-out.'
+}
+
+/**
+ * A run list folded for reading: a productive or in-flight run stays its own row, while consecutive
+ * quiet runs and consecutive failures each collapse into one group. A scout's history is mostly
+ * quiet, so a flat list spends its first screen on runs that found nothing and pushes the failures
+ * — the reason anyone opens the list — out of sight.
+ *
+ * Order is preserved, so the caller decides newest-first or oldest-first.
+ */
+export type ScoutRunGroup =
+    | { kind: 'run'; run: SignalScoutRunSummary }
+    | { kind: 'quiet'; runs: SignalScoutRunSummary[] }
+    | { kind: 'failed'; runs: SignalScoutRunSummary[] }
+
+/**
+ * A group's React key. A folded group is keyed by its last run rather than its first, because the
+ * detail view passes runs newest-first: a poll that prepends a run, or an in-flight run that
+ * settles into the fold, changes the first run. That would remount the group and discard the
+ * expanded state it owns, closing it under the reader.
+ */
+export function scoutRunGroupKey(group: ScoutRunGroup): string {
+    return group.kind === 'run' ? group.run.run_id : group.runs[group.runs.length - 1].run_id
+}
+
+export function groupScoutRuns(runs: SignalScoutRunSummary[]): ScoutRunGroup[] {
+    const groups: ScoutRunGroup[] = []
+    for (const run of runs) {
+        const foldKind = runMatchesFilter(run, 'quiet') ? 'quiet' : runMatchesFilter(run, 'failed') ? 'failed' : null
+        if (!foldKind) {
+            groups.push({ kind: 'run', run })
+            continue
+        }
+        const last = groups[groups.length - 1]
+        if (last && last.kind === foldKind) {
+            last.runs.push(run)
+            continue
+        }
+        groups.push({ kind: foldKind, runs: [run] })
+    }
+    return groups
+}
+
 // ── Per-scout rollups ────────────────────────────────────────────────────────
 
 export interface ScoutRollup {
@@ -315,6 +506,8 @@ export interface ScoutRollup {
     completedCount: number
     failedCount: number
     emittedCount: number
+    /** Messages the scout's runs in the window sent through its routes. */
+    sentMessageCount: number
     /** Distinct reports authored via `emit_report` across the window (a report authored once, even if
      * later edited, counts here). Deduped across runs since the same report can recur run-to-run. */
     authoredReportIds: Set<string>
@@ -332,6 +525,7 @@ function emptyRollup(): ScoutRollup {
         completedCount: 0,
         failedCount: 0,
         emittedCount: 0,
+        sentMessageCount: 0,
         authoredReportIds: new Set(),
         editedReportIds: new Set(),
         latestRun: null,
@@ -362,6 +556,7 @@ export function computeScoutRollups(runs: SignalScoutRunSummary[]): Map<string, 
             rollup.failedCount += 1
         }
         rollup.emittedCount += run.emitted_count ?? 0
+        rollup.sentMessageCount += run.sent_message_count ?? 0
         for (const reportId of run.emitted_report_ids ?? []) {
             rollup.authoredReportIds.add(reportId)
         }
@@ -731,7 +926,7 @@ export function sortConfigsForDisplay(configs: SignalScoutConfig[]): SignalScout
         if (a.enabled !== b.enabled) {
             return a.enabled ? -1 : 1
         }
-        return prettifyScoutSkillName(a.skill_name).localeCompare(prettifyScoutSkillName(b.skill_name))
+        return scoutDisplayName(a).localeCompare(scoutDisplayName(b))
     })
 }
 
@@ -750,5 +945,5 @@ Use the exploring-scouts skill from the PostHog MCP to dig into the \`${skillNam
 - Scratchpad memory the fleet holds that relates to this scout
 - Whether its scope, thresholds, and schedule look right – suggest tuning if not
 
-Lead with a short verdict. If the skill is unavailable, fall back to the signals-scout MCP tools directly (config list, runs list, run emissions, scratchpad search).`
+Lead with a short verdict. If the skill is unavailable, fall back to the scout MCP tools directly: \`scout-config-list\`, \`scout-runs-list\`, \`scout-runs-recent-emissions\`, and \`scout-scratchpad-search\`.`
 }

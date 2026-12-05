@@ -4,30 +4,28 @@ import { urlToAction } from 'kea-router'
 import posthog from 'posthog-js'
 
 import api from 'lib/api'
-import { getSeriesColor } from 'lib/colors'
 import { dayjs } from 'lib/dayjs'
+import { hogql } from 'lib/utils/hogql'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 
-import { EventsQuery, NodeKind, ProductIntentContext, ProductKey } from '~/queries/schema/schema-general'
-import { hogql } from '~/queries/utils'
-import { AnyPropertyFilter, Breadcrumb, PropertyFilterType, PropertyOperator } from '~/types'
+import { ProductIntentContext, ProductKey } from '~/queries/schema/schema-general'
+import { AnyPropertyFilter, Breadcrumb } from '~/types'
 
 import type { ProductIntentProperties } from '../../../../frontend/src/lib/utils/product-intents'
 import { aiObservabilitySharedLogic } from '../aiObservabilitySharedLogic'
 import type { ApplyUrlStatePayload } from '../aiObservabilitySharedLogic'
 import { llmEvaluationsLogic, waitForEvaluationsSettled } from '../evaluations/llmEvaluationsLogic'
-import { loadClusterMetrics } from './clusterMetricsLoader'
+import { buildClusterMapSeries, ClusterMapHighlight, ClusterMapSize } from './clusterMapSeries'
+import { aggregateClusterMetrics, ItemMetrics, loadClusterItemMetrics } from './clusterMetricsLoader'
 import type { ClusterScatterSeries } from './clusterScatter'
 import {
-    FILTER_QUERY_MAX_ROWS,
     AI_OBSERVABILITY_CLUSTER_SCENE_TAG,
     AI_OBSERVABILITY_CLUSTER_URL_PATTERN,
     NOISE_CLUSTER_ID,
-    OUTLIER_COLOR,
-    SAFE_ID_RE,
     TRACES_PER_PAGE,
 } from './constants'
+import { loadFilterMatchedItemIds } from './filteredItemIdsLoader'
 import { loadTraceSummaries } from './traceSummaryLoader'
 import {
     Cluster,
@@ -52,6 +50,8 @@ export interface TraceWithSummary {
 
 export interface ClusterData {
     cluster: Cluster
+    runId?: string
+    totalItemsAnalyzed?: number
     runTimestamp: string
     windowStart: string
     windowEnd: string
@@ -75,6 +75,9 @@ export interface clusterDetailLogicValues {
     filteredItemIdsLoading: boolean
     hasActiveFilters: boolean
     isOutlierCluster: boolean
+    itemMetrics: Record<string, ItemMetrics>
+    mapHighlight: ClusterMapHighlight
+    mapSizeBy: ClusterMapSize
     paginatedTraceIds: string[]
     paginatedTracesWithSummaries: TraceWithSummary[]
     runTimestamp: string
@@ -108,22 +111,10 @@ export interface clusterDetailLogicActions {
         errorObject?: any
     }
     loadClusterDataSuccess: (
-        clusterData: {
-            cluster: Cluster
-            clusteringLevel: ClusteringLevel
-            runTimestamp: string
-            windowEnd: string
-            windowStart: string
-        } | null,
+        clusterData: ClusterData | null,
         payload?: any
     ) => {
-        clusterData: {
-            cluster: Cluster
-            clusteringLevel: ClusteringLevel
-            runTimestamp: string
-            windowEnd: string
-            windowStart: string
-        } | null
+        clusterData: ClusterData | null
         payload?: any
     }
     loadClusterMetricsForCluster: () => {
@@ -159,6 +150,15 @@ export interface clusterDetailLogicActions {
     setClusterMetricsLoading: (loading: boolean) => {
         loading: boolean
     }
+    setItemMetrics: (metrics: Record<string, ItemMetrics>) => {
+        metrics: Record<string, ItemMetrics>
+    }
+    setMapHighlight: (highlight: ClusterMapHighlight) => {
+        highlight: ClusterMapHighlight
+    }
+    setMapSizeBy: (sizeBy: ClusterMapSize) => {
+        sizeBy: ClusterMapSize
+    }
     setPage: (page: number) => {
         page: number
     }
@@ -180,7 +180,13 @@ export interface clusterDetailLogicMeta {
         windowEnd: (clusterData: ClusterData | null) => string
         clusteringLevel: (clusterData: ClusterData | null) => ClusteringLevel
         isOutlierCluster: (cluster: Cluster | null) => boolean
-        scatterPlotSeries: (cluster: Cluster | null, isOutlierCluster: boolean) => ClusterScatterSeries[]
+        scatterPlotSeries: (
+            cluster: Cluster | null,
+            filteredItemIds: Set<string> | null,
+            itemMetrics: Record<string, ItemMetrics>,
+            mapSizeBy: ClusterMapSize,
+            mapHighlight: ClusterMapHighlight
+        ) => ClusterScatterSeries[]
         sortedTraceIds: (cluster: Cluster | null, filteredItemIds: Set<string> | null) => string[]
         totalTraces: (sortedTraceIds: string[]) => number
         unfilteredTotalTraces: (cluster: Cluster | null) => number
@@ -229,6 +235,9 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
         setTraceSummariesLoading: (loading: boolean) => ({ loading }),
         setClusterMetrics: (metrics: ClusterMetrics | null) => ({ metrics }),
         setClusterMetricsLoading: (loading: boolean) => ({ loading }),
+        setItemMetrics: (metrics: Record<string, ItemMetrics>) => ({ metrics }),
+        setMapSizeBy: (sizeBy: ClusterMapSize) => ({ sizeBy }),
+        setMapHighlight: (highlight: ClusterMapHighlight) => ({ highlight }),
         loadClusterMetricsForCluster: true,
         // Declared explicitly so kea-typegen generates a no-arg signature for the
         // loader action below — without this, the `(_, breakpoint)` loader signature
@@ -237,6 +246,9 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
     }),
 
     reducers({
+        itemMetrics: [{} as Record<string, ItemMetrics>, { setItemMetrics: (_, { metrics }) => metrics }],
+        mapSizeBy: ['none' as ClusterMapSize, { setMapSizeBy: (_, { sizeBy }) => sizeBy }],
+        mapHighlight: ['cluster' as ClusterMapHighlight, { setMapHighlight: (_, { highlight }) => highlight }],
         currentPage: [
             1,
             {
@@ -273,97 +285,34 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
         // Subset of cluster item IDs that match the user's active property filters
         // (cohorts, person properties, etc.). Null when no filters are active —
         // selectors treat null as "show everything", which avoids forcing every
-        // unfiltered cluster view to round-trip an EventsQuery on mount.
+        // unfiltered cluster view to round-trip a query on mount.
         filteredItemIds: [
             null as Set<string> | null,
             {
                 loadFilteredItemIds: async (_, breakpoint) => {
                     // Debounce to coalesce overlapping filter changes (e.g. quick toggles
                     // of the test-accounts switch or successive cohort selections) into a
-                    // single EventsQuery round-trip.
+                    // single round-trip.
                     await breakpoint(150)
 
-                    const propertyFilters: AnyPropertyFilter[] = values.propertyFilters || []
-                    const shouldFilterTestAccounts: boolean = values.shouldFilterTestAccounts
                     const cluster = values.cluster
                     const windowStart = values.windowStart
                     const windowEnd = values.windowEnd
-                    const clusteringLevel: ClusteringLevel = values.clusteringLevel
 
                     if (!cluster || !windowStart || !windowEnd) {
                         return null
                     }
 
-                    if (propertyFilters.length === 0 && !shouldFilterTestAccounts) {
-                        return null
-                    }
-
-                    // Eval clusters key on $ai_evaluation event UUIDs, which don't carry the
-                    // person/cohort fields the user filters by. Skip filtering for now rather
-                    // than silently producing empty results.
-                    if (clusteringLevel === 'evaluation') {
-                        return null
-                    }
-
-                    const clusterIds = Object.keys(cluster.traces).filter((id) => SAFE_ID_RE.test(id))
-                    if (clusterIds.length === 0) {
-                        return new Set<string>()
-                    }
-
-                    // For clusters larger than the server's row cap we'd silently miss matches,
-                    // which would render a misleading partial result. Skip filtering instead and
-                    // surface a warning — a future change can paginate via offset if this becomes
-                    // a real-world hit rather than a theoretical one.
-                    if (clusterIds.length > FILTER_QUERY_MAX_ROWS) {
-                        console.warn(
-                            `Cluster has ${clusterIds.length} items, exceeding the ${FILTER_QUERY_MAX_ROWS}-row cap for filter queries. Filters not applied.`
-                        )
-                        return null
-                    }
-
-                    const idPropertyKey = clusteringLevel === 'generation' ? '$ai_generation_id' : '$ai_trace_id'
-                    const idSelectExpression = `properties['${idPropertyKey}']`
-
-                    // Constrain to cluster items via a typed event-property filter rather than a
-                    // raw HogQL `where` clause: `properties.$ai_generation_id` doesn't parse cleanly
-                    // as a column reference because of the leading `$`, which would 500 the
-                    // EventsQuery. The typed filter routes through `property_to_expr` which knows
-                    // how to escape it.
-                    const idsFilter: AnyPropertyFilter = {
-                        type: PropertyFilterType.Event,
-                        key: idPropertyKey,
-                        operator: PropertyOperator.Exact,
-                        value: clusterIds,
-                    }
-
-                    const eventsQuery: EventsQuery = {
-                        kind: NodeKind.EventsQuery,
-                        // The Set accumulator below already dedupes, so we don't need DISTINCT —
-                        // and `DISTINCT col` is not a valid HogQL select expression anyway (it's a
-                        // query-level modifier, not a per-column prefix).
-                        select: [idSelectExpression],
-                        event: '$ai_generation',
-                        properties: [idsFilter, ...propertyFilters],
-                        after: windowStart,
-                        before: windowEnd,
-                        filterTestAccounts: shouldFilterTestAccounts,
-                        limit: clusterIds.length + 1,
-                        // Required for the query runner to populate the `product` ClickHouse
-                        // tag — without it the dev-mode `UntaggedQueryError` enforcement 500s
-                        // every request.
-                        tags: { productKey: ProductKey.AI_OBSERVABILITY, scene: AI_OBSERVABILITY_CLUSTER_SCENE_TAG },
-                    }
-
-                    const response = await api.query(eventsQuery)
+                    const matched = await loadFilterMatchedItemIds({
+                        itemIds: Object.keys(cluster.traces),
+                        level: values.clusteringLevel,
+                        windowStart,
+                        windowEnd,
+                        propertyFilters: values.propertyFilters || [],
+                        filterTestAccounts: values.shouldFilterTestAccounts,
+                        scene: AI_OBSERVABILITY_CLUSTER_SCENE_TAG,
+                    })
                     breakpoint()
-
-                    const matched = new Set<string>()
-                    for (const row of response.results || []) {
-                        const id = (row as unknown[])[0]
-                        if (typeof id === 'string' && id) {
-                            matched.add(id)
-                        }
-                    }
                     return matched
                 },
             },
@@ -372,7 +321,7 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
         clusterData: [
             null as ClusterData | null,
             {
-                loadClusterData: async () => {
+                loadClusterData: async (): Promise<ClusterData | null> => {
                     const { dayStart, dayEnd } = getTimestampBoundsFromRunId(props.runId)
 
                     // Query all three cluster event types so a single URL works regardless of level
@@ -434,6 +383,8 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
 
                     return {
                         cluster,
+                        runId: props.runId,
+                        totalItemsAnalyzed: clustersData.reduce((total, item) => total + item.size, 0),
                         runTimestamp: row[4],
                         windowStart: row[1],
                         windowEnd: row[2],
@@ -473,46 +424,27 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
         ],
 
         scatterPlotSeries: [
-            (s) => [s.cluster, s.isOutlierCluster],
-            (cluster: Cluster | null, isOutlier: boolean): ClusterScatterSeries[] => {
+            (s) => [s.cluster, s.filteredItemIds, s.itemMetrics, s.mapSizeBy, s.mapHighlight],
+            (
+                cluster: Cluster | null,
+                filteredItemIds: Set<string> | null,
+                itemMetrics: Record<string, ItemMetrics>,
+                sizeBy: ClusterMapSize,
+                highlight: ClusterMapHighlight
+            ): ClusterScatterSeries[] => {
                 if (!cluster) {
                     return []
                 }
 
-                const color = isOutlier ? OUTLIER_COLOR : getSeriesColor(cluster.cluster_id)
-
-                const result: ClusterScatterSeries[] = [
-                    {
-                        key: 'items',
-                        label: cluster.title,
-                        color,
-                        pointRadius: 5,
-                        shape: isOutlier ? 'cross' : 'circle',
-                        points: Object.entries(cluster.traces).map(([itemKey, traceInfo]) => ({
-                            x: traceInfo.x,
-                            y: traceInfo.y,
-                            meta: {
-                                traceId: traceInfo.trace_id || itemKey,
-                                generationId: traceInfo.generation_id,
-                                timestamp: traceInfo.timestamp,
-                            },
-                        })),
-                    },
-                ]
-
-                // Add centroid marker for non-outlier clusters
-                if (!isOutlier) {
-                    result.push({
-                        key: 'centroid',
-                        label: 'Centroid',
-                        color,
-                        pointRadius: 10,
-                        shape: 'circle',
-                        points: [{ x: cluster.centroid_x, y: cluster.centroid_y, meta: { isCentroid: true } }],
-                    })
-                }
-
-                return result
+                const entries = Object.entries(cluster.traces)
+                const visibleEntries = filteredItemIds ? entries.filter(([id]) => filteredItemIds.has(id)) : entries
+                return buildClusterMapSeries(
+                    [{ ...cluster, traces: Object.fromEntries(visibleEntries) }],
+                    itemMetrics,
+                    sizeBy,
+                    highlight,
+                    null
+                )
             },
         ],
 
@@ -599,6 +531,20 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
     }),
 
     listeners(({ actions, values, props }) => ({
+        setMapSizeBy: ({ sizeBy }) => {
+            posthog.capture('llma clusters map size changed', {
+                size_by: sizeBy,
+                cluster_id: props.clusterId,
+                run_id: props.runId,
+            })
+        },
+        setMapHighlight: ({ highlight }) => {
+            posthog.capture('llma clusters map highlight changed', {
+                highlight,
+                cluster_id: props.clusterId,
+                run_id: props.runId,
+            })
+        },
         loadClusterDataSuccess: () => {
             actions.setPage(1)
             actions.loadClusterMetricsForCluster()
@@ -628,27 +574,65 @@ export const clusterDetailLogic = kea<clusterDetailLogicType>([
             actions.setPage(1)
         },
 
-        loadClusterMetricsForCluster: async () => {
+        loadClusterMetricsForCluster: async (_, breakpoint) => {
             const { cluster, windowStart, windowEnd, clusteringLevel } = values
             if (!cluster || !windowStart || !windowEnd) {
                 return
             }
 
-            // Evaluation clusters ship with metrics baked into the event — use them
-            // directly rather than re-computing via the HogQL items query. Matches
-            // clustersLogic's short-circuit.
-            if (clusteringLevel === 'evaluation') {
-                actions.setClusterMetrics(cluster.metrics || null)
-                return
-            }
-
             actions.setClusterMetricsLoading(true)
             try {
-                const metricsMap = await loadClusterMetrics([cluster], windowStart, windowEnd, clusteringLevel)
-                actions.setClusterMetrics(metricsMap[cluster.cluster_id] || null)
+                if (clusteringLevel === 'evaluation') {
+                    actions.setClusterMetrics(cluster.metrics || null)
+                    await waitForEvaluationsSettled()
+                    breakpoint()
+                    const loadedSummaries = await loadTraceSummaries(
+                        Object.keys(cluster.traces),
+                        values.traceSummaries,
+                        windowStart,
+                        windowEnd,
+                        clusteringLevel,
+                        values.detectorEvaluationIds
+                    )
+                    breakpoint()
+                    const summaries = { ...values.traceSummaries, ...loadedSummaries }
+                    actions.setTraceSummaries(summaries)
+                    const linkedCluster = {
+                        ...cluster,
+                        traces: Object.fromEntries(
+                            Object.entries(cluster.traces).flatMap(([id, info]) =>
+                                summaries[id]?.generationId ? [[summaries[id].generationId!, info]] : []
+                            )
+                        ),
+                    }
+                    const generations = await loadClusterItemMetrics(
+                        [linkedCluster],
+                        dayjs(windowStart).subtract(7, 'days').toISOString(),
+                        windowEnd,
+                        'generation'
+                    )
+                    breakpoint()
+                    actions.setItemMetrics(
+                        Object.fromEntries(
+                            Object.keys(cluster.traces).flatMap((id) => {
+                                const metric = generations[summaries[id]?.generationId ?? '']
+                                return metric ? [[id, { ...metric, itemId: id }]] : []
+                            })
+                        )
+                    )
+                } else {
+                    const itemMetrics = await loadClusterItemMetrics([cluster], windowStart, windowEnd, clusteringLevel)
+                    breakpoint()
+                    actions.setItemMetrics(itemMetrics)
+                    actions.setClusterMetrics(
+                        aggregateClusterMetrics([cluster], itemMetrics)[cluster.cluster_id] || null
+                    )
+                }
             } catch (error) {
+                breakpoint()
                 console.error('Failed to load cluster metrics:', error)
             } finally {
+                breakpoint()
                 actions.setClusterMetricsLoading(false)
             }
         },

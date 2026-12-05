@@ -4,6 +4,7 @@ from posthog.clickhouse.kafka_engine import (
     CONSUMER_GROUP_BILLING_USAGE_RECORDS,
     KAFKA_COLUMNS_WITH_PARTITION,
     kafka_engine,
+    kafka_num_consumers,
 )
 from posthog.clickhouse.table_engines import Distributed, ReplacingMergeTree, ReplicationScheme
 from posthog.kafka_client.topics import KAFKA_BILLING_USAGE_RECORDS
@@ -27,9 +28,9 @@ def billing_usage_records_data_table_engine() -> ReplacingMergeTree:
     )
 
 
-# Every producer stamps `timestamp` from its own clock when it flushes, never from anything a
-# customer sends, which is what lets toDate(timestamp) sit in the sorting key. Sourcing it from
-# event data would hand a customer control over whether their records deduplicate.
+# Event-derived producers use trusted server capture time when available; aggregate producers use
+# their emission clock. Never use customer-supplied timestamps, which would let a customer control
+# whether their records deduplicate.
 BASE_BILLING_USAGE_RECORDS_COLUMNS = """
     schema_version UInt8,
     record_id String,
@@ -64,7 +65,13 @@ CREATE TABLE IF NOT EXISTS {BILLING_USAGE_RECORDS_TABLE}
     {BASE_BILLING_USAGE_RECORDS_COLUMNS}
     {KAFKA_COLUMNS_WITH_PARTITION}
 )
-ENGINE = {Distributed(data_table=SHARDED_BILLING_USAGE_RECORDS_TABLE, sharding_key="cityHash64(team_id)")}
+ENGINE = {
+        Distributed(
+            data_table=SHARDED_BILLING_USAGE_RECORDS_TABLE,
+            sharding_key="cityHash64(team_id)",
+            cluster=settings.CLICKHOUSE_AUX_CLUSTER,
+        )
+    }
 """
 
 
@@ -75,10 +82,19 @@ CREATE TABLE IF NOT EXISTS {WRITABLE_BILLING_USAGE_RECORDS_TABLE}
     {BASE_BILLING_USAGE_RECORDS_COLUMNS}
     {KAFKA_COLUMNS_WITH_PARTITION}
 )
-ENGINE = {Distributed(data_table=SHARDED_BILLING_USAGE_RECORDS_TABLE, sharding_key="cityHash64(team_id)")}
+ENGINE = {
+        Distributed(
+            data_table=SHARDED_BILLING_USAGE_RECORDS_TABLE,
+            sharding_key="cityHash64(team_id)",
+            cluster=settings.CLICKHOUSE_AUX_CLUSTER,
+        )
+    }
 """
 
 
+# kafka_num_consumers is per node. One consumer reads its partitions in partition order, so when it
+# falls behind, its last partition takes all of the lag. Each node runs two consumers, and each
+# consumer has its own thread.
 def KAFKA_BILLING_USAGE_RECORDS_TABLE_SQL() -> str:
     return f"""
 CREATE TABLE IF NOT EXISTS {KAFKA_BILLING_USAGE_RECORDS_TABLE}
@@ -92,7 +108,10 @@ ENGINE = {
             named_collection=settings.CLICKHOUSE_KAFKA_WARPSTREAM_SHARED_NAMED_COLLECTION,
         )
     }
-SETTINGS date_time_input_format = 'best_effort'
+SETTINGS date_time_input_format = 'best_effort',
+         kafka_num_consumers = {kafka_num_consumers(2)},
+         kafka_thread_per_consumer = 1,
+         kafka_skip_broken_messages = 100
 """
 
 

@@ -3,9 +3,12 @@ from typing import Optional, cast
 import requests
 from google.auth.exceptions import RefreshError
 
-from posthog.schema import (
+from posthog.exceptions_capture import capture_exception
+from posthog.integrations import IntegrationNotFound
+
+from products.warehouse_sources.backend.facade.codebase_detection import detect
+from products.warehouse_sources.backend.facade.source_config import (
     DataWarehouseSourceCategory,
-    ExternalDataSourceType as SchemaExternalDataSourceType,
     ReleaseStatus,
     SourceConfig,
     SourceFieldOauthAccountSelectConfig,
@@ -13,10 +16,6 @@ from posthog.schema import (
     SourceFieldSelectConfig,
     SourceFieldSelectConfigOption,
 )
-
-from posthog.exceptions_capture import capture_exception
-from posthog.models.integration import Integration
-
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.base import FieldType, ResumableSource
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.canonical_descriptions import (
     CanonicalDescriptions,
@@ -38,6 +37,7 @@ from products.warehouse_sources.backend.temporal.data_imports.sources.google_sea
     _is_quota_error,
     google_search_console_session,
     google_search_console_source,
+    is_search_console_ui_url,
     list_sites,
     normalize_site_url,
     suggest_registered_site,
@@ -68,11 +68,18 @@ _LIST_SITES_ERROR = (
 # that no longer works. Telling a user to reconnect covers only the last one.
 _PROPERTY_LIST_QUOTA_ERROR = "Google is rate limiting Search Console requests. Wait a minute, then try again."
 _PROPERTY_LIST_ACCESS_ERROR = (
-    "The connected Google account can't read any Search Console property. Reconnect and allow "
-    "Search Console access, or use the account that owns the property."
+    "The connected Google account can't read any Search Console property. Reconnect, choose the "
+    "account that has access to your property, and allow Search Console access."
 )
 _PROPERTY_LIST_CREDENTIALS_ERROR = (
     "Google rejected the credentials for this connection. Reconnect your Google account, then pick a property."
+)
+# Search Console's own address is what sits in the browser bar while people hunt for the value to
+# paste, so it gets pasted. It is no account's property, and the "not visible to the connected
+# account" wording sends them off to check permissions instead of the field they filled in.
+_SEARCH_CONSOLE_UI_ERROR = (
+    "That's the address of the Search Console dashboard, not one of your properties. Enter the "
+    "property as 'https://example.com/' or 'sc-domain:example.com'."
 )
 
 
@@ -89,6 +96,13 @@ def _property_list_http_error(error: requests.HTTPError) -> str:
 class GoogleSearchConsoleSource(
     ResumableSource[GoogleSearchConsoleSourceConfig, GoogleSearchConsoleResumeConfig], OAuthMixin
 ):
+    codebase_detection = detect(
+        env=("^SEARCH_CONSOLE_", "^GSC_"),
+        npm=("@googleapis/searchconsole", "@googleapis/webmasters"),
+        maven=("com.google.apis:google-api-services-searchconsole",),
+        rubygems=("google-apis-searchconsole_v1",),
+    )
+
     supported_versions = ("v3",)
     default_version = "v3"
     api_docs_url = "https://developers.google.com/webmaster-tools"
@@ -108,11 +122,41 @@ class GoogleSearchConsoleSource(
             # references an OAuth integration row that has since been deleted (account disconnected).
             # No retry can recreate the row, so stop and ask the user to reconnect.
             "Integration matching query does not exist": "The Google Search Console connection for this source no longer exists. Please reconnect your Google account.",
+            # `_get_integration` raises `IntegrationNotFound("Integration not found: <id>")` for the same case.
+            "Integration not found": "The Google Search Console connection for this source no longer exists. Please reconnect your Google account.",
             # `RefreshError: invalid_grant` is raised while AuthorizedSession refreshes the OAuth
             # access token — the stored refresh token has been revoked, expired, or invalidated
             # (app access revoked, password change, long inactivity). It never recovers on retry,
             # so stop the sync and ask the user to reconnect rather than burning activity retries.
             "invalid_grant": "Your Google Search Console connection has expired or been revoked. Please reconnect your account.",
+        }
+
+    def get_retryable_errors(self) -> set[str]:
+        # `_query_search_analytics` already retries Search Analytics quota exhaustion in-line with
+        # backoff; if it stays exhausted once those retries run out, the property's quota refills
+        # over time and the resumable source picks up from the last saved date and row, so let
+        # Temporal retry the activity without paging it as a bug. The quota, 5xx and network raise sites
+        # carry a stable `(retryable)` marker, which does not collide with the 401/403 non-retryable keys.
+        return {"(retryable)"}
+
+    def get_retry_exhausted_errors(self) -> dict[str, str]:
+        # The quota raise sites name the customer's site and our own retry bookkeeping. The quota
+        # is shared by every table synced from the site, so a run that keeps exhausting it needs
+        # fewer or less frequent tables rather than a wait.
+        quota_message = (
+            "Google Search Console's query limit for your site ran out before this sync finished. "
+            "Sync fewer tables or sync them less often to stay within the limit."
+        )
+        return {
+            "Search Analytics daily quota for": quota_message,
+            "Search Analytics quota for": quota_message,
+            "Search Console quota exhausted while listing": quota_message,
+            # `GoogleSearchConsoleNetworkError`: Google kept timing out or dropping the connection.
+            "Google Search Console network error": (
+                "Google Search Console kept timing out or dropping the connection, so this sync run did not "
+                "finish. This is usually a short problem on Google's side. The sync will run again on its "
+                "next schedule."
+            ),
         }
 
     def get_oauth_accounts(
@@ -121,7 +165,7 @@ class GoogleSearchConsoleSource(
         # Search Console sites are few, so `search` is ignored here and the endpoint filters the list.
         try:
             session = google_search_console_session(integration_id, team_id)
-        except Integration.DoesNotExist:
+        except IntegrationNotFound:
             raise IntegrationAccountListingError(
                 "The Google Search Console connection for this source no longer exists. "
                 "Please reconnect your Google account."
@@ -143,6 +187,12 @@ class GoogleSearchConsoleSource(
             raise IntegrationAccountListingError(
                 "Could not authenticate with Google Search Console. Please reconnect the integration."
             )
+        if not sites:
+            # Google answers 200 with an empty list both when the account owns no property and
+            # when the Search Console scope was not granted. Returning [] leaves the picker on a
+            # generic empty state that names no next step, so raise the same message the 403
+            # listing path uses.
+            raise IntegrationAccountListingError(_PROPERTY_LIST_ACCESS_ERROR)
         # GSC has no name distinct from the site url, so value and display_name are the same.
         return [
             IntegrationAccount(
@@ -250,9 +300,13 @@ class GoogleSearchConsoleSource(
         schema_name: Optional[str] = None,
         api_version: str | None = None,
     ) -> tuple[bool, str | None]:
+        site_url = normalize_site_url(config.site_url)
+        if is_search_console_ui_url(site_url):
+            return False, _SEARCH_CONSOLE_UI_ERROR
+
         try:
             session = google_search_console_session(config.google_search_console_integration_id, team_id)
-        except Integration.DoesNotExist:
+        except IntegrationNotFound:
             return (
                 False,
                 "The Google Search Console connection for this source no longer exists. Please reconnect your Google account.",
@@ -290,7 +344,11 @@ class GoogleSearchConsoleSource(
             return False, _LIST_SITES_ERROR
 
         normalized = {url: site.get("permissionLevel") for site in sites if (url := site.get("siteUrl")) is not None}
-        site_url = normalize_site_url(config.site_url)
+        if not normalized:
+            # The account owns no property at all, so no value can ever validate. The "not visible"
+            # message below sends the user back to re-checking the URL format they got right, which
+            # is the loop we keep seeing. Same failure the 403 listing path names, so same wording.
+            return False, _PROPERTY_LIST_ACCESS_ERROR
         if site_url not in normalized:
             suggestion = suggest_registered_site(site_url, normalized.keys())
             if suggestion is not None:
@@ -317,7 +375,7 @@ class GoogleSearchConsoleSource(
     @property
     def get_source_config(self) -> SourceConfig:
         return SourceConfig(
-            name=SchemaExternalDataSourceType.GOOGLE_SEARCH_CONSOLE,
+            name=ExternalDataSourceType.GOOGLESEARCHCONSOLE,
             category=DataWarehouseSourceCategory.ANALYTICS,
             keywords=["gsc", "seo", "search analytics", "organic search"],
             label="Google Search Console",
@@ -345,12 +403,14 @@ class GoogleSearchConsoleSource(
                         placeholder="https://example.com/ or sc-domain:example.com",
                         caption=(
                             "The exact verified property URL as it appears in Google Search Console. "
-                            "Use the trailing slash for URL prefix properties or the `sc-domain:` prefix for domain properties."
+                            "Use the trailing slash for URL prefix properties or the `sc-domain:` prefix for domain properties. "
+                            "Each source syncs one property, so add another Google Search Console source for each extra property."
                         ),
                         required=True,
                     ),
                     SourceFieldSelectConfig(
                         name="search_types",
+                        sync_setting=True,
                         label="Search types",
                         required=True,
                         defaultValue=DEFAULT_SEARCH_TYPE,

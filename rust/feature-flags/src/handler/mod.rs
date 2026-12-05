@@ -22,8 +22,12 @@ use crate::{
     api::{errors::FlagError, types::FlagsResponse},
     flags::{flag_matching::EvaluationType, flag_service::FlagService},
     handler::phases::{Phase, PhaseGuard},
-    metrics::consts::{FLAG_REQUESTS_COUNTER, FLAG_REQUESTS_LATENCY, FLAG_REQUEST_FAULTS_COUNTER},
-    team::team_models::Team,
+    metrics::consts::{
+        FLAG_REQUESTS_COUNTER, FLAG_REQUESTS_LATENCY, FLAG_REQUEST_BLOCKED_COUNTER,
+        FLAG_REQUEST_FAULTS_COUNTER,
+    },
+    team::{request_lists::CallerHost, team_models::Team},
+    utils::{forwarded_for, token_log::redact_secret_keys},
 };
 use std::collections::HashMap;
 use tracing::{debug, instrument};
@@ -47,7 +51,9 @@ use common_metrics::{histogram, inc};
 #[instrument(skip_all, fields(request_id = %context.request_id))]
 pub async fn process_request(context: RequestContext) -> Result<FlagsResponse, FlagError> {
     let start_time = std::time::Instant::now();
-    let (result, metrics_data) = process_request_inner(context).await;
+    // Each caller keeps its own copy of this future, and unoptimized builds then overflow the
+    // 2 MiB thread stack. The box makes the copies pointer-sized.
+    let (result, metrics_data) = Box::pin(process_request_inner(context)).await;
     let total_duration = start_time.elapsed();
 
     record_metrics(&result, metrics_data, total_duration);
@@ -130,6 +136,32 @@ fn record_metrics(
     }
 }
 
+fn refuse_by_request_lists(context: &RequestContext, team: &Team) -> bool {
+    let edge_ip = if *context.state.config.trust_edge_client_ip_header {
+        forwarded_for::edge_client_ip(&context.headers)
+    } else {
+        None
+    };
+    // `context.ip` is the leftmost `X-Forwarded-For` entry, which the caller controls.
+    let Some(reason) = team.request_block_reason(
+        CallerHost::new(context.origin_host.as_deref(), &context.headers),
+        forwarded_for::addresses(&context.headers).chain(std::iter::once(context.ip)),
+        edge_ip,
+    ) else {
+        return false;
+    };
+    with_canonical_log(|log| {
+        log.request_blocked_by = Some(reason);
+        log.edge_ip = edge_ip;
+    });
+    inc(
+        FLAG_REQUEST_BLOCKED_COUNTER,
+        &[("reason".to_string(), reason.as_str().to_string())],
+        1,
+    );
+    true
+}
+
 async fn process_request_inner(
     context: RequestContext,
 ) -> (Result<FlagsResponse, FlagError>, MetricsData) {
@@ -175,15 +207,7 @@ async fn process_request_inner(
             .unwrap_or_else(|| "disabled".to_string());
 
         // Populate canonical log with distinct_id, device_id, and anon_distinct_id
-        // anon_distinct_id uses same precedence as hash_key_override: top-level > person_properties
-        let anon_distinct_id_for_logging = request.anon_distinct_id.clone().or_else(|| {
-            request
-                .person_properties
-                .as_ref()
-                .and_then(|props| props.get("$anon_distinct_id"))
-                .and_then(|v| v.as_str())
-                .map(|s| s.to_string())
-        });
+        let anon_distinct_id_for_logging = request.extract_anon_distinct_id();
         let device_id = request.extract_device_id();
         with_canonical_log(|log| {
             log.distinct_id = Some(distinct_id_for_logging.clone());
@@ -193,7 +217,7 @@ async fn process_request_inner(
 
         tracing::debug!(
             "Authentication completed for distinct_id: {}",
-            distinct_id_for_logging
+            redact_secret_keys(&distinct_id_for_logging)
         );
 
         metrics_data.team_id = Some(team.id);
@@ -203,6 +227,17 @@ async fn process_request_inner(
         with_canonical_log(|log| log.team_id = Some(team.id));
 
         tracing::debug!("Team fetched: team_id={}", team.id);
+
+        // Compute auth status once to avoid repeated header parsing and allocation.
+        let is_internal = authentication::is_internal_request(&context);
+
+        // Before billing, so a blocked caller never counts toward the team's flags usage.
+        // Internal requests skip the check. Django calls from a private pod IP without an
+        // `Origin`, so a team that blocks a private range would see every flag off in its own
+        // PostHog app.
+        if !is_internal && refuse_by_request_lists(&context, &team) {
+            return Ok(FlagsResponse::minimal(context.request_id));
+        }
 
         // Early exit if flags are disabled
         let flags_response = if request.is_flags_disabled() {
@@ -234,10 +269,7 @@ async fn process_request_inner(
                     .await?
                 };
 
-                tracing::debug!("Distinct ID resolved: {}", distinct_id);
-
-                // Compute auth status once to avoid repeated header parsing and allocation.
-                let is_internal = authentication::is_internal_request(&context);
+                tracing::debug!("Distinct ID resolved: {}", redact_secret_keys(&distinct_id));
 
                 let override_defs = if is_internal {
                     request.override_flags_definitions.as_ref()
@@ -268,11 +300,7 @@ async fn process_request_inner(
                     let _phase = PhaseGuard::enter(Phase::Evaluate);
                     flags::evaluate_for_request(
                         &context.state,
-                        team.id,
-                        // Interpret naive datetime filter values in the team timezone so flag
-                        // evaluation matches HogQL/ClickHouse cohort membership.
-                        team.parsed_timezone(),
-                        team.property_matching_version.uses_explicit_matching(),
+                        &team,
                         distinct_id.clone(),
                         device_id.clone(),
                         filtered_flags.clone(),
@@ -280,7 +308,9 @@ async fn process_request_inner(
                         property_overrides.group_properties,
                         property_overrides.groups,
                         property_overrides.hash_key,
+                        property_overrides.known_absent,
                         context.request_id,
+                        context.request_entered_at,
                         request.is_flags_disabled(),
                         request.flag_keys.clone(),
                         Some(is_internal && context.meta.detailed_analysis.unwrap_or(false)),

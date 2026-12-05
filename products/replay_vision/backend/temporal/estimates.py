@@ -7,6 +7,7 @@ from temporalio import workflow
 from temporalio.common import RetryPolicy
 from temporalio.exceptions import ApplicationError
 
+from posthog.scheduling.jitter import deterministic_offset
 from posthog.temporal.common.base import PostHogWorkflow
 
 from products.replay_vision.backend.temporal.constants import (
@@ -30,8 +31,10 @@ if TYPE_CHECKING:
 
 # `activities` pulls in Django, which the workflow sandbox can't safely re-import.
 with workflow.unsafe.imports_passed_through():
-    from products.replay_vision.backend.temporal.activities import (
+    from products.replay_vision.backend.temporal.activities.list_stale_scanner_estimates import (
         list_stale_scanner_estimates_activity,
+    )
+    from products.replay_vision.backend.temporal.activities.refresh_scanner_estimate import (
         refresh_scanner_estimate_activity,
     )
 
@@ -93,5 +96,6 @@ async def create_replay_vision_estimates_schedule(client: "Client") -> None:
         workflow_id=ESTIMATES_WORKFLOW_ID,
         inputs=RefreshScannerEstimatesInputs(),
         interval=ESTIMATES_REFRESH_INTERVAL,
+        offset=deterministic_offset(ESTIMATES_SCHEDULE_ID, ESTIMATES_REFRESH_INTERVAL),
         execution_timeout=ESTIMATES_EXECUTION_TIMEOUT,
     )

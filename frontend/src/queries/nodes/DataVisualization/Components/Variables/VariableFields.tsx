@@ -14,11 +14,12 @@ import { useOnMountEffect } from 'lib/hooks/useOnMountEffect'
 import { LemonField } from 'lib/lemon-ui/LemonField'
 import { CodeEditorResizeable } from 'lib/monaco/CodeEditorResizable'
 import { cn } from 'lib/utils/css-classes'
+
 import {
     POSTHOG_WAREHOUSE,
     connectionSelectorLogic,
     getConnectionOptionLabel,
-} from 'scenes/data-warehouse/editor/connectionSelectorLogic'
+} from 'products/data_warehouse/frontend/shared/logics/connectionSelectorLogic'
 
 import {
     BooleanVariable,
@@ -29,6 +30,7 @@ import {
     Variable,
     VariableType,
 } from '../../types'
+import { useListVariableOptions } from './useListVariableOptions'
 import { VariableCalendar } from './VariableCalendar'
 import {
     RelativeDateUnit,
@@ -140,13 +142,12 @@ export const ListVariableSelect = ({
     selectedValues = getListVariableSelectedValues(variable),
     size,
 }: ListVariableSelectProps): JSX.Element => {
-    const logic = variableValuesLogic({ variable, loadOnMount })
-    const { loadVariableOptions } = useActions(logic)
-    const { requestedValuesQueryKey, variableOptions, variableOptionsError, variableOptionsLoading } = useValues(logic)
-    const isCurrentQuery = requestedValuesQueryKey === getValuesQueryKey(variable)
-    const options =
-        variable.values_query == null ? getStaticVariableOptions(variable) : isCurrentQuery ? variableOptions : []
-    const currentError = isCurrentQuery ? variableOptionsError : null
+    const {
+        options,
+        error: currentError,
+        loading: variableOptionsLoading,
+        reload: reloadOptions,
+    } = useListVariableOptions(variable, loadOnMount)
 
     return (
         <LemonInputSelect
@@ -173,7 +174,7 @@ export const ListVariableSelect = ({
                     : variable.values_query?.trim()
                       ? {
                             children: 'Reload options',
-                            onClick: () => loadVariableOptions(variable),
+                            onClick: reloadOptions,
                             loading: variableOptionsLoading,
                         }
                       : undefined
@@ -345,7 +346,7 @@ export const ListVariableFields = ({
     )
 }
 
-const RELATIVE_DATE_UNITS: Array<{ value: RelativeDateUnit; label: string }> = [
+export const RELATIVE_DATE_UNITS: Array<{ value: RelativeDateUnit; label: string }> = [
     { value: 'h', label: 'hours' },
     { value: 'd', label: 'days' },
     { value: 'w', label: 'weeks' },
@@ -363,8 +364,10 @@ export const DateField = ({
     onApply?: (value: string) => void
     className?: string
 }): JSX.Element => {
-    const isRelative = isRelativeDateValue(variable.default_value)
-    const relativeValue = parseRelativeDateValue(variable.default_value) ?? { amount: 0, unit: 'd' as RelativeDateUnit }
+    const defaultValue = variable.default_value ?? ''
+    const isRelative = isRelativeDateValue(defaultValue)
+    const relativeValue = parseRelativeDateValue(defaultValue) ?? { amount: 0, unit: 'd' as RelativeDateUnit }
+    const fixedDate = dayjs(defaultValue)
 
     return (
         <div className={cn('flex flex-col gap-2', className)}>
@@ -411,8 +414,8 @@ export const DateField = ({
                 </div>
             ) : (
                 <VariableCalendar
-                    value={dayjs(variable.default_value)}
-                    rawValue={variable.default_value}
+                    value={fixedDate.isValid() ? fixedDate : null}
+                    rawValue={defaultValue}
                     updateVariable={(date) => {
                         updateVariable({ ...variable, default_value: date })
                         onApply?.(date)
@@ -420,9 +423,7 @@ export const DateField = ({
                 />
             )}
             {isRelative && (
-                <span className="text-xs text-secondary">
-                    Current value: {formatRelativeDateValue(variable.default_value)}
-                </span>
+                <span className="text-xs text-secondary">Current value: {formatRelativeDateValue(defaultValue)}</span>
             )}
         </div>
     )

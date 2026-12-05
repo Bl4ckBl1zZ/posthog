@@ -1,7 +1,7 @@
 from datetime import timedelta
 from typing import Literal
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import BaseTest
 from unittest.mock import patch
 
@@ -122,8 +122,7 @@ class TestActivityLogsSqlRestrictions(BaseTest):
         self.assertIn(activities, bound)
 
     def test_loop_rows_are_hidden_entirely(self):
-        # The viewset allows loops per user from live RBAC. No system.loops table exists to defer
-        # that to, so SQL drops the scope rather than leak another user's personal loop config.
+        # Matches the viewset: legacy loop rows can hold another user's personal loop config.
         self._set_audit_logs_feature(limit=30, unit="days")
 
         hogql, _ = self._print(dialect="hogql")
@@ -161,6 +160,32 @@ class TestActivityLogsSqlRestrictions(BaseTest):
 
         self.assertIn("NOT(equals(scope, 'Canvas'))", hogql)
         self.assertNotIn("canvases", hogql)
+
+    def test_board_rows_are_limited_to_readable_boards(self):
+        # Boards share the Dashboard scope, so only rows marked as boards defer to the boards table.
+        self._set_audit_logs_feature(limit=30, unit="days")
+
+        hogql, _ = self._print(dialect="hogql")
+
+        self.assertIn("equals(JSONExtractString(detail, 'type'), 'dashboard_v2')", hogql)
+        self.assertIn("notIn(item_id, (SELECT toString(id) FROM _dashboard_v2_boards", hogql)
+
+    def test_board_rows_are_dropped_when_dashboards_are_denied(self):
+        self.organization.available_product_features = [
+            {"key": "audit_logs", "name": "Audit logs", "limit": 30, "unit": "days"},
+            {"key": AvailableFeature.ACCESS_CONTROL, "name": "Access control"},
+        ]
+        self.organization.save()
+        self.organization_membership.level = OrganizationMembership.Level.MEMBER
+        self.organization_membership.save()
+        AccessControl.objects.create(team=self.team, resource="dashboard", access_level="none")
+
+        hogql, _ = self._print(dialect="hogql")
+
+        self.assertIn(
+            "NOT(and(equals(scope, 'Dashboard'), equals(JSONExtractString(detail, 'type'), 'dashboard_v2')))", hogql
+        )
+        self.assertNotIn("_dashboard_v2_boards", hogql)
 
     def test_printing_a_query_without_activity_logs_costs_no_extra_query(self):
         # The organization load is lazy: an ordinary HogQL query must not pay a Postgres round trip.
@@ -219,7 +244,7 @@ class TestActivityLogsCacheKey(BaseTest):
     def test_cache_key_varies_with_the_retention_window(self):
         # A cache hit returns before the printer applies the floor, so without this a result cached
         # on a longer plan keeps serving rows the organization is no longer entitled to read.
-        with freeze_time("2026-08-14T10:30:00Z"):
+        with time_machine.travel("2026-08-14T10:30:00Z", tick=False):
             wide = self._payload(limit=365, unit="days")
             narrow = self._payload(limit=30, unit="days")
 
@@ -274,11 +299,11 @@ class TestActivityLogsCacheKey(BaseTest):
         ]
         self.organization.save()
 
-        with freeze_time("2026-08-14T10:30:00Z"):
+        with time_machine.travel("2026-08-14T10:30:00Z", tick=False):
             earlier = get_query_runner(
                 HogQLQuery(query="SELECT id FROM system.activity_logs"), team=self.team, user=self.user
             ).get_cache_key()
-        with freeze_time("2026-08-14T11:30:00Z"):
+        with time_machine.travel("2026-08-14T11:30:00Z", tick=False):
             later = get_query_runner(
                 HogQLQuery(query="SELECT id FROM system.activity_logs"), team=self.team, user=self.user
             ).get_cache_key()

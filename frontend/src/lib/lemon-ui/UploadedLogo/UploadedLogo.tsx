@@ -1,10 +1,17 @@
 import clsx from 'clsx'
-import React, { useState } from 'react'
+import React, { Suspense, lazy, useState } from 'react'
 
+import { useQuillSurface } from 'lib/ui/QuillSurface/quillSurfaceContext'
 import { backendAssetUrl } from 'lib/utils/apiHost'
+import { retryImport } from 'lib/utils/retryImport'
 
 import { LemonSkeleton } from '../LemonSkeleton'
 import { Lettermark } from '../Lettermark'
+
+// This file ships on every logged-in page, and quill must load only where a page turns it on.
+const QuillUploadedLogo = lazy(() =>
+    retryImport(() => import('./QuillUploadedLogo')).then((m) => ({ default: m.QuillUploadedLogo }))
+)
 
 export interface UploadedLogoProps {
     name: string
@@ -26,20 +33,35 @@ export const UploadedLogo = React.forwardRef<HTMLDivElement, UploadedLogoProps>(
     ref
 ) {
     const [isLoadingImage, setIsLoadingImage] = useState(true)
+    const quillSurface = useQuillSurface()
+    const imageSrc = mediaId
+        ? mediaId.startsWith('data:')
+            ? mediaId
+            : backendAssetUrl(`/uploaded_media/${mediaId}`)
+        : null
+
+    if (quillSurface) {
+        return (
+            <Suspense fallback={null}>
+                <QuillUploadedLogo
+                    name={name}
+                    entityId={entityId}
+                    imageSrc={imageSrc}
+                    size={size}
+                    outlinedLettermark={outlinedLettermark}
+                />
+            </Suspense>
+        )
+    }
 
     if (!mediaId) {
-        if (typeof entityId === 'string') {
-            // A whole UUID doesn't fit into the JS number type, so for simplicity
-            // just using the last 4 bytes of the UUID as the entity ID
-            entityId = parseInt(entityId.split('-').at(-1)!, 16)
-        }
         return <Lettermark index={entityId} name={name} size={size} outlined={outlinedLettermark} />
     }
 
     return (
         <div
             className={clsx(
-                'relative flex overflow-hidden select-none',
+                'relative flex shrink-0 overflow-hidden select-none',
                 size === 'xlarge'
                     ? 'size-16 rounded before:absolute before:inset-0 before:border before:rounded'
                     : size === 'medium'
@@ -53,7 +75,7 @@ export const UploadedLogo = React.forwardRef<HTMLDivElement, UploadedLogoProps>(
             {isLoadingImage && <LemonSkeleton className="absolute inset-0" />}
             <img
                 className="size-full object-cover"
-                src={mediaId.startsWith('data:') ? mediaId : backendAssetUrl(`/uploaded_media/${mediaId}`)}
+                src={imageSrc ?? undefined}
                 alt="Uploaded logo"
                 onError={() => setIsLoadingImage(false)}
                 onLoad={() => setIsLoadingImage(false)}

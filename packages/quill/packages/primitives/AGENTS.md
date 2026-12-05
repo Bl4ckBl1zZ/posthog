@@ -22,6 +22,10 @@ function App() {
 
 For RTL apps, wrap with `DirectionProvider` (re-exported from Base UI) — directional pieces (Collapsible chevrons, menu alignment) read it via `useDirection`.
 
+Every workspace package that imports a quill package lists that exact package in its own `package.json` `dependencies`, for example `"@posthog/quill": "workspace:*"` in `products/<name>/package.json`.
+pnpm links only the packages a workspace declares, so an undeclared import fails in Vite with `Failed to resolve import`, even when another quill package is declared there.
+Run `pnpm install` after you add one, and commit the `pnpm-lock.yaml` change with it.
+
 ---
 
 ## The `render` prop
@@ -45,6 +49,8 @@ Only use the self-closing pattern when you need full control over the element an
 
 Base UI automatically merges event handlers, aria attributes, and `data-*` state onto the rendered element.
 
+Every primitive that renders an element forwards its ref, so any of them can be a `render` target and triggers nest in either order: `<TooltipTrigger render={<DropdownMenuTrigger render={<Button />} />}>`.
+
 ---
 
 ## Choosing a component
@@ -64,7 +70,11 @@ Pick by intent, not appearance. Each cluster below lists the discriminating ques
 | Combobox     | Pick one or many values from a long/dynamic list, with search. Multi-select renders chips                 | Action menus                                |
 | Autocomplete | Search-first text input with suggestions where the typed text itself is the value                         | Constrained choices — use Select/Combobox   |
 
-For a custom menu-like list inside a Popover (when DropdownMenu's open/close semantics don't fit), use `Item variant="menuItem"` with `ItemMenuItem`/`ItemCheckbox`/`ItemRadio` — don't restyle Buttons into menu rows. `MenuLabel` is the shared section-label primitive the menu families render internally (DropdownMenuLabel, ComboboxLabel); it's exported for these custom menu-like lists.
+To search a menu's rows, wrap `DropdownMenu` or `DropdownMenuSub` in `DropdownMenuFilterProvider`, then add `DropdownMenuInput` and `DropdownMenuEmpty`, and put the rows in `DropdownMenuList`. Base UI marks this API as a preview.
+
+For a custom menu-like list inside a Popover (when DropdownMenu's open/close semantics don't fit), use `Item variant="menuItem"` with `ItemMenuItem`/`ItemCheckbox`/`ItemRadio` — don't restyle Buttons into menu rows. Inside quill, a primitive that renders a Button as a list row passes `size="row"` rather than pinning width, weight and text size per caller. `MenuLabel` is the shared section-label primitive the menu families render internally (DropdownMenuLabel, ComboboxLabel); it's exported for these custom menu-like lists.
+
+Every menu-like list marks its active row the same way: the row that keyboard input or a filter would act on (`data-highlighted`) gets a ring, and a row under the pointer gets the plain hover fill. Don't override this per component. A custom list built from `ItemMenuItem`, such as a type-ahead whose keys stay in an editor, sets `data-highlighted` on its active row itself.
 
 ### Disclosure
 
@@ -85,32 +95,47 @@ For a custom menu-like list inside a Popover (when DropdownMenu's open/close sem
 | Dialog      | Modal, blocking flow — focused forms, multi-step content. `size="wide"`/`"full"` for big content                                        |
 | AlertDialog | Confirmation that must be resolved — destructive/irreversible actions. Backdrop clicks never dismiss, no X button, `role="alertdialog"` |
 | Drawer      | Mobile-first slide-up sheet; touch contexts                                                                                             |
+| Credenza    | A Dialog on a wide viewport and a bottom Drawer on a phone, from one set of parts. Lives in `@posthog/quill-components`                 |
 | Popover     | Non-modal panel anchored to a trigger, with interactive content (filters, pickers)                                                      |
 | Tooltip     | Hover-only text hint; never interactive content, never essential information                                                            |
 | Toast       | Async outcome notification (`toast.success({ title })`) — fire and forget                                                               |
 
+Toast vs Callout: a toast reports an outcome and goes away; a Callout stays in the layout next to the content it is about.
+
 ### Status and labels
 
-| Component | Use when                                                                   |
-| --------- | -------------------------------------------------------------------------- |
-| Badge     | Semantic status text — variants info/warning/success/completed/destructive |
-| Chip      | Removable token (selected tags, active filters) — pair with ChipClose      |
-| Dot       | Tiny presence/status indicator next to text; `pulse` for live state        |
-| Kbd       | Keyboard shortcut display, with KbdGroup for combos                        |
+| Component | Use when                                                                                                     |
+| --------- | ------------------------------------------------------------------------------------------------------------ |
+| Badge     | Semantic status text — variants info/warning/success/completed/destructive                                   |
+| Callout   | Static inline message on the page (warning above a form, error after a failed load) — replaces `LemonBanner` |
+| Chip      | Removable token (selected tags, active filters) — pair with ChipClose                                        |
+| Dot       | Tiny presence/status indicator next to text; `pulse` for live state                                          |
+| Kbd       | Keyboard shortcut display, with KbdGroup for combos                                                          |
 
 ### Form controls
 
-| Component   | Use when                                                                          |
-| ----------- | --------------------------------------------------------------------------------- |
-| Checkbox    | Independent on/off choices submitted with a form                                  |
-| Switch      | Setting that takes effect immediately (no submit)                                 |
-| RadioGroup  | One-of-few where all options should be visible (≤ ~5)                             |
-| Select      | One-of-many where options can hide behind a trigger                               |
-| Toggle      | Pressed/unpressed tool state (e.g. bold); ToggleGroup for exclusive or multi sets |
-| NumberField | Numeric input with increment/decrement; Slider when the range matters visually    |
-| Textarea    | Multi-line free text — a styled `<textarea>`, same conventions as Input           |
+| Component   | Use when                                                                                                                          |
+| ----------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Checkbox    | Independent on/off choices submitted with a form                                                                                  |
+| Switch      | Setting that takes effect immediately (no submit)                                                                                 |
+| RadioGroup  | One-of-few where all options should be visible (≤ ~5)                                                                             |
+| Select      | One-of-many where options can hide behind a trigger                                                                               |
+| Toggle      | Pressed/unpressed tool state (e.g. bold); ToggleGroup for exclusive or multi sets. In a row of tools, use `ToolbarButton pressed` |
+| NumberField | Numeric input with increment/decrement; Slider when the range matters visually                                                    |
+| Textarea    | Multi-line free text — a styled `<textarea>`, same conventions as Input                                                           |
 
 Always wrap form controls in `Field` (see Composition Patterns below).
+
+To disable a control, pass `disabledReason`, not `disabled`. It disables the control and shows the reason in a tooltip that a keyboard user can also reach. These take it: `Button`, every menu item, `ComboboxItem`, `Checkbox`, `Switch`, `RadioGroupItem`, `ToggleGroupItem`, `SelectTrigger`, `SelectItem`, `NumberFieldRoot`, `Slider`, `ComboboxInput`, `ComboboxChips`, `Input`, `InputGroupInput` and `Textarea`. Never hand-wrap a disabled control in a Tooltip.
+
+- `Checkbox`, `Switch` and `RadioGroupItem` also describe themselves with the reason (`aria-describedby` on hidden text), because screen readers and touch never see a tooltip.
+- A choice card (a `FieldLabel` wrapping a `Field` with the control) takes `disabledReason` on the `FieldLabel`, not the control. The whole card shows the tooltip and joins the tab order, and the control inside disables itself and takes the same description. Write the reason once.
+- `SelectTrigger` passes the reason to its Button, which stays focusable. A `render` that replaces that Button takes its own `disabledReason`.
+- `NumberFieldRoot`, `Slider`, `ComboboxInput` (its input group) and `ComboboxChips` show the tooltip on the whole field, which joins the tab order while the reason is set.
+- `ComboboxChips` also disables its `ComboboxChipsInput` and each chip's remove button.
+- `Input`, `InputGroupInput` and `Textarea` turn read-only with `aria-disabled` instead of natively disabled, so they keep the pointer and their place in the tab order. A read-only field is still submitted with its form.
+- `InputGroupInput` dims its whole `InputGroup`.
+- `SelectItem` opens its reason beside the row. Arrow keys skip a disabled item, so the reason is hover-only.
 
 For a run of questions asked one at a time — an agent needing a few decisions before it can carry on — use `Questionnaire` rather than stacking Fields yourself; it owns the ordering, progress, validation, and navigation. See its section below.
 
@@ -121,6 +146,7 @@ For a run of questions asked one at a time — an agent needing a few decisions 
 | Heading   | Section/page titles — sizes 2xl/xl/lg/base/sm, semantic level via `render={<h1 />}` decoupled from size |
 | Text      | Body copy — sizes lg/base/sm/xs/xxs, variants default/muted/destructive, weights normal/medium/semibold |
 | Label     | `<label>` bound to a control; inside forms prefer FieldLabel                                            |
+| Highlight | A marker-pen tint on a few words of a heading or sentence, for emphasis; `animate` draws it in          |
 
 Don't hand-roll `<p className="text-xs text-muted-foreground">` when `<Text size="xs" variant="muted">` exists.
 
@@ -132,21 +158,22 @@ Don't hand-roll `<p className="text-xs text-muted-foreground">` when `<Text size
 
 ## Component Catalog
 
-| Component    | Variants                                                 | Sizes                                                | Notes                                                                                                                  |
-| ------------ | -------------------------------------------------------- | ---------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------- |
-| Button       | default, primary, outline, destructive, link, link-muted | default, xs, sm, lg, icon, icon-xs, icon-sm, icon-lg | `loading` overlays a centered spinner and disables the button (width stays stable)                                     |
-| Badge        | default, info, destructive, warning, success, completed  | —                                                    | Semantic status                                                                                                        |
-| Toggle       | default, outline                                         | default, sm, lg, icon                                |                                                                                                                        |
-| Chip         | outline                                                  | sm                                                   | Use with ChipClose                                                                                                     |
-| Separator    | —                                                        | —                                                    | orientation: horizontal/vertical                                                                                       |
-| Spinner      | —                                                        | —                                                    | SVG, accepts svg props                                                                                                 |
-| Skeleton     | —                                                        | —                                                    | Pulsing placeholder div                                                                                                |
-| SkeletonText | —                                                        | —                                                    | lines, minWidth, maxWidth                                                                                              |
-| Progress     | —                                                        | —                                                    | value: 0-100                                                                                                           |
-| Slider       | —                                                        | —                                                    | value, min, max                                                                                                        |
-| Avatar       | —                                                        | lg, default, sm, xs                                  | Compose `Avatar > AvatarImage + AvatarFallback`; image errors fall back to initials/icon                               |
-| ChatGlobe    | —                                                        | —                                                    | Sweeping globe for "browsing the web"; sizes from its container. Still globe under reduced motion                      |
-| AvatarGroup  | —                                                        | default, sm, xs                                      | Row of Avatars; `stacked` overlaps + spreads on hover (no reflow), `reverse` spreads left; `size` forwards to children |
+| Component    | Variants                                                                                                  | Sizes                                                             | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
+| ------------ | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Button       | default, primary, secondary, outline, destructive, destructive-outline, link, link-foreground, link-muted | default, xs, sm, lg, icon, icon-xs, icon-sm, icon-lg, row, inline | `loading` overlays a centered spinner and disables the button (width stays stable). `row` is the full-width, regular-weight list row that menu, combobox and autocomplete items render. `inline` is a link inside a sentence: no height or padding, and it inherits the sentence's font size and line height. `tooltip` adds a hover and focus tooltip. `indicator="default"` puts a dot on the top-right corner for something waiting behind the button (`"warning"` or `"destructive"` for a problem); say what it means in the `aria-label`, and set `--quill-button-indicator-ring` when the button sits off the app background. `disabledReason` disables the button and shows the reason in that tooltip. A `render` that carries a link destination (`to`, `href`) or is a non-button element turns off `nativeButton` by itself; a disabled button drops that destination. |
+| Badge        | default, info, destructive, warning, success, completed                                                   | —                                                                 | Semantic status                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Toggle       | default, outline                                                                                          | default, sm, lg, icon                                             | The selected `ToggleGroupItem` sits on a brand-color (`--primary`) shelf, so a column of groups shows which item is on at a glance. `ToggleGroupItem` takes `disabledReason`, which disables the item and shows the reason in a tooltip on hover. Arrow keys in a `ToggleGroup` skip disabled items, so the reason is hover-only.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| Chip         | outline                                                                                                   | sm                                                                | Use with ChipClose                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| Separator    | —                                                                                                         | —                                                                 | orientation: horizontal/vertical                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
+| Spinner      | —                                                                                                         | —                                                                 | SVG, accepts svg props                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| Skeleton     | —                                                                                                         | —                                                                 | Pulsing placeholder div                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| SkeletonText | —                                                                                                         | —                                                                 | lines, minWidth, maxWidth                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| Progress     | —                                                                                                         | —                                                                 | value: 0-100                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| Slider       | —                                                                                                         | —                                                                 | value, min, max                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| Avatar       | —                                                                                                         | lg, default, sm, xs                                               | Compose `Avatar > AvatarImage + AvatarFallback`; image errors fall back to initials/icon                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ChatGlobe    | —                                                                                                         | —                                                                 | Sweeping globe for "browsing the web"; sizes from its container. Still globe under reduced motion                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| AvatarGroup  | —                                                                                                         | default, sm, xs                                                   | Row of Avatars; `stacked` overlaps + spreads on hover (no reflow), `reverse` spreads left; `size` forwards to children                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| IconStack    | —                                                                                                         | —                                                                 | Fanned colored icon tiles (`IconStackItem`, `color` per product, grey default); spreads on hover. The Empty icon, or a trailing set of items after text                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            |
 
 ---
 
@@ -178,7 +205,7 @@ Cards can contain Items — use `ItemGroup` inside `CardContent` for a card with
       <FieldLabel>Members</FieldLabel>
       <ItemGroup combined>
         <Item
-          variant="pressable"
+          variant="outline"
           render={
             // eslint-disable-next-line react/forbid-elements
             <a href="#">
@@ -193,7 +220,7 @@ Cards can contain Items — use `ItemGroup` inside `CardContent` for a card with
           }
         />
         <Item
-          variant="pressable"
+          variant="outline"
           render={
             // eslint-disable-next-line react/forbid-elements
             <a href="#">
@@ -240,6 +267,8 @@ Stack cards with merged borders:
   <Card>...</Card>
 </CardGroup>
 ```
+
+A list of clickable rows is a `CardGroup` of `Card size="sm"`, each holding one full-width `<button>` or `<a>` (Item has no clickable variant). Put `p-0` on the Card and the padding, `hover:bg-fill-hover` and an inset focus ring on the button, so the whole row is the target. Give the text column `min-w-0 flex-1` so long titles truncate instead of pushing trailing badges onto a new line. See the `ClickableRows` story in `card-group.stories.tsx`.
 
 `size="sm"` tightens the card's gap + block padding (`0.75rem`). `flush` lets a full-bleed child (a `Table`, a chart) run corner to corner: it drops the card's section gap + bottom padding and the `CardContent`'s inline padding, while the header keeps its own padding + divider. Use it instead of hand-writing `gap-0 pb-0` on the Card and `p-0` on the CardContent.
 
@@ -315,6 +344,25 @@ Grouped fields with fieldset:
 </InputGroup>
 ```
 
+`InputGroupInput`'s `placeholder` also takes a node, for a hint with markup or motion that a native placeholder can't hold.
+The node covers the input's own box with the input's padding, so it starts where the caret sits whatever the addons do, and hides once the input has a value.
+It is visual only, so give the input an `aria-label`.
+
+A rich text editor works as the control too: put its `contenteditable` element (TipTap's `EditorContent`, for example) where the input would go.
+The group draws its focus ring around it, and a click on an addon's empty space focuses it, the same as for an input.
+The editor's own padding and height are the caller's, because the group's control padding only reaches `InputGroupInput` and `InputGroupTextarea`.
+
+```tsx
+<InputGroupInput
+  aria-label="Search"
+  placeholder={
+    <>
+      Search… try <span className="font-medium">is:dashboard</span>
+    </>
+  }
+/>
+```
+
 ### Checkbox / Switch
 
 ```tsx
@@ -329,7 +377,17 @@ Grouped fields with fieldset:
 </div>
 ```
 
+For a select-all over a partly selected list, pass `indeterminate`: the box fills like a checked one and shows a minus instead of a check.
+
 Switch has sizes: `<Switch size="sm" />` or `<Switch size="default" />`
+
+`disabledReason` on a Checkbox, Switch or `RadioGroupItem` disables it and shows the reason in a tooltip.
+When the control has a disabled reason, pass its label as `children` rather than as a sibling `Label`. For a choice card, put `disabledReason` on the card's `FieldLabel` instead (see Form controls). The label then wraps the control and opens the tooltip too, so hovering the text explains why it is off. A sibling `Label` stays outside the tooltip.
+
+```tsx
+<Checkbox disabledReason="Add a phone number to get SMS alerts">Text me when an alert fires</Checkbox>
+<Switch disabledReason="Only admins can change this">Autocapture</Switch>
+```
 
 ### Select
 
@@ -352,7 +410,11 @@ Switch has sizes: `<Switch size="sm" />` or `<Switch size="default" />`
 
 Small trigger: `<SelectTrigger size="sm">`
 
-Attached panel outside the popup: pass `popupSibling` on `SelectContent` — rendered in the positioner beside the popup, outside its overflow and scroll mask; position it absolute so it never resizes the option list.
+Disabled with a reason: `<SelectTrigger disabledReason="Only admins can change this">`
+
+A disabled option with a reason: `<SelectItem value="daily" disabledReason="Upgrade to sync daily">`
+
+Attached panel outside the popup: pass `popupSibling` on `SelectContent` — rendered in a wrapper that covers the popup's box, outside its overflow and scroll mask; position it absolute against that box.
 
 ### Combobox (searchable select)
 
@@ -371,6 +433,34 @@ Attached panel outside the popup: pass `popupSibling` on `SelectContent` — ren
   </ComboboxContent>
 </Combobox>
 ```
+
+A Combobox in a `DropdownMenuSubContent` takes `inline` and no `ComboboxContent`: the submenu is its popup, and its items keep the check mark's gutter. `ComboboxItem` takes `tooltip` and `disabledReason` like the menu items. Never hand-wrap a disabled `ComboboxItem` in a Tooltip. Pass `action` on a row that runs an action instead of picking a value, such as "New project": it is never selected, so it drops the check mark's gutter. The selection check in `Combobox` and `Select` takes lucide's stroke of 2. An app whose row icons draw thinner lines sets `--quill-indicator-stroke-width` to match them.
+
+A button that opens the popup, with `ComboboxInput` inside `ComboboxContent`: render the button through `ComboboxTrigger` and anchor the popup to it. Never open the popup from the button's `onClick`, because the Combobox then does not know the button is its trigger: the button gets no `aria-expanded` and does not stay pressed while the popup is open. `ComboboxTrigger` appends the chevron, so never add `SelectTriggerIcon` to the button. Pass `showChevron={false}` only for a button that shows no chevron, such as an "Add" button.
+
+```tsx
+<Combobox items={items} open={open} onOpenChange={setOpen}>
+  <ComboboxTrigger ref={triggerRef} render={<Button variant="outline" />}>
+    {value ?? 'Select framework'}
+  </ComboboxTrigger>
+  <ComboboxContent anchor={triggerRef}>
+    <ComboboxInput placeholder="Search..." showTrigger={false} />
+    <ComboboxList>
+      {(item: string) => (
+        <ComboboxItem key={item} value={item}>
+          {item}
+        </ComboboxItem>
+      )}
+    </ComboboxList>
+  </ComboboxContent>
+</Combobox>
+```
+
+Something attached to the popup's edge, such as a resize handle: pass `popupSibling` on `ComboboxContent`, as on `SelectContent`. It renders in a wrapper that covers the popup's box, outside the popup's overflow, so it can sit across the edge. Position it absolute against that box.
+
+The sibling's wrapper fades it in after the popup opens and hides it on the first frame of the close. Never add open or close timing classes to a sibling.
+
+A `ComboboxItem` takes `description` for a muted second line, laid out like a described `DropdownMenuItem`. A highlighted Combobox or Autocomplete item paints its content in the foreground color. Put `data-keep-color` on a child that must keep its own color, such as a colored product icon.
 
 Multi-select with chips:
 
@@ -409,7 +499,9 @@ The typed text is the value; items are suggestions. Pass `items` to the root and
 </Autocomplete>
 ```
 
-Grouped items: pass `items={[{ label, items }]}` shapes, render `AutocompleteGroup items={group.items}` > `AutocompleteLabel` + `AutocompleteCollection` inside `AutocompleteList`. To anchor the popup to an external trigger, pass `anchor={triggerRef}` to `AutocompleteContent`.
+Grouped items: pass `items={[{ label, items }]}` shapes, render `AutocompleteGroup items={group.items}` > `AutocompleteLabel` + `AutocompleteCollection` inside `AutocompleteList`. To open the popup from a button, render the button through `AutocompleteTrigger` (`render={<Button />}`) and pass its ref as `anchor` to `AutocompleteContent`, as with Combobox.
+
+A grid of choices, such as an emoji picker: set `grid` on `Autocomplete` and put each row of items in an `AutocompleteRow`. The arrow keys then move across a row and up and down between rows. Items in a row size to their content, so give each one a fixed-size `render`, such as `render={<Button size="icon-lg" />}`. To show the list without a popup, inside a Popover, pass `inline` and `open`, and render `AutocompleteInput` and `AutocompleteList` with no `AutocompleteContent`. The input then takes the same padded search header it has in a popup. A list that filters on its own data passes `filter={null}` and the filtered rows as `items`.
 
 ### Dialog
 
@@ -432,6 +524,8 @@ Grouped items: pass `items={[{ label, items }]}` shapes, render `AutocompleteGro
 
 Hide close button: `<DialogContent showCloseButton={false}>`
 
+Style the backdrop of one dialog with `overlayClassName`, for example a darker backdrop for a one-off announcement. Keep the backdrop's `[data-starting-style]` and `[data-ending-style]` opacity at 0 so it still fades.
+
 `DialogBody` defaults its `render` to a `ScrollArea` (scroll shadows and a pinned footer for free).
 To style the scrollable viewport (`data-slot="scroll-area-viewport"`), pass `viewportClassName`.
 For example, drop the default `1rem` viewport padding for full-bleed content: `<DialogBody viewportClassName="p-0">`.
@@ -439,6 +533,8 @@ For example, drop the default `1rem` viewport padding for full-bleed content: `<
 ### Alert Dialog (must-resolve confirmation)
 
 Same shell as Dialog (shared `quill-dialog__*` styles) but `role="alertdialog"`, always modal, backdrop clicks never dismiss, and no X button — the user must pick an action (or Esc). Use for destructive/irreversible confirmations; put Cancel first so it takes initial focus.
+
+**The confirm button in an alert dialog footer is `destructive-outline`.** It carries the same red fill as `destructive`; the border is the whole difference. In a footer that border pairs it with the `outline` Cancel beside it, so the two read as one row of choices rather than a warning sitting next to a button. Keep `destructive` for the trigger out in the app and for `variant="destructive"` menu items, where a borderless fill stands out among neutral controls.
 
 ```tsx
 <AlertDialog>
@@ -450,7 +546,7 @@ Same shell as Dialog (shared `quill-dialog__*` styles) but `role="alertdialog"`,
     </AlertDialogHeader>
     <AlertDialogFooter>
       <AlertDialogClose render={<Button variant="outline" />}>Cancel</AlertDialogClose>
-      <AlertDialogClose render={<Button variant="destructive" />}>Delete</AlertDialogClose>
+      <AlertDialogClose render={<Button variant="destructive-outline" />}>Delete</AlertDialogClose>
     </AlertDialogFooter>
   </AlertDialogContent>
 </AlertDialog>
@@ -466,14 +562,17 @@ Same shell as Dialog (shared `quill-dialog__*` styles) but `role="alertdialog"`,
       <DrawerTitle>Title</DrawerTitle>
       <DrawerDescription>Description</DrawerDescription>
     </DrawerHeader>
-    {/* content */}
+    <DrawerBody>{/* content */}</DrawerBody>
     <DrawerFooter>
-      <Button>Submit</Button>
       <DrawerClose render={<Button variant="outline" />}>Cancel</DrawerClose>
+      <Button variant="primary">Submit</Button>
     </DrawerFooter>
   </DrawerContent>
 </Drawer>
 ```
+
+`DrawerBody` works like `DialogBody`: a `ScrollArea` that takes the height the header and footer leave, with `viewportClassName` and `render`.
+`DrawerFooter` stacks its buttons in reverse, so write Cancel first and the main action last, as in a `DialogFooter`. The main action shows on top.
 
 ### Dropdown Menu
 
@@ -501,6 +600,20 @@ Same shell as Dialog (shared `quill-dialog__*` styles) but `role="alertdialog"`,
 ```
 
 Destructive items (`variant="destructive"` on DropdownMenuItem/ContextMenuItem/MenubarItem) forward straight to Button's `destructive` variant, so a delete row in a menu reads exactly like a standalone destructive Button: a red fill at rest, brighter on hover or keyboard highlight. The item owns that mapping — don't pass a Button variant through `render` to restyle a menu item.
+
+A row with a second line takes `description`; the row grows to fit, and the description lines up past a leading icon. Mark a trailing icon with `data-icon="inline-end"`, or the description indents as if the icon led the row. Any item, sub trigger, checkbox or radio item takes `tooltip` and `disabledReason`; both open beside the row, and `disabledReason` also disables it. A disabled row ignores the pointer, so don't hand-wrap it in a Tooltip yourself.
+
+```tsx
+<DropdownMenuItem description="Start from an empty folder">
+  <FolderIcon />
+  New folder
+</DropdownMenuItem>
+<DropdownMenuItem variant="destructive" disabledReason="Only owners can delete this folder">
+  Delete
+</DropdownMenuItem>
+```
+
+The popup sizes to its longest row, never narrower than its trigger and never wider than the space on screen. Don't set a width on `DropdownMenuContent` unless the content needs a fixed one.
 
 Checkbox/radio items:
 
@@ -571,15 +684,15 @@ Vertical: `<Tabs orientation="vertical">`
 </Collapsible>
 ```
 
-Icon-only trigger — only the chevron toggles, so the label can be its own button/link and the row can carry trailing content; composes with `variant="folder"` for sidebar trees. Inside `CollapsibleHeader` the trigger overlays the row's start, so give the full-width label button `ps-6` to clear it — hovering anywhere then highlights the whole row while the chevron stays its own click target. An optional `icon` shows at rest and swaps to the chevron when the row is hovered or the trigger focused. The chevron mirrors in RTL; use `ms-auto` (not `ml-auto`) for trailing content. Trigger children become the screen-reader label:
+Icon-only trigger — only the chevron toggles, so the label can be its own button/link and the row can carry trailing content; composes with `variant="folder"` for sidebar trees. Inside `CollapsibleHeader` the trigger overlays the row's start, and the header pads its start to keep row content (text, badges) clear of the chevron, so a plain row needs no padding of its own. For a full-width label button, set `ps-0` on the header and give the button `ps-8` instead — hovering anywhere then highlights the whole row while the chevron stays its own click target. An optional `icon` shows at rest and swaps to the chevron when the row is hovered or the trigger focused. The chevron mirrors in RTL; use `ms-auto` (not `ml-auto`) for trailing content. Trigger children become the screen-reader label:
 
 ```tsx
 <Collapsible variant="folder">
-  <CollapsibleHeader>
+  <CollapsibleHeader className="ps-0">
     <CollapsibleTrigger iconOnly icon={<DatabaseZapIcon />}>
       Toggle sources
     </CollapsibleTrigger>
-    <Button variant="default" size="sm" left className="w-full ps-6">
+    <Button variant="default" size="sm" left className="w-full ps-8">
       Sources
       <Text size="xs" variant="muted" render={<span />} className="ms-auto">
         2
@@ -617,9 +730,13 @@ The arrow inherits the popup's border and background, so restyling the popover c
 </PopoverContent>
 ```
 
+The popup draws the frame: its border, ring and shadow. Content inside draws no frame of its own, because the popup clips anything drawn outside its edge. Don't turn the frame off with `border-0`, `ring-0` or `shadow-none` on a popup's content part; the `quill-popup-keeps-its-frame` semgrep rule blocks it.
+
 `PopoverContent` forwards `collisionAvoidance` to the positioner. Pass `fallbackAxisSide: 'none'` to keep a tall panel on its requested axis (e.g. below the trigger, flipping above only if it won't fit) instead of jumping beside the trigger when vertical space is tight: `collisionAvoidance={{ side: 'flip', align: 'shift', fallbackAxisSide: 'none' }}`.
 
 ### Tooltip
+
+A Button or menu item that only needs a text tooltip takes the `tooltip` prop, and every control in the `disabledReason` list under Form controls takes that prop for a disabled reason; reach for the composed form below for anything else.
 
 ```tsx
 <Tooltip>
@@ -628,7 +745,37 @@ The arrow inherits the popup's border and background, so restyling the popover c
 </Tooltip>
 ```
 
+To keep a tooltip beside the pointer as it moves along a long target, such as a resize handle, pass `trackCursorAxis` on `Tooltip`. Such a tooltip takes no hover and no clicks by default: it sits under the pointer, so a press or a release would otherwise land on it. Pass `disableHoverablePopup={false}` only if it must stay open while hovered.
+
+For a row of icon buttons, share one tooltip across them so it slides from trigger to trigger instead of closing and reopening. Create a handle with `createTooltipHandle`, pass it and a `payload` to each `TooltipTrigger`, and render one `Tooltip` with the same handle that reads the payload:
+
+```tsx
+const [tooltip] = React.useState(() => createTooltipHandle<string>())
+
+<TooltipProvider>
+  {items.map((item) => (
+    <TooltipTrigger key={item.key} handle={tooltip} payload={item.label} render={<Button size="icon" aria-label={item.label} />}>
+      {item.icon}
+    </TooltipTrigger>
+  ))}
+  <Tooltip handle={tooltip}>{({ payload }) => <TooltipContent>{payload}</TooltipContent>}</Tooltip>
+</TooltipProvider>
+```
+
 ### Radio Group
+
+A `RadioGroupItem` takes its label as `children`, like Checkbox and Switch. Use it for an item with a `disabledReason`, so the label shows the reason too:
+
+```tsx
+<RadioGroup value={value} onValueChange={setValue}>
+  <RadioGroupItem value="email">Email</RadioGroupItem>
+  <RadioGroupItem value="sms" disabledReason="Add a phone number to get SMS notifications">
+    SMS
+  </RadioGroupItem>
+</RadioGroup>
+```
+
+With a sibling `Label`:
 
 ```tsx
 <RadioGroup value={value} onValueChange={setValue}>
@@ -643,6 +790,28 @@ The arrow inherits the popup's border and background, so restyling the popover c
 </RadioGroup>
 ```
 
+### Toolbar
+
+A row of buttons that is one tab stop, with arrow keys between them: a formatting bar, a composer's actions.
+
+```tsx
+<Toolbar aria-label="Formatting">
+  <ToolbarButton size="icon" aria-label="Bold" tooltip="Bold" pressed={isBold} onClick={toggleBold}>
+    <BoldIcon />
+  </ToolbarButton>
+  <ToolbarSeparator />
+  <ToolbarGroup render={<ButtonGroup />}>
+    <ToolbarButton variant="primary">Send</ToolbarButton>
+    <ButtonGroupSeparator />
+    <DropdownMenuTrigger render={<ToolbarButton variant="primary" size="icon" aria-label="More ways to send" />}>
+      <ChevronDownIcon />
+    </DropdownMenuTrigger>
+  </ToolbarGroup>
+</Toolbar>
+```
+
+`ToolbarButton` takes every `Button` prop. `pressed` makes it a toggle for a state that stays on, such as bold: it sets `aria-pressed`, which gives the default variant the selected fill. Use it over `Toggle` in a toolbar, because a row of shelved toggles is noisy. A menu or popover trigger in the row renders a `ToolbarButton` through `render`, so it joins the arrow keys. A split button is a `ToolbarGroup` that renders a `ButtonGroup`.
+
 ### Button Group
 
 ```tsx
@@ -654,6 +823,10 @@ The arrow inherits the popup's border and background, so restyling the popover c
 ```
 
 Vertical: `<ButtonGroup orientation="vertical">`
+
+Two `primary` buttons side by side share one edge, so a split primary button shows a single divider. The group hides a `ButtonGroupSeparator` placed between them.
+
+To change a button's corner radius, set `--quill-button-radius` on it rather than a `rounded-*` class. A `ButtonGroup` reads the variable for its outer corners, while a `rounded-*` utility beats the group's joined inner corners.
 
 ### Empty State
 
@@ -672,11 +845,35 @@ Vertical: `<ButtonGroup orientation="vertical">`
 </Empty>
 ```
 
+For the icon, prefer `IconStack` with one `IconStackItem` per product or type the empty state is about, over `EmptyMedia variant="icon"`.
+A stack of one tile is fine. Inside an Empty the stack centers its hover spread.
+Give each tile its product's color through `color` (in the web app, `var(--color-product-<product>-light)`).
+Leave `color` out when the empty state belongs to no product; the tile stays grey.
+When the stack sits on a surface other than the app background, set `--quill-icon-stack-ring` to that surface so the tile rings match it.
+
+```tsx
+<EmptyHeader>
+  <IconStack>
+    <IconStackItem color="var(--color-product-notebooks-light)">
+      <IconNotebook />
+    </IconStackItem>
+    <IconStackItem color="var(--color-product-dashboards-light)">
+      <IconDashboard />
+    </IconStackItem>
+  </IconStack>
+  <EmptyTitle>No views yet</EmptyTitle>
+</EmptyHeader>
+```
+
+Outside an Empty, the same stack can trail a line of text for the items the line is about.
+Tiles are decorative by default; `render={<button aria-label="…" />}` makes one clickable, and `active` lifts it while its item is hovered elsewhere.
+For tooltips on the tiles, use one shared tooltip (see Tooltip) so it slides between them: `render={<TooltipTrigger handle={tooltip} payload={label} render={<button aria-label={label} />} />}`.
+
 ### Item List
 
 ```tsx
 <ItemGroup>
-  <Item variant="pressable">
+  <Item variant="outline">
     <ItemMedia variant="icon">
       <UserIcon />
     </ItemMedia>
@@ -691,7 +888,7 @@ Vertical: `<ButtonGroup orientation="vertical">`
     </ItemActions>
   </Item>
   <ItemSeparator />
-  <Item variant="pressable">
+  <Item variant="outline">
     <ItemMedia variant="icon">
       <UserIcon />
     </ItemMedia>
@@ -703,10 +900,45 @@ Vertical: `<ButtonGroup orientation="vertical">`
 </ItemGroup>
 ```
 
-Item variants: default, outline, pressable, muted, menuItem
+Item variants: default, outline, muted, menuItem
 Item sizes: default, sm, xs
 `<ItemGroup>` spaces items with a gap by default; pass `combined` to merge them into one flush list (no gap, squared interior corners, collapsed shared borders, rounded outer corners — like CardGroup)
-Item tones (the `tone` prop — named `tone`, not `color`, to avoid colliding with the DOM `color` attribute when Base UI render props are spread onto ItemCheckbox/ItemRadio): default, info, success, warning, completed, destructive — a semantic tint orthogonal to `variant`, designed to pair with `variant="pressable"` for colored clickable rows (e.g. `<Item variant="pressable" tone="success" render={<a href="…" />}>`)
+Item tones (the `tone` prop — named `tone`, not `color`, to avoid colliding with the DOM `color` attribute when Base UI render props are spread onto ItemCheckbox/ItemRadio): default, info, success, warning, completed, destructive — a semantic tint orthogonal to `variant`, for tinted rows such as a status list. For an inline message (a warning or an incident notice), use `Callout`, which is built on it
+
+### Callout
+
+A static, inline message that stays in the layout — the quill replacement for `LemonBanner`. `Callout` is an outline `Item` with a `tone`, so it shares Item's tint, tone border and spacing. Use Callout instead of a hand-built `<Item variant="outline" tone>` for a message.
+
+```tsx
+<Callout tone="warning">
+  <CalloutIcon />
+  <CalloutContent>
+    <CalloutTitle>Your event volume is close to the billing limit</CalloutTitle>
+    <CalloutDescription>New events stop when the project reaches the limit.</CalloutDescription>
+  </CalloutContent>
+  <CalloutActions>
+    <Button variant="outline">Increase limit</Button>
+  </CalloutActions>
+  <CalloutClose onClick={dismiss} />
+</Callout>
+```
+
+Callout tones: default, info, success, warning, destructive. The default tone uses a muted surface. Callout has one size and takes no `size` prop.
+`CalloutIcon` renders the tone's default lucide icon when it has no children; pass an icon as children to replace it, or leave `CalloutIcon` out for no icon.
+`CalloutTitle` is optional. `CalloutDescription` is a `div`, so it can hold links, inline code or a list; it does not clamp and uses the foreground color.
+The icon and the close button line up with the first line of text. With `CalloutActions`, the first row is as tall as a button, so they center on that row.
+`CalloutClose` is the dismiss X and stays in the top-right corner. The caller owns the dismissed state and any persistence, such as a localStorage key.
+When the text would get narrower than 16rem, `CalloutActions` wrap to a row under the text. The tab order stays the text, the actions, then the close button. The callout needs no width: in a `w-fit` or other shrink-to-fit parent it sizes to its content.
+For a router link action, pass the app's link through `render`: `<Button variant="outline" render={<Link to={url} />}>`.
+Callout sets no live-region role. Pass `role="alert"` (urgent) or `role="status"` (polite) only when the callout appears after a user action and screen readers must announce it.
+Accessibility:
+
+- A hidden prefix names the tone for screen readers ("Warning: …"), because the tint and icon are visual only. Override it with `toneLabel` (rendered as given, so include the separator), or pass `toneLabel={null}` when the text already names it. The default tone has none.
+- Give `CalloutClose` an `aria-label` that names the callout ("Dismiss retention warning") when a page can show more than one.
+- On dismiss, move focus to a sensible nearby element. Otherwise focus falls back to the page body.
+- Keep the DOM order `CalloutIcon`, `CalloutContent`, `CalloutActions`, `CalloutClose`. It is the reading and tab order, and the layout depends on it.
+
+`LemonBanner` map: `type` info/warning/success → same `tone`, error → `destructive`, ai → `info` with a sparkles icon in `CalloutIcon`; children → `CalloutDescription`; `action` → `Button variant="outline"` in `CalloutActions`; `onClose` / `dismissKey` → `CalloutClose` + caller state; `icon` → `CalloutIcon` children; `hideIcon` → leave out `CalloutIcon`.
 
 ### Avatar
 
@@ -734,7 +966,7 @@ Compose `Avatar > AvatarImage + AvatarFallback`. The fallback (initials or a bar
 
 ### Thread item (chat feed row)
 
-A feed-style message row — Slack-like channel surfaces where every message aligns start. Use `ChatBubble`/`ChatMessage` for conversational back-and-forth instead. The row highlights on hover/focus-within and reveals `ThreadItemActions` (a `role="toolbar"`, hidden with opacity so its buttons stay tabbable). The toolbar is a Base UI Toolbar — one tab stop, arrow keys rove between actions. Fill it with `ThreadItemAction` — a Button wrapped in a Tooltip where `label` is both the `aria-label` and the tooltip content (one source of truth); it forwards all Button props including `render` (`render={<a href="…" />}` for a link action) and forwards its ref, so it also works as a render target (`DropdownMenuTrigger render={<ThreadItemAction …/>}`). `ThreadItemActions` carries its own `TooltipProvider`, so the tooltips work without app-root setup; a `ThreadItemAction` used outside the toolbar (e.g. an add-reaction button in `ThreadItemReactions`) needs a `TooltipProvider` ancestor. Don't hand-roll `Tooltip > Button` pairs inside the toolbar. `ThreadItemReaction` is a Base UI Toggle (`pressed`/`onPressedChange`); give it an `aria-label` with the emoji name + count and wrap the glyph in `ThreadItemReactionEmoji` (aria-hidden). `ThreadItemAuthor` and `ThreadItemReplies` accept `render` (author as profile link/button via `render={<a href="…" />}` — it keeps the foreground name color with underline on hover, never link-tinted; replies as link); `ThreadItemReplies` is a Button (variant `default`) stretched to the content column. On continuation rows (same author), drop the header and put a `ThreadItemTimestamp` in the gutter — it shows only while the row is hovered/focused — and start the body with an `sr-only` author span so screen readers still hear who is speaking.
+A feed-style message row — Slack-like channel surfaces where every message aligns start. Use `ChatBubble`/`ChatMessage` for conversational back-and-forth instead. The row highlights on hover/focus-within and reveals `ThreadItemActions` (a `role="toolbar"`, hidden with opacity so its buttons stay tabbable). The toolbar is a Base UI Toolbar — one tab stop, arrow keys rove between actions. Fill it with `ThreadItemAction` — a Button wrapped in a Tooltip where `label` is both the `aria-label` and the tooltip content (one source of truth); it forwards all Button props including `render` (`render={<a href="…" />}` for a link action) and forwards its ref, so it also works as a render target (`DropdownMenuTrigger render={<ThreadItemAction …/>}`). `ThreadItemActions` carries its own `TooltipProvider`, so the tooltips work without app-root setup; a `ThreadItemAction` used outside the toolbar (e.g. an add-reaction button in `ThreadItemReactions`) needs a `TooltipProvider` ancestor. Don't hand-roll `Tooltip > Button` pairs inside the toolbar. The toolbar stays shown while a menu or popover opened from it is open, so don't add hover workarounds for that. `ThreadItemReaction` is a Base UI Toggle (`pressed`/`onPressedChange`); give it an `aria-label` with the emoji name + count and wrap the glyph in `ThreadItemReactionEmoji` (aria-hidden). `ThreadItemAuthor` and `ThreadItemReplies` accept `render` (author as profile link/button via `render={<a href="…" />}` — it keeps the foreground name color with underline on hover, never link-tinted; replies as link); `ThreadItemReplies` is a Button (variant `default`) stretched to the content column. On continuation rows (same author), drop the header and put a `ThreadItemTimestamp` in the gutter — it shows only while the row is hovered/focused — and start the body with an `sr-only` author span so screen readers still hear who is speaking. Decide which rows are continuations with `isThreadItemContinuation(previous, entry)` (same `authorKey`, within `THREAD_ITEM_CONTINUATION_WINDOW_MS`), and check any extra conditions of your own, such as a badge that must keep its header, before calling it.
 
 `ThreadItemHeader` is an open flex row — put author meta (a `Badge`, a bot tag) between the author and timestamp. Inside `ThreadItemBody`, use `ThreadItemMention` for @mentions (a tinted pill; `render={<button />}` to open a profile) and `ThreadItemLink` for inline links. For image/file previews, use `ThreadItemAttachment` (a Base UI Collapsible, open by default) > `ThreadItemAttachmentTrigger` (the filename + rotating chevron, `aria-expanded` built in) + `ThreadItemAttachmentContent` > `ThreadItemAttachmentImage` (framed `img` — `alt` is required by the type).
 
@@ -866,7 +1098,7 @@ When the tool returned pages, fill the body with `ChatSourceList` > `ChatSource`
 </ChatMarker>
 ```
 
-`ChatGlobe` is exported on its own: a globe whose meridians sweep, for when you can say _what_ is loading rather than only that something is (`Spinner` covers the rest). It sizes and tints from its container like any icon. It animates with SMIL, which **CSS cannot disable** — it reads `useReducedMotion()` and renders a still globe instead. Reach for that hook only where a media query can't reach; CSS is the right place for everything else.
+`ChatGlobe` is exported on its own: a globe whose meridians sweep, for when you can say _what_ is loading rather than only that something is (`Spinner` covers the rest). It sizes and tints from its container like any icon. It animates with SMIL, which **CSS cannot disable** — it reads `useReducedMotion()` and renders a still globe instead. The hook is exported. Reach for it only where a media query can't reach, such as Web Animations API calls or timers; CSS is the right place for everything else.
 
 ### Chat task list (a plan, worked through)
 
@@ -939,12 +1171,33 @@ Skipped items don't appear at all.
 
 - **`QuestionnaireChoice` assembles its own row** — the overlaid native radio/checkbox, the indicator, the label, and the shortcut key. Write only the answer's text; add `QuestionnaireChoiceDescription` for a muted second line. `multiple` on the item swaps radios for checkboxes and the indicator's dot for a check.
 - **`QuestionnaireInput` always needs an accessible name.** A placeholder is not a label — pass `aria-label` or point `aria-labelledby` at a visible one. It shares the item's `name`, so typing in it replaces whatever choice was picked. It renders as an `InputGroup` wearing a choice's indicator, filled once there's text and tinted like a picked row — the indicator takes its shape from the choices beside it, round for radios and square for checkboxes. Pass `render` to replace the whole row.
+- **Next and Submit stay disabled until the active question has an answer.** The engine refuses an unanswered question on submit, optional ones included, so the buttons match it; Skip is the way past an optional one. A keyboard submit still runs validation and shows `QuestionnaireError`.
 - **`QuestionnaireActions` is layout only** — a three-column row that pins Previous to the start and hugs Skip and Next/Submit to the end, so buttons don't move as they appear and disappear. It holds no state.
 - **Branching is the app's.** A question that no longer applies gets `disabled`, which drops it out of the order, the progress count, and the validation pass. Same for controlled navigation: pass `item`/`onItemChange` to send the user back to a question that failed the app's own checks, and `invalid` plus `QuestionnaireError` children to say why.
 - Only the active item is visible — the engine hides and inerts the rest, so every question stays mounted and keeps its answer. Don't unmount them yourself.
 - `shortcuts="letters"` / `"numbers"` puts a key on each answer. Picking by key doesn't advance; typing in a text field pauses them.
 - **Tabs across the top are the same controlled navigation**, for a short run the user should see whole before committing: hold the active question's name in state, pass it as both the root's `item` and the `Tabs` `value`, and take `onItemChange` and `onValueChange` back into it. Read each item's `onStatusChange` to show a check in its tab — keep the icon mounted and `invisible` until the answer lands, tinted `text-success-foreground`, so the label doesn't shift. Keep the tabs outside the form — inside it they are one more stop between a question and its answers, and their buttons take part in the form. In a `Card` that means the card wraps the questionnaire: tabs in `CardHeader`, then the root with `className="contents"` around `CardContent` and `CardFooter`.
 - Inside a `Dialog`, put `className="contents"` on the root so the header, body, and footer stay in the dialog's own grid (and keep their padding and dividers) while the form still wraps the submit button. Cancel and dismiss remain the dialog's. Drop `QuestionnaireActions` there and put the navigation buttons straight into `DialogFooter` next to the `DialogClose`, the way every other dialog does — the footer is already the button row, and nesting the actions grid inside it doubles the gap.
+
+### Highlight
+
+A marker-pen tint over inline text — a pale background with the text in the same hue.
+The colors (`orange` default, `red`, `yellow`, `green`, `blue`, `purple`) are decorative, with no meaning; use `Badge` for status.
+It renders a `<mark>` and never changes layout: the tint bleeds a little past the text through padding that a matching negative margin cancels, so wrapping lines break exactly where they would without it.
+
+`animate` draws it like a marker stroke the first time it scrolls into view.
+The stroke covers one line before it starts the next, and the text takes the highlight color as the stroke passes it.
+The stroke length scales with the text length; override it with `duration`, and stagger several with `delay` (both in ms).
+Reduced motion shows the finished highlight at once.
+
+```tsx
+<Heading size="2xl">
+  Make your product{' '}
+  <Highlight color="blue" animate>
+    self-driving
+  </Highlight>
+</Heading>
+```
 
 ### Keyboard Shortcuts
 
@@ -966,6 +1219,12 @@ Skipped items don't appear at all.
 </ResizablePanelGroup>
 ```
 
+For an edge that resizes something outside a panel group, such as a popup, use `ResizeGrip`. `size="sm"` is a shorter, thinner handle for a tight edge. It has the handle's look and no behavior: the caller runs the drag. It forwards its ref, so it can be a `TooltipTrigger` render target. Set `--quill-resizable-hit-size` to widen the hit area, and pass `className="bg-transparent"` when a border already draws the line.
+
+A grip that sits on a 1px border is as wide as the border, so align its edge with the border's edge (`end-0`) and do not translate it by half its width. That shift puts the pill half a pixel off the line.
+Keep the grip above the border's layer, or the line draws across the pill.
+Keep its hit area clear of a neighboring scrollbar: in a gap narrower than the hit area, set `--quill-resizable-hit-size` to the gap's width.
+
 ### Scroll Area
 
 ```tsx
@@ -980,6 +1239,7 @@ Disable scroll shadows: `<ScrollArea scrollShadows={false}>`
 ### Pagination
 
 Presentational, stateless parts — you own the page state. `getPaginationRange(pageCount, pageIndex)` returns 0-based page indices and `'ellipsis'` tokens (first/last + a sibling window) for large counts.
+Numbered buttons keep the compact single-digit width and expand for longer page numbers.
 
 ```tsx
 const range = getPaginationRange(pageCount, pageIndex)
@@ -1013,6 +1273,8 @@ const range = getPaginationRange(pageCount, pageIndex)
 ### Table
 
 Compose `Table > TableHeader/TableBody/TableFooter > TableRow > TableHead/TableCell`. Per-cell options on `TableHead`/`TableCell`: `sticky="left" | "right"` (frozen column), `align="left" | "center" | "right"` (horizontal), `valign="top" | "middle" | "bottom"` (vertical), `expand` (absorb leftover width). `align` also positions an inline-flex header Button. On `Table`: `stickyHeader` (or `"page"`) for a sticky header, `fullWidth` to fill the container — pair `fullWidth` with `expand` on one column to choose which one stretches, `size="sm"` to tighten head/cell inline padding to `0.75rem` (from `1rem`) for dense tables and to align edge columns with a `Card size="sm"`.
+
+For resizable columns, pass `columnWidths` on `Table`, one width in pixels per column, and put a `TableColumnResizer` last in each `TableHead`: `<Table columnWidths={[width, 200]}><TableHead>Name<TableColumnResizer value={width} onValueCommitted={setWidth} min={80} /></TableHead>`. `Table` owns the rest: the `<col>` widths, the table's width as their sum, clipping the cells, and moving the column on each frame of a drag. A drag never renders: `onValueCommitted` reports the width once, when it ends, and the `columnWidths` you pass must then follow it. `onReset` runs on a double click. In a `fullWidth` table, end each row with `<TableCell filler />` and the header with `<TableHead filler />`, to fill the space the columns leave. `columnWidths="content"` keeps the columns fitting their content until you pass the array. A `DataTable` does all of this with `resizableColumns`, so reach for this only in a table built from the primitives.
 
 **Backgrounds: transparent by default, opaque when sticky.** Plain cells and headers are transparent, so a `Table` inherits whatever surface it sits on (inside a `Card`, a tinted panel). Sticky parts (`stickyHeader`, `stickyHeader="page"`, `sticky="left"/"right"`) get an opaque background automatically — they'd otherwise bleed scrolled-under content — so you don't add `bg-background` yourself. It defaults to the app background; if the table sits on a different surface, override the inherited `--quill-table-sticky-bg` custom property on the `Table` so the frozen cells match — e.g. inside a `Card`, `className="[--quill-table-sticky-bg:var(--card)]"`.
 
@@ -1099,6 +1361,9 @@ toast.dismiss(id)
 toast({ title: 'Item archived', action: { label: 'Undo', onClick: () => restore() } })
 ```
 
+Several toasts stack: the newest in front, older ones peeking out behind it, spread apart on hover.
+`<ToastProvider placement="top-center">` puts the stack at the top of the screen, clear of a phone's bottom tab bar; the default is `bottom-right`.
+
 The title and description are selectable, so a user can copy an error message out of a toast, while the rest of the card is not, so a drag across it still reads as swipe-to-dismiss.
 Custom content you put inside a `ToastCard` needs `data-base-ui-swipe-ignore` for the same treatment, or Base UI takes a drag on it as a swipe and suppresses the selection.
 
@@ -1141,6 +1406,13 @@ Note: pressing `d` also toggles theme (skipped when focus is in input fields).
 
 Quill spacing uses a 4px base (`gap-1` = 4px, `gap-2` = 8px, `gap-4` = 16px). These rules are the conventions the stories actually follow:
 
+### Text sizes
+
+- `--text-ui` (13px) is the primary UI text: controls, list rows, chat rows, and the body text of cards, dialogs, drawers, popovers and tooltips.
+- `--text-sm` (14px) is chat message text: `ChatMessage` and `ChatBubble` content, so a conversation reads at body size beside its 13px rows.
+- `--text-xs` (12px) is secondary text: descriptions, labels, field errors, tables, and `sm` controls. Chat is the exception, and uses `--text-ui` for its help, error and meta text too.
+- In component CSS, write `var(--text-ui, 0.8125rem)`. Set `--text-ui` on an ancestor to rescale the primary text together.
+
 ### Between siblings — use gap, never margins
 
 - `gap-2` — the default between related sibling controls, in rows and stacks: button rows, checkbox + label, icon + text. When unsure, use `gap-2`.
@@ -1158,7 +1430,7 @@ Primitives carry their own padding and heights. Adding `p-*`/`h-*` via `classNam
 | Primitive                          | Built-in                                                                              |
 | ---------------------------------- | ------------------------------------------------------------------------------------- |
 | Button                             | h-7 px-2 (default), h-6 (sm), h-5 (xs), h-8 (lg); gap-2 icon spacing                  |
-| Input                              | h-8, px-2                                                                             |
+| Input / InputGroup                 | h-8, px-2; `size="sm"` is h-7, to sit in a row with default-size Buttons              |
 | Card / CardHeader / CardContent    | 1rem block + inline padding, gap-4 between sections (0.75rem / gap-3 for `size="sm"`) |
 | Menu popups (Dropdown/Context/...) | p-1 scroller; items pad themselves                                                    |
 | Item                               | py-2.5 px-3 (default/sm), py-2 px-2.5 (xs)                                            |
@@ -1198,6 +1470,46 @@ Live text: a highlight sweeping a line to say work is still in flight. Put it on
 - **Retune** with `--quill-shimmer-base` / `--quill-shimmer-highlight`; defaults read as muted brightening to full.
 - Reduced motion hands the color back rather than just stopping — otherwise the text would stay invisible.
 
+### `quill-scroll-fade`
+
+Edge fades for a scroller that keeps a visible scrollbar. Put it on the scrolling element.
+
+```tsx
+<div className="quill-scroll-fade overflow-y-auto [--quill-scroll-fade-top-offset:1.25rem]">{/* rows */}</div>
+```
+
+- **Use it instead of `scroll-mask-*` when the scrollbar shows.** A mask fades everything the scroller paints, its scrollbar included. These fades are sticky gradients inside the content box, which ends at the scrollbar.
+- **Tune** with `--quill-scroll-fade-size` (default `1rem`), `--quill-scroll-fade-top-offset` (start the top fade below a sticky header, so the header stays solid) and `--quill-scroll-fade-color` (default `--card`; it must match the scroller's background).
+- Each fade shows only while content is past its edge, driven by scroll-driven animations. Firefox and reduced motion get no fade, and the content scrolls normally.
+- Keep block padding off the scroller: the fades stick inside its padding, so `py-*` there leaves a strip of unfaded content at each edge. Put the padding on a wrapper inside it.
+- It sets `scroll-padding-block` from the offset and size, so a row scrolled into view stops clear of the fades and the header. A `scroll-p*` utility overrides it.
+
+### `quill-fade-cycle`
+
+One cycle of a rotating example, such as the `is:` hint in a search placeholder: it fades and slides in over 250ms, holds, then fades out over 200ms (2.5s in all).
+
+- Rotate a list by remounting on `key` and moving to the next item in `onAnimationEnd`. Count cycles, not indexes, so returning to the first item still animates.
+- Add `quill-fade-cycle--settled` to the first item only: it shows at once instead of fading in each time its surface opens.
+- Reduced motion drops the animation, so `animationend` never fires and the first item stays. See the `AnimatedPlaceholder` story in Input.
+
+### Inverted surface — `data-quill-inverted`
+
+A container in the opposite theme: a dark floating selection bar in light mode, a light one in dark mode.
+Put `data-quill-inverted` on the container and paint it with `bg-background text-foreground`.
+
+```tsx
+<div data-quill-inverted className="flex items-center gap-2 rounded-lg bg-background px-3 py-2 text-foreground">
+  <Text size="sm">3 tables selected</Text>
+  <Button variant="outline">Export</Button>
+  <Button variant="primary">Certify</Button>
+</div>
+```
+
+- **Every token in the subtree takes the other mode's value**, including on elements that set `data-quill` themselves, such as Button. So Button variants, `Text variant="muted"`, Checkbox and focus rings stay legible with no per-component overrides.
+- The rule ships in the token CSS (`color-system.css` and the scoped variant), not in `primitives.css`.
+- Portaled popups (menus, tooltips) open outside the subtree, so they keep the page theme.
+- The `dark:` variant and `.dark` component rules still follow the page theme. Keep them out of an inverted subtree.
+
 ---
 
 ## Icons
@@ -1219,6 +1531,8 @@ Each container's CSS handles `flex-shrink: 0` and the per-context size via `svg:
 | Menu items (Dropdown/Context/Menubar) | 0.875rem (size-3.5) |
 | TabsTrigger                           | 0.75rem (size-3)    |
 
+Whether a labelled Button or menu item takes a leading icon, a trailing icon or neither is a fixed decision order, shown in the `Examples/Icon rules` story: reveals options or navigates → trailing icon; familiar symbol → leading icon; one of a group of actions → leading icon on every action in the group; otherwise no icon. The trailing `…` is a separate check: an action that needs more input before it runs ends with `…`, with or without a leading icon. A trailing icon and `…` never go together, and a confirm-only destructive action takes no `…`.
+
 **Don't add `size-*` classes to icons inside primitives.** The `:not([class*='size-'])` guard means an explicit `size-*` class is treated as a deliberate override and the component's sizing steps aside — so reserve it for the rare case where you genuinely need a different size. Color also inherits (`currentColor`), so don't set icon colors either; variants tint their icons themselves.
 
 ---
@@ -1230,8 +1544,9 @@ Each container's CSS handles `flex-shrink: 0` and the per-context size via `svg:
 3. **Badge variants are semantic** — info (blue), warning (yellow), success (green), completed (purple, terminal done state e.g. merged PRs), destructive (red), default (neutral)
 4. **Use `render` on triggers** — DialogTrigger, PopoverTrigger, TooltipTrigger, DrawerTrigger accept `render` to render as the child element
 5. **DropdownMenuItem has variants** — use `variant="destructive"` for dangerous actions; default is `"default"`
-6. **Prefer composition over props** — use CardHeader > CardTitle instead of `<Card title="...">`
-7. **Use `cn()` for class overrides** — import from `@posthog/quill-primitives` to merge Tailwind classes safely
-8. **Follow the spacing conventions** — see Spacing and layout above; `gap-2` between related siblings, `gap-4` between sections, never re-pad primitive internals
-9. **Use `loading` on submit buttons** — any Button that triggers a network request must pass `loading` while the request is in flight; it blocks activation (guarding double-submission) and overlays a spinner without changing the button's width, while staying focusable for screen readers (`aria-disabled` + `aria-busy`, not the native `disabled` attribute)
-10. **Don't size or color icons inside primitives** — see Icons above; component CSS sizes bare svg children per context, and `currentColor` handles tinting
+6. **Alert dialog footers confirm with `destructive-outline`** — `destructive` is for the trigger that opens the confirmation and for destructive menu items; inside an AlertDialog footer the confirm button is `destructive-outline` beside an `outline` Cancel
+7. **Prefer composition over props** — use CardHeader > CardTitle instead of `<Card title="...">`
+8. **Use `cn()` for class overrides** — import from `@posthog/quill-primitives` to merge Tailwind classes safely
+9. **Follow the spacing conventions** — see Spacing and layout above; `gap-2` between related siblings, `gap-4` between sections, never re-pad primitive internals
+10. **Use `loading` on submit buttons** — any Button that triggers a network request must pass `loading` while the request is in flight; it blocks activation (guarding double-submission) and overlays a spinner without changing the button's width, while staying focusable for screen readers (`aria-disabled` + `aria-busy`, not the native `disabled` attribute)
+11. **Don't size or color icons inside primitives** — see Icons above; component CSS sizes bare svg children per context, and `currentColor` handles tinting

@@ -1,12 +1,8 @@
-import type { GroupType } from '@/api/client'
-import type { CachedOrg, CachedProject, CachedUser } from '@/tools/types'
+import crypto from 'node:crypto'
 
-export function buildDefinedGroupsBlock(groupTypes?: GroupType[]): string {
-    if (!groupTypes || groupTypes.length === 0) {
-        return ''
-    }
-    return `Defined group types: ${groupTypes.map((gt) => gt.group_type).join(', ')}`
-}
+import { rememberBounded } from '@/lib/utils'
+import { EXEC_READ_TOOL_NAME, EXEC_WRITE_TOOL_NAME } from '@/tools/exec-names'
+import type { CachedOrg, CachedProject } from '@/tools/types'
 
 /** Bounds the onboarded-products line for intent-heavy teams; the environment
  *  prompt is repeated context, so the tail is summarized as a count instead. */
@@ -72,37 +68,28 @@ function buildIntegrationsLine(integrationKinds?: string[]): string | undefined 
 export interface EnvironmentContextOptions {
     /** Integration kinds connected in the active project; `undefined` means unknown. */
     integrationKinds?: string[]
-    /** Set to false for character-budgeted surfaces (the claude.ai exec command
-     *  reference counts against a ~16 KiB registry cap on the serialized
-     *  inputSchema) where the product/integration lines do not fit. */
-    includeProductContext?: boolean
 }
 
 export function buildActiveEnvironmentContextPrompt(
-    user?: CachedUser,
     org?: CachedOrg,
     project?: CachedProject,
     regionalBaseUrl?: string,
     opts?: EnvironmentContextOptions
 ): string | undefined {
-    if (!user && !org && !project) {
+    if (!org && !project) {
         return undefined
     }
     const lines: string[] = []
-    if (org || project) {
-        const projectName = project?.name ?? 'Unknown'
-        const projectId = project?.id ?? 'unknown'
-        const projectToken = project?.api_token ?? 'unknown'
-
-        if (org) {
-            const orgName = org.name ?? 'Unknown'
-            const orgId = org.id ?? 'unknown'
-            lines.push(
-                `You are currently in project "${projectName}" (id: ${projectId}, token: ${projectToken}) within organization "${orgName}" (id: ${orgId}).`
-            )
-        } else {
-            lines.push(`You are currently in project "${projectName}" (id: ${projectId}, token: ${projectToken}).`)
-        }
+    const projectName = project?.name ?? 'Unknown'
+    const projectId = project?.id ?? 'unknown'
+    if (org) {
+        const orgName = org.name ?? 'Unknown'
+        const orgId = org.id ?? 'unknown'
+        lines.push(
+            `You are currently in project "${projectName}" (id: ${projectId}) within organization "${orgName}" (id: ${orgId}).`
+        )
+    } else {
+        lines.push(`You are currently in project "${projectName}" (id: ${projectId}).`)
     }
     if (regionalBaseUrl) {
         const origin = regionalBaseUrl.replace(/^https?:\/\//, '')
@@ -113,7 +100,7 @@ export function buildActiveEnvironmentContextPrompt(
         )
     }
     if (project) {
-        lines.push(`Project timezone: ${project.timezone ?? 'UTC'}.`)
+        lines.push('For project settings such as the timezone, call `project-get` without an ID.')
         if (project.test_account_filters_default_checked) {
             lines.push(
                 'This project filters out internal and test users by default. `query-*` tools apply this automatically when `filterTestAccounts` is omitted; when composing queries for other tools (e.g. insight-create), set `filterTestAccounts: true` unless the user asks to include internal/test data.'
@@ -129,17 +116,11 @@ export function buildActiveEnvironmentContextPrompt(
                 "Person properties are query-time in this project. `person.properties.*` on the events table always returns the person's current (latest) value, regardless of when the event occurred."
             )
         }
-        if (opts?.includeProductContext !== false) {
-            lines.push(...buildProductLines(project))
-            const integrationsLine = buildIntegrationsLine(opts?.integrationKinds)
-            if (integrationsLine) {
-                lines.push(integrationsLine)
-            }
+        lines.push(...buildProductLines(project))
+        const integrationsLine = buildIntegrationsLine(opts?.integrationKinds)
+        if (integrationsLine) {
+            lines.push(integrationsLine)
         }
-    }
-    if (user) {
-        const fullName = [user.first_name, user.last_name].filter(Boolean).join(' ') || 'Unknown'
-        lines.push(`The user's name is ${fullName} (${user.email}).`)
     }
     // No prose preamble: the heading plus the lines themselves already say the agent
     // is in this project, and the sentence it replaced ("All tool calls and queries
@@ -154,8 +135,13 @@ export function buildActiveEnvironmentContextPrompt(
  * callable tools — so a model that reads `scout|survey|…` as the tool list has no
  * callable name to reach for. `render-ui` is listed only where it is mounted.
  */
-export function buildAvailableToolsBlock(renderUiEnabled?: boolean): string {
-    const lines = ['exec – run any PostHog command; its `command` description has the syntax.']
+export function buildAvailableToolsBlock(renderUiEnabled?: boolean, splitWrites?: boolean): string {
+    const lines = splitWrites
+        ? [
+              `${EXEC_READ_TOOL_NAME} – run any PostHog command that reads; its \`command\` description has the syntax.`,
+              `${EXEC_WRITE_TOOL_NAME} – run a \`call\` that changes PostHog data.`,
+          ]
+        : ['exec – run any PostHog command; its `command` description has the syntax.']
     if (renderUiEnabled) {
         lines.push('render-ui – show a tool result as an interactive app.')
     }
@@ -228,34 +214,57 @@ export class ToolDomainExtractor {
         'retrieve',
         'destroy',
         'run',
+        'accept',
+        'add',
         'archive',
         'calculate',
+        'cancel',
+        'check',
         'claim',
         'complete',
+        'compose',
         'copy',
+        'describe',
         'disable',
         'discard',
+        'dismiss',
         'duplicate',
         'edit',
         'emit',
         'enable',
         'end',
+        'estimate',
+        'fail',
         'freeze',
+        'import',
         'launch',
+        'merge',
+        'migrate',
         'move',
         'patch',
         'pause',
         'publish',
         'record',
+        'refresh',
+        'remove',
+        'rename',
         'reset',
         'restore',
         'resume',
+        'revoke',
+        'save',
         'ship',
         'show',
+        'skip',
         'start',
+        'suggest',
+        'submit',
         'test',
+        'transfer',
         'unarchive',
         'unfreeze',
+        'upload',
+        'validate',
     ])
 
     private readonly items: ToolItem[]
@@ -416,12 +425,26 @@ export class ToolDomainExtractor {
     }
 }
 
+const MAX_REMEMBERED_DOMAIN_INDEXES = 1_000
+const rememberedDomainIndexes = new Map<string, string>()
+
+// Every request renders this index from its tool set, and few distinct tool sets exist, so each pod remembers them.
+function rememberDomainIndex(tools: ToolInfo[], format: string, render: () => string): string {
+    const key = crypto
+        .createHash('sha256')
+        .update(JSON.stringify([format, tools.map(({ name, category }) => [name, category])]))
+        .digest('hex')
+    return rememberBounded(rememberedDomainIndexes, MAX_REMEMBERED_DOMAIN_INDEXES, key, render)
+}
+
 export function buildToolDomainsBlock(tools: ToolInfo[]): string {
-    return new ToolDomainExtractor(tools).toMarkdown()
+    return rememberDomainIndex(tools, 'markdown', () => new ToolDomainExtractor(tools).toMarkdown())
 }
 
 export function buildToolDomainsCompact(tools: ToolInfo[], maxChars?: number): string {
-    return new ToolDomainExtractor(tools).toCompact(maxChars)
+    return rememberDomainIndex(tools, `compact:${maxChars ?? ''}`, () =>
+        new ToolDomainExtractor(tools).toCompact(maxChars)
+    )
 }
 
 export interface QueryToolInfo {
@@ -453,4 +476,11 @@ export class QueryToolCatalog {
 
 export function buildQueryToolsBlock(tools: QueryToolInfo[]): string {
     return new QueryToolCatalog(tools).toMarkdown()
+}
+
+/** The shared templates name `exec`, which a split connection replaces with `exec-read`. */
+export function nameExecRead(text: string): string {
+    return text
+        .replaceAll('posthog:exec(', `posthog:${EXEC_READ_TOOL_NAME}(`)
+        .replaceAll('`exec`', `\`${EXEC_READ_TOOL_NAME}\``)
 }

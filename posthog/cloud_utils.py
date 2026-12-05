@@ -27,7 +27,7 @@ def _run_mode() -> RunMode:
     return derive_run_mode(settings.CLOUD_DEPLOYMENT, settings.DEBUG)
 
 
-# Keep this in sync with isCloud() in nodejs/src/utils/env-utils.ts.
+# Keep this in sync with isCloud() in nodejs/src/common/utils/env-utils.ts.
 # "dev" refers to the hosted development environment, not local development (which is "local").
 def is_cloud() -> bool:
     return _run_mode().is_cloud
@@ -40,6 +40,14 @@ def is_dev_mode() -> bool:
 def is_hobby() -> bool:
     """Self-hosted install: neither cloud nor local dev. Mirrors `isHobby` in preflightLogic."""
     return _run_mode().is_hobby
+
+
+def is_replay_vision_self_hosted() -> bool:
+    """Whether a self-hosted operator opted into Replay Vision by choosing the Anthropic provider.
+
+    Self-hosted installs have no AI gateway, so the Gemini provider cannot run there.
+    """
+    return str(getattr(settings, "REPLAY_VISION_PROVIDER", "gemini")).lower() == "anthropic"
 
 
 def is_ci() -> bool:

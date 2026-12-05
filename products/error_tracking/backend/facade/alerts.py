@@ -10,11 +10,13 @@ from ..models import (
     ErrorTrackingAlert as ErrorTrackingAlertModel,
     ErrorTrackingAlertDestination as ErrorTrackingAlertDestinationModel,
 )
+from ..temporal.alerts import filtering as _filtering
 from . import contracts
 
 AlertValidationError = _alerts.AlertValidationError
 
 NATIVE_ALERTS_FLAG = _alerts.NATIVE_ALERTS_FLAG
+MAX_THROTTLE_SECONDS = _alerts.MAX_THROTTLE_SECONDS
 native_alerts_enabled = _alerts.native_alerts_enabled
 
 # Presentation code reads choice values from here so it never imports Django models.
@@ -36,6 +38,10 @@ def _to_alert(alert: ErrorTrackingAlertModel) -> contracts.ErrorTrackingAlert:
                 channel_type=destination.channel_type,
                 integration_id=destination.integration_id,
                 config=dict(destination.config),
+                last_delivered_at=destination.last_delivered_at,
+                last_failure_at=destination.last_failure_at,
+                last_error=destination.last_error,
+                consecutive_failures=destination.consecutive_failures,
                 created_at=destination.created_at,
                 updated_at=destination.updated_at,
             )
@@ -104,3 +110,15 @@ def update_alert(
 
 def delete_alert(team_id: int, alert_id: UUID | str) -> bool:
     return _alerts.delete_alert(team_id, alert_id)
+
+
+def compile_signal_source_filters(team_id: int, filters: dict[str, Any]) -> dict[str, Any]:
+    """Compile the Inbox error tracking source filter. Raises `AlertValidationError` when it is invalid."""
+    return _alerts.compile_signal_source_filters(team_id, filters)
+
+
+def stored_issue_created_filter_outcome(
+    team_id: int, issue_id: str, fingerprint: str | None, filters: object
+) -> contracts.LifecycleFilterOutcome:
+    """Evaluate compiled filters against a stored issue, for an issue_created signal no exception triggered."""
+    return _filtering.stored_issue_created_filter_outcome(team_id, issue_id, fingerprint, filters)

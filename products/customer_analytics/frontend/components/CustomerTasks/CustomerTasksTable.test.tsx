@@ -2,7 +2,10 @@ import '@testing-library/jest-dom'
 
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { Provider } from 'kea'
+import { router } from 'kea-router'
 import { expectLogic } from 'kea-test-utils'
+
+import { urls } from 'scenes/urls'
 
 import { initKeaTests } from '~/test/init'
 
@@ -14,6 +17,7 @@ import { CustomerTasksTable } from './CustomerTasksTable'
 
 jest.mock('products/customer_analytics/frontend/generated/api', () => ({
     accountsList: jest.fn(),
+    accountsRetrieve: jest.fn(),
     customerTasksArchiveCreate: jest.fn(),
     customerTasksCreate: jest.fn(),
     customerTasksList: jest.fn(),
@@ -40,6 +44,7 @@ const accountlessTask: CustomerTaskApi = {
     updated_at: '2026-09-02T10:00:00Z',
     can_edit: false,
     can_restore: false,
+    tags: [],
 }
 
 function tableHeaders(table: HTMLElement): HTMLTableCellElement[] {
@@ -70,6 +75,53 @@ describe('CustomerTasksTable', () => {
         logic.unmount()
     })
 
+    test.each([false, true])('offers bulk actions for archived=%s tasks in display order', async (archived) => {
+        mockList.mockResolvedValue({
+            count: 1,
+            next: null,
+            previous: null,
+            results: [
+                {
+                    ...accountlessTask,
+                    can_edit: !archived,
+                    can_restore: archived,
+                    archived_at: archived ? '2026-09-03T12:00:00Z' : null,
+                },
+            ],
+        })
+        logic.actions.loadTaskPage()
+        await expectLogic(logic).toFinishAllListeners()
+        const { container } = render(
+            <Provider>
+                <CustomerTasksTable logic={logic} context="inbox" />
+            </Provider>
+        )
+        fireEvent.click(screen.getByLabelText('Select task Follow up'))
+
+        const bar = container.querySelector('.LemonTable__bulk-selection-bar') as HTMLElement
+        const controls = Array.from(bar.querySelectorAll('[data-attr^="customer-tasks-bulk-"]'))
+        expect(controls.map((control) => control.getAttribute('data-attr'))).toEqual([
+            'customer-tasks-bulk-status',
+            'customer-tasks-bulk-assignee',
+            'customer-tasks-bulk-due',
+            'customer-tasks-bulk-account',
+            'customer-tasks-bulk-archive',
+        ])
+        const statusButton = controls[0]
+        if (archived) {
+            expect(statusButton).toHaveAttribute('aria-disabled', 'true')
+        } else {
+            expect(statusButton).not.toHaveAttribute('aria-disabled', 'true')
+        }
+        expect(controls[4]).not.toHaveAttribute('aria-disabled', 'true')
+        const clear = within(bar).getByText('Clear')
+        const summary = within(bar).getByText('1 task selected')
+        expect(controls[4].compareDocumentPosition(clear) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        expect(clear.compareDocumentPosition(summary) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+        fireEvent.click(clear)
+        expect(screen.getByLabelText('Select task Follow up')).not.toBeChecked()
+    })
+
     test('renders task details and opens the read-only modal', async () => {
         await expectLogic(logic).toFinishAllListeners()
 
@@ -80,7 +132,7 @@ describe('CustomerTasksTable', () => {
         )
 
         const table = screen.getByRole('table')
-        expect(tableHeaders(table)[0]).toHaveTextContent('Task')
+        expect(tableHeaders(table)[1]).toHaveTextContent('Task')
         const taskName = within(table).getByText('Follow up')
         const taskRow = taskName.closest('tr')
         expect(taskRow).not.toBeNull()
@@ -177,7 +229,7 @@ describe('CustomerTasksTable', () => {
             </Provider>
         )
         expect(findTableHeader(screen.getByRole('table'), 'Account')).not.toBeUndefined()
-        expect(within(filterBar(inbox.container)).queryByText('Choose member')).not.toBeNull()
+        expect(filterBar(inbox.container).querySelector('[data-attr="customer-tasks-assignee-filter"]')).not.toBeNull()
 
         cleanup()
         logic.unmount()
@@ -191,6 +243,25 @@ describe('CustomerTasksTable', () => {
         )
 
         expect(findTableHeader(accountTable.getByRole('table'), 'Account')).toBeUndefined()
-        expect(within(filterBar(accountTable.container)).queryByText('Choose member')).toBeNull()
+        expect(
+            filterBar(accountTable.container).querySelector('[data-attr="customer-tasks-assignee-filter"]')
+        ).toBeNull()
+    })
+    test('shows the due window a link asked for', async () => {
+        cleanup()
+        logic.unmount()
+        router.actions.push(urls.customerAnalyticsTasks(), { due: 'overdue' })
+        logic = customerTasksLogic({ context: 'inbox' })
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        const inbox = render(
+            <Provider>
+                <CustomerTasksTable logic={logic} context="inbox" canViewAll />
+            </Provider>
+        )
+
+        expect(within(filterBar(inbox.container)).queryByText('Overdue')).not.toBeNull()
+        expect(within(filterBar(inbox.container)).queryByText('Any time')).toBeNull()
     })
 })

@@ -20,7 +20,7 @@ from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.api.shared import UserBasicSerializer
 from posthog.api.utils import action
 from posthog.clickhouse.query_tagging import Feature, Product, tag_queries
-from posthog.errors import look_up_clickhouse_error_code_meta
+from posthog.errors import clickhouse_error_message
 from posthog.exceptions_capture import capture_exception
 from posthog.models.team import Team
 from posthog.models.user import User
@@ -31,6 +31,11 @@ from products.data_tools.backend.facade.models import DataWarehouseJoin
 MATCH_RATE_SAMPLE_SIZE = 10_000
 PREVIEW_SCAN_ROWS = 1000
 PREVIEW_DISTINCT_PAIRS = 5
+NO_MATCHING_ROWS_MSG = (
+    "None of the sampled rows matched on these keys. Check that both key columns hold the same values, "
+    "then validate again."
+)
+
 # The match-rate stats query tests each sampled source key against the joining table's key column,
 # which reads that column in full. Cap its execution so this best-effort scan can't tie up warehouse
 # query capacity; over-limit runs raise and fall back to null stats rather than sampling the joining
@@ -388,7 +393,7 @@ class ViewLinkViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewset
             response_data["results"] = query_response.results
             response_data["is_valid"] = True
             if len(query_response.results) == 0:
-                response_data["msg"] = "Validation query returned no results"
+                response_data["msg"] = NO_MATCHING_ROWS_MSG
             total_rows, matched_rows, match_rate = _join_match_stats(
                 team=self.team,
                 database=database,
@@ -403,16 +408,13 @@ class ViewLinkViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewset
             response_data = {
                 "attr": None,
                 "code": e.__class__.__name__,
-                "detail": "An internal error occurred while validating.",
+                "detail": clickhouse_error_message(e),
                 "type": "query_error",
                 "hogql": validation_query.to_hogql(),
             }
             status_code = status.HTTP_500_INTERNAL_SERVER_ERROR  # type: ignore[assignment]
             response_data["is_valid"] = False
 
-            is_safe = look_up_clickhouse_error_code_meta(e).user_safe
-            if is_safe:
-                response_data["detail"] = str(e)
         except QueryError as e:
             capture_exception(e)
             response_data = {

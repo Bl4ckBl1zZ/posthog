@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { AnalyticsEvent } from '@/lib/posthog/analytics'
-import { createExecTool } from '@/tools/exec'
+import { createExecTool, formatInputValidationError, repairArgumentNesting } from '@/tools/exec'
+import { getToolDefinitions } from '@/tools/toolDefinitions'
 import type { Context, Tool, ZodObjectAny } from '@/tools/types'
 
 import { buildAgentHelp } from './agent-help'
@@ -10,17 +10,19 @@ import type { CliConfig } from './config'
 import { resolveCliConfig, requireApiKey } from './config'
 import { buildCliContext, flushAnalytics } from './context'
 import { installSkill, listSkills } from './skills'
-import { buildToolCallProperties } from './tool-call-properties'
+import { trackCliToolCall } from './tool-call-properties'
 import { getCliTools } from './tools'
+import { failureText, isRunningInCI } from './utils'
 
 const COMMAND_REFERENCE = `CLI-style command string. Supported commands:
 tools
 search <regex_pattern>
 info [--json] <tool_name>
 schema <tool_name> [field_path]
-call [--json] [--confirm] <tool_name> <json_input>`
+call [--json] [--confirm] <tool_name> [json_input]`
 
 interface BuiltExec {
+    aiConsentGiven: boolean | undefined
     context: Context
     execTool: Tool<ZodObjectAny>
     tools: Tool<ZodObjectAny>[]
@@ -40,10 +42,13 @@ Usage:
   posthog-cli api search <regex>
   posthog-cli api info [--json] <tool>
   posthog-cli api schema <tool> [field.path]
-  posthog-cli api call [--json] [--dry-run] [--confirm] <tool> '<json>'
+  posthog-cli api call [--json] [--dry-run] [--confirm] <tool> ['<json>']
   posthog-cli api skill list [--json]
   posthog-cli api skill install [--force] <skill-id>
   posthog-cli api agents-md install [--path AGENTS.md]
+
+Call targets: --project-id <id> and --organization-id <id> override environment and login defaults.
+Targets apply to this invocation. Repeat them on each call or set per-process environment variables.
 
 Destructive tools require --confirm when executed. Use --dry-run before mutations.
 Agents: run \`posthog-cli api --agent-help\` and load the output into context before anything else.`
@@ -66,8 +71,9 @@ function printResult(result: unknown): void {
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
 }
 
+// Callers can inspect a tool's inputs before their organization grants AI consent.
 function buildStaticExec(): BuiltStaticExec {
-    const tools = getCliTools()
+    const tools = getCliTools({ aiConsentGiven: true })
     const execTool = createExecTool(
         tools,
         undefined,
@@ -92,18 +98,16 @@ async function buildExec(config: CliConfig = resolveCliConfig()): Promise<BuiltE
         'Execute a PostHog CLI command',
         COMMAND_REFERENCE,
         'posthog-cli',
-        (toolName, properties) => {
-            void context.trackEvent(AnalyticsEvent.MCP_TOOL_CALL, buildToolCallProperties(toolName, properties))
-        },
+        (toolName, properties) => trackCliToolCall(context, toolName, properties),
         [],
         { requireDestructiveConfirmation: true }
     )
 
-    return { context, execTool, tools }
+    return { aiConsentGiven, context, execTool, tools }
 }
 
 function buildAgentHelpForStaticCatalog(): string {
-    return buildAgentHelp(getCliTools())
+    return buildAgentHelp(getCliTools({ aiConsentGiven: true }))
 }
 
 async function runStaticExecCommand(command: string): Promise<void> {
@@ -112,12 +116,18 @@ async function runStaticExecCommand(command: string): Promise<void> {
     printResult(result)
 }
 
-async function runExecCommand(command: string): Promise<void> {
-    const config = resolveCliConfig()
+async function runExecCommand(command: string, config: CliConfig, toolName: string): Promise<void> {
     if (command.startsWith('call ')) {
         requireApiKey(config)
     }
-    const { execTool, context } = await buildExec(config)
+    const { aiConsentGiven, execTool, context } = await buildExec(config)
+    if (
+        !aiConsentGiven &&
+        getToolDefinitions()[toolName]?.requires_ai_consent &&
+        getCliTools({ aiConsentGiven: true }).some((tool) => tool.name === toolName)
+    ) {
+        throw new Error(`${toolName} sends data to an AI provider, and the organization has not allowed that.`)
+    }
     const result = await execTool.handler(context, { command })
     printResult(result)
 }
@@ -145,7 +155,10 @@ async function runDryCall(args: string[]): Promise<void> {
         throw new Error(`Invalid JSON input: ${detail}`)
     }
 
-    const validation = tool.schema.safeParse(parsed)
+    // The same rewrap the MCP paths apply, so a dry run reports what a real call would do.
+    const firstPass = tool.schema.safeParse(parsed, { reportInput: true })
+    const rewrapped = firstPass.success ? undefined : repairArgumentNesting(firstPass.error, parsed, tool.schema)
+    const validation = rewrapped ? tool.schema.safeParse(rewrapped, { reportInput: true }) : firstPass
     printResult({
         dryRun: true,
         tool: tool.name,
@@ -154,7 +167,9 @@ async function runDryCall(args: string[]): Promise<void> {
         outputFormat: forceJson ? 'json' : 'text',
         destructiveConfirmationRequired: tool.annotations.destructiveHint && !confirmed,
         valid: validation.success,
-        ...(validation.success ? { input: validation.data } : { error: validation.error.message }),
+        ...(validation.success
+            ? { input: validation.data }
+            : { error: formatInputValidationError(tool.name, validation.error, parsed, tool.schema) }),
     })
 }
 
@@ -236,6 +251,7 @@ async function main(): Promise<void> {
             return
         }
         case 'call': {
+            const config = resolveCliConfig(args)
             const dryRun = takeFlag(args, '--dry-run')
             if (dryRun) {
                 await runDryCall(args)
@@ -246,9 +262,13 @@ async function main(): Promise<void> {
             const toolName = args.shift()
             const jsonBody = args.length > 0 ? args.join(' ') : '{}'
             if (!toolName) {
-                throw new Error('Usage: posthog-cli api call [--json] [--dry-run] [--confirm] <tool> <json>')
+                throw new Error('Usage: posthog-cli api call [--json] [--dry-run] [--confirm] <tool> [json]')
             }
-            await runExecCommand(`call ${json ? '--json ' : ''}${confirmed ? '--confirm ' : ''}${toolName} ${jsonBody}`)
+            await runExecCommand(
+                `call ${json ? '--json ' : ''}${confirmed ? '--confirm ' : ''}${toolName} ${jsonBody}`,
+                config,
+                toolName
+            )
             return
         }
         case 'skill':
@@ -263,8 +283,7 @@ async function main(): Promise<void> {
 }
 
 main().catch(async (error: unknown) => {
-    const message = error instanceof Error ? error.message : String(error)
-    process.stderr.write(`Error: ${message}\n`)
+    process.stderr.write(`Error: ${failureText(error, isRunningInCI(process.env))}\n`)
     // process.exit() kills in-flight requests, which silently dropped every
     // errored $mcp_tool_call event; flush analytics before exiting non-zero.
     await flushAnalytics()

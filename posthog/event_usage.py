@@ -8,24 +8,32 @@ from typing import TYPE_CHECKING, NotRequired, Optional, Required, TypedDict
 from urllib.parse import urlparse
 
 from django.contrib.auth.models import AnonymousUser
+from django.http import HttpRequest
 
 import posthoganalytics
 from opentelemetry import trace
-from rest_framework.authentication import SessionAuthentication
 
 from posthog.clickhouse.query_tagging import get_query_tag_value
 from posthog.constants import POSTHOG_INTERNAL_EMAIL_SUFFIX
+from posthog.helpers.ai_signup_attribution import AISignupAttribution
+from posthog.helpers.oauth_pending_connection import PendingOAuthConnection
+from posthog.invite_analytics import invite_distinct_id
 from posthog.models import Organization, User
 from posthog.models.activity_logging.model_activity import is_impersonated_session
 from posthog.models.team import Team
 from posthog.oauth_provenance import get_oauth_client_id, is_first_party_oauth_client, is_interactive_desktop_grant
+from posthog.session.activity import client_attribution_properties
 from posthog.settings import SITE_URL
 from posthog.synthetic_user import SyntheticUser
-from posthog.temporal.oauth import POSTHOG_AI_OAUTH_APP_CLIENT_IDS, SIGNALS_OAUTH_APP_CLIENT_IDS
-from posthog.utils import get_instance_realm
+from posthog.temporal.oauth import POSTHOG_AI_OAUTH_APP_CLIENT_IDS, SIGNALS_OAUTH_APP_CLIENT_IDS, WEBMCP_APP_CLIENT_ID
+from posthog.utils import get_instance_realm, get_instance_region
 
 if TYPE_CHECKING:
     from rest_framework.request import Request
+
+
+def _is_hosted_dev_deployment() -> bool:
+    return get_instance_region() == "DEV"
 
 
 def report_user_signed_up(
@@ -40,13 +48,27 @@ def report_user_signed_up(
     role_at_organization: str = "",  # select input to ask what the user role is at the org
     referral_source: str = "",  # free text input to ask users where did they hear about us
     referral_source_ai_prompt: str = "",  # prompt they used when discovering PostHog via AI
+    referral_source_influencer: str = "",  # account or person that referred them via a social or creator channel
+    oauth_connection: Optional[PendingOAuthConnection] = None,  # the app whose OAuth request sent them to sign up
+    ai_signup_attribution: Optional[AISignupAttribution] = None,  # how AI sent the creator of a new organization
 ) -> None:
     """
     Reports that a new user has joined. Only triggered when a new user is actually created (i.e. when an existing user
     joins a new organization, this event is **not** triggered; see `report_user_joined_organization`).
     """
+    if _is_hosted_dev_deployment():
+        return
+
     if not user.distinct_id:
         return
+
+    # The attribution describes how an organization was created, so a user who joins an existing
+    # organization never carries it.
+    ai_signup_properties = (
+        ai_signup_attribution.to_properties()
+        if ai_signup_attribution is not None and is_organization_first_user and user.organization is not None
+        else {}
+    )
 
     props = {
         "is_first_user": is_instance_first_user,
@@ -58,8 +80,13 @@ def report_user_signed_up(
         "role_at_organization": role_at_organization,
         "referral_source": referral_source,
         "referral_source_ai_prompt": referral_source_ai_prompt,
+        "referral_source_influencer": referral_source_influencer,
         "is_email_verified": user.is_email_verified,
     }
+    if oauth_connection is not None:
+        props["signup_oauth_client_name"] = oauth_connection.client_name
+        props["signup_oauth_client_id"] = oauth_connection.client_id
+    props.update(ai_signup_properties)
     if user_analytics_metadata is not None:
         props.update(user_analytics_metadata)
 
@@ -77,6 +104,19 @@ def report_user_signed_up(
 
     if is_organization_first_user and user.organization is not None:
         exclude_internal_organization_from_crm(user.organization, user)
+
+    if ai_signup_properties and user.organization is not None:
+        posthoganalytics.group_identify("organization", str(user.organization.id), properties=ai_signup_properties)
+
+    if oauth_connection is not None and is_organization_first_user and user.team is not None:
+        posthoganalytics.group_identify(
+            "project",
+            str(user.team.uuid),
+            properties={
+                "created_via_oauth_client": oauth_connection.client_name,
+                "created_via_oauth_client_id": oauth_connection.client_id,
+            },
+        )
 
 
 def report_user_verified_email(current_user: User) -> None:
@@ -99,7 +139,7 @@ def alias_invite_id(user: User, invite_id: str) -> None:
     if not user.distinct_id:
         return
 
-    posthoganalytics.alias(user.distinct_id, f"invite_{invite_id}")
+    posthoganalytics.alias(user.distinct_id, invite_distinct_id(invite_id))
 
 
 def report_user_joined_organization(organization: Organization, current_user: User) -> None:
@@ -126,6 +166,8 @@ def report_user_joined_organization(organization: Organization, current_user: Us
 
 def report_user_logged_in(
     user: User,
+    *,
+    request: "HttpRequest | Request",
     social_provider: str = "",  # which third-party provider processed the login (empty = no third-party)
 ) -> None:
     """
@@ -137,7 +179,51 @@ def report_user_logged_in(
     posthoganalytics.capture(
         distinct_id=user.distinct_id,
         event="user logged in",
-        properties={"social_provider": social_provider},
+        properties={"social_provider": social_provider, **client_attribution_properties(request, user)},
+        groups=groups(user.current_organization, user.current_team),
+    )
+
+
+def report_user_email_change_requested(user: User, *, verification_required: bool) -> None:
+    """Triggered when a user stages a new login email.
+
+    `verification_required` is False on an instance without email configured, where the new address
+    is written straight to the account and no code goes out.
+    """
+    if not user.distinct_id:
+        return
+
+    posthoganalytics.capture(
+        distinct_id=user.distinct_id,
+        event="user email change requested",
+        properties={
+            "verification_required": verification_required,
+            "$set": user.get_analytics_metadata(),
+        },
+        groups=groups(user.current_organization, user.current_team),
+    )
+
+
+def report_user_identity_change_refused(
+    user: User, *, request: "HttpRequest | Request", field: str, reason: str
+) -> None:
+    """Triggered when the API refuses to change the login email or the password.
+
+    `reason` is `token_auth` for a personal API key or OAuth token, or `stale_reauth` when the
+    session has not re-authenticated recently enough. See `UserViewSet.guard_identity_change`.
+    """
+    if not user.distinct_id:
+        return
+
+    posthoganalytics.capture(
+        distinct_id=user.distinct_id,
+        event="user identity change refused",
+        properties={
+            "field": field,
+            "reason": reason,
+            "$set": user.get_analytics_metadata(),
+            **client_attribution_properties(request, user),
+        },
         groups=groups(user.current_organization, user.current_team),
     )
 
@@ -158,7 +244,7 @@ def report_user_updated(user: User, updated_attrs: list[str]) -> None:
     )
 
 
-def report_user_password_reset(user: User) -> None:
+def report_user_password_reset(user: User, *, request: "HttpRequest | Request") -> None:
     """
     Reports a user resetting their password.
     """
@@ -168,6 +254,7 @@ def report_user_password_reset(user: User) -> None:
     posthoganalytics.capture(
         distinct_id=user.distinct_id,
         event="user password reset",
+        properties=client_attribution_properties(request, user),
         groups=groups(user.current_organization, user.current_team),
     )
 
@@ -213,7 +300,7 @@ def report_team_member_invited(
 
     # Report for invitee
     posthoganalytics.capture(
-        distinct_id=f"invite_{invite_id}",  # see `alias_invite_id` too
+        distinct_id=invite_distinct_id(invite_id),  # see `alias_invite_id` too
         event="user invited",
         properties=properties,
         groups=groups(inviting_user.current_organization, None),
@@ -267,6 +354,7 @@ def report_user_organization_membership_level_changed(
         distinct_id=user.distinct_id,
         event="membership level changed",
         properties={
+            "$update_person_last_seen_at": False,
             "new_level": new_level,
             "previous_level": previous_level,
             "$set": user.get_analytics_metadata(),
@@ -293,6 +381,8 @@ class EventSource(StrEnum):
     # Signals OAuth application, which is what tells them apart from the coding agents they
     # otherwise look identical to.
     SELF_DRIVING = "self_driving"
+    # A browser agent driving a logged-in tab through the WebMCP tool the web app registers.
+    WEBMCP = "webmcp"
     DESKTOP = "desktop"
     MOBILE = "mobile"
     SLACK = "slack"
@@ -324,6 +414,7 @@ AGENT_EVENT_SOURCES = frozenset(
         EventSource.WIZARD,
         EventSource.CLI,
         EventSource.POSTHOG_AI,
+        EventSource.WEBMCP,
     }
 )
 
@@ -343,6 +434,18 @@ MCP_TRANSPORT_EVENT_SOURCES = frozenset(
         EventSource.SLACK,
         EventSource.POSTHOG_CODE,
         EventSource.SELF_DRIVING,
+        EventSource.WEBMCP,
+    }
+)
+
+# Surfaces that PostHog runs on a schedule as the owner of an insight, alert or subscription. Their events must not
+# move the owner's last seen time, because the owner did nothing. EXPORT is not in the set, because a person who
+# downloads a file also gets that source.
+AUTOMATED_EVENT_SOURCES = frozenset(
+    {
+        EventSource.CACHE_WARMING,
+        EventSource.ALERT,
+        EventSource.SUBSCRIPTION,
     }
 )
 
@@ -365,12 +468,15 @@ AnalyticsProps = TypedDict(
         "$session_id": NotRequired[str | None],
         "was_impersonated": NotRequired[bool],
         "access_method": NotRequired[str | None],
+        "http_request_id": NotRequired[str],
         "user_agent": NotRequired[str | None],
         "mcp_user_agent": NotRequired[str | None],
         "mcp_client_name": NotRequired[str | None],
         "mcp_client_version": NotRequired[str | None],
         "mcp_protocol_version": NotRequired[str | None],
         "mcp_oauth_client_name": NotRequired[str | None],
+        "upload_attempt_id": NotRequired[str],
+        "upload_run_id": NotRequired[str],
     },
     total=False,
 )
@@ -441,6 +547,8 @@ def get_event_source(request) -> EventSource:
     # declares the posthog-code MCP consumer. Only the application it minted under separates it.
     if client_id in SIGNALS_OAUTH_APP_CLIENT_IDS:
         return EventSource.SELF_DRIVING
+    if client_id == WEBMCP_APP_CLIENT_ID:
+        return EventSource.WEBMCP
     user_agent = request.headers.get("user-agent", "") or ""
     if not isinstance(user_agent, str):
         user_agent = ""
@@ -461,13 +569,22 @@ def get_event_source(request) -> EventSource:
     # it authenticates with a personal API key, so there is no application to vouch for it.
     # Mis-declaring as the CLI only mislabels analytics — `cli` is already in
     # AGENT_EVENT_SOURCES, so it buys no extra write latitude.
-    if user_agent == "posthog-cli" or request.headers.get("X-Posthog-Mcp-Consumer") == "posthog-cli":
+    # `hog`, the TypeScript successor to posthog-cli, sends `hog/<version>`.
+    if (
+        user_agent == "posthog-cli"
+        or user_agent.startswith("hog/")
+        or request.headers.get("X-Posthog-Mcp-Consumer") == "posthog-cli"
+    ):
         return EventSource.CLI
     if "posthog/mcp-server" in user_agent or request.headers.get("X-Posthog-Client") == "mcp":
         return _resolve_mcp_surface(request)
     # DRF sets successful_authenticator during view dispatch; before that
     # (e.g. in middleware), fall back to checking the Django session cookie
     # which is available after Django's AuthenticationMiddleware runs.
+    # Call-time import: model files import this module during django.setup(), and posthog.auth
+    # pulls zxcvbn and webauthn, which no background process needs.
+    from posthog.auth import SessionAuthentication  # noqa: PLC0415 — keeps the heavy dep off the import path
+
     if isinstance(getattr(request, "successful_authenticator", None), SessionAuthentication):
         return EventSource.WEB
     if getattr(getattr(request, "session", None), "session_key", None) is not None:
@@ -544,6 +661,13 @@ def get_request_analytics_properties(request) -> AnalyticsProps:
 _tracer = trace.get_tracer(__name__)
 
 
+def _merge_analytics_props(properties: dict, analytics_props: AnalyticsProps) -> dict:
+    merged = {**analytics_props, **properties}
+    if analytics_props["source"] in AUTOMATED_EVENT_SOURCES:
+        merged.setdefault("$update_person_last_seen_at", False)
+    return merged
+
+
 def report_user_action(
     user: User | AnonymousUser | SyntheticUser,
     event: str,
@@ -562,7 +686,7 @@ def report_user_action(
     if request is not None:
         properties = {**get_request_analytics_properties(request), **properties}
     if analytics_props is not None:
-        properties = {**analytics_props, **properties}
+        properties = _merge_analytics_props(properties, analytics_props)
 
     # Synthetic principals (e.g. project secret API keys) have no User row but still carry a
     # distinct_id, so service-authenticated actions are captured instead of silently dropped.
@@ -580,7 +704,7 @@ def report_user_action(
     if not isinstance(user, User) or not user.distinct_id:
         return
     if user.email:
-        properties["$set_once"] = {"email": user.email}
+        properties["$set_once"] = {**properties.get("$set_once", {}), "email": user.email}
     with _tracer.start_as_current_span("report_user_action"):
         posthoganalytics.capture(
             distinct_id=user.distinct_id,
@@ -603,7 +727,7 @@ def report_user_or_team_action(
     if properties is None:
         properties = {}
     if analytics_props is not None:
-        properties = {**analytics_props, **properties}
+        properties = _merge_analytics_props(properties, analytics_props)
 
     # isinstance works through Django's SimpleLazyObject because it proxies __class__
     real_user = user if isinstance(user, User) else None
@@ -629,6 +753,9 @@ def report_user_or_team_action(
 
 
 def report_organization_deleted(user: User, organization: Organization):
+    if _is_hosted_dev_deployment():
+        return
+
     if not user.distinct_id:
         return
     posthoganalytics.capture(
@@ -640,6 +767,9 @@ def report_organization_deleted(user: User, organization: Organization):
 
 
 def report_organization_deletion_initiated(user: User, organization: Organization):
+    if _is_hosted_dev_deployment():
+        return
+
     if not user.distinct_id:
         return
     posthoganalytics.capture(
@@ -654,6 +784,9 @@ def report_organization_deletion_completed(user_id: int, organization_id: str) -
     from posthog.models import User as UserModel
     from posthog.ph_client import ph_scoped_capture
 
+    if _is_hosted_dev_deployment():
+        return
+
     user = UserModel.objects.filter(id=user_id).first()
     if not user or not user.distinct_id:
         return
@@ -661,7 +794,7 @@ def report_organization_deletion_completed(user_id: int, organization_id: str) -
         capture_ph_event(
             distinct_id=user.distinct_id,
             event="organization deletion completed",
-            properties={"organization_id": organization_id},
+            properties={"organization_id": organization_id, "$update_person_last_seen_at": False},
             groups={"instance": SITE_URL, "organization": organization_id},
         )
 

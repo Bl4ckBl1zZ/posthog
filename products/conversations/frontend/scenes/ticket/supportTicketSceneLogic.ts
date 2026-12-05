@@ -19,42 +19,58 @@ import posthog from 'posthog-js'
 
 import { lemonToast } from '@posthog/lemon-ui'
 
+import { ApiError } from 'lib/api-error'
+import { commentsLogic } from 'lib/components/Comments/commentsLogic'
 import { FEATURE_FLAGS } from 'lib/constants'
 import { dayjs } from 'lib/dayjs'
 import { LemonDialog } from 'lib/lemon-ui/LemonDialog'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
+import { getAccessControlDisabledReason } from 'lib/utils/accessControlUtils'
 import { getCurrentTeamId } from 'lib/utils/getAppContext'
 import { isUUIDLike } from 'lib/utils/guards'
 import { markdownToHtml } from 'lib/utils/markdown'
 import { objectsEqual } from 'lib/utils/objects'
 import { fullName } from 'lib/utils/strings'
-import { commentsLogic } from 'scenes/comments/commentsLogic'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 import { userLogic } from 'scenes/userLogic'
 
 import { SIDE_PANEL_CONTEXT_KEY, SidePanelSceneContext } from '~/layout/navigation-3000/sidepanel/types'
-import { impersonationNoticeLogic } from '~/layout/navigation/ImpersonationNotice/impersonationNoticeLogic'
-import api from '~/lib/api'
+import {
+    ImpersonationTicketContext,
+    impersonationNoticeLogic,
+} from '~/layout/navigation/ImpersonationNotice/impersonationNoticeLogic'
+import { TodayPeopleRecent } from '~/layout/today/todayPeople'
+import { TODAY_RECENT_KEY } from '~/layout/today/todayRecents'
+import api, { ApiConfig } from '~/lib/api'
 import { PERSON_DISPLAY_NAME_COLUMN_NAME } from '~/lib/constants'
 import { CLOUD_HOSTNAMES } from '~/lib/constants'
-import { tagsModel } from '~/models/tagsModel'
 import { defaultDataTableColumns } from '~/queries/nodes/DataTable/utils'
 import { DataTableNode, NodeKind } from '~/queries/schema/schema-general'
 import type { Breadcrumb, CommentType, PersonType, UserType } from '~/types'
-import { ActivityScope, PropertyFilterType, PropertyOperator, Region } from '~/types'
+import {
+    AccessControlLevel,
+    AccessControlResourceType,
+    ActivityScope,
+    AvailableFeature,
+    PropertyFilterType,
+    PropertyOperator,
+    Region,
+} from '~/types'
 
 import {
-    businessKnowledgeGapSuggestionsDismissCreate,
-    businessKnowledgeGapSuggestionsList,
-} from 'products/business_knowledge/frontend/generated/api'
-import {
+    conversationsTicketsAiFeedbackCreate,
+    conversationsTicketsAiHumanOutcomeCreate,
+    conversationsTicketsAiRerunCreate,
+    conversationsTicketsRetrieve,
+    conversationsTicketsDestroy,
     conversationsTicketsMessagesFullEmailRetrieve,
     conversationsTicketsNotesDestroy,
     conversationsTicketsNotesPartialUpdate,
     conversationsTicketsPartialUpdate,
+    conversationsMacrosUsedCreate,
 } from 'products/conversations/frontend/generated/api'
-import type { PatchedTicketUpdateRequestApi } from 'products/conversations/frontend/generated/api.schemas'
+import type { AiFeedbackReasonEnumApi, TicketMacroApi } from 'products/conversations/frontend/generated/api.schemas'
 import { getCommentsCreateUrl } from 'products/platform_features/frontend/generated/api'
 import { signalsReportsList } from 'products/signals/frontend/generated/api'
 import type { SignalReportApi } from 'products/signals/frontend/generated/api.schemas'
@@ -64,24 +80,36 @@ import type { FeatureFlagsSet } from '../../../../../frontend/src/lib/logic/feat
 import type { TeamPublicType, TeamType } from '../../../../../frontend/src/types'
 import { assigneeSelectLogic } from '../../components/Assignee'
 import type { Assignee, TicketAssignee } from '../../components/Assignee'
+import { aiDraftAction, aiDraftComposerHtml } from '../../components/Chat/aiDraftAction'
+import { macroContextFromTicket, renderMacro } from '../../components/Macros/renderMacro'
+import { supportMacrosLogic } from '../../components/Macros/supportMacrosLogic'
 import { supportTicketCounterLogic } from '../../supportTicketCounterLogic'
 import { priorityOptions } from '../../types'
 import type {
+    AITriage,
     AiReplyFeedbackRating,
     ChatMessage,
-    KnowledgeGapSuggestion,
+    MessageDeliveryStatus,
     Ticket,
+    TicketChannel,
     TicketPriority,
     TicketStatus,
 } from '../../types'
 import { conversationsDraftModeLogic } from '../settings/conversationsDraftModeLogic'
 import { supportTicketsSceneLogic } from '../tickets/supportTicketsSceneLogic'
+import { aiRerunRefresh } from './aiRerunRefresh'
+import { DELETE_TICKET_DESCRIPTION, deleteTicketTitle } from './deleteTicketCopy'
+import { changedTicketFields } from './ticketFieldChanges'
 
 const MESSAGE_POLL_INTERVAL = 5000 // 5 seconds
+const AI_RERUN_POLL_INTERVAL = 10000
+// Thirty minutes of polling, which is how long the server treats a run as live.
+const AI_RERUN_MAX_POLLS = 180
 /** Discussions ride the message timer at 1/4 the rate, so ~20s. */
 const DISCUSSION_POLL_EVERY_N_TICKS = 4
 /** Must not exceed the server's replay window, or recovery could adopt a message from an older send. */
 const SEND_RECOVERY_WINDOW_SECONDS = 120
+const EMPTY_DELIVERY_STATUS_BY_MESSAGE_ID = new Map<string, MessageDeliveryStatus>()
 
 /**
  * How a failed send request should be treated. `null` means the send definitely did not happen:
@@ -110,6 +138,34 @@ function classifySendFailure(error: any): UnconfirmedSendReason {
     return null
 }
 
+function startMessagePolling(
+    cache: Record<string, any>,
+    actions: { loadMessages: () => void; pollDiscussionThread: () => void }
+): void {
+    cache.disposables.dispose('messagePolling')
+    cache.discussionPollTick = 0
+    // The plugin skips this setup while the tab is hidden and runs it each time the tab becomes visible.
+    // A message that arrived in between must not wait for the next tick.
+    let refreshOnSetup = document.hidden
+    cache.disposables.add(() => {
+        if (refreshOnSetup) {
+            actions.loadMessages()
+        }
+        refreshOnSetup = true
+        const intervalId = setInterval(() => {
+            actions.loadMessages()
+            // A discussion is a slower conversation than the ticket itself, and a Slack
+            // reply landing a few seconds late costs nothing — so it rides the same timer
+            // at a fraction of the rate rather than starting a second one.
+            cache.discussionPollTick = (cache.discussionPollTick ?? 0) + 1
+            if (cache.discussionPollTick % DISCUSSION_POLL_EVERY_N_TICKS === 0) {
+                actions.pollDiscussionThread()
+            }
+        }, MESSAGE_POLL_INTERVAL)
+        return () => clearInterval(intervalId)
+    }, 'messagePolling')
+}
+
 function regionFromUrl(url?: string): Region | undefined {
     if (url) {
         try {
@@ -124,6 +180,47 @@ function regionFromUrl(url?: string): Region | undefined {
         }
     }
     return undefined
+}
+
+// A verified ticket on these channels holds an attested identity that the admin user search matches:
+// the signed distinct ID of a widget request, or the sender's address. A GitHub ticket holds a GitHub
+// login in distinct_id, which matches no PostHog user.
+const ATTESTED_LOOKUP_CHANNELS: TicketChannel[] = ['widget', 'email', 'slack', 'teams']
+
+export function getImpersonationTicketContext(
+    ticket: Pick<
+        Ticket,
+        | 'id'
+        | 'channel_source'
+        | 'distinct_id'
+        | 'identity_verified'
+        | 'anonymous_traits'
+        | 'email_from'
+        | 'session_context'
+    >
+): ImpersonationTicketContext {
+    // The ticket update API stores traits as any JSON value, so the email trait can be a non-string.
+    const traitEmail = ticket.anonymous_traits?.email
+    // email_from is the customer's address on email tickets, and it's the only
+    // place it lives on tickets whose traits were never populated.
+    const email = (typeof traitEmail === 'string' && traitEmail) || ticket.email_from || ''
+    // An outbound email ticket keeps the recipient's analytics ID in distinct_id. A later authenticated
+    // reply from email_from verifies the ticket, so email_from is the attested identity on email tickets.
+    const attestedIdentity =
+        ticket.channel_source === 'email' ? ticket.email_from || ticket.distinct_id : ticket.distinct_id
+    const verifiedDistinctId =
+        ticket.identity_verified === true && ATTESTED_LOOKUP_CHANNELS.includes(ticket.channel_source)
+            ? attestedIdentity || undefined
+            : undefined
+    return {
+        ticketId: ticket.id,
+        email,
+        region: regionFromUrl(ticket.session_context?.current_url),
+        // The widget form supplies the traits email, so the sender can enter the address of another
+        // account. The email counts as verified only when it is the attested identity.
+        isEmailUnverified: !verifiedDistinctId || email.toLowerCase() !== verifiedDistinctId.toLowerCase(),
+        verifiedDistinctId,
+    }
 }
 
 function createEventsQuery(personId: string, sessionId?: string, ticketCreatedAt?: string): DataTableNode {
@@ -218,28 +315,24 @@ export function getEmailReplyBlockedReason(
     return null
 }
 
-/**
- * An AI draft the pipeline saved as an internal note, i.e. one the customer never received.
- * Gated behind PRODUCT_SUPPORT_AI_NOTES because agents who don't want the drafts read them as
- * noise. A published AI reply is not one of these: hiding what the customer already got would
- * make the thread misrepresent the conversation.
- */
-export function isAiPrivateNote(message: Pick<CommentType, 'item_context'>): boolean {
-    return message.item_context?.author_type === 'AI' && message.item_context?.is_private === true
-}
-
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface supportTicketSceneLogicValues {
     resolveAssignee: (assignee: TicketAssignee) => Assignee // assigneeSelectLogic
     draftModeDefault: boolean // conversationsDraftModeLogic
     featureFlags: FeatureFlagsSet // featureFlagLogic
-    availableTags: string[] // tagsModel
     currentTeam: TeamPublicType | TeamType | null // teamLogic
+    hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean // userLogic
     user: UserType | null // userLogic
+    aiDraftApplying: boolean
+    aiRerunning: boolean
     assignee: TicketAssignee
     breadcrumbs: Breadcrumb[]
     chatMessages: ChatMessage[]
     chatPanelWidth: (desiredSize: number | null) => number
+    composerInsertAt: number
+    composerPrefillAt: number
+    deleteDisabledReason: string | undefined
+    deliveryStatusByMessageId: Map<string, MessageDeliveryStatus>
     discussionsEnabled: boolean
     draftContent: string | JSONContent | null
     draftIsPrivate: boolean
@@ -255,8 +348,7 @@ export interface supportTicketSceneLogicValues {
     hasMoreMessages: boolean
     hasPendingWork: boolean
     hasUnsavedChanges: boolean
-    knowledgeGaps: KnowledgeGapSuggestion[]
-    knowledgeGapsLoading: boolean
+    latestAiDraftId: string | null
     latestAiMessage: ChatMessage | null
     linkedReports: SignalReportApi[]
     linkedReportsLoading: boolean
@@ -264,6 +356,7 @@ export interface supportTicketSceneLogicValues {
     messages: CommentType[]
     messagesLoading: boolean
     olderMessagesLoading: boolean
+    pendingComposerInsert: string | null
     person: PersonType | null
     personLoading: boolean
     previousTickets: Ticket[]
@@ -277,19 +370,35 @@ export interface supportTicketSceneLogicValues {
     status: TicketStatus | null
     tags: string[]
     ticket: Ticket | null
+    ticketDeleting: boolean
     ticketLoading: boolean
     ticketUpdating: boolean
+    todayRecent: TodayPeopleRecent | null
     unsavedTicketChanges: string[]
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface supportTicketSceneLogicActions {
-    loadTickets: () => {
-        value: true
+    setTicketContext: (context: ImpersonationTicketContext | null) => {
+        context: ImpersonationTicketContext | null
+    } // impersonationNoticeLogic
+    recordMacroUsed: (id: string) => {
+        id: string
+    } // supportMacrosLogic
+    loadTickets: (debounce?: boolean | undefined) => {
+        debounce: boolean
     } // supportTicketsSceneLogic
-    loadTags: () => any // tagsModel
     appendMessage: (message: CommentType) => {
         message: CommentType
+    }
+    applyAiDraft: (message: ChatMessage) => {
+        message: ChatMessage
+    }
+    bumpComposerInsert: () => {
+        value: true
+    }
+    bumpComposerPrefill: () => {
+        value: true
     }
     cancelEditingMessage: () => {
         value: true
@@ -300,14 +409,24 @@ export interface supportTicketSceneLogicActions {
     closeFullEmail: () => {
         value: true
     }
+    confirmDeleteTicket: () => {
+        value: true
+    }
     deleteMessage: (messageId: string) => {
         messageId: string
     }
-    dismissKnowledgeGap: (suggestionId: string) => {
-        suggestionId: string
+    deleteTicket: () => {
+        value: true
     }
     incrementUnreadCustomerCount: () => {
         value: true
+    }
+    insertMacro: (
+        macro: Pick<TicketMacroApi, 'body' | 'id' | 'visibility'>,
+        source: 'button' | 'slash'
+    ) => {
+        macro: Pick<TicketMacroApi, 'body' | 'id' | 'visibility'>
+        source: 'button' | 'slash'
     }
     loadFullEmail: (messageId: string) => string
     loadFullEmailFailure: (
@@ -323,27 +442,6 @@ export interface supportTicketSceneLogicActions {
     ) => {
         fullEmailContent: string
         payload?: string
-    }
-    loadKnowledgeGaps: () => {
-        value: true
-    }
-    loadKnowledgeGapsFailure: (
-        error: string,
-        errorObject?: any
-    ) => {
-        error: string
-        errorObject?: any
-    }
-    loadKnowledgeGapsSuccess: (
-        knowledgeGaps: KnowledgeGapSuggestion[],
-        payload?: {
-            value: true
-        }
-    ) => {
-        knowledgeGaps: KnowledgeGapSuggestion[]
-        payload?: {
-            value: true
-        }
     }
     loadLinkedReports: () => {
         value: true
@@ -427,6 +525,12 @@ export interface supportTicketSceneLogicActions {
         messageId: string
         rating: AiReplyFeedbackRating
     }
+    refreshAiTriage: () => {
+        value: true
+    }
+    rerunAi: () => {
+        value: true
+    }
     sendMessage: (
         content: string,
         richContent: Record<string, unknown> | null,
@@ -439,6 +543,15 @@ export interface supportTicketSceneLogicActions {
         onSuccess: (() => void) | undefined
         richContent: Record<string, unknown> | null
         statusAfterSend: TicketStatus | undefined
+    }
+    setAiDraftApplying: (applying: boolean) => {
+        applying: boolean
+    }
+    setAiRerunning: (rerunning: boolean) => {
+        rerunning: boolean
+    }
+    setAiTriage: (aiTriage: AITriage) => {
+        aiTriage: AITriage
     }
     setAssignee: (assignee: TicketAssignee) => {
         assignee: TicketAssignee
@@ -470,8 +583,14 @@ export interface supportTicketSceneLogicActions {
     setOlderMessagesLoading: (loading: boolean) => {
         loading: boolean
     }
+    setPendingComposerInsert: (content: string | null) => {
+        content: string | null
+    }
     setPriority: (priority: TicketPriority) => {
         priority: TicketPriority
+    }
+    setSavedTicket: (ticket: Ticket) => {
+        ticket: Ticket
     }
     setSnoozedUntil: (snoozedUntil: string | null) => {
         snoozedUntil: string | null
@@ -484,6 +603,9 @@ export interface supportTicketSceneLogicActions {
     }
     setTicket: (ticket: Ticket | null) => {
         ticket: Ticket | null
+    }
+    setTicketDeleting: (deleting: boolean) => {
+        deleting: boolean
     }
     setTicketLoading: (loading: boolean) => {
         loading: boolean
@@ -504,11 +626,13 @@ export interface supportTicketSceneLogicActions {
     submitAiReplyFeedback: (
         messageId: string,
         rating: AiReplyFeedbackRating,
-        feedbackText?: string
+        feedbackText?: string,
+        reasons?: AiFeedbackReasonEnumApi[]
     ) => {
         feedbackText: string | undefined
         messageId: string
         rating: AiReplyFeedbackRating
+        reasons: AiFeedbackReasonEnumApi[] | undefined
     }
     updateTicket: () => {
         value: true
@@ -524,6 +648,7 @@ export interface supportTicketSceneLogicProps {
 export interface supportTicketSceneLogicMeta {
     key: number | string
     __keaTypeGenInternalSelectorTypes: {
+        todayRecent: (ticket: Ticket | null) => TodayPeopleRecent | null
         breadcrumbs: (id: number | string) => Breadcrumb[]
         emailReplyBlockedReason: (
             ticket: Ticket | null,
@@ -532,13 +657,17 @@ export interface supportTicketSceneLogicMeta {
         discussionsEnabled: (ticket: Ticket | null, featureFlags: FeatureFlagsSet) => boolean
         sidePanelContext: (ticket: Ticket | null, discussionsEnabled: boolean) => SidePanelSceneContext | null
         replyRecipientDescription: (ticket: Ticket | null) => string
+        deleteDisabledReason: (
+            ticket: Ticket | null,
+            hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean
+        ) => string | undefined
         unsavedTicketChanges: (
             priority: TicketPriority | null,
             assignee: TicketAssignee,
             tags: string[],
             snoozedUntil: string | null,
             ticket: Ticket | null,
-            resolveAssignee: (assignee: TicketAssignee) => Assignee // assigneeSelectLogic
+            resolveAssignee: (assignee: TicketAssignee) => Assignee
         ) => string[]
         hasUnsavedChanges: (
             status: TicketStatus | null,
@@ -546,10 +675,15 @@ export interface supportTicketSceneLogicMeta {
             unsavedTicketChanges: string[]
         ) => boolean
         hasPendingWork: (hasUnsavedChanges: boolean, editingMessageId: string | null) => boolean
-        chatMessages: (messages: CommentType[], ticket: Ticket | null, featureFlags: FeatureFlagsSet) => ChatMessage[]
+        chatMessages: (messages: CommentType[], ticket: Ticket | null) => ChatMessage[]
+        deliveryStatusByMessageId: (
+            chatMessages: ChatMessage[],
+            ticket: Ticket | null
+        ) => Map<string, MessageDeliveryStatus>
         eventsQuery: (ticket: Ticket | null) => DataTableNode | null
         exceptionsQuery: (ticket: Ticket | null) => DataTableNode | null
         latestAiMessage: (chatMessages: ChatMessage[]) => ChatMessage | null
+        latestAiDraftId: (chatMessages: ChatMessage[]) => string | null
     }
 }
 
@@ -565,7 +699,14 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
     props({ id: 'new' as string | number }),
     key((props) => props.id),
     connect(() => ({
-        actions: [supportTicketsSceneLogic, ['loadTickets'], tagsModel, ['loadTags']],
+        actions: [
+            supportTicketsSceneLogic,
+            ['loadTickets'],
+            impersonationNoticeLogic,
+            ['setTicketContext'],
+            supportMacrosLogic,
+            ['recordMacroUsed'],
+        ],
         values: [
             teamLogic,
             ['currentTeam'],
@@ -575,15 +716,15 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             ['draftModeDefault'],
             assigneeSelectLogic,
             ['resolveAssignee'],
-            tagsModel,
-            ['tags as availableTags'],
             userLogic,
-            ['user'],
+            ['user', 'hasAvailableFeature'],
         ],
     })),
     actions({
         loadTicket: true,
         setTicket: (ticket: Ticket | null) => ({ ticket }),
+        // Unlike setTicket, keeps the sidebar fields so edits made during an in-flight save survive.
+        setSavedTicket: (ticket: Ticket) => ({ ticket }),
         setTicketLoading: (loading: boolean) => ({ loading }),
         incrementUnreadCustomerCount: true,
         updateTicket: true,
@@ -595,6 +736,20 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         appendMessage: (message: CommentType) => ({ message }),
 
         pollDiscussionThread: true,
+
+        applyAiDraft: (message: ChatMessage) => ({ message }),
+        setAiDraftApplying: (applying: boolean) => ({ applying }),
+        rerunAi: true,
+        setAiRerunning: (rerunning: boolean) => ({ rerunning }),
+        setAiTriage: (aiTriage: AITriage) => ({ aiTriage }),
+        refreshAiTriage: true,
+        bumpComposerPrefill: true,
+        insertMacro: (macro: Pick<TicketMacroApi, 'id' | 'body' | 'visibility'>, source: 'button' | 'slash') => ({
+            macro,
+            source,
+        }),
+        setPendingComposerInsert: (content: string | null) => ({ content }),
+        bumpComposerInsert: true,
 
         loadOlderMessages: true,
         setOlderMessages: (olderMessages: CommentType[]) => ({ olderMessages }),
@@ -627,10 +782,6 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         loadPreviousTickets: true,
         loadLinkedReports: true,
 
-        // Knowledge gap suggestions
-        loadKnowledgeGaps: true,
-        dismissKnowledgeGap: (suggestionId: string) => ({ suggestionId }),
-
         // Draft message state (persists across tab switches)
         setDraftContent: (content: string | JSONContent | null) => ({ content }),
         setDraftIsPrivate: (isPrivate: boolean) => ({ isPrivate }),
@@ -642,11 +793,20 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         clearEditingMessage: true,
         stashDraftForEdit: (content: string | JSONContent | null, isPrivate: boolean) => ({ content, isPrivate }),
         deleteMessage: (messageId: string) => ({ messageId }),
+        deleteTicket: true,
+        confirmDeleteTicket: true,
+        setTicketDeleting: (deleting: boolean) => ({ deleting }),
 
-        submitAiReplyFeedback: (messageId: string, rating: AiReplyFeedbackRating, feedbackText?: string) => ({
+        submitAiReplyFeedback: (
+            messageId: string,
+            rating: AiReplyFeedbackRating,
+            feedbackText?: string,
+            reasons?: AiFeedbackReasonEnumApi[]
+        ) => ({
             messageId,
             rating,
             feedbackText,
+            reasons,
         }),
         recordAiReplyFeedback: (messageId: string, rating: AiReplyFeedbackRating) => ({
             messageId,
@@ -749,26 +909,6 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 },
             },
         ],
-        knowledgeGaps: [
-            [] as KnowledgeGapSuggestion[],
-            {
-                loadKnowledgeGaps: async (): Promise<KnowledgeGapSuggestion[]> => {
-                    const ticket = values.ticket
-                    if (!ticket) {
-                        return []
-                    }
-                    try {
-                        const response = await businessKnowledgeGapSuggestionsList(String(getCurrentTeamId()), {
-                            ticket_id: ticket.id,
-                        })
-                        const data = Array.isArray(response) ? response : (response.results ?? [])
-                        return data as unknown as KnowledgeGapSuggestion[]
-                    } catch {
-                        return []
-                    }
-                },
-            },
-        ],
         fullEmailContent: [
             null as string | null,
             {
@@ -793,6 +933,8 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             null as Ticket | null,
             {
                 setTicket: (_, { ticket }) => ticket,
+                setSavedTicket: (_, { ticket }) => ticket,
+                setAiTriage: (state, { aiTriage }) => (state ? { ...state, ai_triage: aiTriage } : state),
                 incrementUnreadCustomerCount: (state) =>
                     state ? { ...state, unread_customer_count: state.unread_customer_count + 1 } : state,
             },
@@ -899,6 +1041,44 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 setMessageSending: (_, { sending }) => sending,
             },
         ],
+        ticketDeleting: [
+            false,
+            {
+                setTicketDeleting: (_, { deleting }) => deleting,
+            },
+        ],
+        aiDraftApplying: [
+            false,
+            {
+                applyAiDraft: () => true,
+                setAiDraftApplying: (_, { applying }) => applying,
+            },
+        ],
+        aiRerunning: [
+            false,
+            {
+                rerunAi: () => true,
+                setAiRerunning: (_, { rerunning }) => rerunning,
+            },
+        ],
+        composerPrefillAt: [
+            0,
+            {
+                bumpComposerPrefill: (state) => state + 1,
+            },
+        ],
+        composerInsertAt: [
+            0,
+            {
+                bumpComposerInsert: (state) => state + 1,
+            },
+        ],
+        pendingComposerInsert: [
+            null as string | null,
+            {
+                setPendingComposerInsert: (_, { content }) => content,
+            },
+        ],
         draftContent: [
             null as string | JSONContent | null,
             {
@@ -950,6 +1130,17 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         ],
     }),
     selectors({
+        [TODAY_RECENT_KEY]: [
+            (s) => [s.ticket],
+            (ticket: Ticket | null): TodayPeopleRecent | null =>
+                ticket?.ticket_number
+                    ? {
+                          type: 'ticket',
+                          name: `Ticket #${ticket.ticket_number}`,
+                          href: urls.supportTicketDetail(ticket.ticket_number),
+                      }
+                    : null,
+        ],
         breadcrumbs: [
             (_, p) => [p.id],
             (id: number | string): Breadcrumb[] => {
@@ -1020,6 +1211,21 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 }
             },
         ],
+        // Without the access control add-on there is no manager role, so the backend lets editors delete.
+        deleteDisabledReason: [
+            (s) => [s.ticket, s.hasAvailableFeature],
+            (
+                ticket: Ticket | null,
+                hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number | undefined) => boolean // userLogic
+            ): string | undefined =>
+                hasAvailableFeature(AvailableFeature.ACCESS_CONTROL)
+                    ? (getAccessControlDisabledReason(
+                          AccessControlResourceType.Ticket,
+                          AccessControlLevel.Manager,
+                          ticket?.user_access_level
+                      ) ?? undefined)
+                    : undefined,
+        ],
         // Human-readable list of unsaved edits other than status, shown in the send-and-set-status
         // confirmation. Status is excluded because that action overrides it anyway.
         unsavedTicketChanges: [
@@ -1035,11 +1241,12 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 if (!ticket) {
                     return []
                 }
+                const changed = changedTicketFields({ status: null, priority, assignee, tags, snoozedUntil }, ticket)
                 const changes: string[] = []
-                if (priority && priority !== ticket.priority) {
+                if (changed.priority) {
                     changes.push(`Priority: ${priorityOptions.find((o) => o.value === priority)?.label ?? priority}`)
                 }
-                if (JSON.stringify(assignee) !== JSON.stringify(ticket.assignee)) {
+                if ('assignee' in changed) {
                     const resolved = resolveAssignee(assignee)
                     const label =
                         resolved?.type === 'user'
@@ -1051,13 +1258,10 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                                 : 'unassigned'
                     changes.push(`Assignee: ${label}`)
                 }
-                if (JSON.stringify([...tags].sort()) !== JSON.stringify([...(ticket.tags || [])].sort())) {
+                if (changed.tags) {
                     changes.push(tags.length > 0 ? `Tags: ${tags.join(', ')}` : 'Tags: none')
                 }
-                if (
-                    (snoozedUntil ? dayjs(snoozedUntil).unix() : null) !==
-                    (ticket.snoozed_until ? dayjs(ticket.snoozed_until).unix() : null)
-                ) {
+                if ('snoozed_until' in changed) {
                     changes.push(
                         snoozedUntil
                             ? `Snoozed until ${dayjs(snoozedUntil).format('D MMM YYYY, h:mm A')}`
@@ -1094,64 +1298,109 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 },
         ],
         chatMessages: [
-            (s) => [s.messages, s.ticket, s.featureFlags],
-            (messages: CommentType[], ticket: Ticket | null, featureFlags: FeatureFlagsSet): ChatMessage[] => {
-                const showAiNotes = !!featureFlags[FEATURE_FLAGS.PRODUCT_SUPPORT_AI_NOTES]
-                return messages
-                    .filter((message) => showAiNotes || !isAiPrivateNote(message))
-                    .map((message) => {
-                        const authorType = message.item_context?.author_type || 'customer'
-                        let displayName = 'Anonymous user'
-                        if (message.created_by) {
+            (s) => [s.messages, s.ticket],
+            (messages: CommentType[], ticket: Ticket | null): ChatMessage[] => {
+                return messages.map((message) => {
+                    const authorType = message.item_context?.author_type || 'customer'
+                    let displayName = 'Anonymous user'
+                    if (message.created_by) {
+                        displayName =
+                            [message.created_by.first_name, message.created_by.last_name].filter(Boolean).join(' ') ||
+                            message.created_by.email ||
+                            'Support'
+                    } else if (authorType === 'AI') {
+                        displayName = 'PostHog Assistant'
+                    } else {
+                        // Per-message author identity (e.g. Zendesk import stores each comment's own
+                        // author) takes precedence over the ticket-level requester, so a reply from a
+                        // second requester or an agent shows the real name instead of the ticket owner.
+                        const messageAuthorName =
+                            message.item_context?.author_name ||
+                            message.item_context?.author_email ||
+                            message.item_context?.slack_author_name ||
+                            message.item_context?.teams_author_name ||
+                            message.item_context?.teams_author_email ||
+                            message.item_context?.github_login ||
+                            message.item_context?.email_from_name
+                        if (messageAuthorName) {
+                            displayName = messageAuthorName
+                        } else if (authorType === 'customer') {
                             displayName =
-                                [message.created_by.first_name, message.created_by.last_name]
-                                    .filter(Boolean)
-                                    .join(' ') ||
-                                message.created_by.email ||
-                                'Support'
-                        } else if (authorType === 'AI') {
-                            displayName = 'PostHog Assistant'
+                                ticket?.person?.properties?.name ||
+                                ticket?.person?.properties?.email ||
+                                ticket?.anonymous_traits?.name ||
+                                ticket?.anonymous_traits?.email ||
+                                'Anonymous user'
                         } else {
-                            // Per-message author identity (e.g. Zendesk import stores each comment's own
-                            // author) takes precedence over the ticket-level requester, so a reply from a
-                            // second requester or an agent shows the real name instead of the ticket owner.
-                            const messageAuthorName =
-                                message.item_context?.author_name ||
-                                message.item_context?.author_email ||
-                                message.item_context?.slack_author_name ||
-                                message.item_context?.teams_author_name ||
-                                message.item_context?.teams_author_email ||
-                                message.item_context?.email_from_name
-                            if (messageAuthorName) {
-                                displayName = messageAuthorName
-                            } else if (authorType === 'customer') {
-                                displayName =
-                                    ticket?.person?.properties?.name ||
-                                    ticket?.person?.properties?.email ||
-                                    ticket?.anonymous_traits?.name ||
-                                    ticket?.anonymous_traits?.email ||
-                                    'Anonymous user'
-                            } else {
-                                // Staff message with no resolvable author (e.g. deleted ex-agent).
-                                displayName = 'Support'
-                            }
+                            // Staff message with no resolvable author (e.g. deleted ex-agent).
+                            displayName = 'Support'
                         }
+                    }
 
-                        return {
-                            id: message.id,
-                            content: message.content || '',
-                            richContent: message.rich_content,
-                            authorType: authorType === 'support' ? 'human' : authorType,
-                            authorName: displayName,
-                            createdBy: message.created_by,
-                            createdAt: message.created_at,
-                            isPrivate: message.item_context?.is_private || false,
-                            version: message.version,
-                            emailDeliveryStatus: message.item_context?.email_delivery_status,
-                            fromZendesk: message.item_context?.from_zendesk === true,
-                            hasFullEmailContent: message.item_context?.has_full_email_content === true,
-                        }
-                    })
+                    return {
+                        id: message.id,
+                        content: message.content || '',
+                        richContent: message.rich_content,
+                        authorType: authorType === 'support' || authorType === 'workflow' ? 'human' : authorType,
+                        authorName: displayName,
+                        createdBy: message.created_by,
+                        createdAt: message.created_at,
+                        isPrivate: message.item_context?.is_private || false,
+                        automatedUpdate: !!message.item_context?.automated_update_key,
+                        version: message.version,
+                        emailDeliveryStatus: message.item_context?.email_delivery_status,
+                        fromExternalImport:
+                            message.item_context?.from_zendesk === true ||
+                            message.item_context?.from_intercom === true ||
+                            message.item_context?.from_pylon === true,
+                        fromGithub: message.item_context?.from_github === true,
+                        hasFullEmailContent: message.item_context?.has_full_email_content === true,
+                        citations: Array.isArray(message.item_context?.citations)
+                            ? message.item_context.citations.filter(
+                                  (item: unknown): item is string => typeof item === 'string' && !!item
+                              )
+                            : undefined,
+                        confidence:
+                            typeof message.item_context?.confidence === 'number'
+                                ? message.item_context.confidence
+                                : undefined,
+                        persistAs:
+                            message.item_context?.persist_as === 'reply' ||
+                            message.item_context?.persist_as === 'findings' ||
+                            message.item_context?.persist_as === 'clarification'
+                                ? message.item_context.persist_as
+                                : undefined,
+                        clarifyingQuestions: Array.isArray(message.item_context?.clarifying_questions)
+                            ? message.item_context.clarifying_questions.filter(
+                                  (item: unknown): item is string => typeof item === 'string'
+                              )
+                            : undefined,
+                    }
+                })
+            },
+        ],
+        deliveryStatusByMessageId: [
+            (s) => [s.chatMessages, s.ticket],
+            (chatMessages: ChatMessage[], ticket: Ticket | null): Map<string, MessageDeliveryStatus> => {
+                if (ticket?.channel_source !== 'widget') {
+                    return EMPTY_DELIVERY_STATUS_BY_MESSAGE_ID
+                }
+
+                const statusMap = new Map<string, MessageDeliveryStatus>()
+                let unreadRemaining = ticket.unread_customer_count ?? 0
+                for (let i = chatMessages.length - 1; i >= 0; i--) {
+                    const message = chatMessages[i]
+                    if (message.authorType === 'customer' || message.isPrivate) {
+                        continue
+                    }
+                    if (unreadRemaining > 0) {
+                        statusMap.set(message.id, 'sent')
+                        unreadRemaining--
+                    } else {
+                        statusMap.set(message.id, 'read')
+                    }
+                }
+                return statusMap
             },
         ],
         eventsQuery: [
@@ -1177,11 +1426,26 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             (s) => [s.chatMessages],
             (chatMessages: ChatMessage[]): ChatMessage | null => {
                 for (let i = chatMessages.length - 1; i >= 0; i--) {
-                    if (chatMessages[i].authorType === 'AI') {
+                    if (chatMessages[i].authorType === 'AI' && !chatMessages[i].automatedUpdate) {
                         return chatMessages[i]
                     }
                 }
                 return null
+            },
+        ],
+        latestAiDraftId: [
+            (s) => [s.chatMessages],
+            (chatMessages: ChatMessage[]): string | null => {
+                let latestDraft: ChatMessage | null = null
+                for (const message of chatMessages) {
+                    if (
+                        aiDraftAction(message) !== null &&
+                        (!latestDraft || new Date(message.createdAt) >= new Date(latestDraft.createdAt))
+                    ) {
+                        latestDraft = message
+                    }
+                }
+                return latestDraft?.id ?? null
             },
         ],
     }),
@@ -1207,44 +1471,27 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 actions.setTicket(ticket)
                 actions.loadMessages()
 
-                impersonationNoticeLogic.findMounted()?.actions.setTicketContext({
-                    ticketId: ticket.id,
-                    // email_from is the customer's address on email tickets, and it's the only
-                    // place it lives on tickets whose traits were never populated.
-                    email: ticket.anonymous_traits?.email || ticket.email_from || '',
-                    region: regionFromUrl(ticket.session_context?.current_url),
-                })
+                actions.setTicketContext(getImpersonationTicketContext(ticket))
 
                 // Load session context data
                 actions.loadPerson()
-                actions.loadKnowledgeGaps()
                 actions.loadLinkedReports()
 
                 // Refresh the unread count since viewing a ticket marks it as read
                 supportTicketCounterLogic.findMounted()?.actions.refreshCount()
 
-                // Start message polling using disposables pattern
-                cache.disposables.dispose('messagePolling')
-                cache.discussionPollTick = 0
-                cache.disposables.add(() => {
-                    const intervalId = setInterval(() => {
-                        actions.loadMessages()
-                        // A discussion is a slower conversation than the ticket itself, and a Slack
-                        // reply landing a few seconds late costs nothing — so it rides the same timer
-                        // at a fraction of the rate rather than starting a second one.
-                        cache.discussionPollTick = (cache.discussionPollTick ?? 0) + 1
-                        if (cache.discussionPollTick % DISCUSSION_POLL_EVERY_N_TICKS === 0) {
-                            actions.pollDiscussionThread()
-                        }
-                    }, MESSAGE_POLL_INTERVAL)
-                    return () => clearInterval(intervalId)
-                }, 'messagePolling')
+                startMessagePolling(cache, actions)
             } catch (error) {
                 console.error('Failed to load ticket:', error)
                 lemonToast.error('Failed to load ticket')
                 actions.setTicketLoading(false)
             }
         },
+        setStatus: () => actions.updateTicket(),
+        setPriority: () => actions.updateTicket(),
+        setAssignee: () => actions.updateTicket(),
+        setTags: () => actions.updateTicket(),
+        setSnoozedUntil: () => actions.updateTicket(),
         loadPersonSuccess: async () => {
             // Load previous tickets after person is loaded
             actions.loadPreviousTickets()
@@ -1265,36 +1512,37 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             }
             breakpoint()
 
-            const data: PatchedTicketUpdateRequestApi = {}
-
-            if (values.status && values.status !== values.ticket?.status) {
-                data.status = values.status
+            if (!values.ticket) {
+                actions.setTicketUpdating(false)
+                return
             }
-            if (values.priority && values.priority !== values.ticket?.priority) {
-                data.priority = values.priority
+            const data = changedTicketFields(values, values.ticket)
+            if (Object.keys(data).length === 0) {
+                actions.setTicketUpdating(false)
+                return
             }
-            data.assignee = values.assignee
-            data.tags = values.tags
-            data.snoozed_until = values.snoozedUntil
 
             const request = conversationsTicketsPartialUpdate(String(getCurrentTeamId()), props.id.toString(), data)
             cache.ticketUpdateRequest = request
             try {
-                const ticket = await request
+                const ticket = (await request) as Ticket
+                actions.setSavedTicket(ticket)
                 breakpoint()
-                actions.setTicket(ticket as Ticket)
-                lemonToast.success('Ticket updated')
+                actions.setTicket(ticket)
+                lemonToast.success('Ticket saved')
                 actions.loadTickets()
-                // tagsModel loads once per session and never refetches, so newly created tags need an explicit reload
-                if (values.tags.some((tag) => !values.availableTags.includes(tag))) {
-                    actions.loadTags()
-                }
             } catch (error: any) {
                 if (error?.isBreakpoint) {
                     throw error
                 }
                 actions.setTicketUpdating(false)
-                lemonToast.error('Failed to update ticket')
+                lemonToast.error("Couldn't save the ticket change. Try again.")
+                // A newer edit is already queued and will send the latest local values, so only the
+                // last failed save rolls the fields back to what the server holds.
+                breakpoint()
+                if (values.ticket) {
+                    actions.setTicket(values.ticket)
+                }
             } finally {
                 if (cache.ticketUpdateRequest === request) {
                     cache.ticketUpdateRequest = null
@@ -1425,6 +1673,7 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             let alreadySent = false
 
             try {
+                // nosemgrep: prefer-codegen-api -- Legacy raw API call with a URL built at runtime and an unchecked response type. Use a generated function if one covers this endpoint.
                 const response = await api.createResponse(getCommentsCreateUrl(String(getCurrentTeamId())), {
                     content,
                     rich_content: richContent,
@@ -1506,9 +1755,124 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             }
             if (statusAfterSend) {
                 actions.setStatus(statusAfterSend)
-                actions.updateTicket()
             }
             actions.loadTickets()
+        },
+        applyAiDraft: async ({ message }) => {
+            try {
+                if (values.editingMessageId) {
+                    cache.noteEditActive = false
+                    actions.clearEditingMessage()
+                }
+                actions.setDraftIsPrivate(false)
+                actions.setDraftContent(aiDraftComposerHtml(message))
+                actions.bumpComposerPrefill()
+                // pinned: analytics event name. Dashboards break when it is renamed.
+                posthog.capture('support ai draft applied', {
+                    draft_kind: aiDraftAction(message),
+                    ai_triage_result: values.ticket?.ai_triage?.result ?? null,
+                    ticket_type: values.ticket?.ai_triage?.ticket_type ?? null,
+                })
+                if (!values.ticket?.id) {
+                    return
+                }
+                try {
+                    await conversationsTicketsAiHumanOutcomeCreate(String(getCurrentTeamId()), values.ticket.id, {
+                        message_id: message.id,
+                        outcome: 'used',
+                    })
+                    const ticket = values.ticket
+                    if (ticket) {
+                        actions.setTicket({
+                            ...ticket,
+                            ai_triage: { ...ticket.ai_triage, human_outcome: 'used' },
+                        })
+                    }
+                } catch (error: unknown) {
+                    if (!(error instanceof ApiError && error.status === 409)) {
+                        lemonToast.error("Couldn't record that you used the draft.")
+                    }
+                }
+            } finally {
+                actions.setAiDraftApplying(false)
+            }
+        },
+        rerunAi: async () => {
+            const ticket = values.ticket
+            if (!ticket) {
+                actions.setAiRerunning(false)
+                return
+            }
+            try {
+                await conversationsTicketsAiRerunCreate(String(getCurrentTeamId()), ticket.id)
+            } catch (error: unknown) {
+                const detail = error instanceof ApiError ? error.detail : null
+                lemonToast.error(detail || "Couldn't start Support AI. Try again in a minute.")
+                actions.setAiRerunning(false)
+                return
+            }
+            lemonToast.success('Support AI is running. Its note will appear on this ticket.')
+            // Until the finish time changes, a fetched "done" belongs to the earlier run.
+            cache.aiRerunPreviousFinishedAt = ticket.ai_triage?.finished_at ?? null
+            cache.aiRerunPollsLeft = AI_RERUN_MAX_POLLS
+            actions.setAiTriage({ ...ticket.ai_triage, status: 'in_progress' })
+            actions.setAiRerunning(false)
+            cache.disposables.dispose('aiTriagePolling')
+            cache.disposables.add(() => {
+                const intervalId = setInterval(() => actions.refreshAiTriage(), AI_RERUN_POLL_INTERVAL)
+                return () => clearInterval(intervalId)
+            }, 'aiTriagePolling')
+        },
+        refreshAiTriage: async () => {
+            const ticketId = values.ticket?.id
+            // A slow response must not land after a newer one and overwrite its result.
+            if (cache.aiTriageRefreshInFlight) {
+                return
+            }
+            cache.aiRerunPollsLeft = (cache.aiRerunPollsLeft ?? 0) - 1
+            if (!ticketId || cache.aiRerunPollsLeft < 0) {
+                cache.disposables.dispose('aiTriagePolling')
+                return
+            }
+            cache.aiTriageRefreshInFlight = true
+            let fetched: unknown
+            try {
+                fetched = (await conversationsTicketsRetrieve(String(getCurrentTeamId()), ticketId)).ai_triage
+            } catch {
+                return
+            } finally {
+                cache.aiTriageRefreshInFlight = false
+            }
+            if (cache.disposables.isDisposed) {
+                return
+            }
+            const { triage, finished } = aiRerunRefresh(fetched, cache.aiRerunPreviousFinishedAt ?? null)
+            if (triage) {
+                actions.setAiTriage(triage)
+            }
+            if (finished) {
+                cache.disposables.dispose('aiTriagePolling')
+            }
+        },
+        insertMacro: ({ macro, source }) => {
+            if (values.editingMessageId) {
+                actions.cancelEditingMessage()
+            }
+            // Keep the draft's visibility: switching a private note to public would publish the text already in it.
+            actions.setPendingComposerInsert(
+                renderMacro(macro.body, macroContextFromTicket(values.ticket, values.user))
+            )
+            actions.bumpComposerInsert()
+            posthog.capture('support macro inserted', { macro_id: macro.id, source, visibility: macro.visibility })
+            const teamId = getCurrentTeamId()
+            if (!teamId) {
+                return
+            }
+            void conversationsMacrosUsedCreate(String(teamId), macro.id)
+                .then(() => {
+                    actions.recordMacroUsed(macro.id)
+                })
+                .catch(() => undefined)
         },
         startEditingMessage: ({ message }) => {
             // Only stash the composer draft on first enter; switching notes keeps the original stash.
@@ -1533,6 +1897,44 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
         setMessages: ({ messages }) => {
             if (values.editingMessageId && !messages.some((m) => m.id === values.editingMessageId)) {
                 actions.cancelEditingMessage()
+            }
+        },
+        deleteTicket: () => {
+            const ticket = values.ticket
+            if (!ticket || values.ticketDeleting) {
+                return
+            }
+            LemonDialog.open({
+                title: deleteTicketTitle(ticket.ticket_number),
+                description: DELETE_TICKET_DESCRIPTION,
+                primaryButton: {
+                    children: 'Delete',
+                    status: 'danger',
+                    onClick: () => actions.confirmDeleteTicket(),
+                },
+                secondaryButton: { children: 'Cancel' },
+            })
+        },
+        confirmDeleteTicket: async () => {
+            const ticket = values.ticket
+            if (!ticket || values.ticketDeleting) {
+                return
+            }
+            actions.setTicketDeleting(true)
+            try {
+                await conversationsTicketsDestroy(String(getCurrentTeamId()), ticket.id)
+                const listLogic = supportTicketsSceneLogic.findMounted()
+                if (listLogic) {
+                    listLogic.actions.setTickets(listLogic.values.tickets.filter((item) => item.id !== ticket.id))
+                }
+                lemonToast.success('Ticket deleted')
+                // The ticket is gone, so unsaved edits on it can no longer be saved.
+                cache.skipUnsavedChangesPrompt = true
+                router.actions.push(urls.supportTickets())
+            } catch {
+                lemonToast.error('Failed to delete ticket. Try again.')
+            } finally {
+                actions.setTicketDeleting(false)
             }
         },
         deleteMessage: async ({ messageId }) => {
@@ -1565,35 +1967,28 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
                 secondaryButton: { children: 'Cancel' },
             })
         },
-        dismissKnowledgeGap: async ({ suggestionId }) => {
-            try {
-                await businessKnowledgeGapSuggestionsDismissCreate(String(getCurrentTeamId()), suggestionId)
-                actions.loadKnowledgeGaps()
-            } catch {
-                lemonToast.error('Failed to dismiss suggestion')
-            }
-        },
-        submitAiReplyFeedback: async ({ messageId, rating, feedbackText }) => {
+        submitAiReplyFeedback: async ({ messageId, rating, feedbackText, reasons }) => {
             const ticket = values.ticket
             if (!ticket) {
                 return
             }
             try {
-                if (feedbackText) {
+                if (feedbackText || reasons?.length) {
                     if (rating !== 'bad') {
                         return
                     }
-                    await api.conversationsTickets.submitAiFeedback(ticket.id, {
+                    await conversationsTicketsAiFeedbackCreate(String(ApiConfig.getCurrentProjectId()), ticket.id, {
                         message_id: messageId,
                         rating,
-                        feedback_text: feedbackText,
+                        ...(feedbackText ? { feedback_text: feedbackText } : {}),
+                        ...(reasons?.length ? { reasons } : {}),
                     })
                     return
                 }
                 if (values.feedbackByMessageId[messageId]) {
                     return
                 }
-                await api.conversationsTickets.submitAiFeedback(ticket.id, {
+                await conversationsTicketsAiFeedbackCreate(String(ApiConfig.getCurrentProjectId()), ticket.id, {
                     message_id: messageId,
                     rating,
                 })
@@ -1611,12 +2006,16 @@ export const supportTicketSceneLogic = kea<supportTicketSceneLogicType>([
             actions.loadTicket()
         }
     }),
-    beforeUnmount(() => {
+    beforeUnmount(({ actions }) => {
         // The message poller is registered through cache.disposables, which the plugin tears down.
-        impersonationNoticeLogic.findMounted()?.actions.setTicketContext(null)
+        actions.setTicketContext(null)
     }),
-    beforeUnload(({ values, actions }) => ({
+    beforeUnload(({ values, actions, cache }) => ({
         enabled: (newLocation) => {
+            if (cache.skipUnsavedChangesPrompt) {
+                cache.skipUnsavedChangesPrompt = false
+                return false
+            }
             if (!values.hasPendingWork) {
                 return false
             }

@@ -3,6 +3,7 @@ import type { AutoresearchService } from "@posthog/core/autoresearch/autoresearc
 import { AUTORESEARCH_SERVICE } from "@posthog/core/autoresearch/identifiers";
 import { buildKickoffPreamble } from "@posthog/core/autoresearch/prompts";
 import { buildFileLineReferencePrompt } from "@posthog/core/code-review/reviewPrompts";
+import { findGitlabProjectForRepository } from "@posthog/core/integrations/gitlabProjects";
 import type { EditorContent } from "@posthog/core/message-editor/content";
 import { xmlToContent } from "@posthog/core/message-editor/content";
 import type {
@@ -15,6 +16,7 @@ import {
   modelOptionForHarness,
   syntheticPiModelSelection,
 } from "@posthog/core/task-detail/configOptions";
+import { preferredRunsOnPi } from "@posthog/core/task-detail/previewConfig";
 import { useServiceOptional } from "@posthog/di/react";
 import { useHostTRPC, useHostTRPCClient } from "@posthog/host-router/react";
 import { ButtonGroup } from "@posthog/quill";
@@ -23,16 +25,15 @@ import {
   ANALYTICS_EVENTS,
   adapterForModelId,
   PI_HARNESS_FLAG,
+  TASKS_GITLAB_FLAG,
 } from "@posthog/shared";
 import type { Task } from "@posthog/shared/domain-types";
 import {
   spendStopMessage,
   useSpendStop,
 } from "@posthog/ui/features/billing/useSpendStop";
-import {
-  TaskRepositoryChip,
-  TaskRepositoryDialog,
-} from "@posthog/ui/features/canvas/components/TaskRepositoryDialog";
+import { TaskRepositoryChip } from "@posthog/ui/features/canvas/components/TaskRepositoryChip";
+import { TaskRepositoryDialog } from "@posthog/ui/features/canvas/components/TaskRepositoryDialog";
 import { useUpdateTaskChannelRepositories } from "@posthog/ui/features/canvas/hooks/useTaskChannels";
 import {
   resolveTaskRepositoryDraft,
@@ -66,6 +67,7 @@ import { DotPatternBackground } from "../../../primitives/DotPatternBackground";
 import { toast } from "../../../primitives/toast";
 import { useActiveRepoStore } from "../../../shell/activeRepoStore";
 import { pendingTaskPromptStoreApi } from "../../../shell/pendingTaskPromptStore";
+import { shouldFocusOnBackgroundClick } from "../../../utils/backgroundClick";
 import { FOCUSABLE_SELECTOR } from "../../../utils/overlay";
 import { useAuthStateValue } from "../../auth/store";
 import { AutoresearchComposerControls } from "../../autoresearch/AutoresearchComposerControls";
@@ -83,6 +85,7 @@ import { useFeatureFlagsLoaded } from "../../feature-flags/useFeatureFlagsLoaded
 import { AdditionalDirectoriesButton } from "../../folder-picker/AdditionalDirectoriesButton";
 import { FolderPicker } from "../../folder-picker/FolderPicker";
 import { GitHubRepoPicker } from "../../folder-picker/GitHubRepoPicker";
+import { GitLabProjectPicker } from "../../folder-picker/GitLabProjectPicker";
 import { useFolders } from "../../folders/useFolders";
 import { BranchSelector } from "../../git-interaction/components/BranchSelector";
 import { GitBranchDialog } from "../../git-interaction/components/GitInteractionDialogs";
@@ -95,6 +98,7 @@ import {
 import { useInboxReportSelectionStore } from "../../inbox/stores/inboxReportSelectionStore";
 import { useIntegrationSelectors } from "../../integrations/store";
 import {
+  useGitlabProjects,
   useUserGithubBranches,
   useUserGithubRepositories,
   useUserRepositoryIntegration,
@@ -129,9 +133,9 @@ import {
 import { usePreviewConfig } from "../hooks/usePreviewConfig";
 import { useResolvedWorkspaceMode } from "../hooks/useResolvedWorkspaceMode";
 import { useTaskCreation } from "../hooks/useTaskCreation";
+import { useTaskRunDefaults } from "../hooks/useTaskRunDefaults";
 import { useWarmTask } from "../hooks/useWarmTask";
 import { ChannelContextChip } from "./ChannelContextChip";
-import { CloudGithubMissingNotice } from "./CloudGithubMissingNotice";
 import { NewTaskSuggestions } from "./ContinueCliSessions";
 import { shouldShowChannelContextChip } from "./channelContext";
 import {
@@ -211,6 +215,7 @@ interface TaskInputProps {
    * picker can hold shut mid-submit, like every other chip in the row.
    */
   spaceSelector?: (props: { disabled: boolean }) => ReactNode;
+  heading?: ReactNode;
 }
 
 export function TaskInput({
@@ -242,6 +247,7 @@ export function TaskInput({
   onSuggestionSelect,
   onContextChipClick,
   spaceSelector,
+  heading,
 }: TaskInputProps = {}) {
   const cloudRegion = useAuthStateValue((s) => s.cloudRegion);
   const trpc = useHostTRPC();
@@ -354,6 +360,12 @@ export function TaskInput({
     usePiModelCatalog(runtime === "pi");
   const [cloudRepoSearchQuery, setCloudRepoSearchQuery] = useState("");
   const [isCloudRepoPickerOpen, setIsCloudRepoPickerOpen] = useState(false);
+  const [selectedGitlabProject, setSelectedGitlabProject] = useState<{
+    project: string;
+    integrationId: number;
+  } | null>(null);
+  const [gitlabSearchQuery, setGitlabSearchQuery] = useState("");
+  const [isGitlabPickerOpen, setIsGitlabPickerOpen] = useState(false);
   const [cloudBranchSearchQuery, setCloudBranchSearchQuery] = useState("");
   const [selectedEnvironment, setSelectedEnvironmentRaw] = useState<
     string | null
@@ -487,7 +499,16 @@ export function TaskInput({
   } = useUserRepositoryIntegration();
 
   const piHarnessEnabled = useFeatureFlag(PI_HARNESS_FLAG, import.meta.env.DEV);
+  const gitlabTasksEnabled = useFeatureFlag(TASKS_GITLAB_FLAG);
   const flagsLoaded = useFeatureFlagsLoaded();
+  const { defaults: runDefaults, isSettled: runDefaultsSettled } =
+    useTaskRunDefaults();
+  const hasLocalModelPick = useSettingsStore(
+    (state) =>
+      state.lastUsedModel != null ||
+      state.lastUsedReasoningEffort != null ||
+      state.lastUsedPiModel != null,
+  );
   const reposReady = areReposReady({
     isLoadingRepos,
     repositoriesCount: repositories.length,
@@ -495,14 +516,28 @@ export function TaskInput({
   });
 
   useEffect(() => {
-    if (didResolveRuntimeRef.current || !settingsHydrated || !flagsLoaded) {
+    if (
+      didResolveRuntimeRef.current ||
+      !settingsHydrated ||
+      !flagsLoaded ||
+      !runDefaultsSettled
+    ) {
       return;
     }
     didResolveRuntimeRef.current = true;
-    setRuntime(
-      piHarnessEnabled && lastUsedAgentRuntime === "pi" ? "pi" : "acp",
-    );
-  }, [flagsLoaded, lastUsedAgentRuntime, piHarnessEnabled, settingsHydrated]);
+    const wantsPi =
+      lastUsedAgentRuntime === "pi" ||
+      (!hasLocalModelPick && preferredRunsOnPi(runDefaults));
+    setRuntime(piHarnessEnabled && wantsPi ? "pi" : "acp");
+  }, [
+    flagsLoaded,
+    hasLocalModelPick,
+    lastUsedAgentRuntime,
+    piHarnessEnabled,
+    runDefaults,
+    runDefaultsSettled,
+    settingsHydrated,
+  ]);
 
   const {
     workspaceMode,
@@ -565,7 +600,7 @@ export function TaskInput({
     ? getInstallationIdForRepo(selectedCloudRepository)
     : undefined;
 
-  const { githubIntegrations: orgGithubIntegrations } =
+  const { githubIntegrations: orgGithubIntegrations, gitlabTaskIntegrations } =
     useIntegrationSelectors();
   const orgGithubIntegrationId = orgGithubIntegrations[0]?.id;
 
@@ -650,6 +685,7 @@ export function TaskInput({
 
   const handleRepositorySelect = useCallback(
     (repo: string | null) => {
+      setSelectedGitlabProject(null);
       if (!repo) {
         setSelectedRepository(null);
         setLastUsedCloudRepository(null);
@@ -663,11 +699,18 @@ export function TaskInput({
     [setLastUsedCloudRepository],
   );
 
+  // A prefilled GitHub repository replaces any GitLab pick, so the task cannot
+  // be created in the GitLab project the composer showed before the prefill.
+  const applyRepositoryPrefill = useCallback((repo: string | null) => {
+    setSelectedGitlabProject(null);
+    setSelectedRepository(repo);
+  }, []);
+
   useEffect(() => {
     if (initialCloudRepository === undefined) return;
     overrideWorkspaceMode("cloud");
-    setSelectedRepository(initialCloudRepository?.toLowerCase() ?? null);
-  }, [initialCloudRepository, overrideWorkspaceMode]);
+    applyRepositoryPrefill(initialCloudRepository?.toLowerCase() ?? null);
+  }, [initialCloudRepository, overrideWorkspaceMode, applyRepositoryPrefill]);
 
   const handleRefreshRepositories = useCallback(() => {
     void refreshRepositories().catch((error) => {
@@ -819,9 +862,41 @@ export function TaskInput({
     lastUsedLocalMode: lastUsedLocalWorkspaceMode,
     mostRecentEnvironment: view.folderRunEnvironment,
     setSelectedDirectory,
-    setSelectedRepository,
+    setSelectedRepository: applyRepositoryPrefill,
     switchWorkspaceMode: overrideWorkspaceMode,
   });
+
+  // The GitHub prefill above skips a GitLab project, so a sidebar "+" on a
+  // GitLab group would otherwise leave the previous repository selected.
+  const gitlabPrefillRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!view.folderRepository) {
+      gitlabPrefillRef.current = undefined;
+      return;
+    }
+    const requestKey = `${view.taskInputRequestId ?? ""}:${view.folderRepository}`;
+    if (gitlabPrefillRef.current === requestKey) return;
+    if (!gitlabTasksEnabled || activeReportAssociation) return;
+    const match = findGitlabProjectForRepository(
+      view.folderRepository,
+      gitlabTaskIntegrations,
+    );
+    if (!match) return;
+    gitlabPrefillRef.current = requestKey;
+    setSelectedGitlabProject(match);
+    if (!view.folderId || view.folderRunEnvironment === "cloud") {
+      overrideWorkspaceMode("cloud");
+    }
+  }, [
+    view.folderRepository,
+    view.taskInputRequestId,
+    view.folderId,
+    view.folderRunEnvironment,
+    gitlabTasksEnabled,
+    activeReportAssociation,
+    gitlabTaskIntegrations,
+    overrideWorkspaceMode,
+  ]);
 
   useEffect(() => {
     setCloudBranchSearchQuery("");
@@ -852,8 +927,58 @@ export function TaskInput({
 
   const effectiveWorkspaceMode = workspaceMode;
   const cloudIds = workspaceMode === "cloud" ? cloudTargetIds(cloudTarget) : {};
+  const cloudGithubUnavailable =
+    effectiveWorkspaceMode === "cloud" &&
+    !isLoadingIntegrations &&
+    !hasGithubIntegration;
 
   const repoOptional = !!allowNoRepo && workspaceMode === "cloud";
+
+  // Signal report tasks get their repository from the report on the server,
+  // which rejects a GitLab integration sent without a repository.
+  const hasReportAssociation = !!activeReportAssociation;
+  const gitlabIntegrationIds = useMemo(
+    () =>
+      gitlabTasksEnabled &&
+      workspaceMode === "cloud" &&
+      !repoOptional &&
+      !hasReportAssociation
+        ? gitlabTaskIntegrations.map((integration) => integration.id)
+        : [],
+    [
+      gitlabTasksEnabled,
+      workspaceMode,
+      repoOptional,
+      hasReportAssociation,
+      gitlabTaskIntegrations,
+    ],
+  );
+  const gitlabProjects = useGitlabProjects(
+    gitlabIntegrationIds,
+    gitlabSearchQuery,
+    gitlabIntegrationIds.length > 0 && isGitlabPickerOpen,
+  );
+  const activeGitlabProject =
+    gitlabIntegrationIds.length > 0 ? selectedGitlabProject : null;
+  // A GitLab project takes the place of the GitHub repository without clearing
+  // it, because the composer restores the last used GitHub repository
+  // whenever that selection is empty.
+  const cloudGithubRepository = activeGitlabProject
+    ? null
+    : selectedCloudRepository;
+  const handleGitlabProjectSelect = useCallback(
+    (project: string | null) => {
+      const integrationId = project
+        ? gitlabProjects.integrationIdByProject[project.toLowerCase()]
+        : undefined;
+      setSelectedGitlabProject(
+        project && integrationId !== undefined
+          ? { project, integrationId }
+          : null,
+      );
+    },
+    [gitlabProjects.integrationIdByProject],
+  );
 
   // Get current values from preview config options for task creation.
   // Defaults ensure values are always passed even before the preview config loads.
@@ -871,6 +996,10 @@ export function TaskInput({
     modeFallback;
   const currentReasoningLevel =
     thoughtOption?.type === "select" ? thoughtOption.currentValue : undefined;
+  const preferredPiModelId =
+    !hasLocalModelPick && preferredRunsOnPi(runDefaults)
+      ? runDefaults.model
+      : null;
   const currentPiModel =
     piModelCatalog.find((model) => model.id === selectedPiModelId) ??
     // Pi runs any gateway model, so a session pick outside Pi's curated
@@ -878,14 +1007,23 @@ export function TaskInput({
     (selectedPiModelId
       ? syntheticPiModelSelection(modelOption, selectedPiModelId)
       : undefined) ??
+    (preferredPiModelId
+      ? (piModelCatalog.find((model) => model.id === preferredPiModelId) ??
+        syntheticPiModelSelection(modelOption, preferredPiModelId))
+      : undefined) ??
     piModelCatalog.find((model) => model.id === lastUsedPiModel) ??
     piModelCatalog.find((model) => model.isDefault) ??
     piModelCatalog[0];
   const piThinkingLevels = currentPiModel?.thinkingLevels ?? [];
+  const preferredPiThinkingLevel =
+    preferredPiModelId && currentPiModel?.id === preferredPiModelId
+      ? (runDefaults.reasoning_effort as PiThinkingLevel | null)
+      : null;
+  const piThinkingFallback = preferredPiThinkingLevel ?? "high";
   const currentPiThinkingLevel = piThinkingLevels.includes(
-    selectedPiThinkingLevel ?? "high",
+    selectedPiThinkingLevel ?? piThinkingFallback,
   )
-    ? (selectedPiThinkingLevel ?? "high")
+    ? (selectedPiThinkingLevel ?? piThinkingFallback)
     : piThinkingLevels[0];
   const supportsPiThinking = piThinkingLevels.some((level) => level !== "off");
   const currentContextWindow =
@@ -924,9 +1062,13 @@ export function TaskInput({
         : undefined
       : effectiveReasoningLevel;
 
-  useWarmTask({
+  const warmDraft = useWarmTask({
+    sessionId,
+    signalReportId: activeReportAssociation?.reportId,
+    claudeModelAccess: adapter === "claude" ? composerModelAccess : undefined,
+    codexModelAccess: adapter === "codex" ? composerModelAccess : undefined,
     workspaceMode,
-    selectedRepository: selectedCloudRepository,
+    selectedRepository: cloudGithubRepository,
     repositories: repoOptional ? taskRepositories : undefined,
     githubIntegrationId: repoOptional
       ? (taskGithubIntegration ?? undefined)
@@ -934,9 +1076,13 @@ export function TaskInput({
     allowNoRepo: repoOptional,
     branch: workspaceMode === "cloud" ? selectedBranch : null,
     editorIsEmpty,
-    runtimeAdapter: adapter ?? null,
+    agentRuntime: runtime,
+    runtimeAdapter: adapter ?? "claude",
     model: effectiveModel,
     reasoningEffort: effectiveReasoningLevel,
+    permissionMode: currentExecutionMode,
+    contextWindow: currentContextWindow,
+    fastMode: currentFastMode,
     sandboxEnvironmentId: cloudIds.sandboxEnvironmentId ?? null,
     customImageId: cloudIds.customImageId ?? null,
   });
@@ -1056,17 +1202,24 @@ export function TaskInput({
     additionalDirectories,
     setAdditionalDirectories,
   } = useTaskCreation({
+    warmDraft,
     editorRef,
     sessionId,
     selectedDirectory: repoOptional ? taskFolder : selectedDirectory,
-    selectedRepository: selectedCloudRepository,
+    selectedRepository: activeGitlabProject
+      ? activeGitlabProject.project
+      : selectedCloudRepository,
     repositories: repoOptional ? taskRepositories : undefined,
     githubIntegrationId: repoOptional
       ? (taskGithubIntegration ?? undefined)
       : undefined,
-    githubUserIntegrationId: selectedGithubUserIntegrationId,
+    githubUserIntegrationId: activeGitlabProject
+      ? undefined
+      : selectedGithubUserIntegrationId,
+    repositoryIntegrationId: activeGitlabProject?.integrationId,
     workspaceMode: effectiveWorkspaceMode,
-    branch: branchForTaskCreation,
+    // GitLab tasks start from the project's default branch.
+    branch: activeGitlabProject ? null : branchForTaskCreation,
     editorIsEmpty,
     adapter,
     runtime,
@@ -1349,7 +1502,11 @@ export function TaskInput({
 
   const handleContainerClick = useCallback((e: React.MouseEvent) => {
     if (!e.currentTarget.contains(e.target as Node)) return;
-    if ((e.target as HTMLElement).closest(FOCUSABLE_SELECTOR)) return;
+    if (
+      !shouldFocusOnBackgroundClick(e.target as HTMLElement, FOCUSABLE_SELECTOR)
+    ) {
+      return;
+    }
     editorRef.current?.focus();
   }, []);
 
@@ -1386,34 +1543,177 @@ export function TaskInput({
                 // Note: this is NOT tied to `editorIsEmpty` — the input keeps its
                 // position as the user types so the box doesn't jump down when the
                 // suggestions fade out (and back in when the prompt is cleared).
-                top: suggestions && suggestions.length > 0 ? "38%" : "50%",
+                top: heading
+                  ? "34%"
+                  : suggestions && suggestions.length > 0
+                    ? "38%"
+                    : "50%",
                 transform: "translate(-50%, -50%)",
               }}
               className="absolute left-1/2 z-1 flex w-[calc(100%-2rem)] max-w-[600px] flex-col gap-2"
             >
+              {heading}
               <Flex
                 gap="2"
                 align="center"
-                className="absolute bottom-full left-0 mb-2 min-w-0 gap-1"
+                className={
+                  heading
+                    ? "min-w-0 gap-1"
+                    : "absolute bottom-full left-0 mb-2 min-w-0 gap-1"
+                }
               >
                 {spaceSelector?.({ disabled: isCreatingTask })}
-                <WorkspaceModeSelect
-                  value={workspaceMode}
-                  onChange={setWorkspaceMode}
-                  adapter={runtime === "pi" ? undefined : adapter}
-                  cloudTarget={cloudTarget}
-                  onCloudTargetChange={setCloudTarget}
-                  size="1"
-                />
-                {repoOptional && (
-                  <TaskRepositoryChip
-                    cloud={workspaceMode === "cloud"}
-                    repositoryCount={taskRepositories.length}
-                    hasFolder={!!taskFolder}
-                    disabled={isCreatingTask}
-                    onOpen={() => setRepositoryDialogOpen(true)}
+                {/* One group, so changing the location does not unmount the
+                    selector the user just used and take the focus with it. */}
+                <ButtonGroup
+                  ref={buttonGroupRef}
+                  data-tour={repoOptional ? undefined : "folder-picker"}
+                  data-tour-ready={
+                    !repoOptional &&
+                    (workspaceMode === "cloud"
+                      ? selectedRepository
+                      : selectedDirectory)
+                      ? "true"
+                      : undefined
+                  }
+                >
+                  <WorkspaceModeSelect
+                    value={workspaceMode}
+                    onChange={setWorkspaceMode}
+                    adapter={runtime === "pi" ? undefined : adapter}
+                    cloudTarget={cloudTarget}
+                    onCloudTargetChange={setCloudTarget}
+                    hasGithubIntegration={
+                      hasGithubIntegration ||
+                      (gitlabTasksEnabled && gitlabTaskIntegrations.length > 0)
+                    }
+                    isLoadingGithubIntegration={isLoadingIntegrations}
+                    size="1"
                   />
-                )}
+                  {repoOptional ? (
+                    <TaskRepositoryChip
+                      cloud={workspaceMode === "cloud"}
+                      repositories={taskRepositories}
+                      integrationId={taskGithubIntegration}
+                      hasFolder={!!taskFolder}
+                      disabled={isCreatingTask || cloudGithubUnavailable}
+                      onRepositoriesChange={(repositories, githubIntegration) =>
+                        setRepositoryDraft(repositoryDraftKey, {
+                          repositories,
+                          githubIntegration,
+                          folder: taskFolder,
+                        })
+                      }
+                      onOpenSettings={() => setRepositoryDialogOpen(true)}
+                      settingsOpen={repositoryDialogOpen}
+                    />
+                  ) : (
+                    <>
+                      {workspaceMode === "cloud" ? (
+                        <>
+                          <GitHubRepoPicker
+                            value={
+                              activeGitlabProject ? null : selectedRepository
+                            }
+                            onChange={handleRepositorySelect}
+                            repositories={
+                              isCloudRepoPickerOpen
+                                ? visibleCloudRepositories
+                                : repositories
+                            }
+                            isLoading={
+                              isLoadingRepos ||
+                              (isCloudRepoPickerOpen &&
+                                cloudRepositoriesLoading)
+                            }
+                            isLoadingMore={cloudRepositoriesFetchingMore}
+                            isRefreshing={isRefreshingRepos}
+                            onRefresh={handleRefreshRepositories}
+                            open={isCloudRepoPickerOpen}
+                            onOpenChange={handleCloudRepoPickerOpenChange}
+                            searchQuery={cloudRepoSearchQuery}
+                            onSearchQueryChange={handleCloudRepoSearchChange}
+                            hasMore={cloudRepositoriesHasMore}
+                            onLoadMore={handleLoadMoreCloudRepositories}
+                            placeholder="Select repository..."
+                            size="1"
+                            disabled={isCreatingTask}
+                          />
+                          {gitlabIntegrationIds.length > 0 ? (
+                            <GitLabProjectPicker
+                              value={activeGitlabProject?.project ?? null}
+                              onChange={handleGitlabProjectSelect}
+                              projects={gitlabProjects.projects}
+                              isLoading={gitlabProjects.isPending}
+                              loadFailed={gitlabProjects.isError}
+                              onRetry={gitlabProjects.retry}
+                              missingScopes={gitlabProjects.missingScopes}
+                              open={isGitlabPickerOpen}
+                              onOpenChange={setIsGitlabPickerOpen}
+                              searchQuery={gitlabSearchQuery}
+                              onSearchQueryChange={setGitlabSearchQuery}
+                              disabled={isCreatingTask}
+                              anchor={buttonGroupRef}
+                            />
+                          ) : null}
+                        </>
+                      ) : (
+                        <FolderPicker
+                          value={selectedDirectory}
+                          onChange={setSelectedDirectory}
+                          placeholder="Select repository..."
+                          anchor={buttonGroupRef}
+                        />
+                      )}
+                      {activeGitlabProject ? null : (
+                        <BranchSelector
+                          repoPath={
+                            workspaceMode === "cloud"
+                              ? selectedCloudRepository
+                              : localWorkspaceReady
+                                ? selectedDirectory
+                                : null
+                          }
+                          currentBranch={currentBranch}
+                          defaultBranch={
+                            workspaceMode === "cloud"
+                              ? cloudDefaultBranch
+                              : defaultBranch
+                          }
+                          disabled={
+                            isCreatingTask ||
+                            !isWorkspaceModeResolved ||
+                            (workspaceMode === "cloud" &&
+                              !selectedCloudRepository)
+                          }
+                          loading={
+                            workspaceMode === "cloud" ? false : branchLoading
+                          }
+                          workspaceMode={workspaceMode}
+                          selectedBranch={selectedBranch}
+                          onBranchSelect={setSelectedBranch}
+                          busyState={busyState}
+                          cloudBranches={cloudBranches}
+                          cloudBranchesLoading={cloudBranchesLoading}
+                          isRefreshing={cloudBranchesRefreshing}
+                          cloudBranchesFetchingMore={cloudBranchesFetchingMore}
+                          cloudBranchesHasMore={cloudBranchesHasMore}
+                          cloudSearchQuery={cloudBranchSearchQuery}
+                          onCloudPickerClose={handleCloudBranchPickerClose}
+                          onCloudSearchChange={handleCloudBranchSearchChange}
+                          onCloudBranchCommit={handleCloudBranchPickerClose}
+                          onCloudLoadMore={handleLoadMoreCloudBranches}
+                          onRefresh={
+                            workspaceMode === "cloud"
+                              ? handleRefreshBranches
+                              : undefined
+                          }
+                          anchor={buttonGroupRef}
+                        />
+                      )}
+                    </>
+                  )}
+                </ButtonGroup>
                 {!repoOptional && workspaceMode === "worktree" && (
                   <EnvironmentSelector
                     repoPath={effectiveRepoPath ?? null}
@@ -1426,99 +1726,6 @@ export function TaskInput({
                       })
                     }
                   />
-                )}
-                {!repoOptional && (
-                  <ButtonGroup
-                    ref={buttonGroupRef}
-                    data-tour="folder-picker"
-                    data-tour-ready={
-                      (
-                        workspaceMode === "cloud"
-                          ? selectedRepository
-                          : selectedDirectory
-                      )
-                        ? "true"
-                        : undefined
-                    }
-                  >
-                    {workspaceMode === "cloud" ? (
-                      <GitHubRepoPicker
-                        value={selectedRepository}
-                        onChange={handleRepositorySelect}
-                        repositories={
-                          isCloudRepoPickerOpen
-                            ? visibleCloudRepositories
-                            : repositories
-                        }
-                        isLoading={
-                          isLoadingRepos ||
-                          (isCloudRepoPickerOpen && cloudRepositoriesLoading)
-                        }
-                        isLoadingMore={cloudRepositoriesFetchingMore}
-                        isRefreshing={isRefreshingRepos}
-                        onRefresh={handleRefreshRepositories}
-                        open={isCloudRepoPickerOpen}
-                        onOpenChange={handleCloudRepoPickerOpenChange}
-                        searchQuery={cloudRepoSearchQuery}
-                        onSearchQueryChange={handleCloudRepoSearchChange}
-                        hasMore={cloudRepositoriesHasMore}
-                        onLoadMore={handleLoadMoreCloudRepositories}
-                        placeholder="Select repository..."
-                        size="1"
-                        disabled={isCreatingTask}
-                      />
-                    ) : (
-                      <FolderPicker
-                        value={selectedDirectory}
-                        onChange={setSelectedDirectory}
-                        placeholder="Select repository..."
-                        anchor={buttonGroupRef}
-                      />
-                    )}
-                    <BranchSelector
-                      repoPath={
-                        workspaceMode === "cloud"
-                          ? selectedCloudRepository
-                          : localWorkspaceReady
-                            ? selectedDirectory
-                            : null
-                      }
-                      currentBranch={currentBranch}
-                      defaultBranch={
-                        workspaceMode === "cloud"
-                          ? cloudDefaultBranch
-                          : defaultBranch
-                      }
-                      disabled={
-                        isCreatingTask ||
-                        !isWorkspaceModeResolved ||
-                        (workspaceMode === "cloud" && !selectedCloudRepository)
-                      }
-                      loading={
-                        workspaceMode === "cloud" ? false : branchLoading
-                      }
-                      workspaceMode={workspaceMode}
-                      selectedBranch={selectedBranch}
-                      onBranchSelect={setSelectedBranch}
-                      busyState={busyState}
-                      cloudBranches={cloudBranches}
-                      cloudBranchesLoading={cloudBranchesLoading}
-                      isRefreshing={cloudBranchesRefreshing}
-                      cloudBranchesFetchingMore={cloudBranchesFetchingMore}
-                      cloudBranchesHasMore={cloudBranchesHasMore}
-                      cloudSearchQuery={cloudBranchSearchQuery}
-                      onCloudPickerClose={handleCloudBranchPickerClose}
-                      onCloudSearchChange={handleCloudBranchSearchChange}
-                      onCloudBranchCommit={handleCloudBranchPickerClose}
-                      onCloudLoadMore={handleLoadMoreCloudBranches}
-                      onRefresh={
-                        workspaceMode === "cloud"
-                          ? handleRefreshBranches
-                          : undefined
-                      }
-                      anchor={buttonGroupRef}
-                    />
-                  </ButtonGroup>
                 )}
                 {!repoOptional && localWorkspaceReady && (
                   <AdditionalDirectoriesButton
@@ -1690,6 +1897,9 @@ export function TaskInput({
                         isDefaultSelection={isDefaultSelection}
                         onResetToDefault={resetToDefault}
                         resetToDefaultDisabled={resetToDefaultDisabled}
+                        onOpenDefaultSettings={() =>
+                          openSettings("task-agent-defaults")
+                        }
                       />
                     )
                   }
@@ -1752,13 +1962,6 @@ export function TaskInput({
                     </Tooltip>
                   </div>
                 )}
-                {effectiveWorkspaceMode === "cloud" &&
-                  !isLoadingRepos &&
-                  !hasGithubIntegration && (
-                    <div className="mx-2 mt-2">
-                      <CloudGithubMissingNotice />
-                    </div>
-                  )}
               </Flex>
               <div className="absolute top-full right-0 left-0 z-10">
                 {suggestions ? (

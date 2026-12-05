@@ -1,9 +1,10 @@
 import datetime as dt
 from uuid import UUID
 
-from temporalio.common import Priority
+from temporalio.common import Priority, RetryPolicy
 
-APPLY_SCANNER_WORKFLOW_NAME = "replay-vision-apply-scanner"
+from products.replay_vision.backend.core.constants import APPLY_SCANNER_EXECUTION_TIMEOUT
+
 SWEEP_SCANNER_WORKFLOW_NAME = "replay-vision-sweep-scanner"
 
 # How long a cached admission budget admits without re-running the spend aggregates. Spend the
@@ -11,13 +12,17 @@ SWEEP_SCANNER_WORKFLOW_NAME = "replay-vision-sweep-scanner"
 # by at most one TTL, and the admission counter itself never goes stale.
 ADMISSION_BUDGET_TTL = dt.timedelta(seconds=15)
 
-# Shared by the sweep's children and the on-demand /observe/ trigger; the orphan cutoff below leans on it.
-# Must exceed the worst-case failure chain in `workflow.py`, where every phase spends its full schedule_to_close
-# budget before the terminal mark runs: create 3m + mark running 3m + fetch 5m + rasterize 40m + upload 20m +
-# provider 25m + terminal mark 3m + cleanup 1m = 100m. The 10m headroom covers task-queue scheduling latency
-# between phases. If this timeout wins instead of an activity, the workflow's except block never runs and the
-# row is stranded in `running` until the reaper's cutoff below.
-APPLY_SCANNER_EXECUTION_TIMEOUT = dt.timedelta(minutes=110)
+
+# Retry policy for the short Postgres writes that move an observation or its media between states.
+STATE_ACTIVITY_RETRY = RetryPolicy(
+    initial_interval=dt.timedelta(seconds=1),
+    maximum_interval=dt.timedelta(seconds=10),
+    maximum_attempts=5,
+)
+
+# Bounds each state write's whole retry chain, backoff included, so the failure path provably fits inside
+# APPLY_SCANNER_EXECUTION_TIMEOUT (see the arithmetic on that constant in `core/constants.py`).
+STATE_ACTIVITY_SCHEDULE_TO_CLOSE = dt.timedelta(minutes=3)
 
 
 def on_demand_priority(team_id: int) -> Priority:
@@ -93,20 +98,14 @@ READ_METER_EXECUTION_TIMEOUT = dt.timedelta(minutes=20)
 METER_SCANNER_READS_TIMEOUT = dt.timedelta(minutes=5)
 
 # Children are ABANDONed and don't count against this budget, but activities do: this must cover the
-# prompt-suggestion refresh worst case plus the candidate scan, or a slow refresh kills the whole sweep.
-# Overlap SKIP means a slow run absorbs later ticks instead of stacking.
+# budget check plus the candidate scan. Overlap SKIP means a slow run absorbs later ticks instead of stacking.
 SWEEP_WORKFLOW_EXECUTION_TIMEOUT = dt.timedelta(minutes=15)
-
-# The agentic refresh may run several tool rounds. _AGENT_BUDGET_BACKGROUND_S stops new rounds from
-# starting, but the in-flight round and the final structured turn can each add up to _MODEL_CALL_TIMEOUT_MS
-# on top, so a pathological run can still reach this cap. That costs one skipped daily refresh (single
-# attempt, swallowed by the sweep) rather than a retry, and the next tick picks it up.
-REFRESH_PROMPT_SUGGESTION_TIMEOUT = dt.timedelta(minutes=5)
 
 # What one sweep tick's activity gets end to end. Its ClickHouse queries share this, so the exclusion
 # scan is capped by what the candidate query left rather than by a fixed budget of its own: overrunning
 # kills the attempt after the candidates were found, so the tick retries without ever dispatching.
-FIND_SCANNER_CANDIDATES_TIMEOUT = dt.timedelta(seconds=200)
+# Covers the 30 s group key lookup and the 180 s candidate query, plus slack for Postgres reads.
+FIND_SCANNER_CANDIDATES_TIMEOUT = dt.timedelta(seconds=230)
 
 SCANNER_SCHEDULE_ID_PREFIX = "replay-vision-scanner"
 # Search-attribute value stamped on every per-scanner schedule so the reconciler can list them.
@@ -128,11 +127,18 @@ RECONCILER_EXECUTION_TIMEOUT = dt.timedelta(minutes=5)
 LIST_ENABLED_SCANNERS_TIMEOUT = dt.timedelta(seconds=60)
 LIST_SCANNER_SCHEDULES_TIMEOUT = dt.timedelta(seconds=120)
 RECONCILE_SCHEDULE_OP_TIMEOUT = dt.timedelta(seconds=60)
+# Caps each of the upsert and delete fan-outs per reconciler tick, so a fleet-wide fingerprint change rolls
+# out over several ticks instead of one workflow scheduling an activity per scanner past the history limit.
+RECONCILE_MAX_SCHEDULE_OPS_PER_TICK = 1000
 
 # Short attempts so one stranded on a dying worker reruns on a live one instead of holding the tick.
 REAPER_OP_TIMEOUT = dt.timedelta(seconds=45)
 REAPER_OP_SCHEDULE_TO_CLOSE = dt.timedelta(minutes=2)
 REAPER_MAX_ATTEMPTS = 3
+# Room past both sweep budgets for one workflow-step wake that started just before the deadline: its POST
+# can time out and fall back to an internal event, the completion events still flush after it, and the
+# stamping queries still need room inside bounded_queries, which takes 75% of this.
+COMPLETE_OBSERVATION_REQUESTS_TIMEOUT = dt.timedelta(seconds=100)
 
 # The backfill reaper pages through every backfill schedule and only applies fixes at the end, so a
 # healthy pass needs minutes; per-page heartbeats catch a dead worker instead of a short attempt cap.
@@ -148,41 +154,21 @@ RECONCILER_ACTIVITY_PRIORITY = Priority(priority_key=1, fairness_key="replay-vis
 KAFKA_DELIVERY_TIMEOUT_S = 10.0
 
 
-# Signals source identity — must match the registered (SourceProduct, SourceType) pair and schema variant.
-# Prefixed so it stays unambiguous when imported alongside other products' signal-source constants.
-VISION_SIGNALS_SOURCE_PRODUCT = "replay_vision"
-VISION_SIGNALS_SOURCE_TYPE = "scanner_finding"
-
-
-# Hard ceiling on a single scanner's concurrently-running apply-scanner workflows. Bounds one bad config
-# (broad filter on a high-volume team) from monopolising the shared rasterizer queue + provider concurrency.
-MAX_IN_FLIGHT_APPLIES_PER_SCANNER = 150
-# Team-wide ceiling across all of a team's scanners and on-demand triggers, so N scanners can't hold
-# N x 150 rasterizer slots. Fairness only; the rasterizer scales horizontally for total throughput.
-MAX_IN_FLIGHT_APPLIES_PER_TEAM = 300
 COUNT_IN_FLIGHT_APPLIES_TIMEOUT = dt.timedelta(seconds=30)
+CREATE_OBSERVATION_TIMEOUT = dt.timedelta(seconds=30)
 
 CHECK_SCANNER_BUDGET_TIMEOUT = dt.timedelta(seconds=30)
 
+# Covers signal emission (up to 2 minutes), the result write and the delivery steps after it.
+FINALIZE_OBSERVATION_TIMEOUT = dt.timedelta(minutes=5)
+FINALIZE_OBSERVATION_SCHEDULE_TO_CLOSE = dt.timedelta(minutes=8)
 
-# Slots at each cap that scheduled dispatch (sweep, backfill) must leave free, so a user-initiated
-# observe still admits when scheduled work is saturated; on-demand admission checks the full caps.
-ON_DEMAND_RESERVED_SCANNER_SLOTS = 25
-ON_DEMAND_RESERVED_TEAM_SLOTS = 50
-
-
-def in_flight_headroom(scanner_in_flight: int, team_in_flight: int) -> int:
-    """Scheduled-dispatch headroom for a sweep or backfill tick: the tighter of the per-scanner and
-    per-team caps, minus the slots reserved for on-demand admission.
-
-    The sweep workflow throttles on this and the count activity records the throttled
-    metric from it, so the decision and the metric can't drift apart. Pure, so it is safe
-    inside deterministic workflow code.
-    """
-    return min(
-        MAX_IN_FLIGHT_APPLIES_PER_SCANNER - ON_DEMAND_RESERVED_SCANNER_SLOTS - scanner_in_flight,
-        MAX_IN_FLIGHT_APPLIES_PER_TEAM - ON_DEMAND_RESERVED_TEAM_SLOTS - team_in_flight,
-    )
+# The candidate query budgets its ClickHouse time from its own start, so the gates before it get extra time.
+SWEEP_SCANNER_TICK_TIMEOUT = (
+    FIND_SCANNER_CANDIDATES_TIMEOUT + CHECK_SCANNER_BUDGET_TIMEOUT + COUNT_IN_FLIGHT_APPLIES_TIMEOUT
+)
+# Fits two timed-out attempts plus backoff, so a third attempt only follows fast admission rejections.
+SWEEP_SCANNER_TICK_SCHEDULE_TO_CLOSE = 2 * SWEEP_SCANNER_TICK_TIMEOUT + dt.timedelta(seconds=40)
 
 
 BACKFILL_SCANNER_WORKFLOW_NAME = "replay-vision-backfill-scanner"
@@ -197,26 +183,13 @@ BACKFILL_TICK_INTERVAL = dt.timedelta(minutes=1)
 BACKFILL_TICK_EXECUTION_TIMEOUT = dt.timedelta(minutes=10)
 
 PREPARE_BACKFILL_TICK_TIMEOUT = dt.timedelta(seconds=30)
-FIND_BACKFILL_CANDIDATES_TIMEOUT = dt.timedelta(seconds=200)
+FIND_BACKFILL_CANDIDATES_TIMEOUT = FIND_SCANNER_CANDIDATES_TIMEOUT
 ADVANCE_BACKFILL_CURSOR_TIMEOUT = dt.timedelta(seconds=30)
 BACKFILL_SCHEDULE_OP_TIMEOUT = dt.timedelta(seconds=60)
-
-# A backfill's dispatches count toward the shared per-scanner/per-team caps but never fill more than
-# this many slots, so live sweeps always retain rasterizer + provider capacity.
-MAX_IN_FLIGHT_APPLIES_PER_BACKFILL = 50
 
 
 def backfill_schedule_id(backfill_id: UUID) -> str:
     return f"{BACKFILL_SCHEDULE_ID_PREFIX}-{backfill_id}"
-
-
-def backfill_dispatch_budget(scanner_in_flight: int, team_in_flight: int, backfill_in_flight: int) -> int:
-    """How many apply-scanner children one backfill tick may dispatch: the shared sweep headroom
-    further bounded by the backfill sub-cap. Pure, so it is safe inside deterministic workflow code."""
-    return min(
-        in_flight_headroom(scanner_in_flight, team_in_flight),
-        MAX_IN_FLIGHT_APPLIES_PER_BACKFILL - backfill_in_flight,
-    )
 
 
 ESTIMATES_WORKFLOW_NAME = "replay-vision-refresh-scanner-estimates"
@@ -238,32 +211,28 @@ LIST_STALE_ESTIMATES_TIMEOUT = dt.timedelta(seconds=60)
 REFRESH_SCANNER_ESTIMATE_TIMEOUT = dt.timedelta(seconds=60)
 
 
-def build_apply_scanner_workflow_id(scanner_id: UUID, session_id: str) -> str:
-    """Deterministic Temporal workflow id for one (scanner, session) application."""
-    return f"{APPLY_SCANNER_WORKFLOW_NAME}-{scanner_id}-{session_id}"
+# Learned rules: ratings settle for a while before a team is distilled, so a 10-minute tick is prompt enough.
+LEARNED_RULES_WORKFLOW_NAME = "replay-vision-refresh-learned-rules"
+LEARNED_RULES_WORKFLOW_ID = "replay-vision-learned-rules-refresher"
+LEARNED_RULES_SCHEDULE_ID = "replay-vision-learned-rules-refresher-schedule"
+LEARNED_RULES_REFRESH_INTERVAL = dt.timedelta(minutes=10)
+LEARNED_RULES_EXECUTION_TIMEOUT = dt.timedelta(minutes=9)
+# Two waves of the 4-minute activity timeout fit inside the 9-minute execution timeout.
+LEARNED_RULES_MAX_TEAMS_PER_RUN = 32
+LEARNED_RULES_CONCURRENCY = 16
+LIST_DUE_LEARNED_RULES_TIMEOUT = dt.timedelta(seconds=60)
+# Covers the model call's own 120s timeout plus the database reads around it.
+REFRESH_TEAM_LEARNED_RULES_TIMEOUT = dt.timedelta(minutes=4)
 
 
-EVALUATE_PROMPT_SUGGESTION_WORKFLOW_NAME = "replay-vision-evaluate-prompt-suggestion"
-
-
-def build_evaluate_prompt_suggestion_workflow_id(suggestion_id: UUID) -> str:
-    """Deterministic id: one evaluation per suggestion (WorkflowAlreadyStartedError on a duplicate trigger)."""
-    return f"{EVALUATE_PROMPT_SUGGESTION_WORKFLOW_NAME}-{suggestion_id}"
-
-
-def replay_vision_distinct_id(team_id: int) -> str:
-    """`posthog_distinct_id` for analytics events emitted by Replay Vision when no human user is attributable."""
-    return f"replay-vision:{team_id}"
-
-
-# Search suggestion refresher: hourly, bounded per run and per day so cost tracks scanners people look at.
-SEARCH_SUGGESTIONS_WORKFLOW_NAME = "replay-vision-refresh-search-suggestions"
-SEARCH_SUGGESTIONS_WORKFLOW_ID = "replay-vision-search-suggestions-refresher"
-SEARCH_SUGGESTIONS_SCHEDULE_ID = "replay-vision-search-suggestions-refresher-schedule"
-SEARCH_SUGGESTIONS_REFRESH_INTERVAL = dt.timedelta(hours=1)
-SEARCH_SUGGESTIONS_EXECUTION_TIMEOUT = dt.timedelta(minutes=50)
-SEARCH_SUGGESTIONS_MAX_PER_RUN = 200
-SEARCH_SUGGESTIONS_MAX_PER_DAY = 2000
-SEARCH_SUGGESTIONS_CONCURRENCY = 4
-LIST_STALE_SEARCH_SUGGESTIONS_TIMEOUT = dt.timedelta(seconds=60)
-REFRESH_SEARCH_SUGGESTIONS_TIMEOUT = dt.timedelta(seconds=90)
+# Highlight feed rebuilds: a schedule starts this every minute and skips a start while one still runs.
+HIGHLIGHT_REBUILD_WORKFLOW_NAME = "replay-vision-rebuild-highlight-feeds"
+HIGHLIGHT_REBUILD_WORKFLOW_ID = "replay-vision-highlight-feed-rebuilder"
+HIGHLIGHT_REBUILD_SCHEDULE_ID = "replay-vision-highlight-feed-rebuilder-schedule"
+HIGHLIGHT_REBUILD_INTERVAL = dt.timedelta(minutes=1)
+HIGHLIGHT_REBUILD_EXECUTION_TIMEOUT = dt.timedelta(minutes=10)
+HIGHLIGHT_REBUILD_ACTIVITY_TIMEOUT = dt.timedelta(minutes=8)
+# One team's build holds one heavy statement under its own 120s cap, so a heartbeat per team arrives well inside this.
+HIGHLIGHT_REBUILD_HEARTBEAT_TIMEOUT = dt.timedelta(minutes=5)
+# The activity starts no team after this, which leaves a slow last build room inside the activity timeout.
+HIGHLIGHT_REBUILD_CLAIM_BUDGET = dt.timedelta(minutes=3)

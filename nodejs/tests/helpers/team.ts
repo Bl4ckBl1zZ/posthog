@@ -1,4 +1,6 @@
-import { ProjectId, Team } from '../../src/types'
+import { FlagEvaluationsMode, ProjectId, Team } from '../../src/types'
+
+export const INVALID_TEAM_ID_KEYS = ['abc', '1.5', '3000000000', '0', '-1', '', 'undefined', 'NaN']
 
 /**
  * Helper function to create a Team object for tests with sensible defaults.
@@ -13,7 +15,6 @@ export function createTestTeam(overrides: Partial<Team> = {}): Team {
         organization_id: 'test-org-id',
         name: 'Test Team',
         api_token: 'test-token',
-        secret_api_token: null,
         anonymize_ips: false,
         session_recording_opt_in: false,
         person_processing_opt_out: null,
@@ -21,6 +22,8 @@ export function createTestTeam(overrides: Partial<Team> = {}): Team {
         ingested_event: true,
         person_display_name_properties: null,
         minimal_flag_called_events: false,
+        flag_evaluations_mode: FlagEvaluationsMode.Events,
+        keep_writing_flag_calls_to_events: false,
         test_account_filters: null,
         cookieless_server_hash_mode: null,
         timezone: 'UTC',

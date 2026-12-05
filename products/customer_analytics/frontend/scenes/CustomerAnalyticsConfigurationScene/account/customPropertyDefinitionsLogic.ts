@@ -6,11 +6,11 @@ import posthog from 'posthog-js'
 
 import api from 'lib/api'
 import { lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
+import { hogql } from 'lib/utils/hogql'
 import { projectLogic } from 'scenes/projectLogic'
 import { urls } from 'scenes/urls'
 
 import { HogQLQueryResponse, NodeKind } from '~/queries/schema/schema-general'
-import { hogql } from '~/queries/utils'
 import type { DataWarehouseSavedQuery, DataWarehouseTable, PropertyDefinition } from '~/types'
 import { PropertyDefinitionType } from '~/types'
 
@@ -26,12 +26,13 @@ import {
     customPropertySourcesRunsList,
     customPropertySourcesSync,
 } from 'products/customer_analytics/frontend/generated/api'
-import type {
-    CustomPropertyDefinitionApi,
-    CustomPropertyDisplayTypeEnumApi,
-    CustomPropertyOptionApi,
-    CustomPropertyReferenceApi,
-    CustomPropertySyncRunApi,
+import {
+    type CustomPropertyDefinitionApi,
+    type CustomPropertyDisplayTypeEnumApi,
+    type CustomPropertyOptionApi,
+    type CustomPropertyReferenceApi,
+    type CustomPropertySyncRunApi,
+    WarehousePersonPropertyMissingRowBehaviorEnumApi,
 } from 'products/customer_analytics/frontend/generated/api.schemas'
 
 import { NEW_OPTION_ID_PREFIX, isNumericDisplayType, optionLabelError } from './customPropertyTypes'
@@ -39,6 +40,7 @@ import { NEW_OPTION_ID_PREFIX, isNumericDisplayType, optionLabelError } from './
 export type CustomPropertySourceMode = 'manual' | 'data_warehouse' | 'workflow'
 export type CustomPropertyTargetType = 'account' | 'person' | 'group'
 export type CustomPropertyTargetTypeFilter = 'all' | CustomPropertyTargetType
+export type MissingRowBehavior = WarehousePersonPropertyMissingRowBehaviorEnumApi
 
 // Poll until a source's run settles so the UI reflects completion without a manual refresh: fast at
 // first (a small table finishes in seconds), then slower, and bounded so a stuck run can't poll
@@ -131,6 +133,7 @@ export interface CustomPropertyFormValues {
     // `encodeWarehouseSource`) plus the column mappings.
     warehouseSource: string | null
     columnMappings: ColumnPropertyMapping[]
+    missingRowBehavior: MissingRowBehavior
     isEnabled: boolean
 }
 
@@ -148,6 +151,7 @@ const DEFAULT_FORM_VALUES: CustomPropertyFormValues = {
     keyColumn: null,
     warehouseSource: null,
     columnMappings: [{ column: '', property: '', description: '' }],
+    missingRowBehavior: WarehousePersonPropertyMissingRowBehaviorEnumApi.Keep,
     isEnabled: true,
 }
 
@@ -244,6 +248,7 @@ export interface customPropertyDefinitionsLogicValues {
     customPropertyFormValidationErrors: DeepPartialMap<CustomPropertyFormValues, ValidationErrorType>
     definitions: CustomPropertyDefinitionApi[]
     definitionsInitialLoading: boolean
+    definitionsLoadFailed: boolean
     definitionsLoading: boolean
     editingDefinition: CustomPropertyDefinitionApi | null
     editingHasWorkflowReference: boolean
@@ -639,6 +644,14 @@ export const customPropertyDefinitionsLogic = kea<customPropertyDefinitionsLogic
         pollRunsStatus: ({ sourceId }: { sourceId: string }) => ({ sourceId }),
     }),
     reducers({
+        definitionsLoadFailed: [
+            false,
+            {
+                loadDefinitions: () => false,
+                loadDefinitionsSuccess: () => false,
+                loadDefinitionsFailure: () => true,
+            },
+        ],
         searchTerm: [
             '',
             {
@@ -808,14 +821,20 @@ export const customPropertyDefinitionsLogic = kea<customPropertyDefinitionsLogic
                             break
                         }
                     }
-                    // Only synced tables carry an external_schema, which is what a table binding needs.
-                    const synced = collected.filter((table) => !!table.external_schema)
+                    // A table binds by its schema id, so require the id rather than the object: an
+                    // unsynced table can still carry an id-less schema, and offering it gives the user
+                    // a pick that fails at save.
+                    const synced = collected.filter((table) => !!table.external_schema?.id)
                     // Keep the currently-selected table in the list even if the active search filters it
                     // out, so the picker can still render its label rather than a bare id.
                     const selected = decodeWarehouseSource(values.customPropertyForm.warehouseSource)
                     const selectedId = selected?.kind === 'table' ? selected.id : null
                     if (selectedId && !synced.some((table) => table.id === selectedId)) {
-                        const known = values.warehouseTables.find((table) => table.id === selectedId)
+                        // Same invariant as the filter above, so the two cannot drift: a restored table
+                        // is only offered when it still carries a schema id to bind by.
+                        const known = values.warehouseTables.find(
+                            (table) => table.id === selectedId && !!table.external_schema?.id
+                        )
                         if (known) {
                             return [known, ...synced]
                         }
@@ -948,7 +967,7 @@ export const customPropertyDefinitionsLogic = kea<customPropertyDefinitionsLogic
                 const isProfile = targetType === 'person' || targetType === 'group'
                 const isAccountWarehouse = !isProfile && sourceMode === 'data_warehouse'
                 // The binding + column map are create-only, so only require them when creating a new
-                // profile source. An existing source keeps only key_column and enabled editable.
+                // profile source. An existing source keeps its mutable sync settings editable.
                 const isNewProfileSource = isProfile && !values.editingDefinition?.source
                 return {
                     name: !name?.trim() ? 'Name is required' : undefined,
@@ -980,17 +999,26 @@ export const customPropertyDefinitionsLogic = kea<customPropertyDefinitionsLogic
                     actions.setEditingDefinition(definition)
                 }
                 try {
-                    const { targetType, sourceMode, savedQuery, sourceColumn, keyColumn, isEnabled } = formValues
+                    const {
+                        targetType,
+                        sourceMode,
+                        savedQuery,
+                        sourceColumn,
+                        keyColumn,
+                        missingRowBehavior,
+                        isEnabled,
+                    } = formValues
                     const existingSource = editing?.source ?? null
                     // Person and group sources map columns from one warehouse object: a synced table's
                     // schema, or a materialized view.
                     if (targetType === 'person' || targetType === 'group') {
                         const binding = values.profileSourceBinding
                         if (existingSource) {
-                            // The binding + column map are create-only on the backend; only key_column
-                            // and is_enabled are mutable on a profile source.
+                            // The binding + column map are create-only on the backend; send only mutable
+                            // sync settings for an existing profile source.
                             await customPropertySourcesPartialUpdate(projectId, existingSource.id, {
                                 key_column: keyColumn ?? '',
+                                ...(targetType === 'person' ? { missing_row_behavior: missingRowBehavior } : {}),
                                 is_enabled: isEnabled,
                             })
                         } else if (!binding) {
@@ -1007,6 +1035,7 @@ export const customPropertyDefinitionsLogic = kea<customPropertyDefinitionsLogic
                                 column_property_map: values.serializedColumnPropertyMap,
                                 column_descriptions: values.serializedColumnDescriptions,
                                 key_column: keyColumn.trim(),
+                                ...(targetType === 'person' ? { missing_row_behavior: missingRowBehavior } : {}),
                                 is_enabled: isEnabled,
                             })
                         }
@@ -1327,6 +1356,11 @@ export const customPropertyDefinitionsLogic = kea<customPropertyDefinitionsLogic
                           definition.source?.column_descriptions
                       )
                     : [{ column: '', property: '', description: '' }],
+                missingRowBehavior:
+                    targetType === 'person'
+                        ? (definition.source?.missing_row_behavior ??
+                          WarehousePersonPropertyMissingRowBehaviorEnumApi.Keep)
+                        : WarehousePersonPropertyMissingRowBehaviorEnumApi.Keep,
                 isEnabled: definition.source?.is_enabled ?? true,
             })
         },

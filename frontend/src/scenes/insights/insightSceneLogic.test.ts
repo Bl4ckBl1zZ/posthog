@@ -2,20 +2,33 @@ import { MOCK_TEAM_ID } from 'lib/api.mock'
 
 import { combineUrl, router } from 'kea-router'
 import { expectLogic, partial } from 'kea-test-utils'
+import posthog from 'posthog-js'
 
+import { FEATURE_FLAGS } from 'lib/constants'
+import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import { addProjectIdIfMissing } from 'lib/utils/kea-router'
 import { parseURLFilters, parseURLVariables } from 'scenes/dashboard/dashboardUtils'
+import { insightDataLogic, isInsightSceneInstance } from 'scenes/insights/insightDataLogic'
+import { insightLogic } from 'scenes/insights/insightLogic'
 import { insightSceneLogic } from 'scenes/insights/insightSceneLogic'
+import { insightUsageLogic } from 'scenes/insights/insightUsageLogic'
 import { sceneLogic } from 'scenes/sceneLogic'
 import { Scene } from 'scenes/sceneTypes'
 import { urls } from 'scenes/urls'
 
 import { useMocks } from '~/mocks/jest'
+import { cohortsModel } from '~/models/cohortsModel'
+import { dashboardsModel } from '~/models/dashboardsModel'
 import { examples } from '~/queries/examples'
+import { dataNodeLogic } from '~/queries/nodes/DataNode/dataNodeLogic'
+import { insightVizDataNodeKey } from '~/queries/nodes/InsightViz/insightVizKeys'
+import { setLatestVersionsOnQuery } from '~/queries/schema/query-versions'
 import { DashboardFilter, HogQLVariable, InsightVizNode, NodeKind, ProductKey } from '~/queries/schema/schema-general'
-import { setLatestVersionsOnQuery } from '~/queries/utils'
 import { initKeaTests } from '~/test/init'
-import { ActivityScope, InsightShortId, InsightType, ItemMode } from '~/types'
+import { ActivityScope, CohortType, DashboardType, InsightShortId, InsightType, ItemMode } from '~/types'
+
+// The logic preloads the chart renderers on mount. No test here draws one, and loading them takes seconds.
+jest.mock('~/queries/Query/queryNodeRenderers')
 
 const Insight12 = '12' as InsightShortId
 const Insight42 = '42' as InsightShortId
@@ -43,6 +56,32 @@ describe('insightSceneLogic', () => {
         sceneLogic.mount()
     })
 
+    it('captures an insight start after the logic unmounts during the debounce', async () => {
+        const capture = jest.spyOn(posthog, 'capture').mockImplementation()
+        jest.useFakeTimers()
+        try {
+            router.actions.push(urls.insightNew())
+            logic = insightSceneLogic()
+            logic.mount()
+            await jest.advanceTimersByTimeAsync(0)
+
+            expect(capture.mock.calls.filter(([event]) => event === 'insight started')).toHaveLength(0)
+            logic.unmount()
+            expect(logic.isMounted()).toBe(false)
+            await jest.advanceTimersByTimeAsync(499)
+            expect(capture.mock.calls.filter(([event]) => event === 'insight started')).toHaveLength(0)
+            await jest.advanceTimersByTimeAsync(1)
+
+            const insightStarts = capture.mock.calls.filter(([event]) => event === 'insight started')
+            expect(insightStarts).toEqual([
+                ['insight started', expect.objectContaining({ source: 'web', uses_data_warehouse_source: false })],
+            ])
+        } finally {
+            jest.useRealTimers()
+            capture.mockRestore()
+        }
+    })
+
     it('keeps url /insight/new', async () => {
         router.actions.push(urls.insightNew())
         logic = insightSceneLogic()
@@ -53,6 +92,85 @@ describe('insightSceneLogic', () => {
             .toMatchValues({
                 location: partial({ pathname: addProjectIdIfMissing(urls.insightNew(), MOCK_TEAM_ID) }),
             })
+    })
+
+    it.each([false, true])(
+        'releases scene-owned insight logics on navigation (shared owner: %s)',
+        async (sharedOwner) => {
+            router.actions.push(urls.insightNew())
+            logic = insightSceneLogic()
+            const unmountScene = logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+
+            const insight = logic.values.insightLogicRef!.logic
+            const data = logic.values.insightDataLogicRef!.logic
+            const releaseSharedInsight = sharedOwner ? insight.mount() : undefined
+            const releaseSharedData = sharedOwner ? data.mount() : undefined
+
+            unmountScene()
+
+            expect(logic.isMounted()).toBe(false)
+            expect(insight.isMounted()).toBe(sharedOwner)
+            expect(data.isMounted()).toBe(sharedOwner)
+
+            releaseSharedInsight?.()
+            releaseSharedData?.()
+            expect(insight.isMounted()).toBe(false)
+            expect(data.isMounted()).toBe(false)
+        }
+    )
+
+    it('updates the generated breadcrumb when cohort names arrive after the query', async () => {
+        router.actions.push(urls.insightNew())
+        logic = insightSceneLogic()
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        logic.values.insightDataLogicRef!.logic.actions.setQuery({
+            kind: NodeKind.InsightVizNode,
+            source: {
+                kind: NodeKind.TrendsQuery,
+                series: [{ kind: NodeKind.EventsNode, event: '$pageview', math: 'total' }],
+                breakdownFilter: { breakdown_type: 'cohort', breakdown: [987] },
+            },
+        } as InsightVizNode)
+        expect(logic.values.breadcrumbs.at(-1)?.name).toContain('ID 987')
+
+        cohortsModel.actions.cacheCohort({ id: 987, name: 'Returning users' } as CohortType)
+
+        expect(logic.values.breadcrumbs.at(-1)?.name).toContain('Returning users')
+        expect(logic.values.breadcrumbs.at(-1)?.name).not.toContain('ID 987')
+    })
+
+    it('names the breadcrumb after the dashboard the insight opens from', async () => {
+        dashboardsModel.mount()
+        dashboardsModel.actions.addDashboardSuccess({ id: 7, name: 'Weekly review' } as DashboardType)
+        router.actions.push(urls.insightNew(), { dashboard: 7 })
+        logic = insightSceneLogic()
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        expect(logic.values.dashboardName).toEqual('Weekly review')
+    })
+
+    it('reports a view only for the scene insight when another unsaved insight mounts', async () => {
+        const capture = jest.spyOn(posthog, 'capture')
+        router.actions.push(urls.insightNew())
+        logic = insightSceneLogic()
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        const query: InsightVizNode = {
+            kind: NodeKind.InsightVizNode,
+            source: { kind: NodeKind.TrendsQuery, series: [{ kind: NodeKind.EventsNode, event: '$pageview' }] },
+        }
+        const previewProps = { dashboardItemId: 'new-AdHoc.preview' as InsightShortId, query, doNotLoad: true }
+        dataNodeLogic({ key: insightVizDataNodeKey(previewProps), query: query.source, doNotLoad: true }).mount()
+        insightDataLogic(previewProps).mount()
+        await expectLogic(insightUsageLogic(previewProps)).toFinishAllListeners()
+        await expectLogic(insightUsageLogic(logic.values.insightLogicRef!.logic.props)).toFinishAllListeners()
+
+        expect(capture.mock.calls.filter(([event]) => event === 'insight viewed')).toHaveLength(1)
     })
 
     it('disables discussions for an unsaved insight so comments do not leak across the team', async () => {
@@ -146,6 +264,48 @@ describe('insightSceneLogic', () => {
         logic = insightSceneLogic()
         logic.mount()
         await expectLogic(logic).toDispatchActions(['upgradeQuery']).toFinishAllListeners()
+    })
+
+    const sqlChart = {
+        kind: NodeKind.DataVisualizationNode,
+        source: { kind: NodeKind.HogQLQuery, query: 'SELECT 1' },
+        display: 'ActionsTable',
+    }
+    const sqlWithFilters = {
+        kind: NodeKind.HogQLQuery,
+        query: 'SELECT 1',
+        filters: { dateRange: { date_from: '-7d' } },
+    }
+    it.each([
+        ['a SQL chart', sqlChart, sqlChart],
+        [
+            'a bare SQL query with filters',
+            sqlWithFilters,
+            { kind: NodeKind.DataVisualizationNode, source: sqlWithFilters },
+        ],
+        [
+            'a SQL table with column settings',
+            {
+                kind: NodeKind.DataTableNode,
+                source: { kind: NodeKind.HogQLQuery, query: 'SELECT 1' },
+                columns: ['a', 'b'],
+                hiddenColumns: ['b'],
+            },
+            {
+                kind: NodeKind.DataVisualizationNode,
+                source: { kind: NodeKind.HogQLQuery, query: 'SELECT 1' },
+                display: 'ActionsTable',
+                tableSettings: { columns: [{ column: 'a' }] },
+            },
+        ],
+    ])('sends a hand-built /insights/new link holding %s to the SQL editor', async (_, query, expectedOpenQuery) => {
+        router.actions.push(combineUrl('/insights/new', { dashboard: 5 }, { q: JSON.stringify(query) }).url)
+        logic = insightSceneLogic()
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        expect(router.values.location.pathname).toEqual(addProjectIdIfMissing('/sql', MOCK_TEAM_ID))
+        expect(router.values.searchParams).toEqual({ dashboard: 5, open_query: expectedOpenQuery })
     })
 
     it('retains the #q= query hash after navigating to /insights/new (persons modal drill-down)', async () => {
@@ -261,6 +421,47 @@ describe('insightSceneLogic', () => {
         expect(dataLogic!.logic.values.query).toEqual(sharedQuery)
     })
 
+    it("edits the stored query, not the dashboard tile's filtered one, when opened from a tile", async () => {
+        const storedQuery = setLatestVersionsOnQuery({
+            kind: NodeKind.InsightVizNode,
+            source: { kind: NodeKind.TrendsQuery, series: [], dateRange: { date_from: '-30d' } },
+        }) as InsightVizNode
+        const tileQuery = { ...storedQuery, source: { ...storedQuery.source, dateRange: { date_from: '-7d' } } }
+        useMocks({
+            get: {
+                '/api/environments/:team_id/insights/': {
+                    results: [{ id: 42, short_id: Insight42, result: ['result from api'], query: storedQuery }],
+                },
+            },
+        })
+        const tileProps = {
+            dashboardItemId: Insight42,
+            dashboardId: 7,
+            cachedInsight: { id: 42, short_id: Insight42, query: tileQuery },
+        }
+        insightLogic(tileProps).mount()
+        const tileDataLogic = insightDataLogic(tileProps)
+        tileDataLogic.mount()
+
+        router.actions.push(urls.insightEdit(Insight42, 7))
+        logic = insightSceneLogic()
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        expect(logic.values.insightDataLogicRef!.logic.values.query).toEqual(storedQuery)
+        expect(tileDataLogic.values.query).toEqual(tileQuery)
+        const sceneParams = { params: {}, searchParams: {}, hashParams: {} }
+        sceneLogic.actions.setExportedScene(
+            { logic: insightSceneLogic, component: () => null as any },
+            Scene.Insight,
+            'insightEdit',
+            sceneParams
+        )
+        sceneLogic.actions.setScene(Scene.Insight, 'insightEdit', sceneParams, false)
+        expect(isInsightSceneInstance(tileProps)).toBe(false)
+        expect(isInsightSceneInstance(logic.values.insightLogicRef!.logic.props)).toBe(true)
+    })
+
     it('does not overwrite an existing productKey on a DataTableNode drill-down query', async () => {
         // A drill-down query that already declares its product (e.g. web analytics) must keep it.
         const dataTableQuery = {
@@ -362,6 +563,80 @@ describe('insightSceneLogic', () => {
     })
 
     const VARIABLE_ID = '00000000-0000-0000-0000-00000000beef'
+
+    it.each([true, false])('saving from a dashboard respects redirect=%s', async (redirect) => {
+        let savedDescription: string | undefined
+        useMocks({
+            patch: {
+                '/api/environments/:team_id/insights/42/': async ({ request }) => {
+                    const body = (await request.json()) as { description?: string }
+                    savedDescription = body.description
+                    return [200, { id: 42, short_id: Insight42, ...body }]
+                },
+            },
+        })
+        router.actions.push(urls.insightEdit(Insight42, 6))
+        logic = insightSceneLogic()
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+        sceneLogic.actions.setExportedScene(
+            { logic: insightSceneLogic, component: () => null as any },
+            Scene.Insight,
+            'insightEdit',
+            { params: {}, searchParams: {}, hashParams: {} }
+        )
+        sceneLogic.actions.setScene(
+            Scene.Insight,
+            'insightEdit',
+            { params: {}, searchParams: {}, hashParams: {} },
+            false
+        )
+        const insight = logic.values.insightLogicRef!.logic
+        insight.actions.setInsightMetadataLocal({ description: 'Updated review notes' })
+
+        await expectLogic(insight, () => insight.actions.saveInsight(redirect)).toFinishAllListeners()
+
+        expect(savedDescription).toEqual('Updated review notes')
+        expect(router.values.location.pathname).toEqual(
+            addProjectIdIfMissing(redirect ? urls.dashboard(6) : urls.insightEdit(Insight42), MOCK_TEAM_ID)
+        )
+    })
+
+    it('drops the dashboard overrides from the url when switching to edit mode in place', async () => {
+        const storedQuery: InsightVizNode = {
+            kind: NodeKind.InsightVizNode,
+            source: { kind: NodeKind.TrendsQuery, series: [{ kind: NodeKind.EventsNode, event: '$pageview' }] },
+        }
+        useMocks({
+            get: {
+                '/api/environments/:team_id/insights/': {
+                    results: [{ id: 42, short_id: Insight42, query: storedQuery, result: [] }],
+                },
+            },
+        })
+        const viewUrl = urls.insightView(Insight42, 6, undefined, {
+            breakdown_filter: { breakdown: '$browser', breakdown_type: 'event' },
+        })
+        // The mode switch copies the browser's search params, which the test router does not write
+        window.history.replaceState({}, '', viewUrl)
+        try {
+            router.actions.push(viewUrl)
+            logic = insightSceneLogic()
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+
+            logic.actions.setInsightMode(ItemMode.Edit, null)
+            await expectLogic(logic).toFinishAllListeners()
+            await expectLogic(logic.values.insightLogicRef!.logic).delay(150).toFinishAllListeners()
+
+            expect(router.values.searchParams).toEqual({ dashboard: 6 })
+            expect(logic.values.hasOverrides).toBe(false)
+            expect(logic.values.insightDataLogicRef!.logic.values.query).toEqual(storedQuery)
+        } finally {
+            window.history.replaceState({}, '', '/')
+        }
+    })
+
     const CARD_NAME_OVERRIDE: Record<string, HogQLVariable> = {
         [VARIABLE_ID]: {
             variableId: VARIABLE_ID,
@@ -400,6 +675,23 @@ describe('insightSceneLogic', () => {
             expect(parseURLFilters(searchParams)).toEqual(expectedFilters)
         }
     )
+
+    it.each([
+        ['Product analytics without the flag', false, null, ['Product analytics', urls.savedInsights()]],
+        ['Dashboards without the flag', false, 6, ['Dashboards', urls.dashboards()]],
+        ['Analytics with the flag', true, null, ['Analytics', urls.analyticsList()]],
+        ['Analytics with the flag, opened from a dashboard', true, 6, ['Analytics', urls.analyticsList()]],
+    ])('hangs the insight under %s', async (_name, flagOn, dashboardId, [name, path]) => {
+        featureFlagLogic.mount()
+        const flags: Record<string, boolean> = flagOn ? { [FEATURE_FLAGS.TODAY_RAIL_NAV]: true } : {}
+        featureFlagLogic.actions.setFeatureFlags(Object.keys(flags), flags)
+        router.actions.push(urls.insightView(Insight42, dashboardId ?? undefined))
+        logic = insightSceneLogic()
+        logic.mount()
+        await expectLogic(logic).toFinishAllListeners()
+
+        expect(logic.values.breadcrumbs[0]).toEqual(expect.objectContaining({ name, path }))
+    })
 
     it('remounts when URL insight id disagrees with dashboard tile id on the mounted editor (save-as regression)', async () => {
         useMocks({

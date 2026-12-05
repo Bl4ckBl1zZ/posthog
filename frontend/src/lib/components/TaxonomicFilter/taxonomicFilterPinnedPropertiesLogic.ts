@@ -3,8 +3,15 @@ import posthog from 'posthog-js'
 
 import { getAppContext } from 'lib/utils/getAppContext'
 import { permanentlyMount } from 'lib/utils/kea-logic-builders'
+import { onFullStageTeamFieldsApplied } from 'scenes/fullStageAppContext'
 
-import { META_GROUP_TYPES, TaxonomicDefinitionTypes, TaxonomicFilterGroupType, TaxonomicFilterValue } from './types'
+import {
+    META_GROUP_TYPES,
+    TaxonomicDefinitionTypes,
+    TaxonomicFilterGroupType,
+    TaxonomicFilterValue,
+    isHiddenEventStandIn,
+} from './types'
 
 export interface PinnedTaxonomicFilter {
     groupType: TaxonomicFilterGroupType
@@ -41,9 +48,16 @@ export function stripPinnedContext<T extends Record<string, any>>(item: T): Omit
  * the obvious PII / heavy-blob fields that source-group items may carry — Person
  * `email` and `properties`, Group `group_properties`, etc. Everything else flows
  * through so source-group `getValue` and `getName` keep working without us having
- * to enumerate every identifier field they read.
+ * to enumerate every identifier field they read. Person `matched_fields` only holds
+ * for the search that listed the person.
  */
-const PINNED_ITEM_DENYLIST = new Set<string>(['email', 'properties', 'group_properties', '_pinnedContext'])
+const PINNED_ITEM_DENYLIST = new Set<string>([
+    'email',
+    'properties',
+    'group_properties',
+    'matched_fields',
+    '_pinnedContext',
+])
 
 export function pickMinimalPinnedItem(item: unknown, fallbackValue: TaxonomicFilterValue): Record<string, any> {
     if (typeof item !== 'object' || item == null || Array.isArray(item)) {
@@ -56,6 +70,11 @@ export function pickMinimalPinnedItem(item: unknown, fallbackValue: TaxonomicFil
             continue
         }
         picked[field] = fieldValue
+    }
+    // A pinned row is not a stand-in row, so its picks must not report `wasHiddenEventStandIn`.
+    // Other `_type` markers stay, because a pinned keyword shortcut needs `quick_filter` to apply its filter.
+    if (isHiddenEventStandIn(source)) {
+        delete picked._type
     }
     if (picked.name == null) {
         picked.name = fallbackValue
@@ -259,7 +278,7 @@ export const taxonomicFilterPinnedPropertiesLogic = kea<taxonomicFilterPinnedPro
             })
         },
     })),
-    events(({ actions, values }) => ({
+    events(({ actions, values, cache }) => ({
         afterMount: () => {
             if (typeof window === 'undefined') {
                 return
@@ -327,6 +346,9 @@ export const taxonomicFilterPinnedPropertiesLogic = kea<taxonomicFilterPinnedPro
 
             migrateOldQuickFilters()
             seedDefaultPinnedFilters()
+            cache.disposables.add(() => onFullStageTeamFieldsApplied(seedDefaultPinnedFilters), 'fullStageSeed', {
+                pauseOnPageHidden: false,
+            })
         },
     })),
     permanentlyMount(),

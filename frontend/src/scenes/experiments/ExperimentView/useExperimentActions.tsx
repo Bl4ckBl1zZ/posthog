@@ -37,10 +37,11 @@ import {
     confirmUnfreezeExposure,
 } from 'products/experiments/frontend/experimentActions'
 import { isExperimentExposureFrozen, isExperimentPaused } from 'products/experiments/frontend/experimentStatus'
+import { getTotalExposures } from 'products/experiments/frontend/health/exposureHealth'
+import { isLegacyExperiment } from 'products/experiments/frontend/utils'
 
 import { experimentLogic } from '../experimentLogic'
 import { modalsLogic } from '../modalsLogic'
-import { isLegacyExperiment } from '../utils'
 
 /** Keep `disabledReason` a plain string (LemonMenu also allows elements) so the
  * ScenePanel can use it as a `disabledReasons` key without silently dropping it. */
@@ -59,6 +60,7 @@ export function useExperimentActions(dataAttrPrefix: string = ''): ExperimentAct
         isExperimentLaunched,
         isExperimentRunning,
         isCreatingExperimentDashboard,
+        exposures,
         freezeExposureLoading,
         unfreezeExposureLoading,
     } = useValues(experimentLogic)
@@ -166,7 +168,7 @@ export function useExperimentActions(dataAttrPrefix: string = ''): ExperimentAct
             canFreezeExposure(experiment) && {
                 label: 'Freeze exposure',
                 icon: <IconLock />,
-                onClick: () => confirmFreezeExposure(() => freezeExposure()),
+                onClick: () => confirmFreezeExposure(() => freezeExposure(), getTotalExposures(exposures)),
                 disabledReason: freezeExposureLoading ? 'Freezing exposure...' : undefined,
                 'data-attr': `${dataAttrPrefix}freeze-exposure`,
             },

@@ -1,7 +1,5 @@
 import type { Meta, StoryObj } from '@storybook/react'
 
-import { FEATURE_FLAGS } from 'lib/constants'
-
 import { useStorybookMocks } from '~/mocks/browser'
 
 import { AIObservabilitySessionsEmptyState } from './AIObservabilitySessionsEmptyState'
@@ -14,6 +12,12 @@ import {
 function checklistWith(status: InstrumentationCheckStatusEnumApi): InstrumentationChecklistApi {
     return {
         window_days: 30,
+        agent_prompt: null,
+        passing:
+            status === InstrumentationCheckStatusEnumApi.Ok || status === InstrumentationCheckStatusEnumApi.Dismissed
+                ? 1
+                : 0,
+        total: 1,
         checks: [
             {
                 key: AIObservabilityInstrumentationCheckEnumApi.Sessions,
@@ -33,7 +37,6 @@ function checklistWith(status: InstrumentationCheckStatusEnumApi): Instrumentati
 const meta: Meta<{ status: InstrumentationCheckStatusEnumApi }> = {
     title: 'Scenes-App/AI observability/Sessions empty state',
     parameters: {
-        featureFlags: [FEATURE_FLAGS.AI_OBSERVABILITY_INSTRUMENTATION_CHECKLIST],
         testOptions: { waitForLoadersToDisappear: false },
     },
     render: ({ status }) => {

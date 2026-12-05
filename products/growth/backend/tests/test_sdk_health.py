@@ -233,6 +233,35 @@ class TestAssessReleaseMajorRules(SimpleTestCase):
         assert result.is_outdated is True
 
 
+class TestNewMajorGracePeriod(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("server_inside_grace", "posthog-node", "3.35.0", 10, False),
+            ("server_after_grace", "posthog-node", "3.35.0", 20, True),
+            ("mobile_inside_grace", "posthog-ios", "3.35.0", 50, False),
+            ("mobile_after_grace", "posthog-ios", "3.35.0", 60, True),
+            ("behind_previous_major_inside_grace", "posthog-ios", "3.30.0", 10, True),
+        ]
+    )
+    def test_new_major_waits_for_grace_period(
+        self, _name: str, sdk_type: str, in_use: str, major_age_days: int, expected_outdated: bool
+    ) -> None:
+        assessment = assess_sdk(
+            sdk_type,
+            "4.0.0",
+            [_entry(in_use, 100, days_ago=200), _entry("3.29.0", 10, days_ago=250)],
+            now=NOW,
+            release_dates={
+                "3.29.0": _days_ago(250),
+                "3.30.0": _days_ago(200),
+                "3.35.0": _days_ago(200),
+                "4.0.0": _days_ago(major_age_days),
+            },
+        )
+        assert assessment is not None
+        assert assessment.is_outdated is expected_outdated
+
+
 class TestAssessReleaseCurrentOrNewer(SimpleTestCase):
     def test_current_version_not_outdated(self):
         entry = _entry("1.5.0", 100, is_latest=True)
@@ -315,11 +344,30 @@ class TestAssessSdkReason(SimpleTestCase):
 
 
 class TestAssessReleaseIsOld(SimpleTestCase):
-    def test_desktop_old_flagged(self):
+    @parameterized.expand(
+        [
+            ("posthog-node",),
+            ("posthog-node-mcp",),
+            ("posthog-python-mcp",),
+            ("posthog-edge",),
+            ("posthog-convex",),
+            ("posthog-rails",),
+            ("posthog-laravel",),
+            ("posthog-aspnetcore",),
+            ("posthog-rs",),
+            ("posthog-rs-mcp",),
+            ("posthog-rs-ffi",),
+            ("posthog-electron",),
+            ("posthog-go-mcp",),
+            ("posthog-ruby-mcp",),
+            ("js",),
+        ]
+    )
+    def test_desktop_old_flagged(self, sdk_type: str) -> None:
         # 17 weeks > 16-week desktop threshold, with 1 minor behind
         entry = _entry("1.2.0", 100, days_ago=17 * 7 + 1)
         result = assess_release(
-            "posthog-node",
+            sdk_type,
             entry,
             latest=parse_version("1.3.0"),
             is_single_version=False,
@@ -354,6 +402,31 @@ class TestAssessReleaseIsOld(SimpleTestCase):
 
 
 class TestAssessSdkTrafficAlerts(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("legacy_only", "posthog-python-mcp", None, None),
+            ("current_package", "posthog-python-mcp", "7.47.0", False),
+            ("outdated_package", "posthog-python-mcp", "7.40.0", True),
+            ("ordinary_python", "posthog-python", "7.47.0", True),
+        ]
+    )
+    def test_python_mcp_ignores_legacy_integration_versions(
+        self, _name: str, sdk_type: str, package_version: str | None, expected_outdated: bool | None
+    ) -> None:
+        entries = [_entry("0.3.0", 90, days_ago=300)]
+        if package_version:
+            entries.insert(0, _entry(package_version, 10, days_ago=200))
+
+        result = assess_sdk(sdk_type, "7.47.0", entries, now=NOW)
+
+        if expected_outdated is None:
+            assert result is None
+        else:
+            assert result is not None
+            assert result.is_outdated is expected_outdated
+            if sdk_type == "posthog-python-mcp":
+                assert [release.version for release in result.releases] == [package_version]
+
     def test_web_outdated_with_significant_traffic_triggers_alert(self):
         entries = [
             _entry("2.0.0", 30, days_ago=5, is_latest=True),
@@ -384,6 +457,9 @@ class TestAssessSdkTrafficAlerts(SimpleTestCase):
             ("posthog-flutter",),
             ("posthog-react-native",),
             ("posthog-kmp",),
+            ("posthog-unity",),
+            ("posthog-godot",),
+            ("posthog-unreal",),
         ]
     )
     def test_mobile_never_gets_traffic_alerts(self, sdk_type: str):
@@ -398,9 +474,31 @@ class TestAssessSdkTrafficAlerts(SimpleTestCase):
 
 
 class TestComputeSdkHealth(SimpleTestCase):
-    def test_healthy_when_all_current(self):
+    @parameterized.expand(
+        [
+            ("web", "Web"),
+            ("posthog-unity", "Unity"),
+            ("posthog-node-mcp", "Node.js MCP"),
+            ("posthog-python-mcp", "Python MCP"),
+            ("posthog-edge", "Edge"),
+            ("posthog-convex", "Convex"),
+            ("posthog-rails", "Ruby on Rails"),
+            ("posthog-laravel", "Laravel"),
+            ("posthog-aspnetcore", "ASP.NET Core"),
+            ("posthog-rs", "Rust"),
+            ("posthog-rs-mcp", "Rust MCP"),
+            ("posthog-rs-ffi", "C/C++"),
+            ("posthog-electron", "Electron"),
+            ("posthog-godot", "Godot"),
+            ("posthog-unreal", "Unreal Engine"),
+            ("posthog-go-mcp", "Go MCP"),
+            ("posthog-ruby-mcp", "Ruby MCP"),
+            ("js", "JavaScript Lite"),
+        ]
+    )
+    def test_healthy_when_all_current(self, sdk_type: str, readable_name: str) -> None:
         data = {
-            "web": {
+            sdk_type: {
                 "latest_version": "1.5.0",
                 "usage": [{"lib_version": "1.5.0", "count": 100, "max_timestamp": NOW.isoformat(), "is_latest": True}],
             }
@@ -411,6 +509,7 @@ class TestComputeSdkHealth(SimpleTestCase):
         assert report.needs_updating_count == 0
         assert report.team_sdk_count == 1
         assert report.sdks[0].migration_required is False
+        assert report.sdks[0].readable_name == readable_name
 
     def test_warning_when_one_of_many_outdated(self):
         # 1 of 3 outdated — below half, so warning not danger
@@ -487,7 +586,7 @@ class TestComputeSdkHealth(SimpleTestCase):
         assert release.is_outdated is True
         assert "properties.$lib = 'posthog-java'" in release.sql_query
         assert "$lib_version" not in release.sql_query
-        assert release.activity_page_url.startswith("/project/7/activity/explore#q=")
+        assert release.activity_page_url.startswith("/project/7/activity/events#q=")
 
     def test_danger_when_half_or_more_outdated(self):
         # 2 of 3 outdated — triggers danger
@@ -552,6 +651,48 @@ class TestComputeSdkHealth(SimpleTestCase):
         assert report.team_sdk_count == 0
 
 
+class TestMobileMajorUpgrade(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("mobile", "posthog-ios", "warning", "https://github.com/PostHog/posthog-ios/blob/main/MIGRATION.md"),
+            (
+                "react_native",
+                "posthog-react-native",
+                "warning",
+                "https://github.com/PostHog/posthog-js/blob/main/packages/react-native/MIGRATION.md",
+            ),
+            ("server", "posthog-node", "danger", None),
+        ]
+    )
+    def test_major_behind_severity_and_migration_guide(
+        self, _name: str, sdk_type: str, expected_severity: str, expected_guide: str | None
+    ) -> None:
+        report = compute_sdk_health(
+            {
+                sdk_type: {
+                    "latest_version": "4.0.0",
+                    "release_dates": {"3.35.0": _days_ago(200), "4.0.0": _days_ago(100)},
+                    "usage": [
+                        {
+                            "lib_version": "3.35.0",
+                            "count": 100,
+                            "max_timestamp": NOW.isoformat(),
+                            "release_date": _days_ago(200),
+                        }
+                    ],
+                }
+            },
+            now=NOW,
+        )
+        sdk = report.sdks[0]
+        assert sdk.needs_updating is True
+        assert sdk.severity == expected_severity
+        assert report.health == expected_severity
+        assert sdk.migration_guide_url == expected_guide
+        if expected_guide:
+            assert expected_guide in sdk.reason
+
+
 class TestUiParityStrings(SimpleTestCase):
     @parameterized.expand(
         [
@@ -591,7 +732,7 @@ class TestUiParityStrings(SimpleTestCase):
     def test_activity_page_url_contains_project_prefix_and_version(self):
         url = _build_activity_page_url(2, "web", "1.298.0")
         # kea-router reads DataTableNode state from the hash, not the query string
-        assert url.startswith("/project/2/activity/explore#q=")
+        assert url.startswith("/project/2/activity/events#q=")
         # URL-encoded JSON payload should contain our lib/version filters
         assert "%22web%22" in url  # "web" encoded
         assert "1.298.0" in url
@@ -604,7 +745,7 @@ class TestUiParityStrings(SimpleTestCase):
 
     def test_activity_page_url_without_project(self):
         url = _build_activity_page_url(None, "web", "1.0.0")
-        assert url.startswith("/activity/explore#q=")
+        assert url.startswith("/activity/events#q=")
 
     def test_banner_matches_ui_copy(self):
         banner = _build_banner("posthog-python", OutdatedTrafficAlert(version="7.0.0", threshold_percent=10.0))
@@ -780,7 +921,7 @@ class TestAssessReleasePopulatesUiFields(SimpleTestCase):
         assert result.released_ago is not None
         assert "Upgrade recommended" in result.status_reason
         assert "posthog-node" in result.sql_query
-        assert result.activity_page_url.startswith("/project/7/activity/explore#q=")
+        assert result.activity_page_url.startswith("/project/7/activity/events#q=")
 
     def test_current_release_has_you_have_latest_tooltip(self):
         entry = _entry("1.5.0", 100, days_ago=5, is_latest=True)

@@ -12,7 +12,15 @@ from datetime import date, datetime
 from typing import Any
 
 from .constants import SEPARATOR
-from .message_formatter import FormatterOptions, add_line_numbers, format_input_messages, format_output_messages
+from .message_formatter import (
+    FormatterLines,
+    FormatterOptions,
+    add_line_numbers,
+    format_input_messages,
+    format_output_messages,
+    sanitize_surrogates,
+)
+from .repeated_input import RepeatedInput
 from .tool_formatter import format_tools
 
 
@@ -90,14 +98,18 @@ def _format_error_section(props: dict[str, Any]) -> list[str]:
     return lines
 
 
-def format_generation_text_repr(event: dict[str, Any], options: FormatterOptions | None = None) -> str:
+def format_generation_text_repr(
+    event: dict[str, Any], options: FormatterOptions | None = None, repeated_input: RepeatedInput | None = None
+) -> str:
     """
     Generate complete text representation of a generation event.
     This is the main entry point for converting an event to text.
 
     Displays sections in natural flow order: Tools → Input → Output → Error
+
+    The input messages in `repeated_input` render as one line that points at the earlier generation that sent them.
     """
-    lines: list[str] = []
+    lines = FormatterLines(options)
     props = event.get("properties", {})
 
     # Tools (if available)
@@ -107,7 +119,7 @@ def format_generation_text_repr(event: dict[str, Any], options: FormatterOptions
         lines.extend(tools_lines)
 
     # Input messages
-    input_lines = format_input_messages(props.get("$ai_input"), options)
+    input_lines = format_input_messages(props.get("$ai_input"), options, repeated_input)
     if input_lines:
         if lines:
             lines.append("")
@@ -115,7 +127,10 @@ def format_generation_text_repr(event: dict[str, Any], options: FormatterOptions
         lines.extend(input_lines)
 
     # Output messages
-    output_lines = format_output_messages(props.get("$ai_output"), props.get("$ai_output_choices"), options)
+    output_options: FormatterOptions | None = (
+        {**options, "truncated": False} if options and options.get("preserve_generation_output") else options
+    )
+    output_lines = format_output_messages(props.get("$ai_output"), props.get("$ai_output_choices"), output_options)
     if output_lines:
         if lines:
             lines.append("")
@@ -143,7 +158,7 @@ def format_embedding_text_repr(event: dict[str, Any], options: FormatterOptions 
     Generate text representation of an embedding event.
     Embeddings only have input text and metadata - no output vector is stored.
     """
-    lines: list[str] = []
+    lines = FormatterLines(options)
     props = event.get("properties", {})
 
     # Input text being embedded
@@ -177,30 +192,41 @@ def format_embedding_text_repr(event: dict[str, Any], options: FormatterOptions 
     return formatted_text
 
 
+def _evaluation_result_str(props: dict[str, Any]) -> str:
+    skipped = props.get("$ai_evaluation_skipped")
+    applicable = props.get("$ai_evaluation_applicable")
+    result_type = props.get("$ai_evaluation_result_type")
+    result = props.get("$ai_evaluation_result")
+
+    if skipped is True or skipped == "true":
+        return "Skipped"
+    if applicable is False or applicable == "false":
+        return "N/A"
+    if result_type == "categorical" and isinstance(props.get("$ai_evaluation_categorical_result"), list):
+        return str(props["$ai_evaluation_categorical_result"])
+    if result_type == "numeric" and props.get("$ai_evaluation_numeric_result") is not None:
+        return str(props["$ai_evaluation_numeric_result"])
+    if result is True or result == "true":
+        return "true"
+    if result is False or result == "false":
+        return "false"
+    return "UNKNOWN"
+
+
 def format_evaluation_text_repr(event: dict[str, Any], options: FormatterOptions | None = None) -> str:
     """
     Generate text representation of an evaluation event.
     Shows the evaluation name, result (true/false/N/A), and reasoning.
     """
-    lines: list[str] = []
+    lines = FormatterLines(options)
     props = event.get("properties", {})
 
     eval_name = props.get("$ai_evaluation_name", "Unknown evaluation")
-    result = props.get("$ai_evaluation_result")
-    applicable = props.get("$ai_evaluation_applicable")
     reasoning = props.get("$ai_evaluation_reasoning")
     runtime = props.get("$ai_evaluation_runtime")
     model = props.get("$ai_evaluation_model")
 
-    # Result line
-    if applicable is False or applicable == "false":
-        result_str = "N/A"
-    elif result is True or result == "true":
-        result_str = "true"
-    elif result is False or result == "false":
-        result_str = "false"
-    else:
-        result_str = "UNKNOWN"
+    result_str = _evaluation_result_str(props)
 
     # Runtime hint: hog evals are deterministic; llm_judge verdicts are probabilistic
     # from a specific model — the summarizer should weigh these differently.
@@ -225,7 +251,9 @@ def format_evaluation_text_repr(event: dict[str, Any], options: FormatterOptions
     return formatted_text
 
 
-def format_event_text_repr(event: dict[str, Any], options: FormatterOptions | None = None) -> str:
+def format_event_text_repr(
+    event: dict[str, Any], options: FormatterOptions | None = None, repeated_input: RepeatedInput | None = None
+) -> str:
     """
     Generate complete text representation of any LLM event.
     Routes to the appropriate formatter based on event type.
@@ -236,16 +264,16 @@ def format_event_text_repr(event: dict[str, Any], options: FormatterOptions | No
         # Import here to avoid circular dependency
         from .span_formatter import format_span_text_repr
 
-        return format_span_text_repr(event, options)
+        formatted_text = format_span_text_repr(event, options)
+    elif event_type == "$ai_embedding":
+        formatted_text = format_embedding_text_repr(event, options)
+    elif event_type == "$ai_evaluation":
+        formatted_text = format_evaluation_text_repr(event, options)
+    else:
+        # Default to generation formatter for $ai_generation and other events
+        formatted_text = format_generation_text_repr(event, options, repeated_input)
 
-    if event_type == "$ai_embedding":
-        return format_embedding_text_repr(event, options)
-
-    if event_type == "$ai_evaluation":
-        return format_evaluation_text_repr(event, options)
-
-    # Default to generation formatter for $ai_generation and other events
-    return format_generation_text_repr(event, options)
+    return sanitize_surrogates(formatted_text)
 
 
 def _maybe_decode_json(value: Any) -> Any:

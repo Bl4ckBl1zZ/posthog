@@ -2,10 +2,11 @@ import { useActions, useValues } from 'kea'
 import { router } from 'kea-router'
 
 import { newAccountMenuLogic } from 'lib/components/Account/newAccountMenuLogic'
+import { HESOYAM_CAMPAIGN_SLUG } from 'lib/components/CheatCodes/cheatCodeCampaignSlug'
+import { claimCheatCode } from 'lib/components/CheatCodes/claimCheatCode'
 import { commandLogic } from 'lib/components/Command/commandLogic'
 import { openJumpToTimestampModal } from 'lib/components/DateFilter/openJumpToTimestampModal'
 import { helpMenuLogic } from 'lib/components/HelpMenu/helpMenuLogic'
-import { shortcutLogic } from 'lib/components/Shortcuts/shortcutLogic'
 import { keyBinds } from 'lib/components/Shortcuts/shortcuts'
 import { useShortcut } from 'lib/components/Shortcuts/useShortcut'
 import { openCHQueriesDebugModal } from 'lib/components/Shortcuts/utils/DebugCHQueries'
@@ -13,19 +14,13 @@ import { superpowersLogic } from 'lib/components/Superpowers/superpowersLogic'
 import { removeProjectIdIfPresent } from 'lib/utils/kea-router'
 import { urls } from 'scenes/urls'
 
-import { SidePanelTab } from '~/types'
-
-import { navigation3000Logic } from './navigation-3000/navigationLogic'
+import { sidePanelLogic } from './navigation-3000/sidepanel/sidePanelLogic'
 import { sidePanelStateLogic } from './navigation-3000/sidepanel/sidePanelStateLogic'
 import { themeLogic } from './navigation-3000/themeLogic'
-import { sceneLayoutLogic } from './scenes/sceneLayoutLogic'
 
 export function GlobalShortcuts(): null {
-    const { superpowersEnabled } = useValues(superpowersLogic)
-    const { shortcutMenuOpen } = useValues(shortcutLogic)
-    const { scenePanelIsPresent } = useValues(sceneLayoutLogic)
-    const { setShortcutMenuOpen } = useActions(shortcutLogic)
-    const { toggleZenMode } = useActions(navigation3000Logic)
+    const { superpowersEnabled, user, excludedFromPostHogTeamCohort } = useValues(superpowersLogic)
+    const { setExcludedFromPostHogTeamCohort } = useActions(superpowersLogic)
     const { toggleCommand } = useActions(commandLogic)
     const { toggleHelpMenu } = useActions(helpMenuLogic)
     const { toggleAccountMenu, toggleProjectSwitcher, toggleOrgSwitcher } = useActions(newAccountMenuLogic)
@@ -34,8 +29,7 @@ export function GlobalShortcuts(): null {
     const { openSidePanel, closeSidePanel } = useActions(sidePanelStateLogic)
     const { sidePanelOpen } = useValues(sidePanelStateLogic)
 
-    // Open Info tab if scene has panel content, otherwise default to PostHog AI
-    const defaultTab = scenePanelIsPresent ? SidePanelTab.Info : SidePanelTab.Max
+    const { defaultTab } = useValues(sidePanelLogic)
 
     useShortcut({
         name: 'Search',
@@ -46,14 +40,6 @@ export function GlobalShortcuts(): null {
             toggleCommand('keyboard-shortcut')
         },
         priority: 10,
-    })
-
-    useShortcut({
-        name: 'ToggleShortcutMenu',
-        keybind: [keyBinds.toggleShortcutMenu, keyBinds.toggleShortcutMenuFallback],
-        intent: 'Toggle shortcut menu',
-        interaction: 'function',
-        callback: () => setShortcutMenuOpen(!shortcutMenuOpen),
     })
 
     useShortcut({
@@ -75,11 +61,12 @@ export function GlobalShortcuts(): null {
     })
 
     useShortcut({
-        name: 'ZenMode',
-        keybind: [keyBinds.zenMode],
-        intent: 'Toggle zen mode',
+        name: 'TogglePostHogTeamCohort',
+        keybind: [],
+        intent: 'Toggle PostHog Team cohort',
         interaction: 'function',
-        callback: () => toggleZenMode('shortcut'),
+        callback: () => setExcludedFromPostHogTeamCohort(!excludedFromPostHogTeamCohort),
+        disabled: !user?.is_staff,
     })
 
     useShortcut({
@@ -154,6 +141,18 @@ export function GlobalShortcuts(): null {
         intent: 'Jump to timestamp',
         interaction: 'function',
         callback: openJumpToTimestampModal,
+    })
+
+    useShortcut({
+        name: 'Hesoyam',
+        keybind: [keyBinds.hesoyam],
+        intent: 'Easter egg',
+        hidden: true,
+        matchInEditable: true,
+        interaction: 'function',
+        callback: () => {
+            void claimCheatCode(HESOYAM_CAMPAIGN_SLUG)
+        },
     })
 
     return null

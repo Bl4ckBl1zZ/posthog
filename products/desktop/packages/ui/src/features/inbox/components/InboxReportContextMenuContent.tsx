@@ -3,16 +3,15 @@ import {
   CheckCircleIcon,
   CopyIcon,
   DesktopIcon,
+  EnvelopeSimpleIcon,
+  EnvelopeSimpleOpenIcon,
   EyeSlashIcon,
   GitPullRequestIcon,
   GlobeIcon,
   UsersThreeIcon,
 } from "@phosphor-icons/react";
 import { extractRepoSelectionRepository } from "@posthog/core/inbox/artefacts";
-import {
-  canCreateImplementationPr,
-  canResolveReport,
-} from "@posthog/core/inbox/reportActions";
+import { canCreateImplementationPr } from "@posthog/core/inbox/reportActions";
 import {
   ContextMenuContent,
   ContextMenuGroup,
@@ -22,6 +21,7 @@ import {
   ContextMenuSubContent,
   ContextMenuSubTrigger,
 } from "@posthog/quill";
+import { canResolveReport, hasOpenImplementationPr } from "@posthog/shared";
 import {
   DISMISSAL_REASON_OPTIONS,
   type DismissalReasonOptionValue,
@@ -33,6 +33,7 @@ import type { SignalReport } from "@posthog/shared/types";
 import { ReviewerSearchList } from "@posthog/ui/features/inbox/components/ReviewerSearchList";
 import { useCreatePrReport } from "@posthog/ui/features/inbox/hooks/useCreatePrReport";
 import { useInboxReportDismissAction } from "@posthog/ui/features/inbox/hooks/useInboxReportDismissAction";
+import { useInboxReportReadState } from "@posthog/ui/features/inbox/hooks/useInboxReportReadState";
 import { useInboxReportResolveAction } from "@posthog/ui/features/inbox/hooks/useInboxReportResolveAction";
 import { useInboxReportArtefacts } from "@posthog/ui/features/inbox/hooks/useInboxReports";
 import { useInboxRestoreReport } from "@posthog/ui/features/inbox/hooks/useInboxRestoreReport";
@@ -51,6 +52,11 @@ export function InboxReportContextMenuContent({
   report: SignalReport;
   open: boolean;
 }): React.JSX.Element {
+  const {
+    isUnread,
+    enabled: readStateEnabled,
+    setRead,
+  } = useInboxReportReadState(report.id);
   const [reviewersOpen, setReviewersOpen] = useState(false);
   const openedDialogRef = useRef(false);
   const fireAction = useReportActionTracker(report, "context_menu");
@@ -67,17 +73,19 @@ export function InboxReportContextMenuContent({
   } = useReportTasks(report.id, report.status);
   const continuableTask = findContinuableImplementationTask(reportTasks);
   const cloudRepository = extractRepoSelectionRepository(artefacts?.results);
-  const { createPrReport, isCreatingPr } = useCreatePrReport({
+  const { createPrReport, isCreatingPr, claimDialog } = useCreatePrReport({
     reportId: report.id,
     reportTitle: report.title,
     cloudRepository,
+    claim: report,
     surface: "context_menu",
+    trackAction: fireAction,
   });
 
   const isDismissed = report.status === "suppressed";
-  const hasOpenPr =
-    Boolean(report.implementation_pr_url) &&
-    report.implementation_pr_merged !== true;
+  const readOnly =
+    report.status === "resolved" || (isDismissed && report.refund != null);
+  const hasOpenPr = hasOpenImplementationPr(report);
   const canCreatePr = canCreateImplementationPr(report, {
     hasLiveImplementationTask: continuableTask !== null,
     isTaskLookupPending: reportTasksLoading || reportTasksFailed,
@@ -118,7 +126,19 @@ export function InboxReportContextMenuContent({
           return undefined;
         }}
       >
-        {isDismissed ? (
+        <ContextMenuItem
+          disabled={!readStateEnabled}
+          onClick={() => setRead(isUnread)}
+        >
+          {isUnread ? (
+            <EnvelopeSimpleOpenIcon size={14} />
+          ) : (
+            <EnvelopeSimpleIcon size={14} />
+          )}
+          {isUnread ? "Mark as read" : "Mark as unread"}
+        </ContextMenuItem>
+        <ContextMenuSeparator />
+        {readOnly ? null : isDismissed ? (
           <ContextMenuGroup>
             <ContextMenuItem
               disabled={restore.isPending}
@@ -138,7 +158,8 @@ export function InboxReportContextMenuContent({
                 <ContextMenuItem
                   disabled={isCreatingPr}
                   onClick={() => {
-                    fireAction("create_pr", { has_feedback: false });
+                    // A claim can open a confirmation, which must keep focus.
+                    openedDialogRef.current = true;
                     void createPrReport();
                   }}
                 >
@@ -244,6 +265,7 @@ export function InboxReportContextMenuContent({
       </ContextMenuContent>
       {resolve.dialog}
       {dismiss.dialog}
+      {claimDialog}
     </>
   );
 }

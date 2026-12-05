@@ -1,17 +1,63 @@
 from typing import Literal
 from uuid import UUID
 
-MAX_ATTEMPTS = 5
+MAX_ATTEMPTS = 2
+# Replay of histories without BLOCKER_AWARE_LOOP_PATCH must iterate this many times so the
+# recorded refine/draft/validate command count matches.
+LEGACY_MAX_ATTEMPTS = 5
+
+# Histories without this marker must retain the legacy persistence command during replay.
+DEFER_KNOWLEDGE_GAPS_UNTIL_RESOLUTION_PATCH = "defer-knowledge-gaps-until-resolution-2026-09"
+# Histories without this marker must retain the LEGACY_MAX_ATTEMPTS SCORE_THRESHOLD loop.
+BLOCKER_AWARE_LOOP_PATCH = "blocker-aware-loop-2026-09"
+# Histories without this marker treat blocked_on_customer as findings, not a clarifying question.
+TIERED_CLARIFY_PATCH = "tiered-clarify-2026-09"
+# Histories without this marker retry every knowledge blocker and send an answerable draft
+# that has no clarifying question to findings.
+GROUNDING_AWARE_GATE_PATCH = "grounding-aware-gate-2026-11"
+# Histories without this marker start every child under the first-draft or clarification id.
+CUSTOMER_REPLY_RERUN_PATCH = "customer-reply-rerun-2026-11"
+MAX_THREAT_TYPE_CHARS = 100
+MAX_CLARIFICATION_ROUNDS = 1
+# Each run is billed, so one ticket gets at most this many runs from later customer messages.
+MAX_CUSTOMER_REPLY_RERUNS = 3
+
+RunTrigger = Literal["first_message", "customer_reply", "manual"]
+TRIGGER_FIRST_MESSAGE: RunTrigger = "first_message"
+TRIGGER_CUSTOMER_REPLY: RunTrigger = "customer_reply"
+TRIGGER_MANUAL: RunTrigger = "manual"
+
+RERUN_MODE_FIRST_MESSAGE = "first_message"
+RERUN_MODE_UNTIL_TEAM_REPLY = "until_team_reply"
+MAX_CLARIFYING_QUESTION_CHARS = 500
 
 # Stable namespace for deterministic per-ticket trace ids (uuid5).
 AI_REPLY_TRACE_NAMESPACE = UUID("a1b2c3d4-5678-4e9f-ab12-cd34ef567890")
+# Gate used when BLOCKER_AWARE_LOOP_PATCH is absent. Replay of those histories still
+# compares validator confidence to this value.
 SCORE_THRESHOLD = 0.5
-RERANK_TOP_K = 5
+# Validator and draft are uncalibrated judges, so auto-send requires both plus coverage and grounding.
+AUTO_SEND_THRESHOLD = 0.85
+AUTO_SEND_MIN_COVERAGE = 0.8
+DRAFT_SELF_CONFIDENCE_FLOOR = 0.7
+SUGGEST_THRESHOLD = 0.5
+
+DRAFT_VERDICTS = ("answerable", "blocked_on_customer", "blocked_on_knowledge", "out_of_scope")
+VALIDATE_BLOCKERS = ("none", "customer_info", "knowledge", "contradiction")
+RERANK_TOP_K = 8
+# Marks a chunk the team never wrote: a past ticket resolution the learning run kept. Both the
+# retrieved-chunk list and the always-on block use it, so the model reads one vocabulary.
+LEARNED_CHUNK_LABEL = "[learned from support]"
+LEARNED_CHUNK_NOTE = (
+    f"Learned chunks ({LEARNED_CHUNK_LABEL}) reflect how the team resolved a past ticket. Treat them as team practice."
+)
 # Ticket types whose replies may ever be published to the (untrusted) ticket author.
 # diagnostic/account_billing draw on project data and must stay private regardless of settings.
 PUBLISHABLE_TICKET_TYPES = {"how_to"}
 RETRIEVE_LIMIT = 15
 DRAFT_POLL_SECONDS = 900
+# The draft activity returns a blocked draft on its last attempt instead of raising.
+DRAFT_ACTIVITY_MAX_ATTEMPTS = 2
 WIDEN_RADIUS = 3
 
 # Temporal records every activity input/output in workflow history (per-payload limit ~2 MiB,
@@ -21,10 +67,17 @@ WIDEN_RADIUS = 3
 MAX_TICKET_CONTEXT_CHARS = 16000
 MAX_CHUNK_CONTENT_CHARS = 2000
 MAX_CHUNKS = 25
+# Per-item caps still apply. This bound keeps one validation prompt from carrying every
+# cited chunk plus every source excerpt at those caps.
+MAX_VALIDATE_EVIDENCE_CHARS = 12000
 # The draft's `sources` are model-controlled (count + excerpt length), so bound them before
 # they flow into validate's input and the workflow's best-so-far tracking.
 MAX_SOURCES = 25
 MAX_EXCERPT_CHARS = 1000
+MAX_INVESTIGATION_SUMMARY_CHARS = 4000
+MAX_UNKNOWNS = 10
+MAX_UNKNOWN_CHARS = 300
+MAX_CLARIFYING_QUESTIONS = 2
 # The safety filter and draft prompt must review/consume the exact same ticket text. This
 # constant is the single source of truth for that window; the workflow slices once and passes
 # the result to both activities so there's no mismatch.
@@ -86,9 +139,9 @@ BASE_DRAFT_SCOPES: list[str] = [
 # Django/ORM -- it's loaded inside the Temporal workflow sandbox via pipeline.py.
 DIAGNOSTIC_SCOPES_PRESET: Literal["read_only"] = "read_only"
 
-# Sandbox agent model for the draft step. Must be in the LLM gateway `conversations`
-# product allowlist (services/llm-gateway/src/llm_gateway/products/config.py) — support-reply
-# sandbox tasks route through that product via @posthog/agent's resolveGatewayProduct().
+# Sandbox agent model for the draft step. Must be in the `conversations` pin in
+# PRODUCT_ALLOWED_MODELS (products/tasks/backend/logic/services/gateway_model_pin.py): support-reply
+# sandbox tasks mint their gateway token for that product.
 DRAFT_MODEL = "claude-sonnet-5"
 DRAFT_RUNTIME_ADAPTER = "claude"
 

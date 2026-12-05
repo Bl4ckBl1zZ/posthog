@@ -1,3 +1,4 @@
+import os
 import re
 import subprocess
 from collections.abc import Iterator
@@ -15,6 +16,18 @@ except FileNotFoundError:
     pass
 
 
+_FULL_COMMIT_SHA = re.compile(r"[0-9a-f]{40}")
+
+
+def _injected_git_commit() -> Optional[str]:
+    injected = os.environ.get("POSTHOG_GIT_COMMIT", "").strip()
+    return injected if _FULL_COMMIT_SHA.fullmatch(injected) else None
+
+
+def _known_git_commit() -> Optional[str]:
+    return _git_commit_baked_in or _injected_git_commit()
+
+
 @cache
 def get_git_commit_short() -> Optional[str]:
     """Return the short hash of the last commit.
@@ -24,10 +37,20 @@ def get_git_commit_short() -> Optional[str]:
     Cached: the commit cannot change within a running process, and callers on the
     request path (SLO events) would otherwise spawn a `git rev-parse` per request.
     """
-    if _git_commit_baked_in:
-        return _git_commit_baked_in[:10]  # 10 characters is almost guaranteed to identify a commit uniquely
+    if known_commit := _known_git_commit():
+        return known_commit[:10]  # 10 characters is almost guaranteed to identify a commit uniquely
     try:
         return subprocess.check_output(["git", "rev-parse", "--short", "HEAD"]).decode("utf-8").strip()
+    except Exception:
+        return None
+
+
+@cache
+def get_git_commit_full() -> Optional[str]:
+    if known_commit := _known_git_commit():
+        return known_commit
+    try:
+        return subprocess.check_output(["git", "rev-parse", "HEAD"]).decode("utf-8").strip()
     except Exception:
         return None
 
@@ -60,7 +83,7 @@ _REPO_TOKEN = re.compile(r"[\w.-]+/[\w.-]+")
 _CANDIDATE_SEPARATOR = re.compile(r"[\s|()\[\]<>]+")
 
 
-def _repo_from_github_url(token: str) -> str | None:
+def repo_from_github_url(token: str) -> str | None:
     """`owner/repo` from a GitHub URL token, or None if it isn't one."""
     candidate = token.replace("git@github.com:", "https://github.com/", 1)
     if "//" not in candidate:
@@ -120,7 +143,7 @@ def extract_linked_repo(text: str, all_repos: list[str]) -> str | None:
     linked = {
         match
         for candidate in _candidates(text)
-        if (from_url := _repo_from_github_url(candidate)) and (match := normalized_repos.get(from_url.lower()))
+        if (from_url := repo_from_github_url(candidate)) and (match := normalized_repos.get(from_url.lower()))
     }
     return next(iter(linked)) if len(linked) == 1 else None
 

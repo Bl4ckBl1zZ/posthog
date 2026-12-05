@@ -8,8 +8,9 @@ Cloud deployments retain their billing limits.
 
 Build and deploy the updated `Dockerfile.multi-org` image to apply the change to a running instance.
 The image workflow uses a native ARM64 runner for its ARM64 image and boot check.
-The frontend build includes the workspace packages required by the current upstream frontend, including `packages/llm-normalizer`.
+The frontend build uses the Node version upstream requires (Node 26, with corepack installed separately) and includes the workspace packages the current upstream frontend needs, including `packages/llm-normalizer` and the agent-contracts sources.
 The organization model must be included in the image alongside the API serializer so the project picker and creation endpoint use the same entitlements.
+The team serializer lives in `posthog/api/team/team_serializer.py` upstream, so the image copies that file for the retention settings change.
 
 Other feature restrictions remain in place.
 The entitlement catalog in `posthog/constants.py` includes group analytics, SAML, SCIM, access controls, survey customization, advanced alerts, and retention features.

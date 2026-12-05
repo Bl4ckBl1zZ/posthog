@@ -1,19 +1,13 @@
 import json
 import typing
 import asyncio
-import secrets
 import datetime as dt
 import functools
 import contextlib
 import dataclasses
-import collections.abc
 
 import pyarrow as pa
-import aioboto3
 import botocore.exceptions
-from aiobotocore.config import AioConfig
-from aiobotocore.credentials import AioRefreshableCredentials
-from aiobotocore.session import get_session
 from opentelemetry import trace
 
 if typing.TYPE_CHECKING:
@@ -27,24 +21,32 @@ from temporalio import activity, exceptions, workflow
 from temporalio.common import RetryPolicy
 
 from posthog.dataclasses import frozen
+from posthog.integrations import IntegrationKind, IntegrationManager, IntegrationNotFound
 from posthog.models.integration import (
     AWSS3Integration,
     AWSS3RoleBasedIntegration,
-    Integration,
     IntegrationError,
     S3CompatibleIntegration,
 )
 from posthog.models.team import Team
+from posthog.storage.customer_s3 import (
+    AWSCredentials,
+    PolicyStatement,
+    RefreshCoroutine,
+    get_credentials_using_user_aws_role,
+    s3_client,
+)
 from posthog.temporal.common.base import PostHogWorkflow
 from posthog.temporal.common.heartbeat import Heartbeater
 from posthog.temporal.common.logger import get_logger, get_write_only_logger
 
+from products.batch_exports.backend.facade.enums import S3_SUPPORTED_COMPRESSIONS as SUPPORTED_COMPRESSIONS
 from products.batch_exports.backend.service import (
-    AWSCredentials,
     BatchExportField,
     BatchExportInsertInputs,
-    BatchExportModel,
+    BatchExportModelInput,
     S3BatchExportInputs,
+    migrate_batch_export_model,
 )
 from products.batch_exports.backend.temporal.batch_exports import (
     StartBatchExportRunInputs,
@@ -53,14 +55,13 @@ from products.batch_exports.backend.temporal.batch_exports import (
     is_over_billing_limit_error,
     start_batch_export_run,
 )
-from products.batch_exports.backend.temporal.destinations.constants import (
-    S3_SUPPORTED_COMPRESSIONS as SUPPORTED_COMPRESSIONS,
-)
+from products.batch_exports.backend.temporal.destinations.constants import FILE_FORMAT_EXTENSIONS
 from products.batch_exports.backend.temporal.destinations.utils import (
     get_absolute_key_prefix,
     get_manifest_key,
     get_object_key,
 )
+from products.batch_exports.backend.temporal.errors import MissingRequiredInputsError
 from products.batch_exports.backend.temporal.metrics import Attributes, CumulativeTimer, ExecutionTimeRecorder
 from products.batch_exports.backend.temporal.pipeline.consumer import Consumer, run_consumer_from_stage
 from products.batch_exports.backend.temporal.pipeline.entrypoint import execute_batch_export_using_internal_stage
@@ -87,9 +88,11 @@ S3_WRITE_NON_RETRYABLE_ERROR_TYPES = (
     # TLS handshake failed against a custom S3 endpoint
     "SSLError",
     # User provided an invalid S3 key
-    "InvalidS3Key",
+    "InvalidKeyError",
     # Invalid S3 endpoint URL
     "InvalidS3EndpointError",
+    # Invalid response from the S3 API received. Likely a S3 compatible server that's not fully compatible.
+    "InvalidS3ResponseError",
     # Invalid file_format input
     "UnsupportedFileFormatError",
     # Invalid compression input
@@ -107,27 +110,13 @@ NON_RETRYABLE_ERROR_TYPES = (
     "S3IntegrationNotFoundError",
     # The linked Integration is the wrong kind or has invalid/missing credentials
     "IntegrationError",
+    # This environment has no external role configured to assume a customer's role with
+    "ExternalRoleArnNotConfiguredError",
 )
-
-FILE_FORMAT_EXTENSIONS = {
-    "Parquet": "parquet",
-    "JSONLines": "jsonl",
-}
-
-COMPRESSION_EXTENSIONS = {
-    "gzip": "gz",
-    "snappy": "sz",
-    "brotli": "br",
-    "zstd": "zst",
-    "lz4": "lz4",
-}
 
 LOGGER = get_write_only_logger(__name__)
 EXTERNAL_LOGGER = get_logger("EXTERNAL")
 TRACER = trace.get_tracer(__name__)
-SESSION = aioboto3.Session()
-
-RefreshCoroutine = typing.Callable[[], typing.Awaitable[AWSCredentials]]
 
 
 @frozen
@@ -186,16 +175,16 @@ async def _get_s3_integration(
     the credentials are malformed.
     """
     try:
-        integration = await Integration.objects.aget(id=integration_id, team_id=team_id)
-    except Integration.DoesNotExist:
+        integration = await IntegrationManager.any.aget(team_id, integration_id)
+    except IntegrationNotFound:
         raise S3IntegrationNotFoundError(integration_id, team_id)
 
-    if integration.kind == Integration.IntegrationKind.AWS_S3:
+    if integration.kind == IntegrationKind.AWS_S3:
         if "aws_role_arn" in integration.config:
             return AWSS3RoleBasedIntegration(integration)
         return AWSS3Integration(integration)
 
-    if integration.kind == Integration.IntegrationKind.S3_COMPATIBLE:
+    if integration.kind == IntegrationKind.S3_COMPATIBLE:
         return S3CompatibleIntegration(integration)
 
     raise IntegrationError(
@@ -226,26 +215,24 @@ class S3InsertInputs(BatchExportInsertInputs):
     file_format: str = "JSONLines"
     max_file_size_mb: int | None = None
     use_virtual_style_addressing: bool = False
+    # Defaults to the legacy naming: an activity input recorded before this field existed has no
+    # value for it, so the missing field uses this default and the export keeps its existing names.
+    legacy_parquet_extension: bool = True
 
 
-def get_s3_key_from_inputs(inputs: S3InsertInputs, file_number: int = 0) -> str:
+def get_s3_key_from_inputs(inputs: S3InsertInputs, file_number: int = 0, file_name_prefix: str | None = None) -> str:
     return get_object_key(
         prefix=inputs.prefix,
         data_interval_start=inputs.data_interval_start,
         data_interval_end=inputs.data_interval_end,
         batch_export_model=inputs.batch_export_model,
-        file_extension=FILE_FORMAT_EXTENSIONS[inputs.file_format],
-        compression_extension=COMPRESSION_EXTENSIONS[inputs.compression] if inputs.compression is not None else None,
+        file_format=inputs.file_format,
+        compression=inputs.compression,
+        legacy_parquet_extension=inputs.legacy_parquet_extension,
         file_number=file_number,
         include_file_number=bool(inputs.max_file_size_mb),
+        file_name_prefix=file_name_prefix,
     )
-
-
-class InvalidS3Key(Exception):
-    """Exception raised when an invalid S3 key is provided."""
-
-    def __init__(self, err):
-        super().__init__(f"An invalid S3 key was provided: {err}")
 
 
 class UploadAlreadyInProgressError(Exception):
@@ -274,18 +261,11 @@ class IntermittentUploadPartTimeoutError(Exception):
         super().__init__(f"An intermittent `RequestTimeout` was raised while attempting to upload part {part_number}")
 
 
-class InvalidS3EndpointError(Exception):
-    """Exception raised when an S3 endpoint is invalid."""
-
-    def __init__(self, message: str = "Endpoint URL is invalid."):
-        super().__init__(message)
-
-
-class InvalidCredentialsError(Exception):
-    """Exception raised when the S3 credentials are invalid."""
-
-    def __init__(self, message: str = "Credentials are invalid."):
-        super().__init__(message)
+class InvalidS3ResponseError(Exception):
+    def __init__(self) -> None:
+        super().__init__(
+            "The S3 API returned an invalid response. Is the configured destination compatible with AWS S3?"
+        )
 
 
 def s3_default_fields() -> list[BatchExportField]:
@@ -294,7 +274,7 @@ def s3_default_fields() -> list[BatchExportField]:
     Starting from the common default fields, we add and tweak some fields for
     backwards compatibility.
     """
-    batch_export_fields = default_fields()
+    batch_export_fields = [field for field in default_fields() if field["alias"] != "person_id"]
     batch_export_fields.append({"expression": "elements_chain", "alias": "elements_chain"})
     batch_export_fields.append({"expression": "person_id", "alias": "person_id"})
 
@@ -308,11 +288,11 @@ def s3_default_fields() -> list[BatchExportField]:
 class S3BatchExportWorkflow(PostHogWorkflow):
     """A Temporal Workflow to export ClickHouse data into S3 or any S3-compatible bucket.
 
-    This Workflow is shared across every S3-family destination — `AwsS3`, `S3Compatible`,
-    and the legacy `S3` alias. The API surface validates per-destination input dataclasses
-    (`AwsS3BatchExportInputs`, `S3CompatibleBatchExportInputs`); Temporal's data converter
-    serializes them to JSON, and on deserialization fields not present on the narrower
-    input class fall through to their `S3BatchExportInputs` defaults.
+    This Workflow is shared by the `AwsS3` and `S3Compatible` destinations. The API surface
+    validates per-destination input dataclasses (`AwsS3BatchExportInputs`,
+    `S3CompatibleBatchExportInputs`); Temporal's data converter serializes them to JSON, and on
+    deserialization fields not present on the narrower input class fall through to their
+    `S3BatchExportInputs` defaults.
 
     This Workflow is intended to be executed both manually and by a Temporal Schedule.
     When ran by a schedule, `data_interval_end` should be set to `None` so that we will fetch the
@@ -378,9 +358,9 @@ class S3BatchExportWorkflow(PostHogWorkflow):
             backfill_details=inputs.backfill_details,
             is_backfill=is_backfill,
             batch_export_model=inputs.batch_export_model,
+            use_new_events_schema=inputs.use_new_events_schema,
             use_virtual_style_addressing=inputs.use_virtual_style_addressing,
-            # TODO: Remove after updating existing batch exports.
-            batch_export_schema=inputs.batch_export_schema,
+            legacy_parquet_extension=inputs.legacy_parquet_extension,
             batch_export_id=inputs.batch_export_id,
             destination_default_fields=s3_default_fields(),
         )
@@ -398,215 +378,10 @@ class S3BatchExportResult(BatchExportResult):
     files_uploaded: list[str] = dataclasses.field(default_factory=list)
 
 
-class PolicyStatement(typing.TypedDict):
-    Effect: typing.Literal["Allow", "Deny"]
-    Action: list[str]
-    Resource: list[str] | str
-
-
-async def get_credentials_using_user_aws_role(
-    aws_role_arn: str,
-    external_id: str,
-    /,
-    session_name: str,
-    policy_statements: list[PolicyStatement],
-    duration: int = 3600,
-    max_attempts: int = 5,
-    delay: int | float = 1.0,
-) -> AWSCredentials:
-    """Attempt to obtain credentials assuming a user-provided AWS role.
-
-    This assumes the pre-configured external AWS role available as the
-    BATCH_EXPORT_S3_EXTERNAL_ROLE_ARN setting is provided to users upon setting
-    up an AWS S3 integration.
-
-    Then, we use credentials from the external AWS role to assume the role
-    provided by our users, finally returning our users credentials.
-
-    Arguments:
-        aws_role_arn: User-provided AWS role ARN. Should have S3 access
-            permissions required for batch exports.
-        external_id: An additional ID provided to users for security.
-        session_name: The name used for both AWS sessions.
-        policy_statements: Policy statements to request narrower permissions on
-            final assumed role.
-        duration: Maximum session duration, in seconds (1 hour limit).
-        max_attempts: How many times to attempt to connect. Useful for tests as
-            roles and/or policies may not be immediately available.
-        delay: Initial delay in between connection attempts.
-    """
-    for attempt in range(1, max_attempts + 1):
-        try:
-            async with SESSION.client("sts") as sts:
-                first_response = await sts.assume_role(
-                    RoleArn=settings.BATCH_EXPORT_S3_EXTERNAL_ROLE_ARN,
-                    RoleSessionName=session_name,
-                    # Hard limit of 1h imposed by AWS
-                    # TODO: Support refreshable credentials so we can support batch
-                    # exports running for longer
-                    DurationSeconds=duration,
-                    Policy=json.dumps(
-                        # Narrow permissions to only allow assuming provided role with this
-                        # session.
-                        {
-                            "Version": "2012-10-17",
-                            "Statement": [
-                                {
-                                    "Effect": "Allow",
-                                    "Action": ["sts:AssumeRole"],
-                                    "Resource": aws_role_arn,
-                                },
-                            ],
-                        }
-                    ),
-                )
-
-        except botocore.exceptions.ClientError as e:
-            code = e.response["Error"]["Code"]
-            if code not in ("AccessDenied", "InvalidClientTokenId") or attempt == max_attempts:
-                raise
-
-            await asyncio.sleep(min(delay * (2**attempt), 32))
-            continue
-
-        external_session = aioboto3.Session(
-            aws_access_key_id=first_response["Credentials"]["AccessKeyId"],
-            aws_secret_access_key=first_response["Credentials"]["SecretAccessKey"],
-            aws_session_token=first_response["Credentials"]["SessionToken"],
-        )
-        try:
-            async with external_session.client("sts") as sts:
-                try:
-                    # This first call is expected to fail, as it includes an
-                    # invalid ExternalId. Passing here would indicate the
-                    # customer has not included ExternalId condition in their
-                    # policy, and we should fail.
-                    _ = await sts.assume_role(
-                        RoleArn=aws_role_arn,
-                        RoleSessionName=session_name,
-                        DurationSeconds=duration,
-                        ExternalId=secrets.token_hex(67),
-                    )
-                except Exception:
-                    pass
-                else:
-                    raise InvalidCredentialsError(
-                        f"The provided role '{aws_role_arn}' allows access without a required external id condition. Update the role's policy with a condition to match '{external_id}' as a external id."
-                    )
-                second_response = await sts.assume_role(
-                    RoleArn=aws_role_arn,
-                    RoleSessionName=session_name,
-                    DurationSeconds=duration,
-                    ExternalId=external_id,
-                    Policy=json.dumps(
-                        # Narrow permissions in this session.
-                        {
-                            "Version": "2012-10-17",
-                            "Statement": policy_statements,
-                        }
-                    ),
-                )
-
-        except botocore.exceptions.ClientError as e:
-            code = e.response["Error"]["Code"]
-            if code not in ("AccessDenied", "InvalidClientTokenId") or attempt == max_attempts:
-                raise
-
-            await asyncio.sleep(min(delay * (2**attempt), 32))
-            continue
-        else:
-            break
-
-    return AWSCredentials(
-        aws_access_key_id=second_response["Credentials"]["AccessKeyId"],
-        aws_secret_access_key=second_response["Credentials"]["SecretAccessKey"],
-        aws_session_token=second_response["Credentials"]["SessionToken"],
-        expiration=second_response["Credentials"]["Expiration"],
-    )
-
-
-def make_refresh_credentials_as_metadata(
-    refresh_using: RefreshCoroutine,
-) -> typing.Callable[[], typing.Awaitable[dict[str, str]]]:
-    async def _refresh():
-        creds = await refresh_using()
-
-        assert creds.aws_session_token
-        assert creds.expiry_time
-
-        return {
-            "access_key": creds.aws_access_key_id,
-            "secret_key": creds.aws_secret_access_key,
-            "token": creds.aws_session_token,
-            "expiry_time": creds.expiry_time,
-        }
-
-    return _refresh
-
-
-def get_refreshable_session(credentials: AWSCredentials, refresh_using: RefreshCoroutine) -> aioboto3.Session:
-    wrapped = make_refresh_credentials_as_metadata(refresh_using)
-
-    assert credentials.aws_session_token
-    assert credentials.expiration
-
-    refreshable_credentials = AioRefreshableCredentials(
-        access_key=credentials.aws_access_key_id,
-        secret_key=credentials.aws_secret_access_key,
-        token=credentials.aws_session_token,
-        expiry_time=credentials.expiration,
-        refresh_using=wrapped,
-        method="sts-assume-role",
-    )
-
-    botocore_session = get_session()
-    botocore_session._credentials = refreshable_credentials  # type: ignore[attr-defined]
-
-    return aioboto3.Session(botocore_session=botocore_session)
-
-
-@contextlib.asynccontextmanager
-async def s3_client(
-    aws_credentials: AWSCredentials,
-    region: str,
-    use_virtual_style_addressing: bool = False,
-    endpoint_url: str | None = None,
-    refresh_using: RefreshCoroutine | None = None,
-) -> collections.abc.AsyncIterator["S3Client"]:
-    if refresh_using is not None:
-        session = get_refreshable_session(aws_credentials, refresh_using)
-    else:
-        session = aioboto3.Session(
-            aws_access_key_id=aws_credentials.aws_access_key_id,
-            aws_secret_access_key=aws_credentials.aws_secret_access_key,
-            aws_session_token=aws_credentials.aws_session_token,
-        )
-
-    config: dict[str, typing.Any] = {
-        # Increase connection pool, so to ensure we're not limited by this
-        "max_pool_connections": settings.BATCH_EXPORT_S3_MAX_CONCURRENT_UPLOADS * 5,
-        # Set checksum calculation to 'when_required' for compatibility with S3-compatible
-        # services like GCS that don't support AWS's newer checksum features
-        "request_checksum_calculation": "when_required",
-        "response_checksum_validation": "when_required",
-    }
-    if use_virtual_style_addressing:
-        config["s3"] = {"addressing_style": "virtual"}
-
-    try:
-        async with session.client(
-            "s3", config=AioConfig(**config), region_name=region, endpoint_url=endpoint_url
-        ) as s3_client:
-            yield s3_client
-
-    except ValueError as err:
-        if "Invalid endpoint" in str(err):
-            raise InvalidS3EndpointError(str(err)) from err
-        raise
-
-
 async def _resolve_credentials_from_integration(inputs: S3InsertInputs) -> ResolvedS3Credentials:
     """Resolve an export's S3 credentials from the Integration it links to."""
+    if inputs.data_interval_end is None:
+        raise MissingRequiredInputsError("Scheduled S3 exports require a data_interval_end")
     if inputs.integration_id is None:
         raise MissingIntegrationError(inputs.batch_export_id)
 
@@ -709,7 +484,7 @@ async def insert_into_s3_activity_from_stage(inputs: S3InsertInputs) -> S3BatchE
 
 
 async def insert_into_s3_from_stage(
-    inputs: S3InsertInputs, resolved_credentials: ResolvedS3Credentials
+    inputs: S3InsertInputs, resolved_credentials: ResolvedS3Credentials, file_name_prefix: str | None = None
 ) -> S3BatchExportResult:
     """Write data staged in our internal S3 stage to a target S3 bucket.
 
@@ -738,85 +513,88 @@ async def insert_into_s3_from_stage(
         "Batch exporting range %s - %s to S3: %s",
         inputs.data_interval_start or "START",
         inputs.data_interval_end or "END",
-        get_s3_key_from_inputs(inputs),
+        get_s3_key_from_inputs(inputs, file_name_prefix=file_name_prefix),
     )
 
-    queue = RecordBatchQueue(max_size_bytes=settings.BATCH_EXPORT_S3_RECORD_BATCH_QUEUE_MAX_SIZE_BYTES)
-    producer = ProducerFromInternalStage()
-    assert inputs.batch_export_id is not None
-    producer_task = await producer.start(
-        queue=queue,
-        batch_export_id=inputs.batch_export_id,
-        data_interval_start=inputs.data_interval_start,
-        data_interval_end=inputs.data_interval_end,
-        max_record_batch_size_bytes=1024 * 1024 * 60,  # 60MB
-        stage_folder=inputs.stage_folder,
-    )
-
-    record_batch_schema = await wait_for_schema_or_producer(queue, producer_task)
-    if record_batch_schema is None:
-        external_logger.info(
-            "Batch export will finish early as there is no data matching specified filters in range %s - %s",
-            inputs.data_interval_start or "START",
-            inputs.data_interval_end or "END",
-        )
-
-        return S3BatchExportResult(records_completed=0, bytes_exported=0)
-
-    record_batch_schema = pa.schema(
-        # NOTE: For some reason, some batches set non-nullable fields as non-nullable, whereas other
-        # record batches have them as nullable.
-        # Until we figure it out, we set all fields to nullable. There are some fields we know
-        # are not nullable, but I'm opting for the more flexible option until we out why schemas differ
-        # between batches.
-        [field.with_nullable(True) for field in record_batch_schema]
-    )
-
-    json_columns = ("properties", "person_properties", "set", "set_once")
-    if inputs.file_format.lower() == "jsonlines":
-        transformer = get_json_stream_transformer(
-            compression=inputs.compression,
-            include_inserted_at=True,
-            max_file_size_bytes=inputs.max_file_size_mb * 1024 * 1024 if inputs.max_file_size_mb else 0,
-        )
-    else:
-        transformer = ParquetStreamTransformer(
-            compression=inputs.compression,
-            include_inserted_at=True,
-            max_file_size_bytes=inputs.max_file_size_mb * 1024 * 1024 if inputs.max_file_size_mb else 0,
-        )
-
-    async with s3_client(
-        credentials,
-        use_virtual_style_addressing=inputs.use_virtual_style_addressing,
-        region=inputs.region,
-        endpoint_url=endpoint_url,
-        refresh_using=refresh_credentials,
-    ) as client:
-        consumer = ConcurrentS3Consumer.from_inputs(
-            s3_client=client,
-            s3_inputs=inputs,
-            part_size=settings.BATCH_EXPORT_S3_UPLOAD_CHUNK_SIZE_BYTES,
-            max_concurrent_uploads=settings.BATCH_EXPORT_S3_MAX_CONCURRENT_UPLOADS,
-            checksum_algorithm="CRC64NVME" if endpoint_url is None else None,
-        )
-
-        result = await run_consumer_from_stage(
+    async with contextlib.AsyncExitStack() as cleanup:
+        queue = RecordBatchQueue(max_size_bytes=settings.BATCH_EXPORT_S3_RECORD_BATCH_QUEUE_MAX_SIZE_BYTES)
+        producer = ProducerFromInternalStage()
+        assert inputs.batch_export_id is not None
+        producer_task = await producer.start(
             queue=queue,
-            consumer=consumer,
-            producer_task=producer_task,
-            transformer=transformer,
-            json_columns=json_columns,
-            records_total=inputs.records_total,
+            batch_export_id=inputs.batch_export_id,
+            data_interval_start=inputs.data_interval_start,
+            data_interval_end=inputs.data_interval_end,
+            max_record_batch_size_bytes=1024 * 1024 * 60,  # 60MB
+            stage_folder=inputs.stage_folder,
+        )
+        cleanup.push_async_callback(producer.stop)
+
+        record_batch_schema = await wait_for_schema_or_producer(queue, producer_task)
+        if record_batch_schema is None:
+            external_logger.info(
+                "Batch export will finish early as there is no data matching specified filters in range %s - %s",
+                inputs.data_interval_start or "START",
+                inputs.data_interval_end or "END",
+            )
+
+            return S3BatchExportResult(records_completed=0, bytes_exported=0)
+
+        record_batch_schema = pa.schema(
+            # NOTE: For some reason, some batches set non-nullable fields as non-nullable, whereas other
+            # record batches have them as nullable.
+            # Until we figure it out, we set all fields to nullable. There are some fields we know
+            # are not nullable, but I'm opting for the more flexible option until we out why schemas differ
+            # between batches.
+            [field.with_nullable(True) for field in record_batch_schema]
         )
 
-    return S3BatchExportResult(
-        bytes_exported=result.bytes_exported,
-        records_completed=result.records_completed,
-        records_failed=result.records_failed,
-        error=result.error,
-        files_uploaded=consumer.files_uploaded,
-    )
+        json_columns = ("properties", "person_properties", "set", "set_once")
+        if inputs.file_format.lower() == "jsonlines":
+            transformer = get_json_stream_transformer(
+                compression=inputs.compression,
+                include_inserted_at=True,
+                max_file_size_bytes=inputs.max_file_size_mb * 1024 * 1024 if inputs.max_file_size_mb else 0,
+            )
+        else:
+            transformer = ParquetStreamTransformer(
+                compression=inputs.compression,
+                include_inserted_at=True,
+                max_file_size_bytes=inputs.max_file_size_mb * 1024 * 1024 if inputs.max_file_size_mb else 0,
+            )
+
+        async with s3_client(
+            credentials,
+            use_virtual_style_addressing=inputs.use_virtual_style_addressing,
+            region=inputs.region,
+            endpoint_url=endpoint_url,
+            refresh_using=refresh_credentials,
+        ) as client:
+            consumer = ConcurrentS3Consumer.from_inputs(
+                s3_client=client,
+                s3_inputs=inputs,
+                part_size=settings.BATCH_EXPORT_S3_UPLOAD_CHUNK_SIZE_BYTES,
+                max_concurrent_uploads=settings.BATCH_EXPORT_S3_MAX_CONCURRENT_UPLOADS,
+                checksum_algorithm="CRC64NVME" if endpoint_url is None else None,
+                file_name_prefix=file_name_prefix,
+            )
+
+            result = await run_consumer_from_stage(
+                queue=queue,
+                consumer=consumer,
+                producer_task=producer_task,
+                transformer=transformer,
+                json_columns=json_columns,
+                records_total=inputs.records_total,
+            )
+
+        return S3BatchExportResult(
+            bytes_exported=result.bytes_exported,
+            records_completed=result.records_completed,
+            records_failed=result.records_failed,
+            error=result.error,
+            files_uploaded=consumer.files_uploaded,
+        )
 
 
 class ConcurrentS3Consumer(Consumer):
@@ -838,8 +616,8 @@ class ConcurrentS3Consumer(Consumer):
         region_name: str,
         prefix: str,
         data_interval_start: str | None,
-        data_interval_end: str,
-        batch_export_model: BatchExportModel | None,
+        data_interval_end: str | None,
+        batch_export_model: BatchExportModelInput | None,
         file_format: str,
         checksum_algorithm: str | None = None,
         kms_key_id: str | None = None,
@@ -847,10 +625,13 @@ class ConcurrentS3Consumer(Consumer):
         compression: str | None = None,
         encryption: str | None = None,
         use_virtual_style_addressing: bool = False,
+        legacy_parquet_extension: bool = True,
         part_size: int = 50 * 1024 * 1024,  # 50MB parts
         max_concurrent_uploads: int = 5,
+        file_name_prefix: str | None = None,
     ):
-        super().__init__(model=batch_export_model.name if batch_export_model else "events")
+        model = migrate_batch_export_model(batch_export_model)
+        super().__init__(model=model.name)
 
         self.bucket = bucket
         self.region_name = region_name
@@ -858,13 +639,15 @@ class ConcurrentS3Consumer(Consumer):
 
         self.data_interval_start = data_interval_start
         self.data_interval_end = data_interval_end
-        self.batch_export_model = batch_export_model
+        self.file_name_prefix = file_name_prefix
+        self.batch_export_model = model
 
         self.checksum_algorithm = checksum_algorithm
 
         self.file_format = file_format
         self.compression = compression
         self.encryption = encryption
+        self.legacy_parquet_extension = legacy_parquet_extension
         # This is only needed to obtain a file key. It's very easy to confuse it with
         # the transformer's `max_file_size_bytes` which actually does the file splitting.
         # TODO: Remove this from here, figure out a different way to obtain an S3 key.
@@ -903,6 +686,7 @@ class ConcurrentS3Consumer(Consumer):
         part_size: int = 50 * 1024 * 1024,
         max_concurrent_uploads: int = 5,
         checksum_algorithm: str | None = None,
+        file_name_prefix: str | None = None,
     ):
         return cls(
             s3_client=s3_client,
@@ -919,8 +703,10 @@ class ConcurrentS3Consumer(Consumer):
             max_file_size_mb=s3_inputs.max_file_size_mb,
             kms_key_id=s3_inputs.kms_key_id,
             use_virtual_style_addressing=s3_inputs.use_virtual_style_addressing,
+            legacy_parquet_extension=s3_inputs.legacy_parquet_extension,
             part_size=part_size,
             max_concurrent_uploads=max_concurrent_uploads,
+            file_name_prefix=file_name_prefix,
         )
 
     async def finalize_file(self):
@@ -1121,10 +907,12 @@ class ConcurrentS3Consumer(Consumer):
             data_interval_start=self.data_interval_start,
             data_interval_end=self.data_interval_end,
             batch_export_model=self.batch_export_model,
-            file_extension=FILE_FORMAT_EXTENSIONS[self.file_format],
-            compression_extension=COMPRESSION_EXTENSIONS[self.compression] if self.compression is not None else None,
+            file_format=self.file_format,
+            compression=self.compression,
+            legacy_parquet_extension=self.legacy_parquet_extension,
             file_number=self.current_file_index,
             include_file_number=bool(self.max_file_size_mb),
+            file_name_prefix=self.file_name_prefix,
         )
 
     async def _start_new_file(self):
@@ -1210,7 +998,10 @@ class ConcurrentS3Consumer(Consumer):
                 Key=current_key,
                 **optional_kwargs,  # type: ignore
             )
-        self.upload_id = response["UploadId"]
+        try:
+            self.upload_id = response["UploadId"]
+        except KeyError as err:
+            raise InvalidS3ResponseError() from err
         self.logger.debug("Initialized multipart upload for key %s with upload id %s", current_key, self.upload_id)
 
     async def finalize(self):
@@ -1236,7 +1027,11 @@ class ConcurrentS3Consumer(Consumer):
         # containing the list of files.  This is used to check if the export is complete.
         if self.max_file_size_mb:
             manifest_key = get_manifest_key(
-                self.prefix, self.data_interval_start, self.data_interval_end, self.batch_export_model
+                self.prefix,
+                self.data_interval_start,
+                self.data_interval_end,
+                self.batch_export_model,
+                file_name_prefix=self.file_name_prefix,
             )
             self.external_logger.info("Uploading manifest file '%s'", manifest_key)
             await self.upload_manifest_file(

@@ -136,11 +136,14 @@ describe('mapOtelAttributes', () => {
         expect(event.event).toBe(expectedEvent)
     })
 
-    it.each(['unknown', 'rerank', ''])('keeps $ai_span when llm.request.type is "%s"', (requestType) => {
-        const event = createEvent('$ai_span', { 'llm.request.type': requestType, $ai_parent_id: 'parent-1' })
-        mapOtelAttributes(event)
-        expect(event.event).toBe('$ai_span')
-    })
+    it.each(['unknown', 'rerank', '', 'constructor', 'toString', '__proto__'])(
+        'keeps $ai_span when llm.request.type is "%s"',
+        (requestType) => {
+            const event = createEvent('$ai_span', { 'llm.request.type': requestType, $ai_parent_id: 'parent-1' })
+            mapOtelAttributes(event)
+            expect(event.event).toBe('$ai_span')
+        }
+    )
 
     it('does not reclassify already-classified events', () => {
         const event = createEvent('$ai_generation', { 'llm.request.type': 'embedding' })
@@ -437,6 +440,17 @@ describe('mapOtelAttributes', () => {
             expect(event.properties!.$ai_input).toEqual([{ role: expectedRole, content: 'body' }])
         })
 
+        it.each(['gen_ai.unknown.message', 'constructor', 'toString', '__proto__'])(
+            'skips an entry whose event name "%s" is not a mapped input name',
+            (eventName) => {
+                const events = [{ content: 'body', 'event.name': eventName }]
+                const event = createEvent('$ai_generation', { events: JSON.stringify(events) })
+                mapOtelAttributes(event)
+
+                expect(event.properties!.$ai_input).toBeUndefined()
+            }
+        )
+
         it('does not throw on malformed `events` JSON and still strips the property', () => {
             const event = createEvent('$ai_generation', { events: 'not { valid json' })
             mapOtelAttributes(event)
@@ -731,6 +745,32 @@ describe('mapOtelAttributes', () => {
             expect(event.properties!.$ai_input).toEqual([{ role: 'user', content: 'Hello' }])
             expect(event.properties!.$ai_output_choices).toEqual([{ role: 'assistant', content: 'Hi there!' }])
             expect(event.properties!.events).toBeUndefined()
+        })
+    })
+
+    describe('gen_ai.conversation.id as the session id fallback', () => {
+        it.each([
+            ['uses the conversation id', { 'gen_ai.conversation.id': 'conversation-1' }, 'conversation-1'],
+            [
+                'keeps an explicit session id',
+                { 'gen_ai.conversation.id': 'conversation-1', $ai_session_id: 'explicit' },
+                'explicit',
+            ],
+            [
+                'keeps a session id a middleware resolves from its own attributes',
+                {
+                    'ai.operationId': 'ai.generateText.doGenerate',
+                    'ai.telemetry.metadata.$ai_session_id': 'from-metadata',
+                    'gen_ai.conversation.id': 'conversation-1',
+                },
+                'from-metadata',
+            ],
+            ['ignores an empty conversation id', { 'gen_ai.conversation.id': '' }, undefined],
+        ])('%s', (_label, properties, expected) => {
+            const event = createEvent('$ai_generation', properties)
+            convertOtelEvent(event)
+            expect(event.properties!.$ai_session_id).toBe(expected)
+            expect(event.properties!['gen_ai.conversation.id']).toBe(properties['gen_ai.conversation.id'])
         })
     })
 

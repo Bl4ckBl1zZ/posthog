@@ -1,6 +1,7 @@
 import { useActions, useValues } from 'kea'
+import { useEffect, useState } from 'react'
 
-import { IconChevronDown, IconGithub } from '@posthog/icons'
+import { IconGithub } from '@posthog/icons'
 import { LemonBanner, LemonButton, Link } from '@posthog/lemon-ui'
 
 import api from 'lib/api'
@@ -8,8 +9,8 @@ import { useOnMountEffect } from 'lib/hooks/useOnMountEffect'
 import { GitHubInstallRequestsBanner } from 'lib/integrations/GitHubInstallRequestsBanner'
 import { githubInstallRequestsLogic } from 'lib/integrations/githubInstallRequestsLogic'
 import { integrationsLogic } from 'lib/integrations/integrationsLogic'
-import type { IntegrationConnectSurface } from 'lib/integrations/utils'
-import { LemonMenu } from 'lib/lemon-ui/LemonMenu'
+import type { IntegrationConnectSurface, IntegrationLinkExistingCounts } from 'lib/integrations/utils'
+import { useQuillSurface } from 'lib/ui/QuillSurface/quillSurfaceContext'
 import { cn } from 'lib/utils/css-classes'
 import { eventUsageLogic } from 'lib/utils/eventUsageLogic'
 import { teamLogic } from 'scenes/teamLogic'
@@ -17,7 +18,11 @@ import { urls } from 'scenes/urls'
 
 import type { GitHubAvailableInstallationApi } from 'products/integrations/frontend/generated/api.schemas'
 
+import { githubFindInstallationLogic } from './githubFindInstallationLogic'
+import { accountLabel, sourceLabel } from './githubInstallationLabels'
+import { GitHubInstallationLink } from './GitHubInstallationLink'
 import { Integration, useIntegrations } from './Integration'
+import { QuillGithubIntegration } from './QuillGithubIntegration'
 
 export function GithubIntegration({
     next,
@@ -26,12 +31,22 @@ export function GithubIntegration({
     connectText = 'Connect account',
     emphasizeConnect = false,
     showPersonalConnectionHelp = true,
+    showManageButton = true,
+    connectDescription,
+    integrationSuffix,
+    onAuthorize,
+    authorizing = false,
 }: {
     next?: string
+    onAuthorize?: (url: string) => void
+    authorizing?: boolean
     centered?: boolean
     connectText?: string
     emphasizeConnect?: boolean
     showPersonalConnectionHelp?: boolean
+    showManageButton?: boolean
+    connectDescription?: React.ReactNode
+    integrationSuffix?: JSX.Element
     /**
      * Where this card is rendered, reported as the `surface` on `integration_connect_clicked`.
      * Omit it only on the OAuth landing page, which reports every kind's connect click itself —
@@ -39,22 +54,42 @@ export function GithubIntegration({
      */
     connectSurface?: IntegrationConnectSurface
 }): JSX.Element {
+    const [visibleDiscoveryId, setVisibleDiscoveryId] = useState<string | null>(null)
     const { currentTeam } = useValues(teamLogic)
-    const { linkedGithubInstallationLoading, githubAvailableInstallations, githubPersonalConnected } =
-        useValues(integrationsLogic)
-    const { linkExistingGithubInstallation, loadGithubAvailableInstallations, startPolling, stopPolling } =
-        useActions(integrationsLogic)
-    const { reportIntegrationConnectClicked } = useActions(eventUsageLogic)
+    const {
+        linkedGithubInstallationLoading,
+        githubAvailableInstallations,
+        githubPersonalConnected,
+        githubAvailableInstallationsResponse,
+        githubAvailableInstallationsResponseLoading,
+        githubDiscoveryFailed,
+    } = useValues(integrationsLogic)
+    const {
+        linkExistingGithubInstallation,
+        loadGithubAvailableInstallations,
+        startPolling,
+        stopPolling,
+        subscribeGithubSuggestions,
+        unsubscribeGithubSuggestions,
+    } = useActions(integrationsLogic)
+    const { reportIntegrationConnectClicked, reportIntegrationLinkExistingOffered, reportGithubInstallationSelected } =
+        useActions(eventUsageLogic)
     const { hasPendingInstallRequests } = useValues(githubInstallRequestsLogic)
+    const { findingGitHubInstallation } = useValues(githubFindInstallationLogic)
+    const { findGitHubInstallation } = useActions(githubFindInstallationLogic)
     const githubIntegrations = useIntegrations('github')
+    const quillSurface = useQuillSurface()
 
     // integrationsLogic is a singleton mounted from dozens of unrelated surfaces, so this fetch
     // hangs off the GitHub setup UI instead of the shared integrations load. Polling is likewise
     // scoped to the settings surface: an uninstall on GitHub should show up while someone is looking.
     useOnMountEffect(() => {
-        loadGithubAvailableInstallations()
         startPolling()
-        return () => stopPolling()
+        subscribeGithubSuggestions()
+        return () => {
+            unsubscribeGithubSuggestions()
+            stopPolling()
+        }
     })
 
     const settingsPath = next ?? urls.settings('environment-integrations')
@@ -67,7 +102,37 @@ export function GithubIntegration({
     const isConnected = githubIntegrations.length > 0
     const canLinkExisting = !isConnected && installations.length > 0
     const multipleInstallations = installations.length > 1
+    const pickerOpen =
+        visibleDiscoveryId !== null && visibleDiscoveryId === githubAvailableInstallationsResponse?.discovery_id
     const installRequestInProgress = hasPendingInstallRequests
+    const lookingForInstallations =
+        !isConnected && !githubAvailableInstallationsResponse && githubAvailableInstallationsResponseLoading
+    const personalDiscoveryFailed =
+        !isConnected &&
+        !githubAvailableInstallationsResponseLoading &&
+        (githubDiscoveryFailed || githubAvailableInstallationsResponse?.personal_discovery_status === 'unavailable')
+    const hideConnect = installRequestInProgress || (isConnected && !showManageButton)
+    const showPersonalHelp =
+        showPersonalConnectionHelp && !isConnected && installations.length === 0 && githubPersonalConnected === false
+
+    // A discovery response is reported only after its suggestions render.
+    const offeredInstallationIds =
+        canLinkExisting && (!multipleInstallations || pickerOpen)
+            ? installations.map((installation) => installation.installation_id).join(',')
+            : ''
+    useEffect(() => {
+        if (offeredInstallationIds) {
+            reportIntegrationLinkExistingOffered('github', connectSurface ?? 'integration_landing_page', {
+                ...countInstallations(installations),
+                discoveryId: githubAvailableInstallationsResponse?.discovery_id,
+                installationIds: installations.map((installation) => installation.installation_id),
+                responseAgeMs: Math.max(
+                    0,
+                    Date.now() - Date.parse(githubAvailableInstallationsResponse?.discovered_at ?? '')
+                ),
+            })
+        }
+    }, [offeredInstallationIds, connectSurface, githubAvailableInstallationsResponse?.discovery_id]) // oxlint-disable-line react-hooks/exhaustive-deps
 
     // Silent without `connectSurface`, because the only card rendered without one sits on the OAuth
     // landing page, which already reports every kind's connect click for itself.
@@ -77,14 +142,87 @@ export function GithubIntegration({
         }
     }
 
+    const finishConnecting = (): void => {
+        reportConnect('install_approved_banner')
+        onAuthorize?.(authorizationUrl)
+    }
+
+    const setPickerVisible = (visible: boolean): void =>
+        setVisibleDiscoveryId(visible ? (githubAvailableInstallationsResponse?.discovery_id ?? null) : null)
+
+    const linkInstallation = (installationId?: string): void => {
+        // Reusing an existing install never leaves PostHog, so it's a
+        // connect that skips GitHub entirely — worth separating from the
+        // clicks that redirect out. Falls back to `connectSurface` like
+        // every other button here, instead of a fixed literal, so the
+        // surface still says where the click happened.
+        reportConnect(connectSurface === 'settings' ? 'settings_link_existing' : undefined)
+        reportGithubInstallationSelected(
+            connectSurface ?? 'integration_landing_page',
+            githubAvailableInstallationsResponse?.discovery_id,
+            installationId,
+            Math.max(0, Date.now() - Date.parse(githubAvailableInstallationsResponse?.discovered_at ?? ''))
+        )
+        linkExistingGithubInstallation(installationId)
+    }
+
+    const connect = (): void => {
+        reportConnect()
+        onAuthorize?.(authorizationUrl)
+    }
+
+    const findExisting = (): void => {
+        reportConnect(connectSurface === 'settings' ? 'settings_find_existing' : undefined)
+        findGitHubInstallation()
+    }
+
+    const connectOrManage = (): void => {
+        reportConnect(isConnected ? 'settings_manage' : undefined)
+        onAuthorize?.(authorizationUrl)
+    }
+
+    if (quillSurface) {
+        return (
+            <QuillGithubIntegration
+                centered={centered}
+                integrationSuffix={integrationSuffix}
+                authorizationUrl={onAuthorize ? undefined : authorizationUrl}
+                authorizing={authorizing}
+                emphasizeConnect={emphasizeConnect}
+                connectText={connectText}
+                connectDescription={connectDescription}
+                isConnected={isConnected}
+                canLinkExisting={canLinkExisting}
+                installations={installations}
+                personalGithubLogin={githubAvailableInstallationsResponse?.personal_github_login}
+                linkingInstallation={linkedGithubInstallationLoading}
+                projectName={currentTeam?.name}
+                lookingForInstallations={lookingForInstallations}
+                personalDiscoveryFailed={personalDiscoveryFailed}
+                hideConnect={hideConnect}
+                showManageHint={isConnected && showManageButton}
+                showPersonalHelp={showPersonalHelp}
+                onFinishConnecting={finishConnecting}
+                onPickerVisibilityChange={setPickerVisible}
+                onLinkInstallation={linkInstallation}
+                onRetryDiscovery={loadGithubAvailableInstallations}
+                onFindExisting={findExisting}
+                findingExisting={findingGitHubInstallation}
+                onConnect={connect}
+                onConnectOrManage={connectOrManage}
+            />
+        )
+    }
+
     return (
-        <Integration kind="github" centered={centered}>
+        <Integration kind="github" centered={centered} integrationSuffix={integrationSuffix}>
             {/* w-full because Integration drops its children into a bare flex row, which would
                 otherwise size the banner to its longest word. */}
             <div className="flex flex-col gap-y-4 w-full">
                 <GitHubInstallRequestsBanner
-                    finishConnectingUrl={authorizationUrl}
-                    onFinishConnecting={() => reportConnect('install_approved_banner')}
+                    finishConnectingUrl={onAuthorize ? undefined : authorizationUrl}
+                    connecting={authorizing}
+                    onFinishConnecting={finishConnecting}
                     variant={emphasizeConnect ? 'onboarding' : 'default'}
                 />
                 {/* An install GitHub already has is the exception, not a second way to connect, so it
@@ -92,52 +230,96 @@ export function GithubIntegration({
                     below. */}
                 {canLinkExisting && (
                     <LemonBanner type="info" hideIcon>
-                        <div className="flex items-center gap-3">
+                        {/* Wraps because the centered cards (onboarding, the integration landing page)
+                            are narrow enough that the sentence and the button can't share a row. */}
+                        <div className="flex flex-wrap items-center gap-3">
                             <span className="min-w-0 text-sm font-normal">
                                 {multipleInstallations ? (
-                                    <>Already installed on more than one of your GitHub accounts.</>
+                                    <>PostHog is already installed on more than one GitHub account.</>
                                 ) : (
                                     <>
-                                        Already installed on your GitHub account{' '}
-                                        <code>{accountLabel(installations[0])}</code>.
+                                        {installations[0].source_team_id !== null ? (
+                                            <span>
+                                                PostHog is installed on{' '}
+                                                <strong>{accountLabel(installations[0])}</strong> and connected to{' '}
+                                                <strong>
+                                                    {installations[0].source_team_name ??
+                                                        `project ${installations[0].source_team_id}`}
+                                                </strong>
+                                                .
+                                            </span>
+                                        ) : (
+                                            <span>
+                                                PostHog is installed on the GitHub account{' '}
+                                                <strong>{accountLabel(installations[0])}</strong>.{' '}
+                                                <span>
+                                                    {sourceLabel(
+                                                        installations[0],
+                                                        githubAvailableInstallationsResponse?.personal_github_login
+                                                    )}
+                                                    .
+                                                </span>
+                                            </span>
+                                        )}
                                     </>
                                 )}
                             </span>
                             <GitHubInstallationLink
+                                onVisibilityChange={setPickerVisible}
+                                personalGithubLogin={githubAvailableInstallationsResponse?.personal_github_login}
                                 installations={installations}
                                 loading={linkedGithubInstallationLoading}
                                 emphasizeInstallation={emphasizeConnect}
-                                onLink={(installationId) => {
-                                    // Reusing an existing install never leaves PostHog, so it's a
-                                    // connect that skips GitHub entirely — worth separating from the
-                                    // clicks that redirect out. Falls back to `connectSurface` like
-                                    // every other button here, instead of a fixed literal, so the
-                                    // surface still says where the click happened.
-                                    reportConnect(connectSurface === 'settings' ? 'settings_link_existing' : undefined)
-                                    linkExistingGithubInstallation(installationId)
-                                }}
+                                onLink={linkInstallation}
                                 projectName={currentTeam?.name}
                             />
                         </div>
+                        {installations.some((installation) => installation.source_team_id === null) && (
+                            <p className="mb-0 mt-2 text-sm font-normal">
+                                GitHub can include accounts whose repositories you can access.
+                            </p>
+                        )}
                     </LemonBanner>
                 )}
-                {installRequestInProgress ? null : emphasizeConnect && !isConnected ? (
-                    <div className="flex w-full flex-col items-center gap-4">
-                        <div className="flex flex-wrap justify-center gap-2">
+                {lookingForInstallations && (
+                    <span role="status" className="sr-only">
+                        Looking for existing GitHub installations…
+                    </span>
+                )}
+                {personalDiscoveryFailed && (
+                    <LemonBanner type="warning">
+                        <div className="flex flex-wrap items-center gap-2">
+                            <span>Couldn't check your personal GitHub connection.</span>
+                            <LemonButton size="small" onClick={loadGithubAvailableInstallations}>
+                                Retry
+                            </LemonButton>
+                        </div>
+                    </LemonBanner>
+                )}
+                {hideConnect ? null : emphasizeConnect && !isConnected ? (
+                    <div className={cn('flex w-full flex-col gap-4', centered ? 'items-center' : 'items-start')}>
+                        <div className={cn('flex flex-wrap gap-2', centered && 'justify-center')}>
                             <LemonButton
                                 type={canLinkExisting ? 'secondary' : 'primary'}
                                 icon={<IconGithub />}
                                 disableClientSideRouting
-                                to={authorizationUrl}
-                                onClick={() => reportConnect()}
+                                to={onAuthorize ? undefined : authorizationUrl}
+                                loading={authorizing}
+                                onClick={connect}
                             >
                                 {canLinkExisting ? 'Connect a different organization or repository' : connectText}
                             </LemonButton>
                         </div>
-                        <p className="m-0 max-w-[520px] text-center text-[13px] text-tertiary">
-                            PostHog uses GitHub to create reports and pull requests based on your code. After connecting
-                            GitHub, you can run Wizard in the background to complete setup.
-                        </p>
+                        {connectDescription !== '' && (
+                            <p className="m-0 max-w-[520px] text-center text-[13px] text-tertiary">
+                                {connectDescription ?? (
+                                    <>
+                                        PostHog uses GitHub to create reports and pull requests based on your code.
+                                        After connecting GitHub, you can run Wizard in the background to complete setup.
+                                    </>
+                                )}
+                            </p>
+                        )}
                     </div>
                 ) : (
                     <div className={cn('flex flex-wrap gap-2', centered && 'justify-center')}>
@@ -148,91 +330,41 @@ export function GithubIntegration({
                         <LemonButton
                             type="secondary"
                             disableClientSideRouting
-                            to={authorizationUrl}
-                            onClick={() => reportConnect(isConnected ? 'settings_manage' : undefined)}
+                            to={onAuthorize ? undefined : authorizationUrl}
+                            loading={authorizing}
+                            onClick={connectOrManage}
                         >
                             {isConnected ? 'Manage on GitHub' : connectText}
                         </LemonButton>
                     </div>
                 )}
-                {isConnected && (
+                {isConnected && showManageButton && (
                     <p className={cn('text-secondary text-xs mb-0', centered && 'text-center')}>
                         Add the PostHog app to another GitHub account, or change which repositories it can see.
                     </p>
                 )}
-                {showPersonalConnectionHelp &&
-                    !isConnected &&
-                    installations.length === 0 &&
-                    githubPersonalConnected === false && (
-                        <p className={cn('text-secondary text-xs mb-0', centered && 'text-center')}>
-                            Already installed the PostHog GitHub App but don't see it here? Connect your GitHub account
-                            under <Link to={urls.settings('user-personal-integrations')}>Personal integrations</Link> so
-                            PostHog can find it.
-                        </p>
-                    )}
+                {showPersonalHelp && (
+                    <p className={cn('text-secondary text-xs mb-0', centered && 'text-center')}>
+                        <span>Already installed the PostHog GitHub App but don't see it here?</span>{' '}
+                        <Link
+                            onClick={findExisting}
+                            disabled={findingGitHubInstallation}
+                            data-attr="github-find-existing-installation"
+                        >
+                            Find your installation
+                        </Link>
+                    </p>
+                )}
             </div>
         </Integration>
     )
 }
 
-// The GitHub account name is what a person recognizes, so it carries the label wherever we have
-// it. The id is a fallback for an installation whose account metadata never arrived.
-function accountLabel(installation: GitHubAvailableInstallationApi): string {
-    return installation.account_name ?? `installation ${installation.installation_id}`
-}
-
-export function GitHubInstallationLink({
-    installations,
-    loading,
-    onLink,
-    projectName,
-    emphasizeInstallation = false,
-}: {
-    installations: GitHubAvailableInstallationApi[]
-    loading: boolean
-    onLink: (installationId?: string) => void
-    /** Named on the button, so it's clear which project the install lands in. */
-    projectName?: string
-    emphasizeInstallation?: boolean
-}): JSX.Element | null {
-    if (installations.length === 0) {
-        return null
+function countInstallations(installations: GitHubAvailableInstallationApi[]): IntegrationLinkExistingCounts {
+    return {
+        total: installations.length,
+        sibling: installations.filter((installation) => installation.source_team_id !== null).length,
+        orphan: installations.filter((installation) => installation.source_team_id === null).length,
+        unnamed: installations.filter((installation) => !installation.account_name).length,
     }
-
-    if (installations.length === 1) {
-        // Always name the installation, even when there's only one to pick. Omitting it asks the
-        // backend to auto-resolve from a sibling project, which an orphan installation has none of.
-        return (
-            <LemonButton
-                type={emphasizeInstallation ? 'primary' : 'secondary'}
-                size="small"
-                loading={loading}
-                onClick={() => onLink(installations[0].installation_id)}
-            >
-                {emphasizeInstallation
-                    ? `Connect ${accountLabel(installations[0])}`
-                    : `Connect to ${projectName ?? 'this project'}`}
-            </LemonButton>
-        )
-    }
-
-    return (
-        <LemonMenu
-            items={installations.map((installation) => ({
-                key: installation.installation_id,
-                label: accountLabel(installation),
-                disabledReason: loading ? 'Connecting an account' : undefined,
-                onClick: () => onLink(installation.installation_id),
-            }))}
-        >
-            <LemonButton
-                type={emphasizeInstallation ? 'primary' : 'secondary'}
-                size="small"
-                loading={loading}
-                sideIcon={<IconChevronDown />}
-            >
-                {emphasizeInstallation ? 'Choose an existing installation' : 'Choose an account'}
-            </LemonButton>
-        </LemonMenu>
-    )
 }

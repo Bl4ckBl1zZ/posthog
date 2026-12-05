@@ -29,6 +29,11 @@
         "params": [],
         "scope": "project"
     },
+    "agentTranscript": {
+        "template": "/agent-transcript",
+        "params": [],
+        "scope": "project"
+    },
     "agenticAccountMismatch": {
         "template": "/agentic/account-mismatch",
         "params": [],
@@ -46,11 +51,6 @@
     },
     "aiEnrichment": {
         "template": "/ai-enrichment",
-        "params": [],
-        "scope": "project"
-    },
-    "aiGateway": {
-        "template": "/ai-gateway",
         "params": [],
         "scope": "project"
     },
@@ -75,12 +75,12 @@
         "scope": "project"
     },
     "aiObservabilityDataset": {
-        "template": "/ai-evals/datasets/{id}",
+        "template": "/ai-evals/evaluations/offline/datasets/{id}",
         "params": ["id"],
         "scope": "project"
     },
     "aiObservabilityDatasets": {
-        "template": "/ai-evals/datasets",
+        "template": "/ai-evals/evaluations/offline/experiments?tab=datasets",
         "params": [],
         "scope": "project"
     },
@@ -119,6 +119,11 @@
         "params": [],
         "scope": "project"
     },
+    "aiObservabilityOfflineScorerHistory": {
+        "template": "/ai-evals/evaluations/scorers/{scorerId}/offline",
+        "params": ["scorerId"],
+        "scope": "project"
+    },
     "aiObservabilityPlayground": {
         "template": "/ai-observability/playground",
         "params": [],
@@ -136,6 +141,16 @@
     },
     "aiObservabilityReviews": {
         "template": "/ai-observability/reviews",
+        "params": [],
+        "scope": "project"
+    },
+    "aiObservabilityScorer": {
+        "template": "/ai-evals/evaluations/scorers/{scorerId}",
+        "params": ["scorerId"],
+        "scope": "project"
+    },
+    "aiObservabilityScorers": {
+        "template": "/ai-evals/evaluations/scorers",
         "params": [],
         "scope": "project"
     },
@@ -159,16 +174,6 @@
         "params": [],
         "scope": "project"
     },
-    "aiObservabilityTag": {
-        "template": "/ai-evals/taggers/{id}",
-        "params": ["id"],
-        "scope": "project"
-    },
-    "aiObservabilityTags": {
-        "template": "/ai-evals/taggers",
-        "params": [],
-        "scope": "project"
-    },
     "aiObservabilityTools": {
         "template": "/ai-observability/tools",
         "params": [],
@@ -189,6 +194,11 @@
         "params": [],
         "scope": "project"
     },
+    "aiTask": {
+        "template": "/ai",
+        "params": [],
+        "scope": "project"
+    },
     "alert": {
         "template": "/alerts",
         "params": [],
@@ -196,6 +206,26 @@
     },
     "alerts": {
         "template": "/alerts",
+        "params": [],
+        "scope": "project"
+    },
+    "analytics": {
+        "template": "/analytics",
+        "params": [],
+        "scope": "project"
+    },
+    "analyticsList": {
+        "template": "/analytics/all",
+        "params": [],
+        "scope": "project"
+    },
+    "analyticsMine": {
+        "template": "/analytics/mine",
+        "params": [],
+        "scope": "project"
+    },
+    "analyticsSpaces": {
+        "template": "/analytics/collections",
         "params": [],
         "scope": "project"
     },
@@ -209,6 +239,11 @@
         "params": [],
         "scope": "project"
     },
+    "applicationObservability": {
+        "template": "/application-observability",
+        "params": [],
+        "scope": "project"
+    },
     "approval": {
         "template": "/approvals/{id}",
         "params": ["id"],
@@ -219,20 +254,20 @@
         "params": [],
         "scope": "project"
     },
-    "asyncMigrations": {
-        "template": "/instance/async_migrations",
+    "autoresearch": {
+        "template": "/autoresearch",
         "params": [],
-        "scope": "global"
+        "scope": "project"
     },
-    "asyncMigrationsFuture": {
-        "template": "/instance/async_migrations/future",
+    "autoresearchNew": {
+        "template": "/autoresearch/new",
         "params": [],
-        "scope": "global"
+        "scope": "project"
     },
-    "asyncMigrationsSettings": {
-        "template": "/instance/async_migrations/settings",
-        "params": [],
-        "scope": "global"
+    "autoresearchPipeline": {
+        "template": "/autoresearch/{id}",
+        "params": ["id"],
+        "scope": "project"
     },
     "batchExport": {
         "template": "/pipeline/batch-exports/{id}",
@@ -249,13 +284,93 @@
         "params": [],
         "scope": "project"
     },
+    "broadcast": {
+        "template": "/broadcasts/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "broadcastNew": {
+        "template": "/broadcasts/new",
+        "params": [],
+        "scope": "project"
+    },
+    "broadcasts": {
+        "template": "/broadcasts",
+        "params": [],
+        "scope": "project"
+    },
+    "broadcastsTemplate": {
+        "template": "/broadcasts/library/templates/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "businessIntelligence": {
+        "template": "/bi",
+        "params": [],
+        "scope": "project"
+    },
+    "businessIntelligenceNew": {
+        "template": "/bi/new",
+        "params": [],
+        "scope": "project"
+    },
+    "businessIntelligenceWorksheet": {
+        "template": "/bi/{insightShortId}",
+        "params": ["insightShortId"],
+        "scope": "project"
+    },
     "businessKnowledge": {
         "template": "/business-knowledge",
         "params": [],
         "scope": "project"
     },
+    "businessKnowledgeLibraries": {
+        "template": "/business-knowledge/libraries",
+        "params": [],
+        "scope": "project"
+    },
+    "businessKnowledgeLibrary": {
+        "template": "/business-knowledge/libraries/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "businessKnowledgePlayground": {
+        "template": "/business-knowledge/playground",
+        "params": [],
+        "scope": "project"
+    },
+    "businessKnowledgeSettings": {
+        "template": "/business-knowledge/settings",
+        "params": [],
+        "scope": "project"
+    },
+    "businessKnowledgeSource": {
+        "template": "/business-knowledge/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "businessKnowledgeUsage": {
+        "template": "/business-knowledge/usage",
+        "params": [],
+        "scope": "project"
+    },
     "canvas": {
         "template": "/canvas",
+        "params": [],
+        "scope": "project"
+    },
+    "canvasDetail": {
+        "template": "/canvases/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "canvasNew": {
+        "template": "/canvases/new",
+        "params": [],
+        "scope": "project"
+    },
+    "canvases": {
+        "template": "/canvases",
         "params": [],
         "scope": "project"
     },
@@ -277,6 +392,11 @@
     "codeChannelLink": {
         "template": "/code/channel/{channelId}",
         "params": ["channelId"],
+        "scope": "project"
+    },
+    "codeLoopLink": {
+        "template": "/code/loop/{loopId}",
+        "params": ["loopId"],
         "scope": "project"
     },
     "codeReview": {
@@ -305,19 +425,9 @@
         "scope": "project"
     },
     "cohortsStaffTools": {
-        "template": "/feature_flags/staff/cohorts",
+        "template": "/feature-flags/staff/cohorts",
         "params": [],
         "scope": "global"
-    },
-    "comment": {
-        "template": "/data-management/comments/{id}",
-        "params": ["id"],
-        "scope": "project"
-    },
-    "comments": {
-        "template": "/data-management/comments",
-        "params": [],
-        "scope": "project"
     },
     "communitySkills": {
         "template": "/skills/community",
@@ -344,6 +454,16 @@
         "params": [],
         "scope": "global"
     },
+    "crossProjectDashboard": {
+        "template": "/cross-project-dashboards/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "crossProjectDashboards": {
+        "template": "/cross-project-dashboards",
+        "params": [],
+        "scope": "project"
+    },
     "customCss": {
         "template": "/themes/custom-css",
         "params": [],
@@ -357,6 +477,11 @@
     "customerAnalyticsAccount": {
         "template": "/customer_analytics/accounts/{accountId}",
         "params": ["accountId"],
+        "scope": "project"
+    },
+    "customerAnalyticsAccountByExternalId": {
+        "template": "/customer_analytics/accounts/by-external-id/{externalId}",
+        "params": ["externalId"],
         "scope": "project"
     },
     "customerAnalyticsAccounts": {
@@ -396,6 +521,11 @@
     },
     "customerAnalyticsNotes": {
         "template": "/customer_analytics/notes",
+        "params": [],
+        "scope": "project"
+    },
+    "customerAnalyticsProductActivity": {
+        "template": "/customer_analytics/product-activity",
         "params": [],
         "scope": "project"
     },
@@ -449,8 +579,18 @@
         "params": ["id", "tileId"],
         "scope": "project"
     },
+    "dashboardV2": {
+        "template": "/dashboard-v2",
+        "params": [],
+        "scope": "project"
+    },
     "dashboards": {
         "template": "/dashboard",
+        "params": [],
+        "scope": "project"
+    },
+    "dashboardsV2": {
+        "template": "/dashboards-v2",
         "params": [],
         "scope": "project"
     },
@@ -462,6 +602,16 @@
     "dataCatalogMetric": {
         "template": "/data-catalog/metrics/{name}",
         "params": ["name"],
+        "scope": "project"
+    },
+    "dataCatalogNewMetric": {
+        "template": "/data-catalog/new-metric",
+        "params": [],
+        "scope": "project"
+    },
+    "dataDeletionRequestNew": {
+        "template": "/settings/environment-danger-zone/data-deletion/new",
+        "params": [],
         "scope": "project"
     },
     "dataManagementHistory": {
@@ -481,6 +631,11 @@
     },
     "dataWarehouseManagedViewsets": {
         "template": "/data-management/managed-viewsets",
+        "params": [],
+        "scope": "project"
+    },
+    "dataWarehouseMigrationConnect": {
+        "template": "/data-warehouse/migrate/connect",
         "params": [],
         "scope": "project"
     },
@@ -574,8 +729,18 @@
         "params": ["handle"],
         "scope": "project"
     },
-    "engineeringAnalyticsHealth": {
-        "template": "/engineering-analytics/health",
+    "engineeringAnalyticsAuthors": {
+        "template": "/engineering-analytics/authors",
+        "params": [],
+        "scope": "project"
+    },
+    "engineeringAnalyticsCIExplorer": {
+        "template": "/engineering-analytics/repos/{repoOwner}/{repoName}/pull-requests/{number}/ci-explorer",
+        "params": ["repoOwner", "repoName", "number"],
+        "scope": "project"
+    },
+    "engineeringAnalyticsDeploys": {
+        "template": "/engineering-analytics/deploys",
         "params": [],
         "scope": "project"
     },
@@ -599,8 +764,8 @@
         "params": [],
         "scope": "project"
     },
-    "engineeringAnalyticsTestHealth": {
-        "template": "/engineering-analytics/test-health",
+    "engineeringAnalyticsTests": {
+        "template": "/engineering-analytics/tests",
         "params": [],
         "scope": "project"
     },
@@ -620,38 +785,38 @@
         "scope": "project"
     },
     "errorTracking": {
-        "template": "/error_tracking",
+        "template": "/error-tracking",
         "params": [],
         "scope": "project"
     },
     "errorTrackingAlert": {
-        "template": "/error_tracking/alerts/{id}",
+        "template": "/error-tracking/alerts/{id}",
         "params": ["id"],
         "scope": "project"
     },
     "errorTrackingAlertNew": {
-        "template": "/error_tracking/alerts/new/{templateId}",
+        "template": "/error-tracking/alerts/new/{templateId}",
         "params": ["templateId"],
         "scope": "project"
     },
     "errorTrackingConfiguration": {
-        "template": "/error_tracking",
+        "template": "/error-tracking",
         "params": [],
         "scope": "project"
     },
     "errorTrackingFingerprint": {
-        "template": "/error_tracking/fingerprint/{fingerprint}",
+        "template": "/error-tracking/fingerprint/{fingerprint}",
         "params": ["fingerprint"],
         "scope": "project"
     },
     "errorTrackingIssue": {
-        "template": "/error_tracking/{id}",
+        "template": "/error-tracking/{id}",
         "params": ["id"],
         "scope": "project"
     },
-    "errorTrackingIssueFingerprints": {
-        "template": "/error_tracking/{id}/fingerprints",
-        "params": ["id"],
+    "etlOverview": {
+        "template": "/etl",
+        "params": [],
         "scope": "project"
     },
     "event": {
@@ -710,27 +875,27 @@
         "scope": "project"
     },
     "featureFlag": {
-        "template": "/feature_flags/{id}",
+        "template": "/feature-flags/{id}",
         "params": ["id"],
         "scope": "project"
     },
     "featureFlagNew": {
-        "template": "/feature_flags/new",
+        "template": "/feature-flags/new",
         "params": [],
         "scope": "project"
     },
     "featureFlagTemplates": {
-        "template": "/feature_flags/templates",
+        "template": "/feature-flags/templates",
         "params": [],
         "scope": "project"
     },
     "featureFlags": {
-        "template": "/feature_flags",
+        "template": "/feature-flags",
         "params": [],
         "scope": "project"
     },
     "featureFlagsStaffTools": {
-        "template": "/feature_flags/staff",
+        "template": "/feature-flags/staff",
         "params": [],
         "scope": "global"
     },
@@ -824,6 +989,16 @@
         "params": [],
         "scope": "project"
     },
+    "inboxActivate": {
+        "template": "/inbox/activate",
+        "params": [],
+        "scope": "project"
+    },
+    "inboxActivateWithoutGithub": {
+        "template": "/inbox/activate/without-github",
+        "params": [],
+        "scope": "project"
+    },
     "inboxFindings": {
         "template": "/inbox/scouts/findings",
         "params": [],
@@ -842,6 +1017,11 @@
     "inboxScout": {
         "template": "/inbox/scouts/{skillName}",
         "params": ["skillName"],
+        "scope": "project"
+    },
+    "inboxScoutTrials": {
+        "template": "/inbox/scout-trials",
+        "params": [],
         "scope": "project"
     },
     "inboxScratchpad": {
@@ -974,21 +1154,6 @@
         "params": [],
         "scope": "project"
     },
-    "link": {
-        "template": "/link/{id}",
-        "params": ["id"],
-        "scope": "project"
-    },
-    "links": {
-        "template": "/links",
-        "params": [],
-        "scope": "project"
-    },
-    "liveDebugger": {
-        "template": "/live-debugger",
-        "params": [],
-        "scope": "project"
-    },
     "login": {
         "template": "/login",
         "params": [],
@@ -1036,6 +1201,11 @@
     },
     "logsSamplingNew": {
         "template": "/logs/drop-rules/new",
+        "params": [],
+        "scope": "project"
+    },
+    "logsSavedView": {
+        "template": "/logs",
         "params": [],
         "scope": "project"
     },
@@ -1104,6 +1274,16 @@
         "params": [],
         "scope": "project"
     },
+    "mcpAnalyticsUser": {
+        "template": "/mcp-analytics/users/{distinctId}",
+        "params": ["distinctId"],
+        "scope": "project"
+    },
+    "mcpAnalyticsUsers": {
+        "template": "/mcp-analytics/users",
+        "params": [],
+        "scope": "project"
+    },
     "mcpGateway": {
         "template": "/mcp-servers",
         "params": [],
@@ -1131,6 +1311,11 @@
     },
     "metrics": {
         "template": "/metrics",
+        "params": [],
+        "scope": "project"
+    },
+    "metricsDashboardReview": {
+        "template": "/metrics/dashboard-review",
         "params": [],
         "scope": "project"
     },
@@ -1164,13 +1349,28 @@
         "params": [],
         "scope": "project"
     },
+    "oauthApplication": {
+        "template": "/settings/organization-oauth-apps/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
     "oauthAuthorize": {
         "template": "/oauth/authorize",
         "params": [],
         "scope": "global"
     },
+    "oauthDeviceAuthorize": {
+        "template": "/device",
+        "params": [],
+        "scope": "global"
+    },
     "onboarding": {
         "template": "/onboarding",
+        "params": [],
+        "scope": "project"
+    },
+    "onboardingWelcome": {
+        "template": "/welcome",
         "params": [],
         "scope": "project"
     },
@@ -1204,10 +1404,20 @@
         "params": [],
         "scope": "project"
     },
+    "organizationLegalDocuments": {
+        "template": "/organization/legal",
+        "params": [],
+        "scope": "global"
+    },
     "organizationPendingDeletion": {
         "template": "/organization-pending-deletion",
         "params": [],
         "scope": "project"
+    },
+    "organizationStartups": {
+        "template": "/organization/startups",
+        "params": [],
+        "scope": "global"
     },
     "passwordReset": {
         "template": "/reset",
@@ -1239,25 +1449,35 @@
         "params": [],
         "scope": "project"
     },
+    "platformAlert": {
+        "template": "/platform-alerts/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "platformAlerts": {
+        "template": "/platform-alerts",
+        "params": [],
+        "scope": "project"
+    },
+    "precomputeDebug": {
+        "template": "/debug/precompute",
+        "params": [],
+        "scope": "project"
+    },
     "preflight": {
         "template": "/preflight",
         "params": [],
         "scope": "global"
     },
-    "productTour": {
-        "template": "/product_tours/{id}",
-        "params": ["id"],
-        "scope": "project"
-    },
-    "productTours": {
-        "template": "/product_tours",
-        "params": [],
-        "scope": "project"
-    },
     "projectCreateFirst": {
         "template": "/organization/create-project",
         "params": [],
         "scope": "global"
+    },
+    "projectFiles": {
+        "template": "/files",
+        "params": [],
+        "scope": "project"
     },
     "projectHomepage": {
         "template": "/home",
@@ -1286,6 +1506,26 @@
     },
     "pulse": {
         "template": "/pulse",
+        "params": [],
+        "scope": "project"
+    },
+    "release": {
+        "template": "/releases/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "releaseCalendar": {
+        "template": "/releases/calendar",
+        "params": [],
+        "scope": "project"
+    },
+    "releaseList": {
+        "template": "/releases/list",
+        "params": [],
+        "scope": "project"
+    },
+    "releases": {
+        "template": "/releases",
         "params": [],
         "scope": "project"
     },
@@ -1324,6 +1564,11 @@
         "params": [],
         "scope": "project"
     },
+    "replayVisionNewScanner": {
+        "template": "/replay-vision/new/goal",
+        "params": [],
+        "scope": "project"
+    },
     "replayVisionObservation": {
         "template": "/replay-vision/observations/{observationId}",
         "params": ["observationId"],
@@ -1344,18 +1589,13 @@
         "params": ["id"],
         "scope": "project"
     },
+    "replayVisionScannerGoal": {
+        "template": "/replay-vision/{id}/goal",
+        "params": ["id"],
+        "scope": "project"
+    },
     "replayVisionScannerOverview": {
         "template": "/replay-vision/{id}/overview",
-        "params": ["id"],
-        "scope": "project"
-    },
-    "replayVisionScannerSelfDriving": {
-        "template": "/replay-vision/{id}/self-driving",
-        "params": ["id"],
-        "scope": "project"
-    },
-    "replayVisionScannerTemplate": {
-        "template": "/replay-vision/{id}/template",
         "params": ["id"],
         "scope": "project"
     },
@@ -1364,14 +1604,19 @@
         "params": ["id"],
         "scope": "project"
     },
-    "replayVisionTemplates": {
-        "template": "/replay-vision/new/template",
+    "replayVisionTab": {
+        "template": "/replay-vision",
         "params": [],
         "scope": "project"
     },
     "resourceTransfer": {
         "template": "/resource-transfer/{resourceKind}/{resourceId}",
         "params": ["resourceKind", "resourceId"],
+        "scope": "project"
+    },
+    "reusableWidget": {
+        "template": "/notebooks/widgets/{widgetId}",
+        "params": ["widgetId"],
         "scope": "project"
     },
     "revenueSettings": {
@@ -1392,6 +1637,11 @@
     "sdkHealth": {
         "template": "/health/sdk-health",
         "params": [],
+        "scope": "project"
+    },
+    "serviceAccount": {
+        "template": "/settings/organization-service-accounts/{id}",
+        "params": ["id"],
         "scope": "project"
     },
     "sessionAttributionExplorer": {
@@ -1419,6 +1669,11 @@
         "params": ["shareToken"],
         "scope": "project"
     },
+    "shipIt": {
+        "template": "/games/shipit",
+        "params": [],
+        "scope": "project"
+    },
     "signup": {
         "template": "/signup",
         "params": [],
@@ -1444,6 +1699,11 @@
         "params": ["categoryTab"],
         "scope": "project"
     },
+    "slackAppWorkspaceSetup": {
+        "template": "/integrations/slack/{integrationId}/setup",
+        "params": ["integrationId"],
+        "scope": "project"
+    },
     "slackTaskContext": {
         "template": "/slack-task-context",
         "params": [],
@@ -1459,23 +1719,8 @@
         "params": [],
         "scope": "project"
     },
-    "stamphog": {
-        "template": "/stamphog",
-        "params": [],
-        "scope": "project"
-    },
     "stamphogCallback": {
         "template": "/stamphog/install/callback",
-        "params": [],
-        "scope": "project"
-    },
-    "stamphogDigests": {
-        "template": "/stamphog/digests",
-        "params": [],
-        "scope": "project"
-    },
-    "stamphogRuns": {
-        "template": "/stamphog/runs",
         "params": [],
         "scope": "project"
     },
@@ -1529,6 +1774,11 @@
         "params": [],
         "scope": "project"
     },
+    "supportAiHandoffs": {
+        "template": "/support/handoffs",
+        "params": [],
+        "scope": "project"
+    },
     "supportDashboard": {
         "template": "/support",
         "params": [],
@@ -1569,6 +1819,11 @@
         "params": [],
         "scope": "project"
     },
+    "tagDefinitions": {
+        "template": "/data-management/tags",
+        "params": [],
+        "scope": "project"
+    },
     "taskDetail": {
         "template": "/tasks/{taskId}",
         "params": ["taskId"],
@@ -1579,8 +1834,43 @@
         "params": [],
         "scope": "project"
     },
+    "taskNewSession": {
+        "template": "/ai/new",
+        "params": [],
+        "scope": "project"
+    },
+    "taskSpace": {
+        "template": "/spaces/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "taskSpaceCanvases": {
+        "template": "/spaces/{id}/canvases",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "taskSpaceNewSession": {
+        "template": "/spaces/{id}/new",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "taskSpaceSettings": {
+        "template": "/spaces/{id}/settings",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "taskSpaces": {
+        "template": "/spaces",
+        "params": [],
+        "scope": "project"
+    },
     "taskTracker": {
         "template": "/tasks",
+        "params": [],
+        "scope": "project"
+    },
+    "terminal": {
+        "template": "/terminal",
         "params": [],
         "scope": "project"
     },
@@ -1589,9 +1879,59 @@
         "params": [],
         "scope": "project"
     },
+    "tools": {
+        "template": "/tools",
+        "params": [],
+        "scope": "project"
+    },
     "tracing": {
         "template": "/tracing",
         "params": [],
+        "scope": "project"
+    },
+    "tracingRetentionDetail": {
+        "template": "/tracing/retention-rules/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "tracingRetentionNew": {
+        "template": "/tracing/retention-rules/new",
+        "params": [],
+        "scope": "project"
+    },
+    "transactional": {
+        "template": "/transactional",
+        "params": [],
+        "scope": "project"
+    },
+    "transactionalCodeEmail": {
+        "template": "/transactional/code-emails/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "transactionalEmailLogEntry": {
+        "template": "/transactional/log/{messageId}",
+        "params": ["messageId"],
+        "scope": "project"
+    },
+    "transactionalLog": {
+        "template": "/transactional/log",
+        "params": [],
+        "scope": "project"
+    },
+    "transactionalMetrics": {
+        "template": "/transactional/metrics",
+        "params": [],
+        "scope": "project"
+    },
+    "transactionalNew": {
+        "template": "/transactional/new",
+        "params": [],
+        "scope": "project"
+    },
+    "transactionalTemplate": {
+        "template": "/transactional/library/templates/{id}",
+        "params": ["id"],
         "scope": "project"
     },
     "transformations": {
@@ -1609,18 +1949,8 @@
         "params": [],
         "scope": "project"
     },
-    "userInterview": {
-        "template": "/user_research/{id}",
-        "params": ["id"],
-        "scope": "project"
-    },
-    "userInterviewResponse": {
-        "template": "/user_research/{topicId}/response/{responseId}",
-        "params": ["topicId", "responseId"],
-        "scope": "project"
-    },
-    "userInterviews": {
-        "template": "/user_research",
+    "uptimeMonitoring": {
+        "template": "/uptime-monitoring",
         "params": [],
         "scope": "project"
     },
@@ -1655,42 +1985,107 @@
         "scope": "project"
     },
     "visualReviewFlakiness": {
-        "template": "/visual_review/repos/{repoId}/flakiness",
-        "params": ["repoId"],
+        "template": "/visual-review/repos/{repoOwner}/{repoName}/flakiness",
+        "params": ["repoOwner", "repoName"],
+        "scope": "project"
+    },
+    "visualReviewRepoRun": {
+        "template": "/visual-review/repos/{repoOwner}/{repoName}/runs/{runId}",
+        "params": ["repoOwner", "repoName", "runId"],
         "scope": "project"
     },
     "visualReviewRepoRuns": {
-        "template": "/visual_review/repos/{repoId}/runs",
-        "params": ["repoId"],
+        "template": "/visual-review/repos/{repoOwner}/{repoName}/runs",
+        "params": ["repoOwner", "repoName"],
         "scope": "project"
     },
     "visualReviewRun": {
-        "template": "/visual_review/runs/{runId}",
+        "template": "/visual-review/runs/{runId}",
         "params": ["runId"],
         "scope": "project"
     },
     "visualReviewRuns": {
-        "template": "/visual_review",
+        "template": "/visual-review",
         "params": [],
         "scope": "project"
     },
     "visualReviewSettings": {
-        "template": "/visual_review/settings",
+        "template": "/visual-review/settings",
         "params": [],
         "scope": "project"
     },
     "visualReviewSnapshotHistory": {
-        "template": "/visual_review/repos/{repoId}/{runType}/snapshots/{identifier}",
-        "params": ["repoId", "runType", "identifier"],
+        "template": "/visual-review/repos/{repoOwner}/{repoName}/{runType}/snapshots/{identifier}",
+        "params": ["repoOwner", "repoName", "runType", "identifier"],
         "scope": "project"
     },
     "visualReviewSnapshotOverview": {
-        "template": "/visual_review/repos/{repoId}/snapshots",
-        "params": ["repoId"],
+        "template": "/visual-review/repos/{repoOwner}/{repoName}/snapshots",
+        "params": ["repoOwner", "repoName"],
+        "scope": "project"
+    },
+    "warehouse": {
+        "template": "/warehouse",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseAccess": {
+        "template": "/warehouse/access",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseConnect": {
+        "template": "/warehouse/connect",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseDestination": {
+        "template": "/data-management/warehouse-destinations",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseDestinations": {
+        "template": "/data-management/warehouse-destinations",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseOverview": {
+        "template": "/warehouse/overview",
+        "params": [],
+        "scope": "project"
+    },
+    "warehousePostHogData": {
+        "template": "/warehouse/posthog-data",
+        "params": [],
         "scope": "project"
     },
     "warehouseProperties": {
         "template": "/data-management/warehouse-properties",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseQueries": {
+        "template": "/warehouse/queries",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseSettings": {
+        "template": "/warehouse/settings",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseSourceData": {
+        "template": "/warehouse/source-data",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseStorage": {
+        "template": "/warehouse/storage",
+        "params": [],
+        "scope": "project"
+    },
+    "warehouseUsage": {
+        "template": "/warehouse/usage",
         "params": [],
         "scope": "project"
     },
@@ -1704,9 +2099,19 @@
         "params": [],
         "scope": "project"
     },
-    "webAnalyticsBotAnalytics": {
-        "template": "/web/bots",
+    "webAnalyticsContentAutopilot": {
+        "template": "/web/ai-visibility",
         "params": [],
+        "scope": "project"
+    },
+    "webAnalyticsContentAutopilotBrand": {
+        "template": "/web/ai-visibility/brands/{id}",
+        "params": ["id"],
+        "scope": "project"
+    },
+    "webAnalyticsContentAutopilotPrompt": {
+        "template": "/web/ai-visibility/prompts/{id}",
+        "params": ["id"],
         "scope": "project"
     },
     "webAnalyticsHealth": {
@@ -1754,8 +2159,8 @@
         "params": [],
         "scope": "project"
     },
-    "wizard": {
-        "template": "/wizard",
+    "wizardRuns": {
+        "template": "/wizard/runs",
         "params": [],
         "scope": "project"
     },
@@ -1772,6 +2177,11 @@
     "workflows": {
         "template": "/workflows",
         "params": [],
+        "scope": "project"
+    },
+    "workflowsEmailDomain": {
+        "template": "/workflows/channels/email/{id}",
+        "params": ["id"],
         "scope": "project"
     },
     "workflowsLibraryMessage": {
@@ -1792,6 +2202,11 @@
     "workflowsLibraryTemplateNew": {
         "template": "/workflows/library/templates/new",
         "params": [],
+        "scope": "project"
+    },
+    "workloadTrustPolicyRequest": {
+        "template": "/workload-trust-policy-requests/{id}",
+        "params": ["id"],
         "scope": "project"
     }
 }

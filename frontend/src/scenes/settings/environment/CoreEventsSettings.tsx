@@ -5,12 +5,14 @@ import { IconPencil, IconPlusSmall, IconTrash } from '@posthog/icons'
 import { LemonButton, LemonInput, LemonLabel, LemonModal, LemonSelect, LemonTextArea } from '@posthog/lemon-ui'
 
 import { TaxonomicFilterGroupType } from 'lib/components/TaxonomicFilter/types'
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { LemonTable } from 'lib/lemon-ui/LemonTable'
 import { uuid } from 'lib/utils/dom'
-import { ActionFilter as ActionFilterComponent } from 'scenes/insights/filters/ActionFilter/ActionFilter'
+import { SeriesActionFilter } from 'scenes/insights/filters/ActionFilter/ActionFilter'
 import { MathAvailability } from 'scenes/insights/filters/ActionFilter/ActionFilterRow/types'
+import { cleanSeriesNodes } from 'scenes/insights/filters/ActionFilter/cleanSeriesNodes'
+import { SeriesNode } from 'scenes/insights/filters/ActionFilter/seriesNode'
 
-import { actionsAndEventsToSeries } from '~/queries/nodes/InsightQuery/utils/filtersToQueryNode'
 import {
     ActionsNode,
     CoreEvent,
@@ -19,16 +21,11 @@ import {
     EventsNode,
     NodeKind,
 } from '~/queries/schema/schema-general'
-import {
-    ActionFilter,
-    BaseMathType,
-    AnyDataWarehouseFilter,
-    FilterType,
-    GroupMathType,
-    PropertyMathType,
-} from '~/types'
+import { BaseMathType, ChartDisplayCategory, GroupMathType, PropertyMathType } from '~/types'
 
+import { CATEGORY_OPTIONS, getFilterSummary, getFilterTypeLabel } from './coreEventLabels'
 import { coreEventsLogic } from './coreEventsLogic'
+import { QuillCoreEventsSettings } from './QuillCoreEventsSettings'
 
 // Only allow: total count, unique users/groups, and property sum
 const ALLOWED_MATH_TYPES = [
@@ -37,124 +34,6 @@ const ALLOWED_MATH_TYPES = [
     GroupMathType.UniqueGroup,
     PropertyMathType.Sum,
 ] as const
-
-const CATEGORY_OPTIONS = [
-    { value: CoreEventCategory.Acquisition, label: 'Acquisition', description: 'Sign up, app install' },
-    { value: CoreEventCategory.Activation, label: 'Activation', description: 'Onboarding, first core action' },
-    {
-        value: CoreEventCategory.Monetization,
-        label: 'Monetization',
-        description: 'Purchase, subscription started',
-    },
-    { value: CoreEventCategory.Expansion, label: 'Expansion', description: 'Plan upgraded' },
-    { value: CoreEventCategory.Referral, label: 'Referral', description: 'Invite sent' },
-    { value: CoreEventCategory.Retention, label: 'Retention', description: 'Repeat purchase' },
-    { value: CoreEventCategory.Churn, label: 'Churn', description: 'Subscription canceled' },
-    { value: CoreEventCategory.Reactivation, label: 'Reactivation', description: 'Returned after churn' },
-]
-
-function getFilterTypeLabel(filter: EventsNode | ActionsNode | DataWarehouseNode): string {
-    switch (filter.kind) {
-        case NodeKind.EventsNode:
-            return 'Event'
-        case NodeKind.ActionsNode:
-            return 'Action'
-        case NodeKind.DataWarehouseNode:
-            return 'Data warehouse'
-        default:
-            return 'Unknown'
-    }
-}
-
-function getFilterSummary(filter: EventsNode | ActionsNode | DataWarehouseNode): string {
-    switch (filter.kind) {
-        case NodeKind.EventsNode:
-            return filter.event || 'All events'
-        case NodeKind.ActionsNode:
-            return filter.name || `Action #${filter.id}`
-        case NodeKind.DataWarehouseNode:
-            return filter.table_name || 'Unknown table'
-        default:
-            return 'Unknown'
-    }
-}
-
-// Convert ActionFilter format to our filter node format
-function actionFilterToNode(filters: FilterType): EventsNode | ActionsNode | DataWarehouseNode | null {
-    const series = actionsAndEventsToSeries(
-        {
-            actions: filters.actions as ActionFilter[] | undefined,
-            events: filters.events as ActionFilter[] | undefined,
-            data_warehouse: filters.data_warehouse as AnyDataWarehouseFilter[] | undefined,
-        },
-        true,
-        MathAvailability.All
-    )
-
-    if (series.length > 0) {
-        return series[0] as EventsNode | ActionsNode | DataWarehouseNode
-    }
-    return null
-}
-
-// Convert our filter node to ActionFilter format for the picker
-function nodeToActionFilter(filter: EventsNode | ActionsNode | DataWarehouseNode | null): Partial<FilterType> {
-    if (!filter) {
-        return { events: [], actions: [], data_warehouse: [] }
-    }
-
-    switch (filter.kind) {
-        case NodeKind.EventsNode:
-            return {
-                events: [
-                    {
-                        id: filter.event || null,
-                        name: filter.name,
-                        type: 'events',
-                        math: filter.math || BaseMathType.TotalCount,
-                        math_property: filter.math_property,
-                        properties: filter.properties,
-                    } as ActionFilter,
-                ],
-                actions: [],
-                data_warehouse: [],
-            }
-        case NodeKind.ActionsNode:
-            return {
-                events: [],
-                actions: [
-                    {
-                        id: filter.id,
-                        name: filter.name,
-                        type: 'actions',
-                        math: filter.math || BaseMathType.TotalCount,
-                        math_property: filter.math_property,
-                        properties: filter.properties,
-                    } as ActionFilter,
-                ],
-                data_warehouse: [],
-            }
-        case NodeKind.DataWarehouseNode:
-            return {
-                events: [],
-                actions: [],
-                data_warehouse: [
-                    {
-                        id: filter.table_name,
-                        name: filter.name || filter.table_name,
-                        type: 'data_warehouse',
-                        math: filter.math || BaseMathType.TotalCount,
-                        math_property: filter.math_property,
-                        id_field: filter.id_field,
-                        timestamp_field: filter.timestamp_field,
-                        distinct_id_field: filter.distinct_id_field,
-                    } as ActionFilter,
-                ],
-            }
-        default:
-            return { events: [], actions: [], data_warehouse: [] }
-    }
-}
 
 const defaultFilter: EventsNode = {
     kind: NodeKind.EventsNode,
@@ -186,8 +65,9 @@ const eventToFormState = (event: CoreEvent): FormState => ({
 })
 
 export function CoreEventsSettings(): JSX.Element {
-    const { coreEvents } = useValues(coreEventsLogic)
+    const { coreEvents, coreEventsLoading } = useValues(coreEventsLogic)
     const { addCoreEvent, updateCoreEvent, removeCoreEvent } = useActions(coreEventsLogic)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     const [isModalOpen, setIsModalOpen] = useState(false)
     const [formState, setFormState] = useState<FormState>(createEmptyFormState)
@@ -209,8 +89,9 @@ export function CoreEventsSettings(): JSX.Element {
         setFormState(createEmptyFormState())
     }
 
-    const handleFilterChange = (filters: Partial<FilterType>): void => {
-        const node = actionFilterToNode(filters as FilterType)
+    const handleSeriesChange = (series: SeriesNode[]): void => {
+        // The picker offers events, actions and data warehouse tables only, and cannot combine them.
+        const [node] = cleanSeriesNodes(series, MathAvailability.All) as CoreEvent['filter'][]
         if (node) {
             setFormState((prev) => ({
                 ...prev,
@@ -249,7 +130,6 @@ export function CoreEventsSettings(): JSX.Element {
         const hasValidFilter =
             (formState.filter.kind === NodeKind.EventsNode &&
                 formState.filter.event != defaultFilter.event &&
-                formState.filter.kind === NodeKind.EventsNode &&
                 formState.filter.event) ||
             (formState.filter.kind === NodeKind.ActionsNode && formState.filter.id !== undefined) ||
             (formState.filter.kind === NodeKind.DataWarehouseNode && formState.filter.table_name)
@@ -265,8 +145,53 @@ export function CoreEventsSettings(): JSX.Element {
 
     const disabledReason = getDisabledReason()
 
-    // Build filter for ActionFilterComponent
-    const currentFilter = nodeToActionFilter(formState.filter)
+    const filterPicker = (
+        <SeriesActionFilter
+            bordered
+            series={[formState.filter]}
+            onChange={handleSeriesChange}
+            trendsDisplayCategory={ChartDisplayCategory.TimeSeries}
+            typeKey="core-events-settings"
+            mathAvailability={MathAvailability.All}
+            allowedMathTypes={ALLOWED_MATH_TYPES}
+            hideRename
+            hideDuplicate
+            showSeriesIndicator={false}
+            entitiesLimit={1}
+            actionsTaxonomicGroupTypes={[
+                TaxonomicFilterGroupType.Events,
+                TaxonomicFilterGroupType.Actions,
+                TaxonomicFilterGroupType.DataWarehouse,
+            ]}
+            excludedProperties={{
+                [TaxonomicFilterGroupType.Events]: [null],
+            }}
+        />
+    )
+
+    if (todayRailNav) {
+        return (
+            <QuillCoreEventsSettings
+                coreEvents={coreEvents}
+                loading={coreEventsLoading}
+                onAdd={handleOpenNewModal}
+                onEdit={handleOpenEditModal}
+                onRemove={removeCoreEvent}
+                dialogOpen={isModalOpen}
+                editing={isEditing}
+                name={formState.name}
+                description={formState.description}
+                category={formState.category}
+                filterPicker={filterPicker}
+                onNameChange={(name) => setFormState((prev) => ({ ...prev, name }))}
+                onDescriptionChange={(description) => setFormState((prev) => ({ ...prev, description }))}
+                onCategoryChange={(category) => setFormState((prev) => ({ ...prev, category }))}
+                onSave={handleSave}
+                onClose={handleCloseModal}
+                saveDisabledReason={disabledReason}
+            />
+        )
+    }
 
     return (
         <div className="space-y-4">
@@ -371,26 +296,7 @@ export function CoreEventsSettings(): JSX.Element {
 
                     <div className="space-y-1">
                         <LemonLabel>Event, action, or data warehouse table</LemonLabel>
-                        <ActionFilterComponent
-                            bordered
-                            filters={currentFilter}
-                            setFilters={handleFilterChange}
-                            typeKey="core-events-settings"
-                            mathAvailability={MathAvailability.All}
-                            allowedMathTypes={ALLOWED_MATH_TYPES}
-                            hideRename
-                            hideDuplicate
-                            showSeriesIndicator={false}
-                            entitiesLimit={1}
-                            actionsTaxonomicGroupTypes={[
-                                TaxonomicFilterGroupType.Events,
-                                TaxonomicFilterGroupType.Actions,
-                                TaxonomicFilterGroupType.DataWarehouse,
-                            ]}
-                            excludedProperties={{
-                                [TaxonomicFilterGroupType.Events]: [null],
-                            }}
-                        />
+                        {filterPicker}
                     </div>
 
                     <div className="space-y-1">

@@ -6,14 +6,15 @@ from django.utils import timezone
 
 from parameterized import parameterized
 
+from products.data_modeling.backend.facade.contracts import IncrementalConfig, IncrementalState
 from products.data_modeling.backend.logic.incremental import (
-    IncrementalConfig,
-    IncrementalState,
     clear_incremental_state,
     definition_fingerprint,
     deserialize_watermark,
     get_incremental_config,
     get_incremental_state,
+    has_incremental_history,
+    record_incremental_history,
     set_incremental_state,
     window_start,
 )
@@ -120,6 +121,32 @@ class TestIncrementalConfig(BaseTest):
 
     @parameterized.expand(
         [
+            ("string", "7"),
+            ("float", 1.5),
+            ("boolean", True),
+            ("list", [7]),
+        ]
+    )
+    def test_a_window_size_or_bound_that_is_not_an_integer_reads_as_unset(self, _name: str, stored) -> None:
+        saved_query = self._saved_query(
+            incremental_state={"backfill_until": stored, "backfill_span": stored, "window_span": stored}
+        )
+
+        state = get_incremental_state(saved_query)
+
+        assert (state.backfill_until, state.backfill_span, state.window_span) == (None, None, None)
+
+    def test_integer_window_sizes_and_bounds_are_read_as_saved(self) -> None:
+        saved_query = self._saved_query(
+            incremental_state={"backfill_until": 100, "backfill_span": 10, "window_span": 5}
+        )
+
+        state = get_incremental_state(saved_query)
+
+        assert (state.backfill_until, state.backfill_span, state.window_span) == (100, 10, 5)
+
+    @parameterized.expand(
+        [
             ("future_datetime", lambda now: now + timedelta(hours=23), lambda now: now),
             ("past_datetime", lambda now: now - timedelta(hours=1), lambda now: now - timedelta(hours=1)),
             ("future_date", lambda now: (now + timedelta(days=3)).date(), lambda now: now.date()),
@@ -177,10 +204,11 @@ class TestIncrementalConfig(BaseTest):
         assert get_incremental_config(saved_query) is not None
         assert get_incremental_state(saved_query).watermark == 1
 
-    def test_clearing_state_drops_progress_but_keeps_config(self) -> None:
+    def test_clearing_state_drops_progress_but_keeps_config_and_history(self) -> None:
         saved_query = self._saved_query(
             incremental_config={"enabled": True, "incremental_key": "day", "unique_key": ["day"]}
         )
+        record_incremental_history(saved_query)
         set_incremental_state(saved_query, watermark=5, fingerprint="abc", mode="incremental")
 
         clear_incremental_state(saved_query)
@@ -189,7 +217,18 @@ class TestIncrementalConfig(BaseTest):
         state = get_incremental_state(saved_query)
         assert state.watermark is None
         assert state.watermark_type is None
+        assert state.has_incremental_history is True
         assert get_incremental_config(saved_query) is not None
+
+    def test_existing_incremental_config_is_history_evidence(self) -> None:
+        saved_query = self._saved_query(
+            incremental_config={"enabled": False, "incremental_key": "day", "unique_key": ["day"]}
+        )
+
+        assert has_incremental_history(saved_query) is True
+
+        saved_query.incremental_config = None
+        assert has_incremental_history(saved_query) is False
 
     @parameterized.expand(
         [

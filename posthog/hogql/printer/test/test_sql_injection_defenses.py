@@ -1,6 +1,6 @@
 """SQL-injection-defense regression suite for the HogQL printer.
 
-Trust model: every AST string field that reaches printer output is either escape-wrapped (via `_print_identifier`, `_print_escaped_string`, or `context.add_value` parameterization) or interpolated verbatim against an allowlist enforced at both construction (`__post_init__`) and print time. Hog-only nodes compile to HogVM bytecode and never reach a SQL printer; out of scope here.
+Trust model: every AST string field that reaches printer output is either escape-wrapped (via `_print_identifier`, `_print_escaped_string`, or `context.add_value` parameterization) or interpolated verbatim against an allowlist enforced at both construction (`__post_init__`) and print time. Hog-only nodes compile to HogVM bytecode and never reach a SQL printer; out of scope here. The SAMPLE ratio is the one place where the printer writes two nodes into the SQL with only a `/` between them and no function call around them. Its operands must therefore be numbers, which is checked in the same two places: at construction and at print time.
 
 Tests cover (1) construction-time rejection, (2) printer-side rejection when a value is `setattr`-written past `__post_init__`, (3) branch-only print-time allowlists for fields without a `__post_init__` gate, (4) parser → printer round-trip escape preservation under malicious-looking source content, and (5) cross-backend parser uniformity on grammar quirks that produce out-of-allowlist values.
 """
@@ -8,6 +8,8 @@ Tests cover (1) construction-time rejection, (2) printer-side rejection when a v
 from typing import Optional
 
 from posthog.test.base import BaseTest
+
+from django.test import SimpleTestCase
 
 from parameterized import parameterized
 
@@ -44,7 +46,7 @@ def _select_parse_resolve_mutate_print(
     return print_prepared_ast(prepared, context=context, dialect="clickhouse")
 
 
-class TestVerbatimFieldConstructionRejection(BaseTest):
+class TestVerbatimFieldConstructionRejection(SimpleTestCase):
     """Group 1: `__post_init__` rejects out-of-allowlist values at construction."""
 
     @parameterized.expand(
@@ -99,6 +101,20 @@ class TestVerbatimFieldConstructionRejection(BaseTest):
                 set_operator=value,  # type: ignore[arg-type]
             )
 
+    @parameterized.expand(
+        [
+            ("text_numerator", ast.Constant(value="1"), None),
+            ("text_denominator", ast.Constant(value=1), ast.Constant(value="10")),
+            ("boolean", ast.Constant(value=True), None),
+            ("node_that_is_not_a_constant", ast.Field(chain=["event"]), None),
+        ]
+    )
+    def test_sample_ratio_rejects_an_operand_that_is_not_a_number(
+        self, _name: str, left: ast.Expr, right: Optional[ast.Expr]
+    ):
+        with self.assertRaises(ValueError):
+            ast.RatioExpr(left=left, right=right)  # type: ignore[arg-type]
+
 
 class TestVerbatimFieldPrinterDefenseInDepth(BaseTest):
     """Group 2: printer rejects malicious values written via `setattr` past `__post_init__`."""
@@ -151,6 +167,30 @@ class TestVerbatimFieldPrinterDefenseInDepth(BaseTest):
                 "SELECT 1 FROM events UNION ALL SELECT 2 FROM events",
                 mutate,
             )
+
+    @parameterized.expand(
+        [
+            ("ratio_operand", lambda sample: setattr(sample.sample_value, "right", ast.Constant(value="10"))),
+            ("offset_operand", lambda sample: setattr(sample.offset_value, "left", ast.Field(chain=["event"]))),
+            (
+                "another_node_class_in_the_slot",
+                lambda sample: setattr(
+                    sample,
+                    "sample_value",
+                    ast.ArithmeticOperation(
+                        op=ast.ArithmeticOperationOp.Div, left=ast.Constant(value=1), right=ast.Constant(value=10)
+                    ),
+                ),
+            ),
+        ]
+    )
+    def test_sample_setattr_bypass_rejected_by_printer(self, _name: str, bypass):
+        def mutate(node: ast.SelectQuery) -> None:
+            assert node.select_from is not None and node.select_from.sample is not None
+            bypass(node.select_from.sample)
+
+        with self.assertRaisesMessage(QueryError, ast.SAMPLE_RATIO_ERROR):
+            _select_parse_resolve_mutate_print(self, "SELECT 1 FROM events SAMPLE 1/10 OFFSET 1/2", mutate)
 
 
 class TestPrintTimeOnlyAllowlists(BaseTest):
@@ -213,7 +253,7 @@ class TestEscapePreservationOnParserOutput(BaseTest):
         self.assertIn("`id; DROP TABLE events; --`", sql)
 
 
-class TestParserPathProducesOnlyAllowlistedVerbatimValues(BaseTest):
+class TestParserPathProducesOnlyAllowlistedVerbatimValues(SimpleTestCase):
     """Group 5: every parser backend rejects grammar-quirk inputs that would produce out-of-allowlist verbatim-printed values."""
 
     def test_left_outer_semi_join_rejected_by_all_paths(self):

@@ -1,24 +1,55 @@
+from __future__ import annotations
+
 import os
+import re
 import shlex
 import subprocess
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from unittest.mock import MagicMock, patch
 
 from parameterized import parameterized
 
-from products.tasks.backend.exceptions import SandboxExecutionError, SandboxProvisionError
-from products.tasks.backend.logic.services.docker_sandbox import DockerSandbox
+from products.tasks.backend.exceptions import (
+    ProcessTaskError,
+    ProcessTaskFatalError,
+    SandboxExecutionError,
+    SandboxProvisionError,
+)
+from products.tasks.backend.logic.services import sandbox as sandbox_module
+from products.tasks.backend.logic.services.agent_server_launcher import (
+    AGENT_SERVER_LAUNCH_CAPABILITIES,
+    AGENT_SERVER_PREFLIGHT_CAPABILITY_PREFIX,
+    AGENT_SERVER_PREFLIGHT_REUSE_MARKER,
+    AgentServerPreflight,
+)
+from products.tasks.backend.logic.services.docker_sandbox import (
+    DockerSandbox,
+    _base_dockerfile_path,
+    _pinned_agent_version,
+)
+from products.tasks.backend.logic.services.local_skills import (
+    ENV_DISABLE_BUNDLED_SKILLS,
+    ENV_EVAL_SKILLS_MANIFEST,
+    ENV_LOCAL_SKILLS_HOST_PATH,
+)
 from products.tasks.backend.logic.services.sandbox import (
     ExecutionResult,
     SandboxConfig,
     SandboxStatus,
     SandboxTemplate,
     get_sandbox_class,
+    get_sandbox_class_for_backend,
     parse_sandbox_repo_mount_map,
+    pinned_agent_version,
     redact_sandbox_command,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+    from pytest_django.fixtures import Settings
 
 
 def _agent_server_launch_command(mock_execute: Any) -> str:
@@ -32,6 +63,10 @@ def _agent_server_launch_command(mock_execute: Any) -> str:
         if "./node_modules/.bin/agent-server" in command:
             return command
     raise AssertionError("agent-server launch command not found among execute calls")
+
+
+def _preflight_stdout(capabilities: tuple[str, ...] = AGENT_SERVER_LAUNCH_CAPABILITIES) -> str:
+    return "\n".join(f"{AGENT_SERVER_PREFLIGHT_CAPABILITY_PREFIX}{capability}" for capability in capabilities)
 
 
 def docker_available() -> bool:
@@ -58,6 +93,7 @@ class TestSandboxProviderGuard:
             ("docker_test_context", "docker", False, True, False),
             # MODAL_DOCKER blocked in production — the guard fires before the modal import.
             ("modal_docker_production_blocked", "MODAL_DOCKER", False, False, True),
+            ("modal_evals_production_blocked", "MODAL_EVALS", False, False, True),
         ]
     )
     @patch("products.tasks.backend.logic.services.sandbox.settings")
@@ -72,15 +108,26 @@ class TestSandboxProviderGuard:
         else:
             assert get_sandbox_class() is DockerSandbox
 
+    @parameterized.expand(
+        [
+            ("MODAL_DOCKER", "posthog-sandbox-modal-docker-default", "posthog-sandbox-modal-docker-self-driving"),
+            ("MODAL_EVALS", "posthog-sandbox-evals", "posthog-sandbox-evals"),
+        ]
+    )
     @patch("products.tasks.backend.logic.services.sandbox.settings")
-    def test_modal_evals_provider_uses_dedicated_app(self, mock_settings):
-        mock_settings.SANDBOX_PROVIDER = "MODAL_EVALS"
+    def test_modal_local_build_provider(self, provider, default_app, self_driving_app, mock_settings):
+        mock_settings.SANDBOX_PROVIDER = provider
         mock_settings.DEBUG = False
         mock_settings.TEST = True
 
-        sandbox_class = get_sandbox_class()
-
-        assert getattr(sandbox_class, "DEFAULT_APP_NAME", None) == "posthog-sandbox-evals"
+        for sandbox_class in (
+            get_sandbox_class(),
+            get_sandbox_class_for_backend(provider.lower()),
+            get_sandbox_class_for_backend(provider),
+        ):
+            assert getattr(sandbox_class, "DEFAULT_APP_NAME", None) == default_app
+            assert getattr(sandbox_class, "SELF_DRIVING_APP_NAME", None) == self_driving_app
+            assert sandbox_class.creation_timeout_seconds == 30 * 60
 
 
 @pytest.mark.skipif(is_ci() or not docker_available(), reason="Docker sandbox tests only run locally, not in CI")
@@ -109,6 +156,65 @@ class TestSandboxFactory:
 
 
 class TestDockerSandboxUnit:
+    @pytest.mark.parametrize(
+        "source,debug,template,expected",
+        [
+            ("local", True, SandboxTemplate.DEFAULT_BASE, "local"),
+            ("production", True, SandboxTemplate.DEFAULT_BASE, "production"),
+            ("local", False, SandboxTemplate.DEFAULT_BASE, None),
+            ("local", True, SandboxTemplate.SLIM_BASE, None),
+        ],
+    )
+    def test_create_installs_fixed_skills_only_for_development_tasks(
+        self, settings: Settings, source: str, debug: bool, template: SandboxTemplate, expected: str | None
+    ) -> None:
+        settings.DEBUG = debug
+        with (
+            patch.dict(os.environ, {"POSTHOG_DESKTOP_SKILLS": source}),
+            patch.object(DockerSandbox, "_get_image", return_value="test-image"),
+            patch.object(DockerSandbox, "_run", return_value=MagicMock(stdout="test-container", returncode=0)) as run,
+            patch("products.tasks.backend.logic.services.docker_sandbox.snapshot_local_task_skills") as snapshot,
+            patch.object(DockerSandbox, "_install_local_skills") as install,
+        ):
+            DockerSandbox.create(SandboxConfig(name="test-skills", template=template))
+        if expected == "local":
+            snapshot.assert_called_once()
+            snapshot_dir = snapshot.call_args.args[0]
+            install.assert_called_once_with(snapshot_dir)
+            assert not snapshot_dir.exists()
+        else:
+            snapshot.assert_not_called()
+            if expected == "production":
+                install.assert_called_once_with(None)
+            else:
+                install.assert_not_called()
+        assert any(call.args[0][:2] == ["docker", "run"] for call in run.call_args_list)
+
+    @pytest.mark.parametrize("failure_stage", ["build", "install"])
+    def test_create_stops_on_local_skill_failure(self, settings: Settings, failure_stage: str) -> None:
+        settings.DEBUG = True
+        with (
+            patch.dict(os.environ, {"POSTHOG_DESKTOP_SKILLS": "local"}),
+            patch.object(DockerSandbox, "_get_image", return_value="test-image"),
+            patch.object(DockerSandbox, "_run", return_value=MagicMock(stdout="test-container", returncode=0)) as run,
+            patch("products.tasks.backend.logic.services.docker_sandbox.snapshot_local_task_skills") as snapshot,
+            patch.object(DockerSandbox, "_install_local_skills") as install,
+            patch.object(DockerSandbox, "destroy") as destroy,
+        ):
+            failing_step = snapshot if failure_stage == "build" else install
+            failing_step.side_effect = RuntimeError("skill failure")
+            with pytest.raises(ProcessTaskError, match="local task skills") as error:
+                DockerSandbox.create(SandboxConfig(name="test-skills"))
+        assert error.value.context["error"] == "skill failure"
+        assert not snapshot.call_args.args[0].exists()
+        if failure_stage == "build":
+            assert error.value.non_retryable
+            assert not any(call.args[0][:2] == ["docker", "run"] for call in run.call_args_list)
+            install.assert_not_called()
+            destroy.assert_not_called()
+        else:
+            destroy.assert_called_once()
+
     """Unit tests that don't require Docker."""
 
     @pytest.mark.parametrize(
@@ -126,20 +232,52 @@ class TestDockerSandboxUnit:
         assert "secret token" not in redacted
         assert "POSTHOG_TASK_RUN_EVENT_INGEST_TOKEN=<redacted>" in redacted
 
-    def test_redact_sandbox_command_hides_mcp_credentials(self):
+    def test_redact_sandbox_command_hides_mcp_credentials(self) -> None:
         command = 'agent-server --mcpServers \'[{"headers":{"Authorization":"Bearer secret-token"}}]\' --port 8080'
 
         redacted = redact_sandbox_command(command)
 
         assert redacted == "agent-server --mcpServers <redacted> --port 8080"
 
-    def test_redact_sandbox_command_hides_file_heredoc(self):
-        command = "base64 -d > /tmp/value <<'POSTHOG_FILE_EOF'\nc2VjcmV0\nPOSTHOG_FILE_EOF"
-
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "base64 -d > /tmp/value <<'POSTHOG_FILE_EOF'\nc2VjcmV0\nPOSTHOG_FILE_EOF",
+            "base64 -d >> /tmp/value.tmp <<'POSTHOG_FILE_EOF' && mv /tmp/value.tmp /tmp/value\nc2VjcmV0\nPOSTHOG_FILE_EOF",
+            "python3 - <<'EOF_SANDBOX_WRITE' && mv /tmp/value.tmp /tmp/value\npayload = base64.b64decode('c2VjcmV0')\nEOF_SANDBOX_WRITE",
+        ],
+    )
+    def test_redact_sandbox_command_hides_file_heredoc(self, command: str) -> None:
         redacted = redact_sandbox_command(command)
 
         assert "c2VjcmV0" not in redacted
         assert "<redacted>" in redacted
+
+    @pytest.mark.parametrize(
+        "clone_url, expected",
+        [
+            (
+                "https://x-access-token:clone-secret@github.com/PostHog/posthog.git",
+                "https://x-access-token:<redacted>@github.com/PostHog/posthog.git",
+            ),
+            (
+                "https://oauth2:clone-secret@gitlab.com/acme/platform/api.git",
+                "https://oauth2:<redacted>@gitlab.com/acme/platform/api.git",
+            ),
+        ],
+    )
+    def test_redact_sandbox_command_hides_clone_token(self, clone_url: str, expected: str) -> None:
+        redacted = redact_sandbox_command(f"git clone {clone_url}")
+
+        assert "clone-secret" not in redacted
+        assert expected in redacted
+
+    @pytest.mark.parametrize("name", ("GITHUB_TOKEN", "POSTHOG_WIZARD_API_KEY"))
+    def test_redact_sandbox_command_hides_worker_credentials(self, name: str) -> None:
+        redacted = redact_sandbox_command(f"docker run -e {name}=worker-secret sandbox")
+
+        assert "worker-secret" not in redacted
+        assert f"{name}=<redacted>" in redacted
 
     @pytest.mark.parametrize(
         "input_url,expected_url",
@@ -158,10 +296,9 @@ class TestDockerSandboxUnit:
     def test_get_local_posthog_code_root(self, tmp_path, monkeypatch):
         for file_name in (".npmrc", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"):
             (tmp_path / file_name).touch()
-        (tmp_path / "patches").mkdir()
         (tmp_path / "scripts").mkdir()
         (tmp_path / "scripts" / "rimraf.mjs").touch()
-        for package_name in ("agent", "harness", "shared", "git", "enricher"):
+        for package_name in ("agent", "harness", "agent-contracts", "git", "enricher"):
             package_path = tmp_path / "packages" / package_name
             package_path.mkdir(parents=True)
             (package_path / "package.json").touch()
@@ -175,10 +312,9 @@ class TestDockerSandboxUnit:
         for file_name in (".npmrc", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"):
             monorepo_path.mkdir(exist_ok=True)
             (monorepo_path / file_name).touch()
-        (monorepo_path / "patches").mkdir()
         (monorepo_path / "scripts").mkdir()
         (monorepo_path / "scripts" / "rimraf.mjs").touch()
-        for package_name in ("agent", "harness", "shared", "git", "enricher"):
+        for package_name in ("agent", "harness", "agent-contracts", "git", "enricher"):
             package_path = monorepo_path / "packages" / package_name
             package_path.mkdir(parents=True)
             (package_path / "package.json").touch()
@@ -209,6 +345,7 @@ class TestDockerSandboxUnit:
             template=SandboxTemplate.DEFAULT_BASE,
             environment_variables={
                 "POSTHOG_API_URL": "http://localhost:8000",
+                "AI_GATEWAY_URL": "http://127.0.0.1:8080",
                 "POSTHOG_PROJECT_ID": "1",
             },
         )
@@ -221,6 +358,7 @@ class TestDockerSandboxUnit:
 
         env_args = " ".join(docker_args)
         assert "POSTHOG_API_URL=http://host.docker.internal:8000" in env_args
+        assert "AI_GATEWAY_URL=http://host.docker.internal:8080" in env_args
         assert "POSTHOG_PROJECT_ID=1" in env_args
 
     @patch("products.tasks.backend.logic.services.docker_sandbox.subprocess.run")
@@ -384,6 +522,40 @@ class TestDockerSandboxUnit:
                 if not_expected_in_command:
                     assert not_expected_in_command not in command
 
+    @pytest.mark.parametrize(
+        "repository, tokens, expected_url, expected_parent, expected_dir",
+        [
+            (
+                "PostHog/posthog",
+                {"github_token": "gh-token"},
+                "https://x-access-token:gh-token@github.com/posthog/posthog.git",
+                "/tmp/workspace/repos/posthog",
+                "posthog",
+            ),
+            (
+                "Acme/Platform/API",
+                {"gitlab_token": "gl-token"},
+                "https://oauth2:gl-token@gitlab.com/acme/platform/api.git",
+                "/tmp/workspace/repos/acme/platform",
+                "api",
+            ),
+        ],
+        ids=["github", "gitlab_nested_group"],
+    )
+    def test_clone_repository_remote_and_path(self, repository, tokens, expected_url, expected_parent, expected_dir):
+        sandbox = DockerSandbox.__new__(DockerSandbox)
+        sandbox._container_id = "abc123"
+        sandbox.id = "abc123"
+        sandbox.config = SandboxConfig(name="test")
+
+        with patch.object(sandbox, "is_running", return_value=True):
+            with patch.object(sandbox, "execute") as mock_execute:
+                sandbox.clone_repository(repository, **tokens)
+                command = mock_execute.call_args[0][0]
+
+        assert f"cd {shlex.quote(expected_parent)} &&" in command
+        assert f"{shlex.quote(expected_url)} {shlex.quote(expected_dir)} &&" in command
+
     def test_clone_repository_branch_flag(self):
         sandbox = DockerSandbox.__new__(DockerSandbox)
         sandbox._container_id = "abc123"
@@ -437,7 +609,7 @@ class TestDockerSandboxUnit:
                 assert shlex.quote(mode) in command
                 assert "--createPr true" in command
 
-    def test_start_agent_server_preserves_pi_protocol_without_branch_retry(self) -> None:
+    def test_start_agent_server_preserves_pi_protocol_on_branch_retry(self) -> None:
         sandbox = DockerSandbox.__new__(DockerSandbox)
         sandbox._container_id = "abc123"
         sandbox.id = "abc123"
@@ -446,16 +618,13 @@ class TestDockerSandboxUnit:
 
         with (
             patch.object(sandbox, "is_running", return_value=True),
-            patch.object(sandbox, "write_file"),
-            patch.object(sandbox, "agent_server_supports_auto_publish", return_value=True),
-            patch.object(sandbox, "agent_server_supports_pi_runtime", return_value=True),
-            patch.object(sandbox, "execute") as mock_execute,
-            patch.object(sandbox, "_launch_and_check", side_effect=[False, True]),
             patch.object(
-                sandbox, "_build_agent_server_command", wraps=sandbox._build_agent_server_command
-            ) as mock_build,
+                sandbox, "write_file", return_value=ExecutionResult(stdout="", stderr="", exit_code=0, error=None)
+            ),
+            patch.object(sandbox, "execute") as mock_execute,
+            patch.object(sandbox, "_launch_and_check", side_effect=[False, True]) as launch,
         ):
-            mock_execute.return_value = ExecutionResult(stdout="", stderr="", exit_code=0, error=None)
+            mock_execute.return_value = ExecutionResult(stdout=_preflight_stdout(), stderr="", exit_code=0, error=None)
             sandbox.start_agent_server(
                 "posthog/posthog",
                 "task-123",
@@ -464,8 +633,13 @@ class TestDockerSandboxUnit:
                 agent_runtime="pi",
             )
 
-        assert mock_build.call_count == 2
-        assert mock_build.call_args_list[1].kwargs["agent_runtime"] == "pi"
+        assert launch.call_count == 2
+        first_command = launch.call_args_list[0].args[0]
+        retry_command = launch.call_args_list[1].args[0]
+        assert "--baseBranch main" in first_command
+        assert "--baseBranch" not in retry_command
+        assert "POSTHOG_AGENT_RUNTIME=pi" in first_command
+        assert "POSTHOG_AGENT_RUNTIME=pi" in retry_command
 
     def test_start_agent_server_rejects_an_image_without_pi_support(self) -> None:
         sandbox = DockerSandbox.__new__(DockerSandbox)
@@ -476,8 +650,12 @@ class TestDockerSandboxUnit:
 
         with (
             patch.object(sandbox, "is_running", return_value=True),
-            patch.object(sandbox, "write_file"),
-            patch.object(sandbox, "agent_server_supports_pi_runtime", return_value=False),
+            patch.object(
+                sandbox, "write_file", return_value=ExecutionResult(stdout="", stderr="", exit_code=0, error=None)
+            ),
+            patch.object(
+                sandbox, "execute", return_value=ExecutionResult(stdout="", stderr="", exit_code=0, error=None)
+            ),
             pytest.raises(RuntimeError, match="does not support the Pi runtime"),
         ):
             sandbox.start_agent_server(
@@ -485,6 +663,36 @@ class TestDockerSandboxUnit:
                 "task-123",
                 "run-456",
                 agent_runtime="pi",
+            )
+
+    @parameterized.expand(
+        [
+            ("fresh", ""),
+            ("reused", AGENT_SERVER_PREFLIGHT_REUSE_MARKER),
+        ]
+    )
+    def test_start_agent_server_refuses_a_tool_only_run_on_an_agent_without_it(self, _name: str, stdout: str) -> None:
+        sandbox = DockerSandbox.__new__(DockerSandbox)
+        sandbox._container_id = "abc123"
+        sandbox.id = "abc123"
+        sandbox.config = SandboxConfig(name="test")
+        sandbox._host_port = 12345
+
+        with (
+            patch.object(sandbox, "is_running", return_value=True),
+            patch.object(
+                sandbox, "write_file", return_value=ExecutionResult(stdout="", stderr="", exit_code=0, error=None)
+            ),
+            patch.object(
+                sandbox, "execute", return_value=ExecutionResult(stdout=stdout, stderr="", exit_code=0, error=None)
+            ),
+            pytest.raises(ProcessTaskFatalError, match="tool-only"),
+        ):
+            sandbox.start_agent_server(
+                "posthog/posthog",
+                "task-123",
+                "run-456",
+                run_policy='{"tool_only":true,"run_id":"run-456"}',
             )
 
     def test_parse_repo_mount_map_empty(self):
@@ -552,6 +760,97 @@ class TestDockerSandboxUnit:
         docker_args = docker_run_call[0][0]
         args_str = " ".join(docker_args)
         assert f"-v {tmp_path}:/tmp/workspace/repos/posthog/posthog" in args_str
+
+    @patch("products.tasks.backend.logic.services.docker_sandbox.subprocess.run")
+    @pytest.mark.parametrize("strict", [False, True])
+    def test_create_mounts_local_skills_for_all_agent_discovery_paths(
+        self, mock_run: MagicMock, tmp_path: Path, strict: bool
+    ) -> None:
+        mock_run.return_value = MagicMock(stdout="abc123container", returncode=0)
+        skill_dir = tmp_path / "example-skill"
+        skill_dir.mkdir()
+
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    ENV_LOCAL_SKILLS_HOST_PATH: str(tmp_path),
+                    **(
+                        {ENV_EVAL_SKILLS_MANIFEST: "manifest.json", "POSTHOG_DESKTOP_SKILLS": "local"} if strict else {}
+                    ),
+                },
+            ),
+            patch.object(DockerSandbox, "_get_image", return_value="posthog-sandbox-base"),
+        ):
+            DockerSandbox.create(SandboxConfig(name="test-sandbox"))
+
+        docker_args = mock_run.call_args_list[-1][0][0]
+        for discovery_path in (
+            "/scripts/plugins/posthog/skills",
+            "/root/.claude/skills",
+            "/root/.agents/skills",
+        ):
+            expected = f"{tmp_path}:{discovery_path}:ro" if strict else f"{skill_dir}:{discovery_path}/example-skill:ro"
+            assert expected in docker_args
+
+    @patch("products.tasks.backend.logic.services.docker_sandbox.subprocess.run")
+    def test_create_skips_local_skill_mounts_when_bundled_skills_disabled(self, mock_run, tmp_path) -> None:
+        mock_run.return_value = MagicMock(stdout="abc123container", returncode=0)
+        skill_dir = tmp_path / "sample-skill"
+        skill_dir.mkdir()
+        config = SandboxConfig(
+            name="test-sandbox",
+            environment_variables={ENV_DISABLE_BUNDLED_SKILLS: "1"},
+        )
+
+        with (
+            patch.dict(os.environ, {ENV_LOCAL_SKILLS_HOST_PATH: str(tmp_path)}),
+            patch.object(DockerSandbox, "_get_image", return_value="posthog-sandbox-base"),
+        ):
+            DockerSandbox.create(config)
+
+        docker_args = mock_run.call_args_list[-1][0][0]
+        assert str(skill_dir) not in " ".join(docker_args)
+
+    def test_start_agent_server_clears_bundled_skills_before_launch(self) -> None:
+        sandbox = DockerSandbox.__new__(DockerSandbox)
+        sandbox._container_id = "abc123"
+        sandbox.id = "abc123"
+        sandbox.config = SandboxConfig(
+            name="test",
+            environment_variables={ENV_DISABLE_BUNDLED_SKILLS: "1"},
+        )
+        sandbox._host_port = 12345
+
+        with patch.object(sandbox, "is_running", return_value=True), patch.object(sandbox, "execute") as mock_execute:
+            mock_execute.return_value = ExecutionResult(stdout="ok:1", stderr="", exit_code=0, error=None)
+            sandbox.start_agent_server("posthog/posthog", "task-123", "run-456", wait_for_health=False)
+
+        commands = [call.args[0] for call in mock_execute.call_args_list]
+        clear_index = next(
+            index for index, command in enumerate(commands) if "rm -rf" in command and "skills" in command
+        )
+        launch_index = next(
+            index for index, command in enumerate(commands) if "./node_modules/.bin/agent-server" in command
+        )
+        assert clear_index < launch_index
+
+    def test_start_agent_server_rejects_unverified_skills_before_reusing_a_server(self) -> None:
+        sandbox = DockerSandbox.__new__(DockerSandbox)
+        with (
+            patch.object(sandbox, "_validate_agent_server_launch"),
+            patch.object(
+                sandbox,
+                "_agent_server_preflight",
+                return_value=AgentServerPreflight(reused=True, capabilities=frozenset()),
+            ),
+            patch(
+                "products.tasks.backend.logic.services.agent_server_launcher.verify_eval_skills",
+                side_effect=RuntimeError("Snapshot mismatch"),
+            ),
+            pytest.raises(RuntimeError, match="Snapshot mismatch"),
+        ):
+            sandbox.start_agent_server(None, "task", "run")
 
     def test_start_agent_server_without_domains_skips_agentsh(self):
         sandbox = DockerSandbox.__new__(DockerSandbox)
@@ -693,7 +992,9 @@ class TestDockerSandboxUnit:
 
         with patch.object(sandbox, "is_running", return_value=True):
             with patch.object(sandbox, "execute") as mock_execute:
-                mock_execute.return_value = ExecutionResult(stdout="ok:1", stderr="", exit_code=0, error=None)
+                mock_execute.return_value = ExecutionResult(
+                    stdout=_preflight_stdout(), stderr="", exit_code=0, error=None
+                )
                 sandbox.start_agent_server(
                     "posthog/posthog",
                     "task-123",
@@ -755,37 +1056,6 @@ class TestDockerSandboxUnit:
             assert expected_env in command
         else:
             assert "POSTHOG_CODE_FAST_MODE" not in command
-
-    @pytest.mark.parametrize(
-        "keep_stream_open, expected_env_present",
-        [
-            (True, True),
-            (False, False),
-        ],
-    )
-    def test_start_agent_server_keep_stream_open_env(self, keep_stream_open, expected_env_present):
-        sandbox = DockerSandbox.__new__(DockerSandbox)
-        sandbox._container_id = "abc123"
-        sandbox.id = "abc123"
-        sandbox.config = SandboxConfig(name="test")
-        sandbox._host_port = 12345
-
-        with patch.object(sandbox, "is_running", return_value=True):
-            with patch.object(sandbox, "execute") as mock_execute:
-                mock_execute.return_value = ExecutionResult(stdout="ok:1", stderr="", exit_code=0, error=None)
-                sandbox.start_agent_server(
-                    "posthog/posthog",
-                    "task-123",
-                    "run-456",
-                    "background",
-                    event_ingest_keep_stream_open=keep_stream_open,
-                )
-
-        command = _agent_server_launch_command(mock_execute)
-        if expected_env_present:
-            assert "POSTHOG_TASK_RUN_EVENT_INGEST_KEEP_STREAM_OPEN=true" in command
-        else:
-            assert "POSTHOG_TASK_RUN_EVENT_INGEST_KEEP_STREAM_OPEN" not in command
 
 
 @pytest.mark.skipif(is_ci() or not docker_available(), reason="Docker sandbox tests only run locally, not in CI")
@@ -875,3 +1145,38 @@ class TestDockerSandboxIntegration:
             assert result.stdout.strip() != ""
         finally:
             DockerSandbox.delete_snapshot(snapshot_id)
+
+
+class TestPinnedAgentVersion:
+    def test_reads_a_semver_from_the_base_dockerfile(self) -> None:
+        version = _pinned_agent_version(_base_dockerfile_path())
+
+        assert version is not None
+        assert re.fullmatch(r"\d+\.\d+\.\d+", version), version
+        assert pinned_agent_version.__wrapped__() == version
+
+    def test_ignores_lines_that_are_not_the_arg(self, tmp_path: Path) -> None:
+        dockerfile = tmp_path / "Dockerfile"
+        dockerfile.write_text("FROM scratch\nENV AGENT_VERSION=1.2.3\n# ARG AGENT_VERSION=4.5.6\n")
+
+        assert _pinned_agent_version(str(dockerfile)) is None
+
+    @pytest.mark.parametrize(
+        ("source", "expected"),
+        [
+            (None, None),
+            ("FROM scratch\nARG AGENT_VERSION=9.8.7\nRUN true\n", "9.8.7"),
+        ],
+    )
+    def test_pinned_agent_version_reads_the_configured_dockerfile(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, source: str | None, expected: str | None
+    ) -> None:
+        dockerfile = tmp_path / "Dockerfile.sandbox-base"
+        if source is not None:
+            dockerfile.write_text(source)
+        monkeypatch.setattr(sandbox_module, "SANDBOX_BASE_DOCKERFILE_PATH", dockerfile)
+        pinned_agent_version.cache_clear()
+        try:
+            assert pinned_agent_version() == expected
+        finally:
+            pinned_agent_version.cache_clear()

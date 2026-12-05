@@ -1,11 +1,18 @@
-import { MakeLogicType, actions, kea, key, path, props, reducers } from 'kea'
+import { MakeLogicType, actions, kea, key, listeners, path, props, reducers } from 'kea'
+import { router } from 'kea-router'
 
-// A prompt to prefill into the composer, plus whether to submit it straight away. Kept deliberately
-// generic — the Max-specific `!`/`mode=` command-string parsing happens in the consuming app before the
-// seed reaches this surface, so this seam never learns the side-panel option format.
+import { MAX_SIDE_PANEL_ID } from '~/layout/ai/aiPanelIds'
+import { aiPromptLogic } from '~/layout/ai/aiPromptLogic'
+import type { AttachedContextItem } from '~/layout/ai/attachedContext'
+import { sidePanelStateLogic } from '~/layout/navigation-3000/sidepanel/sidePanelStateLogic'
+import { SidePanelTab } from '~/types'
+
 export interface ComposerSeed {
     prompt: string
     autoSubmit: boolean
+    contextItems?: AttachedContextItem[]
+    files?: File[]
+    handoffRequestId?: string
 }
 
 // `panelId` keys the seed to a specific embedded composer (e.g. Max's side panel runner), matching the
@@ -67,5 +74,43 @@ export const composerSeedLogic = kea<composerSeedLogicType>([
                 consumeSeed: () => null,
             },
         ],
+    }),
+
+    listeners(({ actions, values, props, cache }) => {
+        const selection = (): string =>
+            `${router.values.location.pathname}?task=${router.values.searchParams.task ?? ''}`
+        const dropHandoff = (): void => {
+            const requestId = values.seed?.handoffRequestId
+            if (!requestId) {
+                return
+            }
+            actions.consumeSeed()
+            aiPromptLogic.findMounted()?.actions.acknowledgePrompt(requestId)
+        }
+        const dropPanelHandoff = (): void => {
+            if (props.panelId === MAX_SIDE_PANEL_ID) {
+                dropHandoff()
+            }
+        }
+        return {
+            setSeed: () => {
+                cache.seedSelection = selection()
+            },
+            [router.actionTypes.locationChanged]: () => {
+                if (selection() !== cache.seedSelection) {
+                    dropHandoff()
+                }
+            },
+            [sidePanelStateLogic.actionTypes.setSidePanelOpen]: ({ open }) => {
+                if (!open) {
+                    dropPanelHandoff()
+                }
+            },
+            [sidePanelStateLogic.actionTypes.openSidePanel]: ({ tab }) => {
+                if (tab !== SidePanelTab.Max) {
+                    dropPanelHandoff()
+                }
+            },
+        }
     }),
 ])

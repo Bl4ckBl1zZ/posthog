@@ -11,6 +11,7 @@ import { truncate } from 'lib/utils/strings'
 import { TestAccountFilter } from 'scenes/insights/filters/TestAccountFilter/TestAccountFilter'
 import { urls } from 'scenes/urls'
 
+import { ProductIntentContext, ProductKey } from '~/queries/schema/schema-general'
 import { Survey, SurveyEventName, SurveyQuestionType } from '~/types'
 
 import { HogFlowPropertyFilters } from 'products/workflows/frontend/Workflows/hogflows/filters/HogFlowFilters'
@@ -19,6 +20,7 @@ import {
     registerTriggerType,
 } from 'products/workflows/frontend/Workflows/hogflows/registry/triggers/triggerTypeRegistry'
 import { workflowLogic } from 'products/workflows/frontend/Workflows/workflowLogic'
+import { crossSellLinkProps } from 'products/workflows/frontend/workflowsCrossSell'
 
 import { HogFlowAction } from '../../types'
 import { surveyTriggerLogic } from './surveyTriggerLogic'
@@ -90,17 +92,23 @@ export function buildProperties(
 function StepTriggerConfigurationSurvey({ node }: { node: any }): JSX.Element {
     const { setWorkflowActionConfig } = useActions(workflowLogic)
     const config = node.data.config as EventTriggerConfig
+    const selectedSurveyId = getSelectedSurveyId(config)
+    const triggerLogic = surveyTriggerLogic({
+        selectedSurveyId: selectedSurveyId === 'any' ? null : selectedSurveyId,
+    })
     const {
         allSurveys,
         filteredSurveys,
+        surveysById,
+        selectedSurveys,
         searchTerm,
         surveysLoading,
+        searchedSurveysLoading,
         moreSurveysLoading,
         hasMoreSurveys,
         responseCounts,
-    } = useValues(surveyTriggerLogic)
-    const { loadMoreSurveys, setSearchTerm } = useActions(surveyTriggerLogic)
-    const selectedSurveyId = getSelectedSurveyId(config)
+    } = useValues(triggerLogic)
+    const { loadMoreSurveys, setSearchTerm } = useActions(triggerLogic)
     const completedOnly = getCompletedResponsesOnly(config)
     const userProperties = getUserProperties(config)
     const filterTestAccounts = config.filters?.filter_test_accounts ?? false
@@ -120,10 +128,11 @@ function StepTriggerConfigurationSurvey({ node }: { node: any }): JSX.Element {
         })
     }
 
-    const selectedSurvey =
-        selectedSurveyId && selectedSurveyId !== 'any' ? allSurveys.find((s) => s.id === selectedSurveyId) : null
+    const hasSpecificSurvey = !!selectedSurveyId && selectedSurveyId !== 'any'
+    const selectedSurvey = hasSpecificSurvey ? (surveysById[selectedSurveyId] ?? null) : null
+    const selectedSurveyMissing = hasSpecificSurvey && selectedSurveys[selectedSurveyId] === null
     const selectedSurveyLabel =
-        selectedSurvey?.name ?? (selectedSurveyId && selectedSurveyId !== 'any' ? 'Loading...' : null)
+        selectedSurvey?.name ?? (hasSpecificSurvey ? (selectedSurveyMissing ? 'Survey not found' : 'Loading...') : null)
 
     const surveyOptions = [
         ...(selectedSurveyId && selectedSurveyLabel
@@ -226,7 +235,7 @@ function StepTriggerConfigurationSurvey({ node }: { node: any }): JSX.Element {
                 <LemonSelect
                     options={surveyOptions}
                     value={selectedSurveyId}
-                    loading={surveysLoading}
+                    loading={surveysLoading || searchedSurveysLoading}
                     onChange={(surveyId) => {
                         if (surveyId === '__search__') {
                             return
@@ -274,7 +283,15 @@ function StepTriggerConfigurationSurvey({ node }: { node: any }): JSX.Element {
                             <p>
                                 You don't have any surveys yet. This workflow won't be triggered until you create your
                                 first survey.{' '}
-                                <Link to={urls.survey('new')} target="_blank" className="font-semibold">
+                                <Link
+                                    to={urls.survey('new')}
+                                    target="_blank"
+                                    className="font-semibold"
+                                    {...crossSellLinkProps(
+                                        ProductKey.SURVEYS,
+                                        ProductIntentContext.WORKFLOW_SURVEY_TRIGGER_CREATE_SURVEY
+                                    )}
+                                >
                                     Create a survey <IconOpenInNew className="inline text-sm" />
                                 </Link>
                             </p>
@@ -282,7 +299,7 @@ function StepTriggerConfigurationSurvey({ node }: { node: any }): JSX.Element {
                     )
                 }
 
-                if (selectedSurveyId && selectedSurveyId !== 'any' && !surveysLoading && !selectedSurvey) {
+                if (selectedSurveyMissing) {
                     return (
                         <LemonBanner type="warning" className="w-full">
                             <p>

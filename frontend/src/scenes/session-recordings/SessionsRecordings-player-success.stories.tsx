@@ -36,6 +36,7 @@ const playlist = (playlistId: string): SessionRecordingPlaylistType => {
         type: 'collection',
         created_at: '2023-07-31T16:24:38.956943Z',
         created_by: {
+            type: 'human',
             id: 1,
             uuid: '01896512-b4e6-0000-3add-7143ff5174c5',
             distinct_id: 'qs3Sp9pxE3nC827IbjDB6qNW6pD22X4tmGWwonM20p7',
@@ -60,6 +61,7 @@ const playlist = (playlistId: string): SessionRecordingPlaylistType => {
         },
         last_modified_at: '2023-07-31T16:34:15.297322Z',
         last_modified_by: {
+            type: 'human',
             id: 1,
             uuid: '01896512-b4e6-0000-3add-7143ff5174c5',
             distinct_id: 'qs3Sp9pxE3nC827IbjDB6qNW6pD22X4tmGWwonM20p7',
@@ -96,13 +98,12 @@ const meta: Meta = {
         layout: 'fullscreen',
         viewMode: 'story',
         mockDate: '2023-02-01',
-        waitForSelector: '.PlayerFrame__content .replayer-wrapper iframe',
+        waitForSelector: 'iframe.PlayerFrame__document >>> .PlayerFrame__content .replayer-wrapper iframe',
         pageUrl: urls.replay(),
     },
     decorators: [
         mswDecorator({
             get: {
-                '/stats': () => [200, { users_on_product: 42, active_recordings: 7 }],
                 '/api/environments/:team_id/session_recordings': ({ request }) => {
                     const version = new URL(request.url).searchParams.get('version')
                     return [
@@ -171,6 +172,10 @@ const meta: Meta = {
                 ],
                 '/api/environments/:team_id/query/:kind': async ({ request }) => {
                     const body = (await request.json()) as Record<string, any>
+
+                    if (body.query.kind === 'HogQLQuery' && body.query.query.includes('raw_session_replay_events')) {
+                        return [200, { results: [[7]] }]
+                    }
 
                     if (body.query.kind === 'HogQLQuery' && body.query.query.includes('$session_id as session_id')) {
                         return HttpResponse.json({

@@ -1,12 +1,6 @@
-import { useValues } from 'kea'
-import { useEffect, useRef, useState } from 'react'
-
 import { IconCode } from '@posthog/icons'
 import { LemonButton, LemonTag } from '@posthog/lemon-ui'
 
-import { FEATURE_FLAGS } from 'lib/constants'
-import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
-import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import { cn } from 'lib/utils/css-classes'
 
 import { iconForType } from '~/layout/panel-layout/ProjectTree/defaultTree'
@@ -14,9 +8,9 @@ import { FileSystemIconType } from '~/queries/schema/schema-general'
 
 import { SelfDrivingIntroModal } from 'products/signals/frontend/inbox/components/onboarding/SelfDrivingIntroModal'
 
-import { CODE_BADGE, SuggestionTopic, TopicSuggestion } from '../suggestionTopics'
-import { nextTypingDelayMs } from '../utils/typing'
+import { SuggestionTopic, TopicSuggestion } from '../suggestionTopics'
 import { SuggestionCard } from './SuggestionCard'
+import { useCodeBadge } from './useCodeBadge'
 
 // Colors the product icons (via iconForType's ProductIconWrapper). Applied inside the components so
 // they look identical on every surface, not only where an ancestor happens to set it (e.g. /home).
@@ -44,18 +38,7 @@ export interface TopicBadgesProps {
 
 /** Row of PostHog AI topic badges (+ the Desktop beta badge). Selection is owned by the parent. */
 export function TopicBadges({ topics, selectedKey, onSelect, className }: TopicBadgesProps): JSX.Element | null {
-    const isProductAutonomyEnabled = useFeatureFlag('PRODUCT_AUTONOMY')
-    const { featureFlags } = useValues(featureFlagLogic)
-    // Intro-modal visibility is pure view state, so it stays local instead of in a logic
-    const [codeIntroOpen, setCodeIntroOpen] = useState(false)
-
-    // Experiment: does labeling the badge by outcome beat the neutral "Code" for self-driving
-    // setup? Short-circuit on the autonomy gate so the flag (and its exposure event) is only
-    // evaluated for users who actually see the badge.
-    const codeBadgeLabel =
-        isProductAutonomyEnabled && featureFlags[FEATURE_FLAGS.CODE_BADGE_SELF_DRIVING_LABEL] === 'self-driving'
-            ? 'Self-driving'
-            : CODE_BADGE.label
+    const codeBadge = useCodeBadge()
 
     if (!topics.length) {
         return null
@@ -75,6 +58,7 @@ export function TopicBadges({ topics, selectedKey, onSelect, className }: TopicB
                     size="small"
                     type="secondary"
                     active={selectedKey === topic.key}
+                    aria-pressed={selectedKey === topic.key}
                     icon={badgeIcon(topic)}
                     onClick={() => onSelect(selectedKey === topic.key ? null : topic.key)}
                     data-attr={`capability-badge-${topic.key}`}
@@ -83,24 +67,24 @@ export function TopicBadges({ topics, selectedKey, onSelect, className }: TopicB
                 </LemonButton>
             ))}
 
-            {isProductAutonomyEnabled && (
+            {codeBadge.visible && (
                 <>
                     <LemonButton
                         size="small"
                         type="secondary"
-                        onClick={() => setCodeIntroOpen(true)}
+                        onClick={codeBadge.openIntro}
                         icon={<IconCode />}
                         data-attr="capability-badge-code"
                     >
                         <span className="flex items-center gap-1.5">
-                            {codeBadgeLabel}
+                            {codeBadge.label}
                             <LemonTag type="warning" size="small">
                                 Beta
                             </LemonTag>
                         </span>
                     </LemonButton>
 
-                    <SelfDrivingIntroModal isOpen={codeIntroOpen} onClose={() => setCodeIntroOpen(false)} />
+                    <SelfDrivingIntroModal isOpen={codeBadge.introOpen} onClose={codeBadge.closeIntro} />
                 </>
             )}
         </div>
@@ -109,61 +93,18 @@ export function TopicBadges({ topics, selectedKey, onSelect, className }: TopicB
 
 export interface TopicSuggestionsProps {
     topic: SuggestionTopic
-    /** Called per keystroke of the typewriter animation, and once more with the full prompt. */
-    onType: (text: string) => void
-    /** Send the fully typed prompt to PostHog AI. */
-    onSubmit: (text: string) => void
-    /** Fired after a fill-in prompt is typed in — the parent shows `hint` as a postfix cue + focuses. */
-    onFillIn: (hint: string) => void
+    /**
+     * Run the suggestion. `maxLogic` owns the typewriter that writes it into the composer, so a send
+     * that lands mid-animation still carries the whole suggestion.
+     */
+    onRun: (suggestion: TopicSuggestion) => void
     className?: string
 }
 
 /**
  * The suggestion cards for a selected topic. Fills its parent's baseline height (`h-full`).
  */
-export function TopicSuggestions({ topic, onType, onSubmit, onFillIn, className }: TopicSuggestionsProps): JSX.Element {
-    // Cancels an in-flight typewriter animation (new click, or unmount).
-    const cancelTypingRef = useRef<(() => void) | null>(null)
-    useEffect(() => () => cancelTypingRef.current?.(), [])
-
-    // Type the prompt at a human pace, then either send it, or — for a fill-in prompt — add a
-    // trailing space and hand the hint to the parent so it can show the postfix cue.
-    const runSuggestion = (suggestion: TopicSuggestion): void => {
-        cancelTypingRef.current?.()
-        const { content, requiresUserInput, hint } = suggestion
-        let cancelled = false
-        let timer: ReturnType<typeof setTimeout> | undefined
-        cancelTypingRef.current = () => {
-            cancelled = true
-            if (timer) {
-                clearTimeout(timer)
-            }
-        }
-        const finish = (): void => {
-            if (cancelled) {
-                return
-            }
-            if (requiresUserInput) {
-                onType(`${content} `)
-                onFillIn(hint ?? 'the details')
-            } else {
-                onSubmit(content)
-            }
-        }
-        const typeTo = (i: number): void => {
-            if (cancelled) {
-                return
-            }
-            onType(content.slice(0, i))
-            if (i >= content.length) {
-                timer = setTimeout(finish, 250)
-                return
-            }
-            timer = setTimeout(() => typeTo(i + 1), nextTypingDelayMs(content[i - 1] ?? '', content[i]))
-        }
-        typeTo(1)
-    }
-
+export function TopicSuggestions({ topic, onRun, className }: TopicSuggestionsProps): JSX.Element {
     // Docs-style: a plain question list (like production's Docs suggestions), reading as an
     // explanation rather than an action. Card-style: icon + bold title + description.
     const isDocs = topic.variant === 'docs'
@@ -181,7 +122,7 @@ export function TopicSuggestions({ topic, onType, onSubmit, onFillIn, className 
                             className="flex-1 min-h-0"
                             fullWidth
                             type="tertiary"
-                            onClick={() => runSuggestion(suggestion)}
+                            onClick={() => onRun(suggestion)}
                             data-attr={`capability-suggestion-${topic.key}`}
                         >
                             <span className="text-sm font-normal text-left truncate w-full">{suggestion.content}</span>
@@ -195,7 +136,7 @@ export function TopicSuggestions({ topic, onType, onSubmit, onFillIn, className 
                         title={suggestion.title ?? suggestion.content}
                         description={suggestion.description}
                         icon={iconForType(iconType)}
-                        onClick={() => runSuggestion(suggestion)}
+                        onClick={() => onRun(suggestion)}
                         data-attr={`capability-suggestion-${topic.key}`}
                     />
                 )

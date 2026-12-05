@@ -20,18 +20,21 @@ from posthog.hogql_queries.ai.actors_property_taxonomy_query_runner import Actor
 from posthog.hogql_queries.ai.event_taxonomy_query_runner import EventTaxonomyQueryRunner
 from posthog.hogql_queries.query_runner import ExecutionMode
 from posthog.models import Team, User
-from posthog.settings import EE_AVAILABLE
 from posthog.taxonomy.property_access import restricted_property_names
 from posthog.taxonomy.taxonomy import CORE_FILTER_DEFINITIONS_BY_GROUP, CoreFilterDefinition
 
-from products.actions.backend.models.action import Action
+from products.actions.backend.facade.api import list_actions
+from products.actions.backend.facade.contracts import ActionNotFound
+from products.event_definitions.backend.facade.api import get_property_descriptions
 from products.event_definitions.backend.models.property_definition import (
     PropertyDefinition,
     PropertyType,
     effective_project_id_expr,
 )
 
+from ee.hogai.chat_agent.taxonomy.entities import resolve_entity_name
 from ee.hogai.chat_agent.taxonomy.format import enrich_props_with_descriptions
+from ee.hogai.chat_agent.taxonomy.session_properties import session_property_types
 from ee.hogai.chat_agent.taxonomy.tools import (
     ask_user_for_help,
     retrieve_action_properties,
@@ -140,6 +143,9 @@ class TaxonomyAgentToolkit:
         ]
         return entities
 
+    def _entity_not_found_message(self, entity: str) -> str:
+        return f"The entity {entity} does not exist in the taxonomy. You must use one of the following: {', '.join(self._entity_names)}."
+
     def _generate_properties_output(self, props: list[tuple[str, str | None, str | None]]) -> str:
         """
         Generate the output format for properties. Can be overridden by subclasses.
@@ -184,38 +190,25 @@ class TaxonomyAgentToolkit:
     ) -> dict[str, str]:
         """Map property name -> sanitized user-authored description from the team's property definitions.
 
-        Only the enterprise `PropertyDefinition` model carries a `description` field, so this is a
-        no-op on non-EE builds. Descriptions live only in Postgres and never influence which
-        properties are surfaced — the list still comes from ClickHouse / stored definitions. Runs a
-        single batched query.
+        Descriptions live only in Postgres and never influence which properties are surfaced — the
+        list still comes from ClickHouse / stored definitions. Runs a single batched query.
         """
-        if not EE_AVAILABLE or not names:
+        if not names:
             return {}
-
-        from ee.models.property_definition import (
-            EnterprisePropertyDefinition,  # noqa: PLC0415 — EE-only model, keep off the OSS import path
+        descriptions = get_property_descriptions(
+            project_id=self._team.project_id, type=property_type, names=names, group_type_index=group_type_index
         )
-
-        qs = (
-            EnterprisePropertyDefinition.objects.filter(team=self._team, type=property_type, name__in=names)
-            .exclude(description__isnull=True)
-            .exclude(description="")
-        )
-        if group_type_index is not None:
-            qs = qs.filter(group_type_index=group_type_index)
-        return {
-            name: sanitize_event_description(description)
-            for name, description in qs.values_list("name", "description")
-            if description
-        }
+        return {name: sanitize_event_description(description) for name, description in descriptions.items()}
 
     def retrieve_entity_properties(self, entity: str, max_properties: int = 500) -> str:
         """
         Retrieve properties for an entitiy like person, session, or one of the groups.
         """
 
-        if entity not in ("person", "session", *[g["group_type"] for g in self._groups]):
-            return f"Entity {entity} does not exist in the taxonomy."
+        resolved = resolve_entity_name(entity, self._entity_names)
+        if resolved is None:
+            return self._entity_not_found_message(entity)
+        entity = resolved
 
         truncated = False
         if entity == "person":
@@ -232,14 +225,7 @@ class TaxonomyAgentToolkit:
             props = self._enrich_props_with_descriptions("person", stored_props, stored_descriptions)
         elif entity == "session":
             # Session properties are not in the DB.
-            props = self._enrich_props_with_descriptions(
-                "session",
-                [
-                    (prop_name, prop["type"])
-                    for prop_name, prop in CORE_FILTER_DEFINITIONS_BY_GROUP["session_properties"].items()
-                    if prop.get("type") is not None
-                ],
-            )
+            props = self._enrich_props_with_descriptions("session", list(session_property_types().items()))
 
         else:
             group_type_index = next((g["group_type_index"] for g in self._groups if g["group_type"] == entity), None)
@@ -342,8 +328,8 @@ class TaxonomyAgentToolkit:
         """
         try:
             response, verbose_name = self._retrieve_event_or_action_taxonomy(event_name_or_action_id)
-        except Action.DoesNotExist:
-            project_actions = Action.objects.filter(team__project_id=self._team.project_id, deleted=False)
+        except ActionNotFound:
+            project_actions = list_actions(project_id=self._team.project_id)
             if not project_actions:
                 return "No actions exist in the project."
             return f"Action {event_name_or_action_id} does not exist in the taxonomy. Verify that the action ID is correct and try again."
@@ -427,9 +413,9 @@ class TaxonomyAgentToolkit:
         virtual_definition = get_virtual_property_definition("event_properties", property_name)
         property_definition: PropertyDefinitionOrVirtual
         try:
-            property_definition = PropertyDefinition.objects.get(
-                team=self._team, name=property_name, type=PropertyDefinition.Type.EVENT
-            )
+            property_definition = PropertyDefinition.objects.alias(
+                effective_project_id=effective_project_id_expr()
+            ).get(effective_project_id=self._team.project_id, name=property_name, type=PropertyDefinition.Type.EVENT)
         except PropertyDefinition.DoesNotExist:
             if virtual_definition is None:
                 return f"The property {property_name} does not exist in the taxonomy."
@@ -466,23 +452,20 @@ class TaxonomyAgentToolkit:
             sample_values = cast(list[str | int | float], DEFAULT_CHANNEL_TYPES.copy())
             sample_count = len(sample_values)
             is_str = True
-        elif (
-            property_name in CORE_FILTER_DEFINITIONS_BY_GROUP["session_properties"]
-            and "examples" in CORE_FILTER_DEFINITIONS_BY_GROUP["session_properties"][property_name]
-        ):
+        elif "examples" in CORE_FILTER_DEFINITIONS_BY_GROUP["session_properties"][property_name]:
             sample_values = CORE_FILTER_DEFINITIONS_BY_GROUP["session_properties"][property_name]["examples"]
             sample_count = None
-            is_str = (
-                CORE_FILTER_DEFINITIONS_BY_GROUP["session_properties"][property_name]["type"] == PropertyType.String
-            )
+            is_str = session_property_types().get(property_name) == PropertyType.String
         else:
             return f"Property values for {property_name} do not exist in the taxonomy for the session entity."
 
         return self._format_property_values(sample_values, sample_count, format_as_string=is_str)
 
     def retrieve_entity_property_values(self, entity: str, property_name: str) -> str:
-        if entity not in self._entity_names:
-            return f"The entity {entity} does not exist in the taxonomy. You must use one of the following: {', '.join(self._entity_names)}."
+        resolved = resolve_entity_name(entity, self._entity_names)
+        if resolved is None:
+            return self._entity_not_found_message(entity)
+        entity = resolved
 
         if entity == "session":
             return self._retrieve_session_properties(property_name)
@@ -516,8 +499,10 @@ class TaxonomyAgentToolkit:
             else:
                 prop_type = PropertyDefinition.Type.PERSON
                 group_type_index = None
-            property_definition = PropertyDefinition.objects.get(
-                team=self._team,
+            property_definition = PropertyDefinition.objects.alias(
+                effective_project_id=effective_project_id_expr()
+            ).get(
+                effective_project_id=self._team.project_id,
                 name=property_name,
                 type=prop_type,
                 group_type_index=group_type_index,

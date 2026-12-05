@@ -1,10 +1,16 @@
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 
+import pytest
 from posthog.test.base import BaseTest
 from unittest.mock import patch
 
+from django.db import connection, transaction
 from django.utils import timezone
+
+from posthog.models.team.team import Team
+from posthog.models.user import User
 
 from products.web_analytics.backend.achievements import tasks
 from products.web_analytics.backend.achievements.evaluators import EvalContext
@@ -18,11 +24,7 @@ class TestRecomputeTask(BaseTest):
             patch.object(tasks, "EVALUATORS", evaluators),
             patch.object(tasks, "streak_arm_for_user", return_value="daily-only"),
         ):
-            tasks.recompute_web_analytics_achievements(self.team.id, self.user.id)
-
-    def _run_team(self, evaluators: dict[str, Callable[[EvalContext], int]]) -> None:
-        with patch.object(tasks, "EVALUATORS", evaluators):
-            tasks.recompute_web_analytics_achievements(self.team.id, None)
+            tasks.recompute_web_analytics_achievements(self.team, self.user)
 
     def _progress(self, track_key: str) -> WebAnalyticsAchievementProgress:
         return WebAnalyticsAchievementProgress.objects.for_team(self.team.id).get(user=self.user, track_key=track_key)
@@ -47,45 +49,6 @@ class TestRecomputeTask(BaseTest):
         self._run_user(make_evaluators(loyal_days=loyal))
         self.assertEqual(calls["count"], 0)
         self.assertEqual(self._progress("loyalty").current_stage, 5)
-
-    def test_expensive_team_track_debounced_to_once_per_team_local_day(self) -> None:
-        WebAnalyticsAchievementProgress(
-            team=self.team,
-            user=None,
-            track_key="traffic",
-            current_stage=0,
-            progress_value=0,
-            state={},
-            last_computed_at=timezone.now(),
-        ).save()
-        calls = {"count": 0}
-
-        def pageviews(_ctx: EvalContext) -> int:
-            calls["count"] += 1
-            return 10_000
-
-        self._run_team(make_evaluators(cumulative_pageviews=pageviews))
-        self.assertEqual(calls["count"], 0)
-
-    def test_cheap_user_track_recomputes_intraday(self) -> None:
-        WebAnalyticsAchievementProgress(
-            team=self.team,
-            user=self.user,
-            track_key="loyalty",
-            current_stage=0,
-            progress_value=0,
-            state={},
-            last_computed_at=timezone.now(),
-        ).save()
-        calls = {"count": 0}
-
-        def loyal(_ctx: EvalContext) -> int:
-            calls["count"] += 1
-            return 10
-
-        self._run_user(make_evaluators(loyal_days=loyal))
-        self.assertEqual(calls["count"], 1)
-        self.assertEqual(self._progress("loyalty").current_stage, 1)
 
     def test_unlock_fires_best_effort_notification(self) -> None:
         with patch("posthoganalytics.feature_enabled", return_value=True):
@@ -134,7 +97,6 @@ class TestRecomputeTask(BaseTest):
             current_stage=1,
             progress_value=5,
             state={"pending_celebrations": [1], "unlocked_stages": {"1": yesterday.isoformat()}},
-            last_computed_at=yesterday,
         )
         progress.save()
 
@@ -155,5 +117,43 @@ class TestRecomputeTask(BaseTest):
             patch.object(tasks, "EVALUATORS", make_evaluators(loyal_days=lambda ctx: 50)),
             patch.object(tasks, "streak_arm_for_user", return_value="control"),
         ):
-            tasks.recompute_web_analytics_achievements(self.team.id, self.user.id)
+            tasks.recompute_web_analytics_achievements(self.team, self.user)
         self.assertFalse(WebAnalyticsAchievementProgress.objects.for_team(self.team.id).filter(user=self.user).exists())
+
+
+@pytest.mark.django_db(transaction=True)
+def test_user_recompute_skips_a_locked_progress_row_instead_of_waiting(team: Team, user: User) -> None:
+    locked_row = WebAnalyticsAchievementProgress(team=team, user=user, track_key="explorer")
+    locked_row.save()
+
+    def recompute() -> None:
+        tasks.recompute_web_analytics_achievements(team, user)
+
+    def recompute_on_another_connection() -> None:
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SET lock_timeout = '1s'")
+            recompute()
+        finally:
+            connection.close()
+
+    with (
+        patch.object(tasks, "EVALUATORS", make_evaluators(data_events=lambda ctx: 1, recordings_opened=lambda ctx: 1)),
+        patch.object(tasks, "streak_arm_for_user", return_value="daily-only"),
+    ):
+        with transaction.atomic():
+            WebAnalyticsAchievementProgress.objects.for_team(team.id).select_for_update().get(pk=locked_row.pk)
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                executor.submit(recompute_on_another_connection).result(timeout=10)
+
+        stages = dict(
+            WebAnalyticsAchievementProgress.objects.for_team(team.id)
+            .filter(user=user)
+            .values_list("track_key", "current_stage")
+        )
+        assert (stages["explorer"], stages["detective"]) == (0, 1)
+
+        recompute()
+
+    locked_row.refresh_from_db()
+    assert locked_row.current_stage == 1

@@ -13,6 +13,7 @@ import { NotFound } from 'lib/components/NotFound'
 import { PayGateMini } from 'lib/components/PayGateMini/PayGateMini'
 import { SupportedPlatforms } from 'lib/components/SupportedPlatforms/SupportedPlatforms'
 import { TimeSensitiveAuthenticationArea } from 'lib/components/TimeSensitiveAuthentication/TimeSensitiveAuthentication'
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { IconLink } from 'lib/lemon-ui/icons'
 import { LinkPrimitive } from 'lib/lemon-ui/Link'
 import {
@@ -35,6 +36,7 @@ import {
     TooltipContent,
     TooltipTrigger,
 } from 'lib/ui/quill'
+import { QuillSurfaceContext } from 'lib/ui/QuillSurface/quillSurfaceContext'
 import { getAccessControlDisabledReason } from 'lib/utils/accessControlUtils'
 import { inStorybookTestRunner } from 'lib/utils/dom'
 import { urls } from 'scenes/urls'
@@ -42,8 +44,11 @@ import { userLogic } from 'scenes/userLogic'
 
 import { ErrorBoundary } from '~/layout/ErrorBoundary'
 
+import { QuillSettingHeading } from './components/QuillSettingHeading'
+import { SettingSectionUnavailable } from './components/SettingSectionUnavailable'
 import { SearchResult, settingsLogic } from './settingsLogic'
-import { SettingLevelId, SettingsLogicProps } from './types'
+import { settingsNavTree } from './settingsNavTree'
+import { SettingLevelNames, SettingSection, SettingsLogicProps } from './types'
 
 export interface SettingOption {
     key: string
@@ -91,6 +96,7 @@ export function Settings({
         toggleGroupCollapse,
         navigateToSetting,
     } = useActions(settingsLogic(props))
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     // Tailwind `md` breakpoint (768px). Matches `screens.md` in common/tailwind/tailwind.config.js.
     const [isViewportCompact, setIsViewportCompact] = React.useState(() => {
@@ -153,8 +159,9 @@ export function Settings({
         return () => vv.removeEventListener('resize', update)
     }, [isCompact])
 
-    // Scroll the active item into view in the nav, on load and whenever the selected
-    // section changes. Delayed so any auto-expanded collapsible has finished animating.
+    // Scroll the active item into view in the nav, on load and whenever the selected section or the
+    // section list changes, since async sections can push it out of view. Delayed so any auto-expanded
+    // collapsible has finished animating.
     React.useEffect(() => {
         if (isSearching || !selectedSectionId) {
             return
@@ -165,15 +172,13 @@ export function Settings({
                 ?.scrollIntoView({ block: 'nearest' })
         }, 250)
         return () => clearTimeout(timer)
-    }, [selectedSectionId, isSearching])
+    }, [selectedSectionId, isSearching, filteredSections, filteredLevels])
 
-    // Environment and project settings don't require periodic re-authentication by default,
-    // so we avoid a needless re-authentication modal (see https://github.com/posthog/posthog/pull/22421).
-    // The exception is sections that opt in via `requiresReauthentication` — e.g. credential
-    // management — which prompt on navigation like user- and organization-level settings do.
-    const requiresReauthentication =
-        (selectedLevel !== 'environment' && selectedLevel !== 'project') || !!selectedSection?.requiresReauthentication
-    const AuthenticationAreaComponent = requiresReauthentication ? TimeSensitiveAuthenticationArea : React.Fragment
+    // Only organization settings prompt for re-authentication on navigation. Everywhere else the backend gates
+    // sensitive writes, and a write that fails for a stale session opens the re-auth modal and retries.
+    // See the `gating-sensitive-actions` skill.
+    const AuthenticationAreaComponent =
+        selectedLevel === 'organization' ? TimeSensitiveAuthenticationArea : React.Fragment
 
     const options: SettingOption[] = settingsInSidebar
         ? settings.map((s) => ({
@@ -189,16 +194,8 @@ export function Settings({
                   </OptionButton>
               ),
           }))
-        : filteredLevels.map((level) => {
-              const levelSections = filteredSections.filter((x) => x.level === level)
-              const isCollapsed = collapsedLevels[level]
-
-              // Separate danger zone sections (always rendered last)
-              const dangerZoneSections = levelSections.filter((s) => s.id.endsWith('-danger-zone'))
-              const nonDangerSections = levelSections.filter((s) => !s.id.endsWith('-danger-zone'))
-
-              // Build section option helper
-              const buildSectionOption = (section: (typeof levelSections)[0]): SettingOption => {
+        : settingsNavTree(filteredLevels, filteredSections).map(({ level, items }) => {
+              const buildSectionOption = (section: SettingSection): SettingOption => {
                   const { id, to, accessControl } = section
 
                   return {
@@ -233,49 +230,26 @@ export function Settings({
                   }
               }
 
-              // Build items in SETTINGS_MAP order, rendering groups when we first encounter them
-              const renderedGroups = new Set<string>()
-              const levelItems: SettingOption[] = [
-                  ...nonDangerSections.flatMap((section) => {
-                      // Ungrouped section - render directly
-                      if (!section.group) {
-                          return [buildSectionOption(section)]
-                      }
-
-                      // Grouped section - render entire group when we first see it
-                      if (renderedGroups.has(section.group)) {
-                          return [] // Already rendered this group
-                      }
-
-                      renderedGroups.add(section.group)
-                      const groupKey = `${level}-${section.group}`
-                      const isGroupCollapsed = collapsedGroups[groupKey]
-                      const sectionsInGroup = nonDangerSections.filter((s) => s.group === section.group)
-
-                      return [
-                          {
-                              key: groupKey,
-                              collapsible: {
-                                  label: section.group,
-                                  open: !isGroupCollapsed,
-                                  onOpenChange: () => toggleGroupCollapse(groupKey),
-                              },
-                              items: sectionsInGroup.map(buildSectionOption),
-                          },
-                      ]
-                  }),
-                  // Danger zone always at the bottom
-                  ...dangerZoneSections.map(buildSectionOption),
-              ]
-
               return {
                   key: level,
                   collapsible: {
                       label: SettingLevelNames[level],
-                      open: !isCollapsed,
+                      open: !collapsedLevels[level],
                       onOpenChange: () => toggleLevelCollapse(level),
                   },
-                  items: levelItems,
+                  items: items.map((item) =>
+                      item.kind === 'section'
+                          ? buildSectionOption(item.section)
+                          : {
+                                key: item.key,
+                                collapsible: {
+                                    label: item.label,
+                                    open: !collapsedGroups[item.key],
+                                    onOpenChange: () => toggleGroupCollapse(item.key),
+                                },
+                                items: item.sections.map(buildSectionOption),
+                            }
+                  ),
               }
           })
 
@@ -400,16 +374,19 @@ export function Settings({
                     isFullScene && !hideSections && !isCompact && 'pl-[calc(var(--settings-nav-width)+2rem)]'
                 )}
             >
-                <AuthenticationAreaComponent>
-                    <div className="space-y-2">
-                        {headerSlot}
-                        {sectionAccessDeniedReason ? (
-                            <AccessDenied reason={sectionAccessDeniedReason} />
-                        ) : (
-                            <SettingsRenderer {...props} handleLocally={handleLocally} />
-                        )}
-                    </div>
-                </AuthenticationAreaComponent>
+                {/* The organization re-authentication card wraps the settings, so it sits inside the quill surface too. */}
+                <QuillSurfaceContext.Provider value={todayRailNav}>
+                    <AuthenticationAreaComponent>
+                        <div className="space-y-2">
+                            {headerSlot}
+                            {sectionAccessDeniedReason ? (
+                                <AccessDenied reason={sectionAccessDeniedReason} />
+                            ) : (
+                                <SettingsRenderer {...props} handleLocally={handleLocally} />
+                            )}
+                        </div>
+                    </AuthenticationAreaComponent>
+                </QuillSurfaceContext.Provider>
             </div>
         </div>
     )
@@ -422,9 +399,11 @@ function SettingsRenderer(props: SettingsLogicProps & { handleLocally: boolean }
         selectedSection,
         selectedSectionId,
         selectedSetting,
+        unavailableSection,
     } = useValues(settingsLogic(props))
     const { selectSetting } = useActions(settingsLogic(props))
     const { user } = useValues(userLogic)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     const settingsInSidebar = !!selectedSetting && !!props.sectionId
 
@@ -435,8 +414,23 @@ function SettingsRenderer(props: SettingsLogicProps & { handleLocally: boolean }
             {settings.length ? (
                 settings.map((x, index) => (
                     <div key={`${x.id}-${index}`} className="relative last:mb-4">
-                        {!settingsInSidebar && x.title && (
-                            <h2 id={x.id} className="flex gap-2 items-center text-base font-semibold mb-0">
+                        {todayRailNav && (
+                            <QuillSettingHeading
+                                setting={x}
+                                showTitle={!settingsInSidebar}
+                                linkTo={
+                                    props.logicKey === 'settingsScene'
+                                        ? urls.settings(selectedSectionId ?? selectedLevel, x.id)
+                                        : undefined
+                                }
+                                onLinkClick={() => selectSetting(x.id)}
+                            />
+                        )}
+                        {!todayRailNav && !settingsInSidebar && x.title && (
+                            <h2
+                                id={x.id}
+                                className="flex gap-2 items-center text-base font-semibold mb-0 scroll-mt-[calc(var(--scene-layout-header-height)+var(--spacing)*4)]"
+                            >
                                 {x.title}
                                 {props.logicKey === 'settingsScene' && (
                                     <LemonButton
@@ -452,7 +446,7 @@ function SettingsRenderer(props: SettingsLogicProps & { handleLocally: boolean }
                                 {x.platformSupport && <SupportedPlatforms config={x.platformSupport} />}
                             </h2>
                         )}
-                        {x.description && (
+                        {!todayRailNav && x.description && (
                             <p className="max-w-160 text-sm text-secondary mb-4">
                                 {x.description}
                                 {x.docsUrl && (
@@ -469,6 +463,8 @@ function SettingsRenderer(props: SettingsLogicProps & { handleLocally: boolean }
                         <ErrorBoundary>{x.component}</ErrorBoundary>
                     </div>
                 ))
+            ) : unavailableSection ? (
+                <SettingSectionUnavailable section={unavailableSection} />
             ) : (
                 <NotFound object="setting" />
             )}
@@ -596,10 +592,3 @@ const OptionButton = ({
 
     return button
 }
-
-export const SettingLevelNames: Record<SettingLevelId, string> = {
-    environment: 'Environment',
-    project: 'Project',
-    organization: 'Organization',
-    user: 'Account',
-} as const

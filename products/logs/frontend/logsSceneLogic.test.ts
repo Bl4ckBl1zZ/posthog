@@ -5,6 +5,7 @@ import { useMocks } from '~/mocks/jest'
 import { initKeaTests } from '~/test/init'
 import { FilterLogicalOperator } from '~/types'
 
+import { LogsViewerGroupBy } from 'products/logs/frontend/components/LogsViewer/config/logsViewerConfigLogic'
 import {
     SERVICE_NAME_FILTER,
     SEVERITY_LEVEL_FILTER,
@@ -22,8 +23,25 @@ describe('logsSceneLogic', () => {
     const selectedServices = (): string[] =>
         facetSelection(logic.values.filters.filterGroup, SERVICE_NAME_FILTER).included
 
+    // The `slow123` view answers only when a test releases it, so a test can open another view meanwhile.
+    let releaseSlowView: () => void = () => {}
+
     beforeEach(async () => {
+        const slowViewAnswered = new Promise<void>((resolve) => {
+            releaseSlowView = resolve
+        })
         useMocks({
+            get: {
+                '/api/projects/:team_id/logs/views/:short_id/': async ({ params }) => {
+                    if (params.short_id === 'slow123') {
+                        await slowViewAnswered
+                        return [200, { short_id: 'slow123', name: 'Slow view', filters: { searchTerm: 'slow' } }]
+                    }
+                    return params.short_id === 'abc123'
+                        ? [200, { short_id: 'abc123', name: 'Checkout timeouts', filters: { searchTerm: 'timeout' } }]
+                        : [404, {}]
+                },
+            },
             post: {
                 '/api/environments/:team_id/logs/query/': () => [200, { results: [], maxExportableLogs: 5000 }],
                 '/api/environments/:team_id/logs/sparkline/': () => [200, []],
@@ -256,6 +274,80 @@ describe('logsSceneLogic', () => {
         })
     })
 
+    describe('savedView link', () => {
+        it('opens the saved view, keeps it in the link, and drops it when the link no longer names it', async () => {
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { savedView: 'abc123' })
+            }).toFinishAllListeners()
+
+            expect(logic.values.filters.searchTerm).toEqual('timeout')
+            expect(router.values.searchParams).toHaveProperty('savedView', 'abc123')
+            expect(logic.values.todayRecent).toEqual({
+                type: 'logs_view',
+                name: 'Checkout timeouts',
+                href: '/logs?savedView=abc123',
+            })
+
+            // The scene ignores URL changes until its own URL write has settled, which takes one macrotask.
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            await expectLogic(logic, () => {
+                router.actions.push('/logs')
+            }).toFinishAllListeners()
+
+            expect(logic.values.todayRecent).toBeNull()
+        })
+
+        it('ignores a savedView param that is not a saved view id', async () => {
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { savedView: '../../../../api/users/@me' })
+            }).toFinishAllListeners()
+
+            expect(logic.values.todayRecent).toBeNull()
+            expect(logic.values.filters.searchTerm).toEqual('')
+        })
+
+        it("restores the view's filters when its own link is opened again after an edit", async () => {
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { savedView: 'abc123' })
+            }).toFinishAllListeners()
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { savedView: 'abc123', searchTerm: 'edited' })
+            }).toFinishAllListeners()
+            expect(logic.values.filters.searchTerm).toEqual('edited')
+
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { savedView: 'abc123' })
+            }).toFinishAllListeners()
+
+            expect(logic.values.filters.searchTerm).toEqual('timeout')
+        })
+
+        it('keeps the filters a link carries over the saved view', async () => {
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { savedView: 'abc123', searchTerm: 'edited' })
+            }).toFinishAllListeners()
+
+            expect(logic.values.filters.searchTerm).toEqual('edited')
+            expect(logic.values.todayRecent?.name).toEqual('Checkout timeouts')
+        })
+
+        it('drops a slower response for a saved view the link no longer names', async () => {
+            router.actions.push('/logs', { savedView: 'slow123' })
+            await new Promise((resolve) => setTimeout(resolve, 0))
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { savedView: 'abc123' })
+            }).toDispatchActions(['applySavedView'])
+
+            releaseSlowView()
+            await expectLogic(logic).toFinishAllListeners()
+
+            expect(logic.values.filters.searchTerm).toEqual('timeout')
+            expect(logic.values.todayRecent?.name).toEqual('Checkout timeouts')
+        })
+    })
+
     describe('facetNameSearch URL sync', () => {
         it('parses facetNameSearch from URL', async () => {
             await expectLogic(logic, () => {
@@ -410,6 +502,122 @@ describe('logsSceneLogic', () => {
 
             await onAnomaliesTab()
             expect(router.values.searchParams).toHaveProperty('anomaliesService', 'checkout')
+        })
+    })
+
+    describe('groupBys URL sync', () => {
+        // The URL-sync guard clears on a macrotask (setTimeout(0)), so a write followed by a
+        // router push in the same tick would see the guard still set and skip re-parsing. Flush
+        // it between the two so each step exercises the real urlToAction path.
+        const flushUrlSyncGuard = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0))
+        const GROUP_BYS: LogsViewerGroupBy[] = [
+            { key: 'service.name', source: 'resource' },
+            { key: 'severity_level', source: 'column' },
+        ]
+
+        it('parses groupBys from the URL', async () => {
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { groupBys: JSON.stringify(GROUP_BYS) })
+            }).toFinishAllListeners()
+
+            expect(logic.values.groupBys).toEqual(GROUP_BYS)
+        })
+
+        it.each([
+            ['a dimension with no source', '[{"key":"only-a-key"}]'],
+            ['an empty key', '[{"key":"","source":"resource"}]'],
+            ['a column source the endpoint cannot group by', '[{"key":"service.name","source":"column"}]'],
+        ])('leaves the live grouping alone for %s', async (_name, param) => {
+            await expectLogic(logic, () => {
+                logic.actions.setGroupBys(GROUP_BYS)
+            }).toFinishAllListeners()
+            await flushUrlSyncGuard()
+
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { groupBys: param })
+            }).toFinishAllListeners()
+
+            expect(logic.values.groupBys).toEqual(GROUP_BYS)
+        })
+
+        it('drops duplicate dimensions from the URL', async () => {
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { groupBys: JSON.stringify([...GROUP_BYS, GROUP_BYS[0]]) })
+            }).toFinishAllListeners()
+
+            expect(logic.values.groupBys).toEqual(GROUP_BYS)
+        })
+
+        it('caps groupBys from the URL at the dimension limit', async () => {
+            const overCap: LogsViewerGroupBy[] = [
+                { key: 'a', source: 'resource' },
+                { key: 'b', source: 'resource' },
+                { key: 'c', source: 'resource' },
+                { key: 'd', source: 'resource' },
+                { key: 'e', source: 'resource' },
+            ]
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { groupBys: JSON.stringify(overCap) })
+            }).toFinishAllListeners()
+
+            expect(logic.values.groupBys).toEqual(overCap.slice(0, 4))
+        })
+
+        it('resets the grouping when the param is absent', async () => {
+            await expectLogic(logic, () => {
+                logic.actions.setGroupBys(GROUP_BYS)
+            }).toFinishAllListeners()
+            await flushUrlSyncGuard()
+
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', {})
+            }).toFinishAllListeners()
+
+            expect(logic.values.groupBys).toEqual([])
+        })
+
+        it('syncs the grouping to the URL and drops the param when empty', async () => {
+            await expectLogic(logic, () => {
+                logic.actions.setGroupBys(GROUP_BYS)
+            }).toFinishAllListeners()
+            expect(router.values.searchParams.groupBys).toEqual(GROUP_BYS)
+
+            await expectLogic(logic, () => {
+                logic.actions.setGroupBys([])
+            }).toFinishAllListeners()
+            expect(router.values.searchParams).not.toHaveProperty('groupBys')
+        })
+    })
+
+    describe('patterns compare URL sync', () => {
+        it.each([
+            ['the preceding baseline', 'preceding', true, 'preceding'],
+            ['the last-week baseline', 'lastWeek', true, 'lastWeek'],
+            ['an unrecognised baseline leaves compare off', 'nonsense', false, 'preceding'],
+        ])('applies compare from the URL: %s', async (_, urlValue, expectedEnabled, expectedBaseline) => {
+            await expectLogic(logic, () => {
+                router.actions.push('/logs', { compare: urlValue })
+            }).toFinishAllListeners()
+
+            expect(logic.values.compareEnabled).toEqual(expectedEnabled)
+            expect(logic.values.baselineMode).toEqual(expectedBaseline)
+        })
+
+        it('writes the baseline while compare is on and drops the param when it is off', async () => {
+            await expectLogic(logic, () => {
+                logic.actions.setCompareEnabled(true)
+            }).toFinishAllListeners()
+            expect(router.values.searchParams.compare).toEqual('preceding')
+
+            await expectLogic(logic, () => {
+                logic.actions.setBaselineMode('lastWeek')
+            }).toFinishAllListeners()
+            expect(router.values.searchParams.compare).toEqual('lastWeek')
+
+            await expectLogic(logic, () => {
+                logic.actions.setCompareEnabled(false)
+            }).toFinishAllListeners()
+            expect(router.values.searchParams).not.toHaveProperty('compare')
         })
     })
 })

@@ -1,9 +1,10 @@
-import { MakeLogicType, actions, afterMount, kea, listeners, path, reducers, selectors } from 'kea'
+import { MakeLogicType, actions, afterMount, connect, kea, listeners, path, reducers, selectors } from 'kea'
 import { loaders } from 'kea-loaders'
 import { actionToUrl, combineUrl, router, urlToAction } from 'kea-router'
+import { subscriptions } from 'kea-subscriptions'
+import posthog from 'posthog-js'
 
 import api from 'lib/api'
-import { dateFilterToText } from 'lib/utils/dateFilters'
 import {
     type IntervalOption,
     buildBucketKeys,
@@ -17,25 +18,21 @@ import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 
 import {
-    MCPToolCategoryCountItem,
-    MCPToolCategoryItem,
     MCPToolQualityDailyStatItem,
     MCPToolQualityRowItem,
     MCPToolQualityRowsQueryResponse,
+    MCPToolQualitySortColumn,
+    MCPToolQualityTotals,
     NodeKind,
 } from '~/queries/schema/schema-general'
 import { IntervalType } from '~/types'
 
-export interface CategoryCount {
-    category: string
-    calls: number
-}
-
-export interface ScopeShare {
-    inScope: number
-    total: number
-    pct: number | null
-}
+import type { MCPDetailDrawerPosition } from './components/MCPDetailDrawer'
+import {
+    type MCPSharedQueryFilters,
+    mcpAnalyticsFiltersLogic,
+    writeSharedFilterParams,
+} from './mcpAnalyticsFiltersLogic'
 
 export type SortDirection = 'ASC' | 'DESC'
 
@@ -55,9 +52,18 @@ interface ToolRowsPage extends MCPToolQualityRowsQueryResponse {
 
 // Carry the selected window across navigation as date_from / date_to, plus the grouping interval
 // when one is pinned, mirroring the tab's actionToUrl. Only set them when present so a cleared range
-// and an auto interval stay out of the URL.
-export function mcpDateSearchParams(dateFilter: DateFilter, interval?: IntervalType | null): Record<string, string> {
-    const params: Record<string, string> = {}
+// and an auto interval stay out of the URL. `properties` and `filter_test_accounts` ride along
+// straight off the current URL, since mcpAnalyticsFiltersLogic's actionToUrl already keeps them
+// there, so a link between tabs never re-encodes them from state and risks drifting from what's applied.
+export function mcpDateSearchParams(dateFilter: DateFilter, interval?: IntervalType | null): Record<string, any> {
+    const { properties, filter_test_accounts } = router.values.currentLocation.searchParams
+    const params: Record<string, any> = {}
+    if (properties !== undefined) {
+        params.properties = properties
+    }
+    if (filter_test_accounts !== undefined) {
+        params.filter_test_accounts = filter_test_accounts
+    }
     if (dateFilter.dateFrom) {
         params.date_from = dateFilter.dateFrom
     }
@@ -70,19 +76,35 @@ export function mcpDateSearchParams(dateFilter: DateFilter, interval?: IntervalT
     return params
 }
 
+function mcpToolNavigationParams(dateFilter: DateFilter, interval?: IntervalType | null): Record<string, any> {
+    const { properties, filter_test_accounts } = router.values.currentLocation.searchParams
+    return {
+        ...mcpDateSearchParams(dateFilter, interval),
+        ...(properties !== undefined ? { properties } : {}),
+        ...(filter_test_accounts !== undefined ? { filter_test_accounts } : {}),
+    }
+}
+
 // Link from the Tool quality tab to an individual tool's report, keeping the date filter and pinned
 // interval so the tool page opens on the same window and granularity.
 export function mcpToolReportUrl(tool: string, dateFilter: DateFilter, interval?: IntervalType | null): string {
-    return combineUrl(urls.mcpAnalyticsTool(tool), mcpDateSearchParams(dateFilter, interval)).url
+    return combineUrl(urls.mcpAnalyticsTool(tool), mcpToolNavigationParams(dateFilter, interval)).url
 }
 
-// Link back from a tool report to the Tool quality tab, restoring the date filter and interval.
-export function mcpToolQualityUrlWithDates(dateFilter: DateFilter, interval?: IntervalType | null): string {
-    return combineUrl(urls.mcpAnalyticsToolQuality(), mcpDateSearchParams(dateFilter, interval)).url
+// Link to the Tool quality tab that restores the date filter, the interval and, optionally, a table sort.
+export function mcpToolQualityUrlWithDates(
+    dateFilter: DateFilter,
+    interval?: IntervalType | null,
+    sort?: SortState
+): string {
+    return combineUrl(urls.mcpAnalyticsToolQuality(), {
+        ...mcpToolNavigationParams(dateFilter, interval),
+        ...(sort ? sortSearchParams(sort) : {}),
+    }).url
 }
 
 export type ToolQualityRow = MCPToolQualityRowItem
-export type ToolQualitySortColumn = Exclude<keyof ToolQualityRow, 'tool' | 'errors' | 'first_seen'>
+export type ToolQualitySortColumn = MCPToolQualitySortColumn
 
 export interface DailyToolStat {
     day: string
@@ -97,14 +119,45 @@ export interface DailyChartData {
     labels: string[]
     calls: number[]
     errors: number[]
+    errorRate: number[]
     successRate: number[]
     p50: number[]
     p95: number[]
     p99: number[]
 }
 
-const DEFAULT_DATE_FILTER: DateFilter = { dateFrom: '-7d', dateTo: null }
+export const TOOL_QUALITY_DEFAULT_DATE_FILTER: DateFilter = { dateFrom: '-7d', dateTo: null }
 const DEFAULT_SORT: SortState = { column: 'total_calls', direction: 'DESC' }
+
+// A Record so a new sort column fails to compile until the URL parser accepts it.
+const SORT_COLUMNS: Record<ToolQualitySortColumn, true> = {
+    total_calls: true,
+    error_rate_pct: true,
+    p50_duration_ms: true,
+    p95_duration_ms: true,
+    p99_duration_ms: true,
+    users: true,
+    sessions: true,
+    last_seen: true,
+    trend_score: true,
+}
+
+function isDefaultSort(sort: SortState): boolean {
+    return sort.column === DEFAULT_SORT.column && sort.direction === DEFAULT_SORT.direction
+}
+
+// pinned: `sort` and `sort_direction` URL params. The dashboard's slowest-tools card links to them.
+export function sortSearchParams(sort: SortState): Record<string, string> {
+    return isDefaultSort(sort) ? {} : { sort: sort.column, sort_direction: sort.direction }
+}
+
+function parseSortParams(searchParams: Record<string, any>): SortState {
+    const { sort, sort_direction } = searchParams
+    if (typeof sort !== 'string' || !Object.hasOwn(SORT_COLUMNS, sort)) {
+        return DEFAULT_SORT
+    }
+    return { column: sort as ToolQualitySortColumn, direction: sort_direction === 'ASC' ? 'ASC' : 'DESC' }
+}
 export const TOOL_QUALITY_PAGE_SIZE = 50
 
 // Pivot per-bucket rows onto the full set of interval buckets spanning the selected window:
@@ -120,6 +173,7 @@ export function buildDailyChartData(dailyStats: DailyToolStat[], bucketKeys: str
         labels: bucketKeys,
         calls: rows.map((r) => r?.calls ?? 0),
         errors: rows.map((r) => r?.errors ?? 0),
+        errorRate: rows.map((r) => (r && r.calls ? (r.errors / r.calls) * 100 : NaN)),
         successRate: rows.map((r) => (r && r.calls ? ((r.calls - r.errors) / r.calls) * 100 : NaN)),
         p50: rows.map((r) => (r ? r.p50 : NaN)),
         p95: rows.map((r) => (r ? r.p95 : NaN)),
@@ -129,64 +183,35 @@ export function buildDailyChartData(dailyStats: DailyToolStat[], bucketKeys: str
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface mcpAnalyticsToolQualityLogicValues {
-    availableCategories: string[]
-    availableCategoriesLoading: boolean
-    categoryCounts: CategoryCount[]
-    categoryCountsLoading: boolean
+    sharedQueryFilters: MCPSharedQueryFilters // mcpAnalyticsFiltersLogic
     dailyChartData: DailyChartData
     dailyStats: DailyToolStat[]
     dailyStatsLoading: boolean
+    dailyTotals: MCPToolQualityTotals | null
     dateFilter: DateFilter
-    dateRangeLabel: string
     incompleteTail: boolean
     interval: IntervalType
     intervalOptions: IntervalOption[]
     loadedToolQualityPageIndex: number
+    nextTool: string | null
     pinnedInterval: IntervalType | null
-    scopeShare: ScopeShare
+    previousTool: string | null
     searchTerm: string
-    selectedCategories: string[]
     selectedTool: string | null
+    selectedToolPosition: MCPDetailDrawerPosition | null
     toolQualityPageIndex: number
     toolQualitySort: SortState
     toolRows: MCPToolQualityRowItem[]
+    toolRowsLoadFailed: boolean
     toolRowsPage: ToolRowsPage | null
     toolRowsPageLoading: boolean
+    toolRowsPreviousTotalSessions: number
     toolRowsTotalCount: number
+    toolRowsTotalSessions: number
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface mcpAnalyticsToolQualityLogicActions {
-    loadAvailableCategories: () => any
-    loadAvailableCategoriesFailure: (
-        error: string,
-        errorObject?: any
-    ) => {
-        error: string
-        errorObject?: any
-    }
-    loadAvailableCategoriesSuccess: (
-        availableCategories: string[],
-        payload?: any
-    ) => {
-        availableCategories: string[]
-        payload?: any
-    }
-    loadCategoryCounts: () => any
-    loadCategoryCountsFailure: (
-        error: string,
-        errorObject?: any
-    ) => {
-        error: string
-        errorObject?: any
-    }
-    loadCategoryCountsSuccess: (
-        categoryCounts: CategoryCount[],
-        payload?: any
-    ) => {
-        categoryCounts: CategoryCount[]
-        payload?: any
-    }
     loadDailyStats: (_: void) => void
     loadDailyStatsFailure: (
         error: string,
@@ -217,8 +242,17 @@ export interface mcpAnalyticsToolQualityLogicActions {
         toolRowsPage: ToolRowsPage
         payload?: void
     }
+    openToolDrawer: (tool: string) => {
+        tool: string
+    }
     reloadAll: () => {
         value: true
+    }
+    reloadForSharedFilters: () => {
+        value: true
+    }
+    setDailyTotals: (totals: MCPToolQualityTotals | null) => {
+        totals: MCPToolQualityTotals | null
     }
     setDateFilter: (
         dateFrom: string | null,
@@ -233,9 +267,6 @@ export interface mcpAnalyticsToolQualityLogicActions {
     setSearchTerm: (searchTerm: string) => {
         searchTerm: string
     }
-    setSelectedCategories: (categories: string[]) => {
-        categories: string[]
-    }
     setSelectedTool: (tool: string | null) => {
         tool: string | null
     }
@@ -246,7 +277,7 @@ export interface mcpAnalyticsToolQualityLogicActions {
         column: ToolQualitySortColumn,
         direction: SortDirection
     ) => {
-        column: ToolQualitySortColumn
+        column: MCPToolQualitySortColumn
         direction: SortDirection
     }
 }
@@ -254,13 +285,25 @@ export interface mcpAnalyticsToolQualityLogicActions {
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface mcpAnalyticsToolQualityLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
-        dateRangeLabel: (dateFilter: DateFilter) => string
+        selectedToolPosition: (
+            toolRows: MCPToolQualityRowItem[],
+            selectedTool: string | null
+        ) => MCPDetailDrawerPosition | null
+        previousTool: (
+            toolRows: MCPToolQualityRowItem[],
+            selectedToolPosition: MCPDetailDrawerPosition | null
+        ) => string | null
+        nextTool: (
+            toolRows: MCPToolQualityRowItem[],
+            selectedToolPosition: MCPDetailDrawerPosition | null
+        ) => string | null
         intervalOptions: (dateFilter: DateFilter, timezone: string) => IntervalOption[]
         interval: (dateFilter: DateFilter, pinnedInterval: IntervalType | null, timezone: string) => IntervalType
-        scopeShare: (categoryCounts: CategoryCount[], selectedCategories: string[]) => ScopeShare
         loadedToolQualityPageIndex: (toolRowsPage: ToolRowsPage | null) => number
         toolRows: (toolRowsPage: ToolRowsPage | null) => MCPToolQualityRowItem[]
         toolRowsTotalCount: (toolRowsPage: ToolRowsPage | null) => number
+        toolRowsTotalSessions: (toolRowsPage: ToolRowsPage | null) => number
+        toolRowsPreviousTotalSessions: (toolRowsPage: ToolRowsPage | null) => number
         dailyChartData: (
             dailyStats: DailyToolStat[],
             dateFilter: DateFilter,
@@ -281,15 +324,21 @@ export type mcpAnalyticsToolQualityLogicType = MakeLogicType<
 export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType>([
     path(['products', 'mcp_analytics', 'frontend', 'mcpAnalyticsToolQualityLogic']),
 
+    connect(() => ({
+        values: [mcpAnalyticsFiltersLogic, ['queryFilters as sharedQueryFilters']],
+    })),
+
     actions({
         setToolQualitySort: (column: ToolQualitySortColumn, direction: SortDirection) => ({ column, direction }),
         setToolQualityPageIndex: (pageIndex: number) => ({ pageIndex }),
         setDateFilter: (dateFrom: string | null, dateTo: string | null) => ({ dateFrom, dateTo }),
         setPinnedInterval: (interval: IntervalType | null) => ({ interval }),
-        setSelectedCategories: (categories: string[]) => ({ categories }),
         setSelectedTool: (tool: string | null) => ({ tool }),
+        openToolDrawer: (tool: string) => ({ tool }),
         setSearchTerm: (searchTerm: string) => ({ searchTerm }),
+        setDailyTotals: (totals: MCPToolQualityTotals | null) => ({ totals }),
         reloadAll: true,
+        reloadForSharedFilters: true,
     }),
 
     reducers({
@@ -300,7 +349,7 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
             },
         ],
         dateFilter: [
-            DEFAULT_DATE_FILTER,
+            TOOL_QUALITY_DEFAULT_DATE_FILTER,
             {
                 setDateFilter: (_, { dateFrom, dateTo }): DateFilter => ({ dateFrom, dateTo }),
             },
@@ -312,12 +361,6 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
             null as IntervalType | null,
             {
                 setPinnedInterval: (_, { interval }): IntervalType | null => interval,
-            },
-        ],
-        selectedCategories: [
-            [] as string[],
-            {
-                setSelectedCategories: (_, { categories }): string[] => categories,
             },
         ],
         selectedTool: [
@@ -332,6 +375,12 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
                 setSearchTerm: (_, { searchTerm }): string => searchTerm,
             },
         ],
+        dailyTotals: [
+            null as MCPToolQualityTotals | null,
+            {
+                setDailyTotals: (_, { totals }): MCPToolQualityTotals | null => totals,
+            },
+        ],
         toolQualityPageIndex: [
             0,
             {
@@ -340,50 +389,35 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
         ],
     }),
 
-    loaders(({ values }) => ({
-        availableCategories: [
-            [] as string[],
-            {
-                loadAvailableCategories: async (): Promise<string[]> => {
-                    // Fixed 30-day window so the scope selector lists every category regardless of the tab filter.
-                    const response = (await api.query({
-                        kind: NodeKind.MCPToolCategoriesQuery,
-                        dateRange: { date_from: '-30d' },
-                    })) as { results?: MCPToolCategoryItem[] }
-                    return (response.results ?? []).map((r) => r.category).filter(Boolean)
-                },
-            },
-        ],
-        categoryCounts: [
-            [] as CategoryCount[],
-            {
-                loadCategoryCounts: async (): Promise<CategoryCount[]> => {
-                    const response = (await api.query({
-                        kind: NodeKind.MCPToolCategoryCountsQuery,
-                        dateRange: { date_from: values.dateFilter.dateFrom, date_to: values.dateFilter.dateTo },
-                    })) as { results?: MCPToolCategoryCountItem[] }
-                    return (response.results ?? []).map((r) => ({ category: r.category, calls: r.calls }))
-                },
-            },
-        ],
+    loaders(({ values, actions }) => ({
         toolRowsPage: [
             null as ToolRowsPage | null,
             {
                 loadToolRowsPage: async (_: void, breakpoint): Promise<ToolRowsPage> => {
                     await breakpoint(300)
                     const pageIndex = values.toolQualityPageIndex
-                    const response = (await api.query({
-                        kind: NodeKind.MCPToolQualityRowsQuery,
-                        dateRange: { date_from: values.dateFilter.dateFrom, date_to: values.dateFilter.dateTo },
-                        categories: values.selectedCategories,
-                        search: values.searchTerm,
-                        sortColumn: values.toolQualitySort.column,
-                        sortDirection: values.toolQualitySort.direction,
-                        limit: TOOL_QUALITY_PAGE_SIZE,
-                        offset: pageIndex * TOOL_QUALITY_PAGE_SIZE,
-                    })) as MCPToolQualityRowsQueryResponse
+                    const response = (await api
+                        .query({
+                            kind: NodeKind.MCPToolQualityRowsQuery,
+                            dateRange: { date_from: values.dateFilter.dateFrom, date_to: values.dateFilter.dateTo },
+                            search: values.searchTerm,
+                            includeBuckets: true,
+                            interval: values.interval,
+                            sortColumn: values.toolQualitySort.column,
+                            sortDirection: values.toolQualitySort.direction,
+                            limit: TOOL_QUALITY_PAGE_SIZE,
+                            offset: pageIndex * TOOL_QUALITY_PAGE_SIZE,
+                            ...values.sharedQueryFilters,
+                        })
+                        // kea-loaders dispatches a failure even from a request a newer one replaced.
+                        .catch((error) => {
+                            breakpoint()
+                            throw error
+                        })) as MCPToolQualityRowsQueryResponse
                     breakpoint()
-                    return { ...response, pageIndex }
+                    // Load more appends each page to the rows already on screen.
+                    const previous = pageIndex > 0 ? (values.toolRowsPage?.results ?? []) : []
+                    return { ...response, results: [...previous, ...response.results], pageIndex }
                 },
             },
         ],
@@ -396,10 +430,12 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
                         kind: NodeKind.MCPToolQualityDailyStatsQuery,
                         dateRange: { date_from: values.dateFilter.dateFrom, date_to: values.dateFilter.dateTo },
                         interval: values.interval,
-                        categories: values.selectedCategories,
-                        ...(values.selectedTool ? { toolName: values.selectedTool } : {}),
-                    })) as { results?: MCPToolQualityDailyStatItem[] }
+                        includeTotals: true,
+                        search: values.searchTerm,
+                        ...values.sharedQueryFilters,
+                    })) as { results?: MCPToolQualityDailyStatItem[]; totals?: MCPToolQualityTotals }
                     breakpoint()
+                    actions.setDailyTotals(response.totals ?? null)
                     return (response.results ?? []).map((r) => ({
                         day: r.day,
                         calls: r.calls,
@@ -413,13 +449,37 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
         ],
     })),
 
+    reducers({
+        // A failed request drops the rows on screen, because they answered an earlier filter or page.
+        toolRowsPage: {
+            loadToolRowsPageFailure: (): ToolRowsPage | null => null,
+        },
+        toolRowsLoadFailed: [
+            false,
+            {
+                loadToolRowsPage: () => false,
+                loadToolRowsPageFailure: () => true,
+            },
+        ],
+    }),
+
     selectors({
-        // Human-readable label for the active window (e.g. "Last 7 days"), used by
-        // the scope-share headline so it never falls out of sync with the filter.
-        dateRangeLabel: [
-            (s) => [s.dateFilter],
-            (dateFilter: DateFilter): string =>
-                dateFilterToText(dateFilter.dateFrom, dateFilter.dateTo, 'the selected range') ?? 'the selected range',
+        selectedToolPosition: [
+            (s) => [s.toolRows, s.selectedTool],
+            (toolRows: MCPToolQualityRowItem[], selectedTool: string | null): MCPDetailDrawerPosition | null => {
+                const index = selectedTool ? toolRows.findIndex((row) => row.tool === selectedTool) : -1
+                return index >= 0 ? { index, total: toolRows.length } : null
+            },
+        ],
+        previousTool: [
+            (s) => [s.toolRows, s.selectedToolPosition],
+            (toolRows: MCPToolQualityRowItem[], position: MCPDetailDrawerPosition | null): string | null =>
+                position && position.index > 0 ? toolRows[position.index - 1].tool : null,
+        ],
+        nextTool: [
+            (s) => [s.toolRows, s.selectedToolPosition],
+            (toolRows: MCPToolQualityRowItem[], position: MCPDetailDrawerPosition | null): string | null =>
+                position && position.index < toolRows.length - 1 ? toolRows[position.index + 1].tool : null,
         ],
         intervalOptions: [
             (s) => [s.dateFilter, teamLogic.selectors.timezone],
@@ -434,17 +494,6 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
             (dateFilter: DateFilter, pinnedInterval: IntervalType | null, timezone: string): IntervalType =>
                 resolveInterval(dateFilter.dateFrom, dateFilter.dateTo, timezone, pinnedInterval),
         ],
-        scopeShare: [
-            (s) => [s.categoryCounts, s.selectedCategories],
-            (categoryCounts: CategoryCount[], selectedCategories: string[]): ScopeShare => {
-                const total = categoryCounts.reduce((acc, row) => acc + row.calls, 0)
-                const selected = new Set(selectedCategories)
-                const inScope = categoryCounts
-                    .filter((row) => selected.has(row.category))
-                    .reduce((acc, row) => acc + row.calls, 0)
-                return { inScope, total, pct: total > 0 ? (inScope / total) * 100 : null }
-            },
-        ],
         loadedToolQualityPageIndex: [
             (s) => [s.toolRowsPage],
             (toolRowsPage: ToolRowsPage | null): number => toolRowsPage?.pageIndex ?? 0,
@@ -456,6 +505,14 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
         toolRowsTotalCount: [
             (s) => [s.toolRowsPage],
             (toolRowsPage: ToolRowsPage | null): number => toolRowsPage?.totalCount ?? 0,
+        ],
+        toolRowsTotalSessions: [
+            (s) => [s.toolRowsPage],
+            (toolRowsPage: ToolRowsPage | null): number => toolRowsPage?.totalSessions ?? 0,
+        ],
+        toolRowsPreviousTotalSessions: [
+            (s) => [s.toolRowsPage],
+            (toolRowsPage: ToolRowsPage | null): number => toolRowsPage?.previousTotalSessions ?? 0,
         ],
         dailyChartData: [
             (s) => [s.dailyStats, s.dateFilter, s.interval, teamLogic.selectors.timezone],
@@ -486,29 +543,26 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
                 actions.setToolQualityPageIndex(0)
             }
         }
-        const loadUnscopedDailyStats = (): void => {
-            if (values.selectedTool) {
-                actions.setSelectedTool(null)
-            } else {
-                actions.loadDailyStats()
-            }
-        }
 
         return {
+            openToolDrawer: ({ tool }) => {
+                posthog.capture('mcp analytics drawer opened', { list: 'tool quality' })
+                actions.setSelectedTool(tool)
+            },
             setDateFilter: () => {
                 loadFirstToolPage()
-                loadUnscopedDailyStats()
-                actions.loadCategoryCounts()
+                actions.loadDailyStats()
             },
-            setSelectedCategories: () => {
+            reloadForSharedFilters: () => {
                 loadFirstToolPage()
-                loadUnscopedDailyStats()
+                actions.loadDailyStats()
             },
             setToolQualitySort: () => {
                 loadFirstToolPage()
             },
             setSearchTerm: () => {
                 loadFirstToolPage()
+                actions.loadDailyStats()
             },
             setToolQualityPageIndex: () => {
                 actions.loadToolRowsPage()
@@ -517,10 +571,7 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
                 actions.loadDailyStats()
             },
             reloadAll: () => {
-                actions.loadToolRowsPage()
-                actions.loadDailyStats()
-            },
-            setSelectedTool: () => {
+                loadFirstToolPage()
                 actions.loadDailyStats()
             },
             loadToolRowsPageSuccess: ({ toolRowsPage }) => {
@@ -531,20 +582,22 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
         }
     }),
 
+    // The shared filters change from the filter bar, URL hydration, or the team's test-account default,
+    // so react to the value rather than to any one action.
+    subscriptions(({ actions }) => ({
+        sharedQueryFilters: (_: MCPSharedQueryFilters, previous: MCPSharedQueryFilters | undefined) => {
+            if (previous) {
+                actions.reloadForSharedFilters()
+            }
+        },
+    })),
+
     actionToUrl(({ values }) => {
         const syncUrl = (): [string, Record<string, any>, Record<string, any>, { replace: boolean }] => {
             const { currentLocation } = router.values
             const searchParams = { ...currentLocation.searchParams }
-            if (values.selectedTool) {
-                searchParams.tool = values.selectedTool
-            } else {
-                delete searchParams.tool
-            }
-            if (values.selectedCategories.length > 0) {
-                searchParams.categories = values.selectedCategories
-            } else {
-                delete searchParams.categories
-            }
+            // The open drawer stays out of the URL, so landing on the tab never reopens a tool.
+            delete searchParams.tool
             if (values.dateFilter.dateFrom) {
                 searchParams.date_from = values.dateFilter.dateFrom
             } else {
@@ -560,30 +613,22 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
             } else {
                 delete searchParams.interval
             }
+            // A shared filter change clears the selected tool before the filter logic writes its own URL params.
+            writeSharedFilterParams(searchParams, mcpAnalyticsFiltersLogic.values)
+            delete searchParams.sort
+            delete searchParams.sort_direction
+            Object.assign(searchParams, sortSearchParams(values.toolQualitySort))
             return [currentLocation.pathname, searchParams, currentLocation.hashParams, { replace: true }]
         }
         return {
-            setSelectedTool: syncUrl,
             setDateFilter: syncUrl,
             setPinnedInterval: syncUrl,
-            setSelectedCategories: syncUrl,
+            setToolQualitySort: syncUrl,
         }
     }),
 
     urlToAction(({ actions, values }) => ({
         [urls.mcpAnalyticsToolQuality()]: (_, searchParams) => {
-            const tool = typeof searchParams.tool === 'string' && searchParams.tool ? searchParams.tool : null
-            if (tool !== values.selectedTool) {
-                actions.setSelectedTool(tool)
-            }
-            const categories = Array.isArray(searchParams.categories)
-                ? searchParams.categories.map(String)
-                : typeof searchParams.categories === 'string' && searchParams.categories
-                  ? [searchParams.categories]
-                  : []
-            if (JSON.stringify(categories) !== JSON.stringify(values.selectedCategories)) {
-                actions.setSelectedCategories(categories)
-            }
             const dateFrom =
                 typeof searchParams.date_from === 'string' ? searchParams.date_from : values.dateFilter.dateFrom
             const dateTo = typeof searchParams.date_to === 'string' ? searchParams.date_to : null
@@ -594,12 +639,14 @@ export const mcpAnalyticsToolQualityLogic = kea<mcpAnalyticsToolQualityLogicType
             if (interval !== values.pinnedInterval) {
                 actions.setPinnedInterval(interval)
             }
+            const sort = parseSortParams(searchParams)
+            if (sort.column !== values.toolQualitySort.column || sort.direction !== values.toolQualitySort.direction) {
+                actions.setToolQualitySort(sort.column, sort.direction)
+            }
         },
     })),
 
     afterMount(({ actions }) => {
-        actions.loadAvailableCategories()
-        actions.loadCategoryCounts()
         actions.loadToolRowsPage()
         actions.loadDailyStats()
     }),

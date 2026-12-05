@@ -1,6 +1,7 @@
 import json
+import hashlib
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import (
     APIBaseTest,
     ClickhouseTestMixin,
@@ -14,7 +15,9 @@ from unittest import mock
 from unittest.mock import patch
 
 from django.conf import settings
+from django.test import SimpleTestCase
 
+from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
 from parameterized import parameterized
 from rest_framework import status
 
@@ -27,35 +30,152 @@ from posthog.schema import (
     HogQLAutocomplete,
     HogQLPropertyFilter,
     HogQLQuery,
+    HogQLQueryResponse,
     PersonPropertyFilter,
     PropertyOperator,
+    QueryScanAnalysis,
+    QueryScanFindingKind,
+    QueryStatus,
 )
 
 from posthog.hogql.constants import LimitContext
+from posthog.hogql.database.database import (
+    NO_PRODUCT_ACCESS_LABEL_VALUE,
+    PRODUCT_ACCESS_QUERY_STATUS_LABEL_PREFIX,
+    SHARED_LINK_QUERY_STATUS_LABEL_PREFIX,
+)
 
 from posthog.api.query import (
+    CONCURRENCY_LIMIT_RETRY_AFTER_SECONDS,
     CONCURRENCY_LIMIT_USER_MESSAGE,
     MANAGED_WAREHOUSE_QUERY_UNAVAILABLE_CODE,
     MANAGED_WAREHOUSE_QUERY_UNAVAILABLE_MESSAGE,
+    set_query_id_on_span,
 )
 from posthog.api.services.query import process_query_dict, process_query_model
 from posthog.clickhouse.client import sync_execute
 from posthog.clickhouse.client.limit import ConcurrencyLimitExceeded
 from posthog.clickhouse.query_tagging import Product, QueryTags
+from posthog.constants import AvailableFeature
+from posthog.errors import InternalCHQueryError
 from posthog.event_usage import EventSource
-from posthog.exceptions import ClickHouseQueryTimeOut
+from posthog.exceptions import APIQueriesBudgetExceeded, ClickHouseQueryTimeOut, ClickHouseUDFTimeOut
 from posthog.llm.completions import OpenAICompletion
-from posthog.models.utils import UUIDT
+from posthog.models import OrganizationMembership, PersonalAPIKey
+from posthog.models.sharing_configuration import SharingConfiguration
+from posthog.models.utils import UUIDT, generate_random_token_personal, hash_key_value
+from posthog.query_scan.findings import FindingCause, build_warning
+from posthog.query_scan.flag import QueryScanFlag, QueryScanMode
+from posthog.query_scan.test.slots import stored_slot
 
+from products.access_control.backend.models.access_control import AccessControl
+from products.dashboards.backend.models.dashboard import Dashboard
+from products.dashboards.backend.models.dashboard_tile import DashboardTile
 from products.event_definitions.backend.models.property_definition import PropertyDefinition, PropertyType
-from products.managed_warehouse.backend.facade.query_labels import MANAGED_WAREHOUSE_QUERY_STATUS_LABEL_PREFIX
-from products.product_analytics.backend.facade.models import InsightVariable
+from products.experiments.backend.facade.warehouse_native_access import WAREHOUSE_NATIVE_QUERY_STATUS_LABEL_PREFIX
+from products.managed_warehouse.backend.facade.query_labels import (
+    MANAGED_TRINO_RAW_QUERY_STATUS_LABEL,
+    MANAGED_WAREHOUSE_QUERY_STATUS_LABEL_PREFIX,
+)
+from products.product_analytics.backend.facade.models import Insight, InsightVariable
 from products.warehouse_sources.backend.facade.models import MANAGED_WAREHOUSE_SOURCE_PREFIX, ExternalDataSource
 from products.warehouse_sources.backend.facade.types import ExternalDataSourceType
 
 
+class TestQueryTraceCorrelation(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("01234567-89ab-4def-8123-456789abcdef", True),
+            ("0123456789ab4def8123456789abcdef", True),
+            ("person@example.com", False),
+            ("", False),
+            ("01234567-89ab-4def-8123-456789abcdef\n", False),
+        ]
+    )
+    def test_query_trace_correlation_excludes_free_text(self, query_id: str, expected: bool) -> None:
+        provider = TracerProvider()
+        self.addCleanup(provider.shutdown)
+        with provider.get_tracer(__name__).start_as_current_span("query") as span:
+            set_query_id_on_span(span, query_id)
+        assert isinstance(span, ReadableSpan)
+        self.assertEqual(dict(span.attributes or {}), {"query.client_query_id": query_id} if expected else {})
+
+
 class TestQuery(ClickhouseTestMixin, APIBaseTest):
     ENDPOINT = "query"
+
+    @patch("posthog.api.query.report_user_or_team_action")
+    @patch("posthog.api.query.process_query_model")
+    def test_query_response_identity_matches_query_analytics(self, mock_process_query_model, mock_report_action):
+        request_id = "01234567-89ab-4def-8123-456789abcdef"
+        client_query_id = "11111111-1111-4111-8111-111111111111"
+        mock_process_query_model.return_value = {"results": [[1]]}
+
+        response = self.client.post(
+            f"/api/environments/{self.team.id}/query/",
+            {
+                "query": {"kind": "HogQLQuery", "query": "select 1"},
+                "client_query_id": client_query_id,
+            },
+            HTTP_X_REQUEST_ID=request_id,
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {"results": [[1]]})
+        self.assertEqual(response["X-Request-ID"], request_id)
+        self.assertIn(f'request_id;desc="{request_id}"', response["Server-Timing"])
+        self.assertEqual(mock_process_query_model.call_args.kwargs["analytics_props"]["http_request_id"], request_id)
+        self.assertEqual(mock_report_action.call_args.args[0], "query api response")
+        self.assertEqual(mock_report_action.call_args.args[1]["client_query_id"], client_query_id)
+        self.assertEqual(mock_report_action.call_args.kwargs["analytics_props"]["http_request_id"], request_id)
+
+    @parameterized.expand(
+        [
+            ("ascii", "abc"),
+            ("utf8_digest", "99937"),
+            ("trailing_nul_digest", "25"),
+            ("utf8_trailing_nul_digest", "19130574"),
+            ("empty", ""),
+            ("unicode", "ünïcødé-😀"),
+            ("nul", "a\0b"),
+            ("long", "a" * 1000),
+        ]
+    )
+    def test_hogql_sha1_results_are_json_safe_and_cached(self, _name: str, value: str) -> None:
+        query = HogQLQuery(
+            query="""
+                SELECT sha1({value}), [sha1({value})], tuple(sha1({value}), 'plain text'),
+                    map('digest', sha1({value})), map(sha1({value}), 'digest'),
+                    length(sha1({value})), sha1(NULL), sha1(toNullableString({value})),
+                    toTypeName(sha1({value})),
+                    accurateCast('abc', 'FixedString(3)'), accurateCast('abc', 'FixedString(20)')
+            """,
+            values={"value": value},
+        )
+        digest = hashlib.sha1(value.encode()).hexdigest()
+        expected = [
+            [
+                digest,
+                [digest],
+                [digest, "plain text"],
+                {"digest": digest},
+                {digest: "digest"},
+                40,
+                None,
+                digest,
+                "String",
+                "abc",
+                "abc",
+            ]
+        ]
+        for refresh, is_cached in (("force_blocking", False), ("force_cache", True)):
+            response = self.client.post(
+                f"/api/environments/{self.team.id}/query/",
+                {"query": query.model_dump(), "refresh": refresh},
+            )
+            self.assertEqual(response.status_code, status.HTTP_200_OK)
+            self.assertEqual(response.json()["results"], expected)
+            self.assertEqual(response.json()["is_cached"], is_cached)
 
     def test_concurrency_limit_returns_friendly_message_without_internal_key(self):
         # A concurrency block must surface as a 429 with a user-facing message — not str(exc),
@@ -67,8 +187,10 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 {"query": HogQLQuery(query="select 1").model_dump()},
             )
         self.assertEqual(response.status_code, status.HTTP_429_TOO_MANY_REQUESTS)
+        self.assertEqual(response["Retry-After"], str(CONCURRENCY_LIMIT_RETRY_AFTER_SECONDS))
         detail = response.json()["detail"]
-        self.assertEqual(detail, CONCURRENCY_LIMIT_USER_MESSAGE)
+        self.assertTrue(detail.startswith(CONCURRENCY_LIMIT_USER_MESSAGE), detail)
+        self.assertIn(f"Expected available in {CONCURRENCY_LIMIT_RETRY_AFTER_SECONDS} seconds.", detail)
         self.assertNotIn("app:query:per-org", detail)
 
     @parameterized.expand(
@@ -90,11 +212,103 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 {"query": HogQLQuery(query="select 1").model_dump()},
             )
         self.assertEqual(response.status_code, ClickHouseQueryTimeOut.status_code)
+        self.assertNotIn("Retry-After", response)
         self.assertEqual(mock_capture.called, expect_capture)
+
+    @parameterized.expand(
+        [
+            (
+                "known_code",
+                158,
+                "This query reads or returns more data than the limit allows. Use a shorter date range, "
+                "add filters, or add a LIMIT clause. Then run the query again.",
+            ),
+            (
+                "unknown_identifier",
+                47,
+                "A column in this query doesn't exist in the data. Check the column names. "
+                "If the query uses a view, check that the view still matches its source table.",
+            ),
+            (
+                "unsupported_method",
+                1,
+                "This operation isn't supported here. Simplify the expression or use a different SQL function.",
+            ),
+            (
+                "syntax_error",
+                62,
+                "ClickHouse couldn't parse the SQL generated for this query. Contact support and include the error code SYNTAX_ERROR.",
+            ),
+            (
+                "unknown_code",
+                999_999,
+                "ClickHouse couldn't complete this query. Contact support and include the error code 999999.",
+            ),
+            *[
+                (
+                    storage_error,
+                    499,
+                    "PostHog couldn't read from storage while running this query. Wait a few minutes, "
+                    "then run the query again. If the problem continues, contact support.",
+                    f"DB::Exception: {storage_error} reading managed/table.parquet (S3_ERROR)",
+                )
+                for storage_error in ["SlowDown", "InternalError"]
+            ],
+        ]
+    )
+    def test_internal_clickhouse_error_hides_raw_message(
+        self, _name, code, expected_detail, raw_message="DB::Exception: raw server detail"
+    ):
+        error = InternalCHQueryError(raw_message, code=code)
+
+        with (
+            patch("posthog.api.query.process_query_model", side_effect=error),
+            patch("posthog.api.query.capture_exception") as mock_capture,
+        ):
+            response = self.client.post(
+                f"/api/environments/{self.team.id}/query/",
+                {"query": HogQLQuery(query="select 1").model_dump()},
+            )
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["detail"], expected_detail)
+        mock_capture.assert_called_once_with(error)
+
+    @parameterized.expand([("query", ClickHouseQueryTimeOut()), ("funnel udf", ClickHouseUDFTimeOut())])
+    def test_a_timeout_carries_the_query_timeout_code(self, _name, error):
+        with patch("posthog.api.query.process_query_model", side_effect=error):
+            response = self.client.post(
+                f"/api/environments/{self.team.id}/query/",
+                {"query": HogQLQuery(query="select 1").model_dump()},
+            )
+
+        self.assertEqual(response.json()["code"], "query_timeout")
+
+    @parameterized.expand(
+        [
+            ("timeout", ClickHouseQueryTimeOut("query timed out"), ClickHouseQueryTimeOut.status_code),
+            ("internal clickhouse error", InternalCHQueryError("too many rows", code=158), 500),
+        ]
+    )
+    def test_a_killed_run_puts_its_scan_on_the_error_body(self, _name, error, expected_status):
+        error.cache_key = "cache_key_1"
+        error.query_scan = {"rows_read": 41_200, "duration_ms": 19_000, "killed": True, "analysis_requested": True}
+
+        with patch("posthog.api.query.process_query_model", side_effect=error):
+            response = self.client.post(
+                f"/api/environments/{self.team.id}/query/",
+                {"query": HogQLQuery(query="select 1").model_dump()},
+            )
+
+        self.assertEqual(response.status_code, expected_status)
+        # Without the cache key on the failure the caller cannot read the stored analysis.
+        extra = response.json()["extra"]
+        self.assertEqual(extra["cache_key"], "cache_key_1")
+        self.assertEqual(extra["query_scan"]["killed"], True)
 
     @snapshot_clickhouse_queries
     def test_select_hogql_expressions(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -107,21 +321,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -130,7 +344,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = EventsQuery(
                 select=[
                     "properties.key",
@@ -169,6 +383,12 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             self.assertEqual(len(response["results"]), 4)
             self.assertIsInstance(response["results"][0][0], dict)
             self.assertIsInstance(response["results"][0][1], str)
+
+            query.select = ["properties", "event"]
+            response = self.client.post(f"/api/environments/{self.team.id}/query/", {"query": query.dict()}).json()
+            self.assertEqual(
+                sorted(row[1] for row in response["results"]), ["sign out", "sign out", "sign out", "sign up"]
+            )
 
             query.select = ["count()", "event"]
             response = self.client.post(f"/api/environments/{self.team.id}/query/", {"query": query.dict()}).json()
@@ -216,7 +436,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @also_test_with_materialized_columns(["key"])
     @snapshot_clickhouse_queries
     def test_hogql_property_filter(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -229,21 +449,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -252,7 +472,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = EventsQuery(
                 select=[
                     "event",
@@ -281,7 +501,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @also_test_with_materialized_columns(event_properties=["key", "path"])
     @snapshot_clickhouse_queries
     def test_event_property_filter(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -294,21 +514,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -317,7 +537,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = EventsQuery(
                 select=[
                     "event",
@@ -355,7 +575,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @also_test_with_materialized_columns(event_properties=["key"], person_properties=["email"])
     @snapshot_clickhouse_queries
     def test_person_property_filter(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -368,21 +588,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -391,7 +611,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = EventsQuery(
                 select=[
                     "event",
@@ -412,10 +632,17 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             response = self.client.post(f"/api/environments/{self.team.id}/query/", {"query": query.dict()}).json()
             self.assertEqual(len(response["results"]), 2)
 
-    def test_safe_clickhouse_error_passed_through(self):
-        query = {"kind": "EventsQuery", "select": ["timestamp + 'string'"]}
-
-        with freeze_time("2024-10-16 22:10:29.691212"):
+    @parameterized.expand(
+        [
+            (
+                {"kind": "EventsQuery", "select": ["timestamp + 'string'"]},
+                "`plus` cannot combine DateTime64 and String",
+            ),
+            ({"kind": "HogQLQuery", "query": "SELECT [1] > 7"}, "The > operator cannot compare Array"),
+        ]
+    )
+    def test_argument_type_error_names_the_operation(self, query: dict[str, object], detail: str) -> None:
+        with time_machine.travel("2024-10-16 22:10:29.691212", tick=False):
             response_post = self.client.post(f"/api/environments/{self.team.id}/query/", {"query": query})
             self.assertEqual(response_post.status_code, status.HTTP_400_BAD_REQUEST)
 
@@ -423,10 +650,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             self.assertEqual(response["type"], "validation_error")
             self.assertEqual(response["code"], "illegal_type_of_argument")
             self.assertEqual(response["attr"], None)
-            self.assertIn(
-                "Illegal types DateTime64(6, 'UTC') and String of arguments of function plus",
-                response["detail"],
-            )
+            self.assertIn(detail, response["detail"])
 
     def test_hogql_error_is_enriched_with_metadata(self):
         query = {"kind": "HogQLQuery", "query": "SELECT user_id FROM events LIMIT 1"}
@@ -463,7 +687,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @also_test_with_materialized_columns(event_properties=["key", "path"])
     @snapshot_clickhouse_queries
     def test_property_filter_aggregations(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -476,21 +700,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -499,7 +723,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = EventsQuery(select=["properties.key", "count()"])
             response = self.client.post(f"/api/environments/{self.team.id}/query/", {"query": query.dict()}).json()
             self.assertEqual(len(response["results"]), 3)
@@ -510,7 +734,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
 
     @snapshot_clickhouse_queries
     def test_select_event_person(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             person = _create_person(
                 properties={"name": "Tom", "email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -523,21 +747,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -546,7 +770,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = EventsQuery(
                 select=["event", "person", "person -- P"],
                 orderBy=["timestamp DESC"] if settings.CLICKHOUSE_HOGQL_USE_NEW_EVENTS_SCHEMA else None,
@@ -568,7 +792,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
 
     @snapshot_clickhouse_queries
     def test_events_query_all_time_date(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"name": "Tom", "email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -581,21 +805,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2021-01-10 12:11:00"):
+        with time_machine.travel("2021-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2022-01-10 12:12:00"):
+        with time_machine.travel("2022-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2023-01-10 12:13:00"):
+        with time_machine.travel("2023-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -604,7 +828,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2023-01-12 12:14:00"):
+        with time_machine.travel("2023-01-12 12:14:00", tick=False):
             query = EventsQuery(select=["event"], after="all")
             response = self.client.post(f"/api/environments/{self.team.id}/query/", {"query": query.dict()}).json()
             self.assertEqual(len(response["results"]), 4)
@@ -620,7 +844,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @also_test_with_materialized_columns(event_properties=["key"])
     @snapshot_clickhouse_queries
     def test_full_hogql_query(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -633,21 +857,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -656,7 +880,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = HogQLQuery(query="select event, distinct_id, properties.key from events order by timestamp")
             api_response = self.client.post(f"/api/environments/{self.team.id}/query/", {"query": query.dict()}).json()
             response = CachedHogQLQueryResponse.model_validate(api_response)
@@ -711,7 +935,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @patch("posthog.hogql.constants.MAX_SELECT_RETURNED_ROWS", 15)
     def test_full_hogql_query_limit(self, MAX_SELECT_RETURNED_ROWS=15, DEFAULT_RETURNED_ROWS=10):
         random_uuid = f"RANDOM_TEST_ID::{UUIDT()}"
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             for _ in range(20):
                 _create_event(
                     team=self.team,
@@ -721,7 +945,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             response = process_query_dict(
                 team=self.team,
                 query_json={
@@ -736,7 +960,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @patch("posthog.hogql.constants.CSV_EXPORT_LIMIT", 15)
     def test_full_hogql_query_limit_exported(self, CSV_EXPORT_LIMIT=15, DEFAULT_RETURNED_ROWS=10):
         random_uuid = f"RANDOM_TEST_ID::{UUIDT()}"
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             for _ in range(20):
                 _create_event(
                     team=self.team,
@@ -746,7 +970,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             response = process_query_dict(
                 team=self.team,
                 query_json={
@@ -801,7 +1025,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @patch("posthog.hogql.constants.MAX_SELECT_RETURNED_ROWS", 15)
     def test_full_events_query_limit(self, MAX_SELECT_RETURNED_ROWS=15, DEFAULT_RETURNED_ROWS=10):
         random_uuid = f"RANDOM_TEST_ID::{UUIDT()}"
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             for _ in range(20):
                 _create_event(
                     team=self.team,
@@ -811,7 +1035,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             response = process_query_dict(
                 team=self.team,
                 query_json={
@@ -828,7 +1052,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     @patch("posthog.hogql.constants.CSV_EXPORT_LIMIT", 15)
     def test_full_events_query_limit_exported(self, CSV_EXPORT_LIMIT=15, DEFAULT_RETURNED_ROWS=10):
         random_uuid = f"RANDOM_TEST_ID::{UUIDT()}"
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             for _ in range(20):
                 _create_event(
                     team=self.team,
@@ -838,7 +1062,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             response = process_query_dict(
                 team=self.team,
                 query_json={
@@ -855,7 +1079,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
     def test_property_definition_annotation_does_not_break_things(self):
         PropertyDefinition.objects.create(team=self.team, name="$browser", property_type=PropertyType.String)
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             response = process_query_dict(
                 team=self.team,
                 query_json={
@@ -897,7 +1121,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
 
     @snapshot_clickhouse_queries
     def test_full_hogql_query_view(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -910,21 +1134,21 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="2",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:12:00"):
+        with time_machine.travel("2020-01-10 12:12:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
                 distinct_id="3",
                 properties={"key": "test_val2"},
             )
-        with freeze_time("2020-01-10 12:13:00"):
+        with time_machine.travel("2020-01-10 12:13:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -933,7 +1157,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             self.client.post(
                 f"/api/environments/{self.team.id}/warehouse_saved_queries/",
                 {
@@ -962,7 +1186,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
 
     @snapshot_clickhouse_queries
     def test_full_hogql_query_async(self):
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             _create_person(
                 properties={"email": "tom@posthog.com"},
                 distinct_ids=["2", "some-random-uid"],
@@ -975,7 +1199,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 distinct_id="2",
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 12:11:00"):
+        with time_machine.travel("2020-01-10 12:11:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign out",
@@ -984,7 +1208,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             query = HogQLQuery(query="select * from events")
             api_response = self.client.post(
                 f"/api/environments/{self.team.id}/query/", {"query": query.dict(), "refresh": "force_async"}
@@ -1001,6 +1225,8 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                         "error": False,
                         "error_message": None,
                         "error_code": None,
+                        "bytes_read": None,
+                        "budget_remaining_bytes": None,
                         "expiration_time": mock.ANY,
                         "id": mock.ANY,
                         "query_async": True,
@@ -1011,14 +1237,19 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                         "insight_id": mock.ANY,
                         "dashboard_id": mock.ANY,
                         "query_progress": None,
-                        "labels": None,
+                        "labels": [
+                            f"{PRODUCT_ACCESS_QUERY_STATUS_LABEL_PREFIX}{resource}"
+                            for resource in ("logs", "metrics", "tracing")
+                        ],
+                        "cache_key": None,
+                        "query_scan": None,
                     }
                 },
             )
 
     def test_full_hogql_query_values(self):
         random_uuid = f"RANDOM_TEST_ID::{UUIDT()}"
-        with freeze_time("2020-01-10 12:00:00"):
+        with time_machine.travel("2020-01-10 12:00:00", tick=False):
             for _ in range(20):
                 _create_event(
                     team=self.team,
@@ -1028,7 +1259,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
                 )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 12:14:00"):
+        with time_machine.travel("2020-01-10 12:14:00", tick=False):
             response = process_query_dict(
                 team=self.team,
                 query_json={
@@ -1043,14 +1274,14 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
 
     def test_dashboard_filters_applied(self):
         random_uuid = f"RANDOM_TEST_ID::{UUIDT()}"
-        with freeze_time("2020-01-07 12:00:00"):
+        with time_machine.travel("2020-01-07 12:00:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign up",
                 distinct_id=random_uuid,
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 15:00:00"):
+        with time_machine.travel("2020-01-10 15:00:00", tick=False):
             _create_event(
                 team=self.team,
                 event="$pageview",
@@ -1059,7 +1290,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 19:00:00"):
+        with time_machine.travel("2020-01-10 19:00:00", tick=False):
             response_without_dashboard_filters = process_query_dict(
                 team=self.team,
                 query_json={
@@ -1083,14 +1314,14 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
 
     def test_dashboard_filters_applied_with_source(self):
         random_uuid = f"RANDOM_TEST_ID::{UUIDT()}"
-        with freeze_time("2020-01-07 12:00:00"):
+        with time_machine.travel("2020-01-07 12:00:00", tick=False):
             _create_event(
                 team=self.team,
                 event="sign up",
                 distinct_id=random_uuid,
                 properties={"key": "test_val1"},
             )
-        with freeze_time("2020-01-10 15:00:00"):
+        with time_machine.travel("2020-01-10 15:00:00", tick=False):
             _create_event(
                 team=self.team,
                 event="$pageview",
@@ -1099,7 +1330,7 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
             )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-10 19:00:00"):
+        with time_machine.travel("2020-01-10 19:00:00", tick=False):
             response_without_dashboard_filters = process_query_dict(
                 team=self.team,
                 query_json={
@@ -1164,6 +1395,112 @@ class TestQuery(ClickhouseTestMixin, APIBaseTest):
 
         response = CachedHogQLQueryResponse.model_validate(api_response)
         assert response.results[0][0] == variable_override_value
+
+
+class TestManagedTrinoRawQuery(APIBaseTest):
+    def _organization_credential_source(self, *, legacy: bool) -> ExternalDataSource:
+        return ExternalDataSource.objects.create(
+            source_id="managed-source",
+            connection_id="managed-connection",
+            destination_id="managed-destination",
+            team=self.team,
+            status=ExternalDataSource.Status.COMPLETED,
+            source_type=ExternalDataSourceType.POSTGRES,
+            prefix=MANAGED_WAREHOUSE_SOURCE_PREFIX,
+            access_method=ExternalDataSource.AccessMethod.DIRECT,
+            direct_query_enabled=True,
+            connection_metadata=(
+                {"engine": "duckdb", "system_managed": True, "credential_kind": "org_root"}
+                if legacy
+                else {
+                    "engine": "duckdb",
+                    "system_managed": True,
+                    "credential_kind": "duckgres_service",
+                    "lifecycle_generation": 1,
+                }
+            ),
+            job_inputs=(
+                {
+                    "host": "warehouse.example.com",
+                    "port": 5432,
+                    "database": "ducklake",
+                    "user": "org-root",
+                    "password": "fake-root-password",
+                }
+                if legacy
+                else {}
+            ),
+        )
+
+    @parameterized.expand(
+        [
+            ("member", OrganizationMembership.Level.MEMBER, False, "execution_target", 200),
+            ("admin", OrganizationMembership.Level.ADMIN, False, "execution_target", 200),
+            ("owner", OrganizationMembership.Level.OWNER, False, "execution_target", 200),
+            ("restricted_api_key", OrganizationMembership.Level.ADMIN, True, "execution_target", 400),
+            ("member_trino_connection", OrganizationMembership.Level.MEMBER, False, "trino_connection", 200),
+            ("restricted_api_key_trino_connection", OrganizationMembership.Level.ADMIN, True, "trino_connection", 400),
+            (
+                "restricted_api_key_duckgres_connection",
+                OrganizationMembership.Level.ADMIN,
+                True,
+                "duckgres_connection",
+                400,
+            ),
+            (
+                "restricted_api_key_legacy_organization_login",
+                OrganizationMembership.Level.ADMIN,
+                True,
+                "legacy_connection",
+                400,
+            ),
+        ]
+    )
+    def test_raw_managed_warehouse_execution_requires_a_project_browser_session(
+        self, _name: str, membership_level: int, token: bool, route: str, expected_status: int
+    ) -> None:
+        self.organization_membership.level = membership_level
+        self.organization_membership.save()
+        headers = {}
+        if token:
+            value = generate_random_token_personal()
+            PersonalAPIKey.objects.create(
+                label="project-restricted query",
+                user=self.user,
+                secure_value=hash_key_value(value),
+                scopes=["query:read"],
+                scoped_teams=[self.team.pk],
+            )
+            headers["Authorization"] = f"Bearer {value}"
+        query: dict[str, object] = {"kind": "HogQLQuery", "query": "SELECT 1", "sendRawQuery": True}
+        if route == "execution_target":
+            query["executionTarget"] = "managed_trino"
+        else:
+            query["connectionId"] = str(self._organization_credential_source(legacy=route == "legacy_connection").id)
+        result = HogQLQueryResponse(results=[[1]], columns=["value"], types=[["value", "Int64"]])
+        with (
+            patch("posthoganalytics.feature_enabled", return_value=route != "duckgres_connection"),
+            patch(
+                "posthog.hogql_queries.hogql_query_runner.execute_managed_trino_query", return_value=result
+            ) as execute_on_target,
+            patch(
+                "posthog.hogql_queries.hogql_query_runner.execute_hogql_query", return_value=result
+            ) as execute_on_connection,
+        ):
+            response = self.client.post(
+                f"/api/projects/{self.team.pk}/query/",
+                {"query": query},
+                format="json",
+                headers=headers,
+            )
+        execute = execute_on_target if route == "execution_target" else execute_on_connection
+        self.assertEqual(response.status_code, expected_status, response.content)
+        if expected_status == 200:
+            self.assertEqual(response.json()["results"], [[1]])
+            execute.assert_called_once()
+        else:
+            self.assertIn("browser session", response.json()["detail"])
+            execute.assert_not_called()
 
 
 class TestQueryRetrieve(APIBaseTest):
@@ -1280,6 +1617,100 @@ class TestQueryRetrieve(APIBaseTest):
             self.assertNotIn(self.valid_query_id, response.json()["detail"])
             self.assertNotIn(str(self.team_id), response.json()["detail"])
 
+    @parameterized.expand(
+        [
+            ("member", OrganizationMembership.Level.MEMBER, False, 200),
+            ("admin", OrganizationMembership.Level.ADMIN, False, 200),
+            ("restricted_api_key", OrganizationMembership.Level.ADMIN, True, 403),
+        ]
+    )
+    def test_raw_trino_results_require_current_project_access_and_browser_session(
+        self, _name: str, membership_level: int, token: bool, expected_status: int
+    ) -> None:
+        self.organization_membership.level = membership_level
+        self.organization_membership.save()
+        self.redis_client_mock.get.return_value = json.dumps(
+            {
+                "id": self.valid_query_id,
+                "team_id": self.team_id,
+                "complete": True,
+                "labels": [MANAGED_TRINO_RAW_QUERY_STATUS_LABEL],
+                "results": ["warehouse result"],
+            }
+        ).encode()
+        headers = {}
+        if token:
+            value = generate_random_token_personal()
+            PersonalAPIKey.objects.create(
+                label="project-restricted query results",
+                user=self.user,
+                secure_value=hash_key_value(value),
+                scopes=["query:read"],
+                scoped_teams=[self.team.pk],
+            )
+            headers["Authorization"] = f"Bearer {value}"
+        response = self.client.get(f"/api/projects/{self.team.pk}/query/{self.valid_query_id}/", headers=headers)
+        self.assertEqual(response.status_code, expected_status, response.content)
+        if expected_status == 200:
+            self.assertEqual(response.json()["query_status"]["results"], ["warehouse result"])
+            self.organization_membership.delete()
+            response = self.client.get(f"/api/projects/{self.team.pk}/query/{self.valid_query_id}/")
+            self.assertEqual(response.status_code, 403, response.content)
+            self.assertNotIn("warehouse result", response.content.decode())
+        else:
+            self.assertNotIn("warehouse result", response.content.decode())
+
+    def test_warehouse_native_results_require_connection_access(self) -> None:
+        # Every member of the team can fetch an async status by id. The totals came from the customer's warehouse,
+        # so a viewer who may not read the connection in full must not get them.
+        source = ExternalDataSource.objects.create(
+            team=self.team,
+            source_id="bigquery",
+            source_type=ExternalDataSourceType.BIGQUERY,
+            access_method=ExternalDataSource.AccessMethod.DIRECT,
+            job_inputs={},
+        )
+        self.redis_client_mock.get.return_value = json.dumps(
+            {
+                "id": self.valid_query_id,
+                "team_id": self.team_id,
+                "complete": True,
+                "labels": [f"{WAREHOUSE_NATIVE_QUERY_STATUS_LABEL_PREFIX}{source.id}"],
+                "results": ["warehouse totals"],
+            }
+        ).encode()
+
+        with patch(
+            "products.experiments.backend.warehouse_native_sources.bigquery_direct_query_enabled", return_value=True
+        ):
+            response = self.client.get(f"/api/environments/{self.team.id}/query/{self.valid_query_id}/")
+            self.assertEqual(response.status_code, 200, response.content)
+            self.assertEqual(response.json()["query_status"]["results"], ["warehouse totals"])
+
+            self.organization.available_product_features = [
+                {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL}
+            ]
+            self.organization.save()
+            self.organization_membership.level = OrganizationMembership.Level.MEMBER
+            self.organization_membership.save()
+            AccessControl.objects.create(team=self.team, resource="external_data_source", access_level="none")
+            response = self.client.get(f"/api/environments/{self.team.id}/query/{self.valid_query_id}/")
+
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertNotIn("warehouse totals", response.content.decode())
+
+        # A sharing token reaches this endpoint without a user, so no connection access can be checked for it.
+        share = SharingConfiguration.objects.create(team=self.team, enabled=True)
+        self.client.logout()
+        with patch(
+            "products.experiments.backend.warehouse_native_sources.bigquery_direct_query_enabled", return_value=True
+        ):
+            response = self.client.get(
+                f"/api/environments/{self.team.id}/query/{self.valid_query_id}/?sharing_access_token={share.access_token}"
+            )
+        self.assertEqual(response.status_code, 403, response.content)
+        self.assertNotIn("warehouse totals", response.content.decode())
+
     def test_failed_query_with_internal_error(self):
         self.redis_client_mock.get.return_value = json.dumps(
             {
@@ -1293,18 +1724,63 @@ class TestQueryRetrieve(APIBaseTest):
         self.assertEqual(response.status_code, 500)
         self.assertTrue(response.json()["query_status"]["error"])
 
-    def test_failed_query_with_exposed_error(self):
+    @parameterized.expand(
+        [
+            (
+                "server_failure",
+                "too_many_parts",
+                "The database had a temporary problem while it ran this query. Wait a few minutes, "
+                "then run the query again. If the problem continues, contact support.",
+            ),
+            (
+                "future_error",
+                "clickhouse_999999",
+                "ClickHouse couldn't complete this query. Contact support and include the error code 999999.",
+            ),
+            (
+                "internal_query_rejection",
+                "unknown_identifier",
+                "A column in this query doesn't exist in the data. Check the column names. "
+                "If the query uses a view, check that the view still matches its source table.",
+            ),
+        ]
+    )
+    def test_explained_internal_failure_keeps_http_500(self, _name, error_code, message):
         self.redis_client_mock.get.return_value = json.dumps(
             {
                 "id": self.valid_query_id,
                 "team_id": self.team_id,
                 "error": True,
-                "error_message": "Try changing the time range",
+                "error_message": None,
+                "error_code": error_code,
+            }
+        ).encode()
+        response = self.client.get(f"/api/environments/{self.team.id}/query/{self.valid_query_id}/")
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json()["query_status"]["error_message"], message)
+        self.assertEqual(response.json()["query_status"]["error_code"], error_code)
+
+    @parameterized.expand(
+        [
+            ("validation", "Try changing the time range", None),
+            ("timeout", "Query timed out", "error"),
+            ("memory_limit", "Query memory limit exceeded", "clickhouse_memory_limit_exceeded"),
+        ]
+    )
+    def test_failed_query_with_exposed_error(self, _name, message, error_code):
+        self.redis_client_mock.get.return_value = json.dumps(
+            {
+                "id": self.valid_query_id,
+                "team_id": self.team_id,
+                "error": True,
+                "error_message": message,
+                "error_code": error_code,
             }
         ).encode()
         response = self.client.get(f"/api/environments/{self.team.id}/query/{self.valid_query_id}/")
         self.assertEqual(response.status_code, 400)
         self.assertTrue(response.json()["query_status"]["error"])
+        self.assertEqual(response.json()["query_status"]["error_message"], message)
 
     def test_destroy(self):
         self.redis_client_mock.get.return_value = json.dumps(
@@ -1318,6 +1794,77 @@ class TestQueryRetrieve(APIBaseTest):
         response = self.client.delete(f"/api/environments/{self.team.id}/query/{self.valid_query_id}/")
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self.redis_client_mock.delete.call_count, 2)
+
+
+SHOW_FLAG = QueryScanFlag(mode=QueryScanMode.SHOW, floor_ms=1000, event_ratio=0.1, persons_ratio=0.5)
+LOG_ONLY_FLAG = QueryScanFlag(mode=QueryScanMode.LOG_ONLY, floor_ms=1000, event_ratio=0.1, persons_ratio=0.5)
+
+A_STORED_SCAN = stored_slot(
+    QueryScanAnalysis(
+        range_share=0.8,
+        project_share=0.25,
+        findings=[
+            build_warning(
+                kind=QueryScanFindingKind.NO_EVENT_FILTER,
+                cause=FindingCause.EVENT_FILTER_INSIDE_OR,
+                query_kind="HogQLQuery",
+            )
+        ],
+    )
+)
+A_CLAIMED_SCAN = json.dumps({"pending": True})
+
+
+class TestQueryScan(APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        self.redis_client_mock = mock.Mock()
+        patcher = mock.patch("posthog.query_scan.slot.query_cache_raw_client", return_value=self.redis_client_mock)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        flag_patcher = mock.patch("posthog.api.query.get_query_scan_flag", return_value=SHOW_FLAG)
+        self.flag_mock = flag_patcher.start()
+        self.addCleanup(flag_patcher.stop)
+
+    def test_returns_the_stored_scan(self):
+        self.redis_client_mock.get.return_value = A_STORED_SCAN
+
+        response = self.client.get(f"/api/environments/{self.team.id}/query/scan/cache_key_1/")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        analysis = response.json()["analysis"]
+        self.assertEqual(analysis["range_share"], 0.8)
+        self.assertEqual(analysis["project_share"], 0.25)
+        self.assertEqual([finding["kind"] for finding in analysis["findings"]], ["no_event_filter"])
+        # "Fix with AI" sends this, so the endpoint builds it rather than the client.
+        self.assertIn("- no_event_filter (in_or):", analysis["assistant_prompt"])
+
+    def test_answers_with_an_empty_body_while_the_job_runs(self):
+        # A client polls until an analysis arrives, so "not yet" has to differ from the 404 that
+        # ends the poll.
+        self.redis_client_mock.get.return_value = A_CLAIMED_SCAN
+
+        response = self.client.get(f"/api/environments/{self.team.id}/query/scan/cache_key_1/")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        self.assertEqual(response.json(), {})
+
+    @parameterized.expand(
+        [
+            ("the query was never analyzed", None, SHOW_FLAG),
+            # `log_only` collects the analysis without showing it to anyone, so the endpoint that
+            # serves it to a client has to stay closed on that mode.
+            ("the team is in log-only mode", A_STORED_SCAN, LOG_ONLY_FLAG),
+            ("the flag is off", A_STORED_SCAN, None),
+        ]
+    )
+    def test_returns_404_when(self, _name, stored, flag):
+        self.redis_client_mock.get.return_value = stored
+        self.flag_mock.return_value = flag
+
+        response = self.client.get(f"/api/environments/{self.team.id}/query/scan/cache_key_1/")
+
+        self.assertEqual(response.status_code, 404)
 
 
 class TestQueryDraftSql(APIBaseTest):
@@ -1456,6 +2003,19 @@ class TestQueryLLMFormatting(ClickhouseTestMixin, APIBaseTest):
         self.assertEqual(bool(executed_query.dateRange.explicitDate), expected_explicit)
 
 
+def _latest_log_comment_for_team(team_id: int) -> dict:
+    sync_execute("SYSTEM FLUSH LOGS")
+    rows = sync_execute(
+        "SELECT log_comment FROM system.query_log "
+        "WHERE JSONExtractInt(log_comment, 'team_id') = %(team_id)s "
+        "AND type = 'QueryFinish' "
+        "ORDER BY event_time DESC LIMIT 1",
+        {"team_id": team_id},
+    )
+    assert rows, f"No query_log entry found for team {team_id}"
+    return json.loads(rows[0][0])
+
+
 class TestMcpProductTaggingEndToEnd(ClickhouseTestMixin, APIBaseTest):
     """End-to-end tests that an MCP request to the /query endpoint ends up tagged as
     product=mcp in `system.query_log` — *unless* a more specific product was set somewhere
@@ -1464,17 +2024,7 @@ class TestMcpProductTaggingEndToEnd(ClickhouseTestMixin, APIBaseTest):
     ENDPOINT = "query"
 
     def _get_log_comment_for_team(self) -> dict:
-        """Return the log_comment of the most recent QueryFinish entry for this team."""
-        sync_execute("SYSTEM FLUSH LOGS")
-        rows = sync_execute(
-            "SELECT log_comment FROM system.query_log "
-            "WHERE JSONExtractInt(log_comment, 'team_id') = %(team_id)s "
-            "AND type = 'QueryFinish' "
-            "ORDER BY event_time DESC LIMIT 1",
-            {"team_id": self.team.pk},
-        )
-        assert rows, f"No query_log entry found for team {self.team.pk}"
-        return json.loads(rows[0][0])
+        return _latest_log_comment_for_team(self.team.pk)
 
     def test_mcp_request_falls_back_to_mcp_when_kind_and_scene_unmapped(self):
         # Raw HogQLQuery has query_type="hogql_query" (not a NodeKind value) and no scene,
@@ -1533,3 +2083,207 @@ class TestMcpProductTaggingEndToEnd(ClickhouseTestMixin, APIBaseTest):
         comment = self._get_log_comment_for_team()
         self.assertNotEqual(comment.get("source"), "mcp")
         self.assertNotEqual(comment.get("product"), Product.MCP.value)
+
+
+class TestQueryProductTag(ClickhouseTestMixin, APIBaseTest):
+    def _post_with_product_key(self, product_key: str):
+        return self.client.post(
+            f"/api/environments/{self.team.id}/query/",
+            {
+                "query": {
+                    "kind": "HogQLQuery",
+                    "query": "SELECT 1",
+                    "tags": {"scene": "Settings", "productKey": product_key, "name": "product_tag_test"},
+                }
+            },
+        )
+
+    def test_unknown_product_key_runs_the_query_untagged(self):
+        response = self._post_with_product_key("not_a_product")
+
+        self.assertEqual(response.status_code, 200, response.content)
+        comment = _latest_log_comment_for_team(self.team.pk)
+        self.assertEqual(comment.get("name"), "product_tag_test")
+        self.assertNotEqual(comment.get("product"), "not_a_product")
+
+    def test_known_product_key_is_tagged(self):
+        response = self._post_with_product_key(Product.LLM_ANALYTICS.value)
+
+        self.assertEqual(response.status_code, 200, response.content)
+        comment = _latest_log_comment_for_team(self.team.pk)
+        self.assertEqual(comment["product"], Product.LLM_ANALYTICS.value)
+
+
+class TestQueryCostHeaders(ClickhouseTestMixin, APIBaseTest):
+    def _personal_key_headers(self) -> dict[str, str]:
+        value = generate_random_token_personal()
+        PersonalAPIKey.objects.create(
+            label="cost headers", user=self.user, secure_value=hash_key_value(value), scopes=["query:read"]
+        )
+        return {"Authorization": f"Bearer {value}"}
+
+    @parameterized.expand([("api_key", True), ("session", False)])
+    def test_only_api_key_query_responses_carry_cost_headers(self, _name, api_key):
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/query/",
+            {"query": {"kind": "HogQLQuery", "query": "SELECT 1"}},
+            format="json",
+            headers=self._personal_key_headers() if api_key else {},
+        )
+        assert response.status_code == 200, response.content
+        assert ("X-PostHog-Query-Bytes-Read" in response) is api_key
+        if api_key:
+            assert int(response["X-PostHog-Query-Bytes-Read"]) >= 0
+            assert int(response["X-PostHog-Query-Budget-Remaining-Bytes"]) > 0
+
+    def test_async_query_status_carries_the_cost_once_complete(self):
+        query_status = QueryStatus(
+            id="q1", team_id=self.team.id, complete=True, bytes_read=1234, budget_remaining_bytes=99
+        )
+        with patch("posthog.api.query.get_query_status", return_value=query_status):
+            response = self.client.get(f"/api/projects/{self.team.id}/query/q1/", headers=self._personal_key_headers())
+        assert response.status_code == 200
+        assert response["X-PostHog-Query-Bytes-Read"] == "1234"
+        assert response["X-PostHog-Query-Budget-Remaining-Bytes"] == "99"
+
+    def test_budget_429_is_not_captured_as_an_error(self):
+        with (
+            patch("posthog.api.query.process_query_model", side_effect=APIQueriesBudgetExceeded(wait=5)),
+            patch("posthog.api.query.capture_exception") as mock_capture,
+        ):
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/query/",
+                {"query": {"kind": "HogQLQuery", "query": "SELECT 1"}},
+                format="json",
+                headers=self._personal_key_headers(),
+            )
+        assert response.status_code == 429
+        assert response["Retry-After"] == "5"
+        assert not mock_capture.called
+
+
+class TestTracingQueryStatusRetrieval(APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        self.organization.available_product_features = [
+            {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL}
+        ]
+        self.organization.save()
+        self.organization_membership.level = OrganizationMembership.Level.MEMBER
+        self.organization_membership.save()
+
+    def _retrieve(
+        self,
+        headers: dict[str, str] | None = None,
+        params: str = "",
+        labels: list[str] | None = None,
+        insight_id: int | None = None,
+    ):
+        query_status = QueryStatus(
+            id="q1",
+            team_id=self.team.id,
+            complete=True,
+            labels=labels if labels is not None else ["tracing-spans"],
+            insight_id=insight_id,
+        )
+        with patch("posthog.api.query.get_query_status", return_value=query_status):
+            return self.client.get(f"/api/projects/{self.team.id}/query/q1/{params}", headers=headers or {})
+
+    def test_a_span_result_is_not_readable_through_a_share_link(self):
+        AccessControl.objects.create(resource="tracing", team=self.team, access_level="viewer")
+        share = SharingConfiguration.objects.create(team=self.team, enabled=True)
+        self.client.logout()
+        assert self._retrieve(params=f"?sharing_access_token={share.access_token}").status_code == 403
+
+    @parameterized.expand([("none", 403), ("viewer", 200)])
+    def test_a_span_result_is_readable_only_with_tracing_access(self, access_level: str, expected: int):
+        AccessControl.objects.create(resource="tracing", team=self.team, access_level=access_level)
+        assert self._retrieve().status_code == expected
+
+    @parameterized.expand(
+        [
+            ("logs", "none", 403),
+            ("logs", "viewer", 200),
+            ("tracing", "none", 403),
+            ("metrics", "none", 403),
+        ]
+    )
+    def test_a_sql_result_over_product_tables_needs_product_access(
+        self, resource: str, access_level: str, expected: int
+    ):
+        AccessControl.objects.create(resource=resource, team=self.team, access_level=access_level)
+        response = self._retrieve(labels=[f"{PRODUCT_ACCESS_QUERY_STATUS_LABEL_PREFIX}{resource}"])
+        assert response.status_code == expected
+
+    @parameterized.expand(
+        [
+            # A member's run of the shared insight isn't the share's own result.
+            ("product_result_of_the_shared_insight", "product", True, 403),
+            ("own_share_result_of_the_shared_insight", "own_share", True, 200),
+            ("product_result_of_another_insight", "product", False, 403),
+            ("unlabelled_result_of_another_share", "none", False, 403),
+            ("result_this_share_computed", "own_share", False, 200),
+        ]
+    )
+    def test_a_share_link_reads_only_its_own_results(
+        self, _name: str, labels_kind: str, same_insight: bool, expected: int
+    ):
+        insight = Insight.objects.create(team=self.team)
+        share = SharingConfiguration.objects.create(team=self.team, insight=insight, enabled=True)
+        labels = {
+            "product": [f"{PRODUCT_ACCESS_QUERY_STATUS_LABEL_PREFIX}logs"],
+            "none": [],
+            "own_share": [f"{SHARED_LINK_QUERY_STATUS_LABEL_PREFIX}{share.pk}"],
+        }[labels_kind]
+        self.client.logout()
+        response = self._retrieve(
+            params=f"?sharing_access_token={share.access_token}",
+            labels=labels,
+            insight_id=insight.pk if same_insight else None,
+        )
+        assert response.status_code == expected
+
+    @parameterized.expand(
+        [("insight_still_on_the_dashboard", True, 200), ("insight_removed_from_the_dashboard", False, 403)]
+    )
+    def test_a_dashboard_share_reads_its_result_only_while_the_insight_is_on_it(
+        self, _name: str, keep_tile: bool, expected: int
+    ):
+        dashboard = Dashboard.objects.create(team=self.team)
+        insight = Insight.objects.create(team=self.team)
+        tile = DashboardTile.objects.create(dashboard=dashboard, insight=insight)
+        share = SharingConfiguration.objects.create(team=self.team, dashboard=dashboard, enabled=True)
+        if not keep_tile:
+            tile.delete()
+        self.client.logout()
+        response = self._retrieve(
+            params=f"?sharing_access_token={share.access_token}",
+            labels=[f"{SHARED_LINK_QUERY_STATUS_LABEL_PREFIX}{share.pk}"],
+            insight_id=insight.pk,
+        )
+        assert response.status_code == expected
+
+    def test_a_member_cannot_read_a_result_a_share_link_computed(self):
+        share = SharingConfiguration.objects.create(team=self.team, enabled=True)
+        labels = [
+            f"{SHARED_LINK_QUERY_STATUS_LABEL_PREFIX}{share.pk}",
+            *(f"{PRODUCT_ACCESS_QUERY_STATUS_LABEL_PREFIX}{resource}" for resource in ("logs", "metrics", "tracing")),
+        ]
+        assert self._retrieve(labels=labels).status_code == 403
+
+    def test_a_member_with_no_product_access_reads_their_own_result(self):
+        for resource in ("logs", "tracing", "metrics"):
+            AccessControl.objects.create(resource=resource, team=self.team, access_level="none")
+        labels = [f"{PRODUCT_ACCESS_QUERY_STATUS_LABEL_PREFIX}{NO_PRODUCT_ACCESS_LABEL_VALUE}"]
+        assert self._retrieve(labels=labels).status_code == 200
+
+    @parameterized.expand([("none", 403), ("viewer", 200)])
+    def test_a_result_without_product_labels_needs_every_product(self, access_level: str, expected: int):
+        AccessControl.objects.create(resource="logs", team=self.team, access_level=access_level)
+        assert self._retrieve(labels=[]).status_code == expected
+
+    @parameterized.expand([(["query:read"], 403), (["query:read", "tracing:read"], 200)])
+    def test_a_span_result_needs_the_tracing_scope(self, scopes: list[str], expected: int):
+        value = generate_random_token_personal()
+        PersonalAPIKey.objects.create(label="spans", user=self.user, secure_value=hash_key_value(value), scopes=scopes)
+        assert self._retrieve({"Authorization": f"Bearer {value}"}).status_code == expected

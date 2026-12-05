@@ -1,14 +1,12 @@
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
+from urllib.parse import urlparse
 
 from posthog.dataclasses import frozen
-
-# A Slack `markdown` block takes Markdown directly, and Slack budgets 12,000 characters across
-# every markdown block in one message. A message carries one, and the headroom covers the blocks
-# around it.
-SLACK_MARKDOWN_TEXT_MAX_LEN = 11500
+from posthog.slack.markdown import SLACK_MARKDOWN_TEXT_MAX_LEN
 
 # A summary places a chart inline with a markdown link targeting `chart:<chart_id>`. Slack cannot
 # place an image mid-sentence, and the link degrades badly if left alone: `chart:` is no scheme a
@@ -70,16 +68,66 @@ def strip_chart_references(text: str) -> str:
     return _REFERENCE_LINK_RE.sub(_reduce, _CHART_REF_DEFINITION_RE.sub("", text))
 
 
-def escape_slack_mrkdwn(text: str) -> str:
-    """Neutralize Slack control syntax so untrusted text cannot inject mentions or links."""
-    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+# An inline markdown link: `[label](dest)`, `[label](<dest>)`, either with an optional `"title"`,
+# `'title'` or `(title)`, and a destination holding one level of balanced parentheses. The label may
+# span lines, as CommonMark allows. Neither class matches `[`, so a run of unclosed brackets cannot
+# make each start position rescan the rest of the text.
+_INLINE_LINK_RE = re.compile(
+    r"""(?<![!\\])\[([^\[\]]{1,300})\]\(\s*<?((?:[^\s<>()\[\]]|\([^\s<>()\[\]]*\))+)>?"""
+    r"""(?:\s+(?:"[^"\n]{0,300}"|'[^'\n]{0,300}'|\([^()\n]{0,300}\)))?\s*\)"""
+)
+# A label a reader takes for an address: an optional scheme, a dotted host, and an optional path.
+_URL_SHAPED_LABEL_RE = re.compile(
+    r"""^(?:[a-z][a-z0-9+.-]*://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?::\d+)?(?:[/?#]\S*)?$""", re.IGNORECASE
+)
+# Characters that change how a label reads without changing what it shows: zero-width characters,
+# and the emphasis and code markers Slack renders away.
+_INVISIBLE_LABEL_CHARS_RE = re.compile(r"[\u200b-\u200f\u2060\ufeff*_~`]")
+
+
+def _link_host(value: str) -> str | None:
+    try:
+        parsed = urlparse(value if "://" in value else f"//{value}")
+        host = parsed.hostname
+    except ValueError:
+        return None
+    return host.lower() if host else None
+
+
+def _label_address(label: str) -> str | None:
+    """The address a reader sees at the start of a label, or None when the label does not open with one."""
+    visible = _INVISIBLE_LABEL_CHARS_RE.sub("", unicodedata.normalize("NFKC", label)).strip()
+    first_word = visible.split(maxsplit=1)[0] if visible else ""
+    return first_word if _URL_SHAPED_LABEL_RE.match(first_word) else None
+
+
+def bare_misleading_link_labels(text: str) -> str:
+    """Render a link as its bare destination when its label reads as an address on another host.
+
+    `[github.com/org/repo](https://elsewhere.example)` reads as a GitHub link and opens another site.
+    A message interrupts a person who acts on it from Slack, so such a link is shown as the URL it
+    opens. A label is read as Slack shows it, so emphasis, code marks, zero-width characters and
+    trailing words do not hide the address it opens with. A destination that cannot be parsed has no
+    host to match and is shown bare too. Every other link, and every other part of the text, is left
+    as written."""
+
+    def _replace(match: re.Match[str]) -> str:
+        label_address, destination = _label_address(match.group(1)), match.group(2)
+        if label_address is None:
+            return match.group(0)
+        destination_host = _link_host(destination)
+        if destination_host is not None and _link_host(label_address) == destination_host:
+            return match.group(0)
+        return destination
+
+    return _INLINE_LINK_RE.sub(_replace, text)
 
 
 # The Slack tokens that can address somebody or lie about where they point: the mentions
 # (`<@U…>`, `<#C…>`, `<!here>`, `<!subteam^S…>`) and the labelled link form, whose `<dest|label>`
 # shape lets the label say one thing while the link goes somewhere else. A bare `<https://…>` is
 # neither — it links to exactly what it displays — so it is left for Slack to render.
-_SLACK_TOKEN_RE = re.compile(r"<(?:[@#!][^<>]*|[^<>|]*\|[^<>]*)>")
+_SLACK_TOKEN_RE = re.compile(r"<(?:[@#!][^<>]*|[^<>|]*\|[^<>]*)>|<(?=[@#!])")
 
 
 def defuse_slack_tokens(text: str) -> str:
@@ -90,6 +138,7 @@ def defuse_slack_tokens(text: str) -> str:
     label hides its destination. Escaping the angle brackets stops all three, and Slack renders the
     escaped form back as the literal characters.
 
+    Incomplete mention prefixes must also be escaped because conversion can add a closing bracket.
     Only a token is rewritten. Escaping every `<` instead corrupts the three things that carry
     angle brackets innocently: a code span (`Vec<T>`), a CommonMark autolink, and an angle-bracket
     link destination, none of which decode the entity back.
@@ -109,16 +158,38 @@ def is_safe_slack_http_url(value: object) -> bool:
     return not any(char in value for char in ("<", ">", "|"))
 
 
+def _slack_char_length(char: str) -> int:
+    if char == "&":
+        return 5
+    if char in "<>":
+        return 4
+    return 2 if ord(char) > 0xFFFF else 1
+
+
+def slack_text_length(text: str) -> int:
+    """The length Slack can count for `text` against a block's character budget.
+
+    Slack can measure the text after it escapes `&`, `<`, and `>`, and in UTF-16 code units, where a
+    character outside the Basic Multilingual Plane costs two. The worst case of both keeps a message
+    near the cap from going over."""
+    return sum(_slack_char_length(char) for char in text)
+
+
+def _slack_fit_index(text: str, limit: int) -> int:
+    """The longest prefix of `text`, as an index, whose `slack_text_length` stays within `limit`."""
+    used = 0
+    for index, char in enumerate(text):
+        used += _slack_char_length(char)
+        if used > limit:
+            return index
+    return len(text)
+
+
 def truncate_slack_text(text: str, limit: int) -> str:
     """Keep text below the block's character limit with headroom."""
-    if len(text) <= limit:
+    if slack_text_length(text) <= limit:
         return text
-    return text[: limit - 1].rstrip() + "…"
-
-
-def slack_markdown_block(text: str) -> dict:
-    """The Slack block that renders Markdown, for text `prepare_slack_markdown` has already made safe."""
-    return {"type": "markdown", "text": text}
+    return text[: _slack_fit_index(text, limit - 1)].rstrip() + "…"
 
 
 def prepare_slack_markdown(text: str) -> str:
@@ -286,6 +357,24 @@ _OPEN_MARKDOWN_LINK_RE = re.compile(r"\[[^\[\]]*\]\([^()]*$|\[[^\[\]]*$")
 _MIN_LINE_BREAK_FILL = 0.6
 
 
+# Bounds the sentence scan: each candidate end re-checks the prefix for an open link, so an
+# unclosed `[` followed by many sentence ends would otherwise cost quadratic time on a long line.
+_FIRST_SENTENCE_SCAN_LIMIT = 2000
+
+
+def first_sentence(text: str) -> str:
+    """The text up to its first sentence end, or all of it when no sentence end is found.
+
+    A sentence end inside a Markdown link, such as `[see e.g. this](https://…)`, is skipped, so the
+    link reaches Slack whole."""
+    text = text.strip()
+    window = text[:_FIRST_SENTENCE_SCAN_LIMIT]
+    for match in _SENTENCE_END_RE.finditer(window):
+        if _OPEN_MARKDOWN_LINK_RE.search(window[: match.end()]) is None:
+            return window[: match.end()].strip()
+    return text
+
+
 def _pull_back_before_open_link(window: str, index: int) -> int:
     """Move a cut back before a Markdown link it would otherwise split, or leave it alone."""
     match = _OPEN_MARKDOWN_LINK_RE.search(window[:index])
@@ -321,30 +410,30 @@ def chunk_slack_text(text: str, limit: int) -> list[str]:
     text = text.strip()
     if not text:
         return []
-    if len(text) <= limit:
+    if slack_text_length(text) <= limit:
         return [text]
     chunks: list[str] = []
     current = ""
+    current_length = 0
     for line in text.split("\n"):
-        while len(line) > limit:
+        while slack_text_length(line) > limit:
             if current:
                 chunks.append(current.rstrip())
                 current = ""
-            cut = _line_break_index(line, limit)
+                current_length = 0
+            cut = _line_break_index(line, _slack_fit_index(line, limit))
             chunks.append(line[:cut].rstrip())
             line = line[cut:]
-        candidate = f"{current}\n{line}" if current else line
-        if len(candidate) > limit:
+        line_length = slack_text_length(line)
+        candidate_length = current_length + 1 + line_length if current else line_length
+        if candidate_length > limit:
             if current:
                 chunks.append(current.rstrip())
             current = line
+            current_length = line_length
         else:
-            current = candidate
+            current = f"{current}\n{line}" if current else line
+            current_length = candidate_length
     if current.strip():
         chunks.append(current.rstrip())
     return chunks
-
-
-def slack_channel_id_from_target(value: str) -> str:
-    """Extract the Slack channel ID from the frontend picker's `id|#name` value."""
-    return value.split("|", 1)[0].strip()

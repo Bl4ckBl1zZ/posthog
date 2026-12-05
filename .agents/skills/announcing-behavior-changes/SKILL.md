@@ -14,7 +14,10 @@ Some fixes correct wrong behavior but change what a user sees. The number moves,
 
 An in-app change notice closes that gap: it appears where the user sees the different result, says what changed, and then goes away.
 
-The reference implementation is `frontend/src/queries/nodes/DataVisualization/Components/SqlInsightDateFilterNotice.tsx`, shipped in commit `76f2905222a` alongside the backend change it explains. Read it before writing a new one — it is 60 lines and it is the whole pattern.
+The reference implementation is `SqlInsightDateFilterNotice.tsx`.
+Commit `76f2905222a` shipped it with the backend change it explains, and commit `507f13ecc15a` removed it in a flag cleanup.
+Read it with `git show 507f13ecc15a^:frontend/src/queries/nodes/DataVisualization/Components/SqlInsightDateFilterNotice.tsx` before you write a new one.
+It is 62 lines and holds the whole pattern.
 
 ## First: does this change need a notice?
 
@@ -59,7 +62,7 @@ Export it separately from the component so it can be unit tested without renderi
 Declare it in `frontend/src/lib/constants.tsx` with an owner comment, in the same style as the neighbours:
 
 ```ts
-SQL_INSIGHT_DATE_FILTER_NOTICE: 'sql-insight-date-filter-notice', // owner: #team-product-analytics, gates the notice on SQL insights affected by the date filter resolution fix
+SQL_INSIGHT_DATE_FILTER_NOTICE: 'sql-insight-date-filter-notice', // owner: #team-analytics, gates the notice on SQL insights affected by the date filter resolution fix
 ```
 
 The flag does three jobs: it lets you roll the notice out gradually, it lets you turn it off without a deploy if the copy is wrong or the predicate is too broad, and it is the handle you retire the notice by when it has served its purpose.
@@ -95,7 +98,7 @@ Prefer one shared render site over many. A notice about relative date ranges pla
 
 ### 5. A removal date
 
-The exemplar is missing this, and it is the reason the repo still carries `WebAnalyticsFiltersV2MigrationBanner.tsx` (added January 2026, untouched since) and `SamplingDeprecationNotice.tsx`. Nobody deletes these.
+The exemplar is missing this, and it is the reason the repo still carries `SamplingDeprecationNotice.tsx`. Nobody deletes these.
 
 Put the date in a comment above the component, and repeat it in the flag's description in PostHog so it is visible to whoever audits flags later:
 
@@ -105,7 +108,7 @@ Put the date in a comment above the component, and repeat it in the flag's descr
 
 Be aware of what this does and does not buy you. Turning the flag off kills the notice immediately and without a deploy, so the user-visible half of removal is solved. Deleting the code is not: **nothing in CI or in any scheduled job currently checks these dates**, and the repo has no automated stale-flag sweep. The date is a note to a human.
 
-So take the last step yourself. When you turn the flag off, open the follow-up in the same sitting and delete the component, its test, the flag constant, and the render site together. `/cleaning-up-stale-feature-flags` helps find the flag once it has gone quiet, but it works against a PostHog project's flags, not against this repo's code — it will not tell you the component is still there.
+So take the last step yourself. When you turn the flag off, open the follow-up in the same sitting and delete the component, its test, the flag constant, and the render site together. Do not point `/cleaning-up-stale-feature-flags` at a notice flag: that skill removes the flag check and keeps the enabled path, and here the enabled path is the banner, so the notice would render for everyone permanently. Delete the code yourself, and check that the component, its test, the flag constant, and the render site all go.
 
 If you are reading this because notices have piled up, that is the gap to close, and it is a better investment than adding features to the notices themselves.
 

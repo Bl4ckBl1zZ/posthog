@@ -7,7 +7,7 @@ import contextvars
 from collections.abc import Generator
 from contextlib import contextmanager, suppress
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, NotRequired, Optional, TypedDict, assert_never
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, Optional, TypedDict, assert_never
 
 if TYPE_CHECKING:
     from posthog.models.team import Team
@@ -16,7 +16,7 @@ if TYPE_CHECKING:
 # from posthog.schema_enums import PersonsOnEventsMode
 import structlog
 from cachetools import cached
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, field_validator
 
 from posthog.schema_enums import NodeKind, ProductKey
 
@@ -28,8 +28,8 @@ class AccessMethod(StrEnum):
     OAUTH = "oauth"
     SHARING_TOKEN = "sharing_token"
     ID_JAG = "id_jag"
+    OIDC_WORKLOAD = "oidc_workload"
     PROJECT_SECRET_API_KEY = "project_secret_api_key"
-    TEAM_SECRET_TOKEN = "team_secret_token"
 
 
 # OAuth and sharing-token deliberately excluded: OAuth is user-consented, sharing-token is public read-only.
@@ -37,7 +37,6 @@ _API_KEY_ACCESS_METHODS: frozenset[AccessMethod] = frozenset(
     {
         AccessMethod.PERSONAL_API_KEY,
         AccessMethod.PROJECT_SECRET_API_KEY,
-        AccessMethod.TEAM_SECRET_TOKEN,
     }
 )
 
@@ -48,11 +47,14 @@ def is_api_key_access_method(access_method: AccessMethod | str | None) -> bool:
 
 class Product(StrEnum):
     API = "api"
+    AUTORESEARCH = "autoresearch"
     BATCH_EXPORT = "batch_export"
+    CANVAS = "canvas"
     COHORTS = "cohorts"
     CONVERSATIONS = "conversations"
     CUSTOMER_ANALYTICS = "customer_analytics"
     DATA_CATALOG = "data_catalog"
+    DATA_MODELING = "data_modeling"
     DATA_QUALITY = "data_quality"
     ENDPOINTS = "endpoints"
     ENGINEERING_ANALYTICS = "engineering_analytics"
@@ -85,8 +87,8 @@ class Product(StrEnum):
     SIGNALS = "signals"
     SQL_EDITOR = "sql_editor"
     SURVEYS = "surveys"
+    TODAY = "today"
     TRACING = "tracing"
-    USER_INTERVIEWS = "user_interviews"
     WAREHOUSE = "warehouse"
     WEB_ANALYTICS = "web_analytics"
     WORKFLOWS = "workflows"
@@ -108,12 +110,15 @@ class Feature(StrEnum):
     DASHBOARD = "dashboard"
     CACHE_WARMUP = "cache_warmup"
     DATA_MODELING = "data_modeling"
+    WAREHOUSE_SUGGESTIONS = "warehouse_suggestions"
+    EVAL_SUGGESTIONS = "eval_suggestions"
     HEALTH_CHECK = "health_check"
     IMPORT_PIPELINE = "import_pipeline"
     INGESTION_WARNINGS = "ingestion_warnings"
     PREAGGREGATION = "preaggregation"
     DATA_DELETION = "data_deletion"
     DATA_QUALITY_CHECK = "data_quality_check"  # one data quality check assertion against its subject
+    BATCH_RUN_OUTCOME = "batch_run_outcome"  # a workflow batch run checks whether its sends errored
     ENRICHMENT = "enrichment"  # background tasks that derive/sync data (not customer-facing)
     EVENT_FILTERS = "event_filters"
     SCHEMA_INTROSPECTION = "schema_introspection"
@@ -126,7 +131,9 @@ class Feature(StrEnum):
     # is hit from every taxonomic property-value picker across the app, so attribution by scene
     # would be misleading; tagging by endpoint name keeps the signal honest.
     EVENTS_VALUES_API = "events_values_api"
+    SESSIONS_VALUES_API = "sessions_values_api"
     USAGE_REPORT = "usage_report"
+    API_QUERIES_BUDGET = "api_queries_budget"
     DATA_FRESHNESS = "data_freshness"  # "when did this project last receive data" probes
     BILLING_ETL = "billing_etl"
     QUOTA_LIMITING = "quota_limiting"
@@ -138,10 +145,13 @@ class Feature(StrEnum):
     ENDPOINT_LAST_EXECUTION = "endpoint_last_execution"  # Usage tab query_log lookup
     POSTHOG_AI = "posthog_ai"
     MCP = "mcp"
+    # The offline analysis of a slow query: a handful of EXPLAINs per scan slot, not per request.
+    QUERY_SCAN = "query_scan"
     SEMANTIC_SEARCH = "semantic_search"
     # A 30 day aggregate that runs on every AI observability dashboard mount and trace view, so its
     # load is worth attributing separately from the tab queries it sits alongside.
     INSTRUMENTATION_CHECKLIST = "instrumentation_checklist"
+    AI_GATEWAY_DEV_USAGE = "ai_gateway_dev_usage"
 
 
 class FallbackTags(TypedDict):
@@ -210,6 +220,7 @@ def kind_fallback_tags(kind: NodeKind) -> FallbackTags | None:
             | NodeKind.WEB_EXTERNAL_CLICKS_TABLE_QUERY
             | NodeKind.WEB_BOTS_TABLE_QUERY
             | NodeKind.WEB_AGENT_ANALYTICS_QUERY
+            | NodeKind.WEB_PAGE_DIRECTORY_QUERY
             | NodeKind.WEB_PAGE_URL_SEARCH_QUERY
             | NodeKind.WEB_VITALS_QUERY
             | NodeKind.WEB_VITALS_PATH_BREAKDOWN_QUERY
@@ -225,13 +236,23 @@ def kind_fallback_tags(kind: NodeKind) -> FallbackTags | None:
             | NodeKind.ERROR_TRACKING_FINGERPRINT_PROJECTION_QUERY
             | NodeKind.ERROR_TRACKING_BREAKDOWNS_QUERY
             | NodeKind.ERROR_TRACKING_RELEASES_QUERY
+            | NodeKind.ERROR_TRACKING_ISSUE_EVENTS_QUERY
         ):
             return {"product": Product.ERROR_TRACKING}
+        case NodeKind.INBOX_USAGE_QUERY:
+            return {"product": Product.SIGNALS}
         case NodeKind.LOGS_QUERY | NodeKind.LOG_ATTRIBUTES_QUERY | NodeKind.LOG_VALUES_QUERY:
             return {"product": Product.LOGS}
-        case NodeKind.METRICS_QUERY:
+        case NodeKind.METRICS_QUERY | NodeKind.METRICS_HISTOGRAM_QUERY:
             return {"product": Product.METRICS}
-        case NodeKind.ACCOUNTS_TABLE_QUERY:
+        case (
+            NodeKind.ACCOUNTS_TABLE_QUERY
+            | NodeKind.ACCOUNT_USERS_QUERY
+            | NodeKind.ACCOUNT_ACTIVITY_MATRIX_QUERY
+            | NodeKind.BOOK_ACTIVITY_MATRIX_QUERY
+            | NodeKind.BOOK_ACTIVITY_PEOPLE_QUERY
+            | NodeKind.BOOK_ACTIVITY_FIRSTS_QUERY
+        ):
             return {"product": Product.CUSTOMER_ANALYTICS}
         case NodeKind.RECORDINGS_QUERY | NodeKind.SESSION_BATCH_EVENTS_QUERY:
             return {"product": Product.REPLAY}
@@ -250,13 +271,13 @@ def kind_fallback_tags(kind: NodeKind) -> FallbackTags | None:
             | NodeKind.EXPERIMENT_METRIC
             | NodeKind.EXPERIMENT_EVENT_EXPOSURE_CONFIG
             | NodeKind.EXPERIMENT_DATA_WAREHOUSE_NODE
+            | NodeKind.EXPERIMENT_EXPOSURE_NODE
         ):
             return {"product": Product.EXPERIMENTS}
         case (
             NodeKind.TRACE_QUERY
             | NodeKind.TRACES_QUERY
             | NodeKind.SESSION_QUERY
-            | NodeKind.TRACE_NEIGHBORS_QUERY
             | NodeKind.TRACE_SPANS_QUERY
             | NodeKind.TRACE_SPANS_AGGREGATION_QUERY
             | NodeKind.TRACE_SPANS_TREE_QUERY
@@ -279,11 +300,15 @@ def kind_fallback_tags(kind: NodeKind) -> FallbackTags | None:
             | NodeKind.MARKETING_ANALYTICS_ATTRIBUTION_QUERY
             | NodeKind.MARKETING_ANALYTICS_ATTRIBUTION_PATHS_QUERY
             | NodeKind.MARKETING_ANALYTICS_RETENTION_QUERY
-            | NodeKind.NON_INTEGRATED_CONVERSIONS_TABLE_QUERY
+            | NodeKind.MARKETING_ANALYTICS_SEARCH_QUERY
+            | NodeKind.MARKETING_ANALYTICS_RECOMMENDATIONS_QUERY
         ):
             return {"product": Product.MARKETING_ANALYTICS}
         case (
-            NodeKind.MCP_HARNESS_BREAKDOWN_QUERY
+            NodeKind.MCP_DASHBOARD_QUERY
+            | NodeKind.MCP_HARNESS_BREAKDOWN_QUERY
+            | NodeKind.MCP_MODEL_BREAKDOWN_QUERY
+            | NodeKind.MCP_PROTOCOL_VERSION_BREAKDOWN_QUERY
             | NodeKind.MCP_TOOL_CALL_BREAKDOWN_QUERY
             | NodeKind.MCP_TOOL_CALLS_AND_ERRORS_QUERY
             | NodeKind.MCP_TOOL_TOP_USERS_QUERY
@@ -318,8 +343,6 @@ def kind_fallback_tags(kind: NodeKind) -> FallbackTags | None:
             | NodeKind.INSIGHT_ACTORS_QUERY
             | NodeKind.INSIGHT_ACTORS_QUERY_OPTIONS
             | NodeKind.FUNNELS_ACTORS_QUERY
-            | NodeKind.FUNNEL_CORRELATION_QUERY
-            | NodeKind.FUNNEL_CORRELATION_ACTORS_QUERY
             | NodeKind.PATHS_V2_ACTORS_QUERY
             # data-source nodes, not full queries
             | NodeKind.EVENTS_NODE
@@ -327,10 +350,13 @@ def kind_fallback_tags(kind: NodeKind) -> FallbackTags | None:
             | NodeKind.ACTIONS_NODE
             | NodeKind.PERSONS_NODE
             | NodeKind.DATA_WAREHOUSE_NODE
+            | NodeKind.EXPERIMENT_WAREHOUSE_NATIVE_NODE
+            | NodeKind.EXPERIMENT_WAREHOUSE_NATIVE_EXPOSURE_CONFIG
             | NodeKind.FUNNELS_DATA_WAREHOUSE_NODE
             | NodeKind.LIFECYCLE_DATA_WAREHOUSE_NODE
             | NodeKind.DATA_TABLE_NODE
             | NodeKind.DATA_VISUALIZATION_NODE
+            | NodeKind.BI_VISUALIZATION_NODE
             | NodeKind.SAVED_INSIGHT_NODE
             | NodeKind.INSIGHT_VIZ_NODE
         ):
@@ -383,6 +409,17 @@ class DagsterTags(BaseModel):
     asset_key: Optional[str] = None
 
 
+_PRODUCT_TAG_VALUES = frozenset(member.value for member in Product) | frozenset(member.value for member in ProductKey)
+
+
+def is_known_product_tag(value: str) -> bool:
+    return value in _PRODUCT_TAG_VALUES
+
+
+# Where a HogQL rewrite moved a scan's flag calls: to `posthog.flag_evaluations`, or to a UNION ALL of it and `events`.
+FlagCallsRead = Literal["flag_evaluations", "union"]
+
+
 class QueryTags(BaseModel):
     team_id: Optional[int] = None
     user_id: Optional[int] = None
@@ -409,29 +446,44 @@ class QueryTags(BaseModel):
 
     rate_limit_bypass: Optional[int] = None
     rate_limit_wait_ms: Optional[int] = None
+    queue_wait_ms: Optional[int] = None
     kill_switch: Optional[str] = None
 
     route_id: Optional[str] = None
     workload: Optional[str] = None  # enum connection.Workload
+    # The user for a query that names none. sync_execute's product routes (MAX_AI, ENDPOINTS, BILLING,
+    # temporal LLM analytics) take precedence over it.
+    ch_user: Optional[str] = None  # enum connection.ClickHouseUser
     dashboard_id: Optional[int] = None
     insight_id: Optional[int] = None
+    lookup: Optional[str] = None  # a runner's internal lookup before its real query, e.g. "earliest_timestamp"
+    dashboard_all_time: Optional[bool] = None  # the dashboard's date filter, not the insight's range, chose All time
     scanner_id: Optional[str] = None  # replay-vision scanner, for per-scanner read metering
     exported_asset_id: Optional[int] = None
     export_format: Optional[str] = None
     chargeable: Optional[int] = None
+    api_queries_budgeted: Optional[bool] = None  # server-set only; request tags cannot reach it
+    warehouse_suggestion_access: Optional[str] = None
     request_name: Optional[str] = None
     name: Optional[str] = None
     endpoint_version: Optional[int] = None  # Endpoints, the product
+    endpoint_execution_id: Optional[str] = None  # one endpoint run; equals instance_id in its log_entries rows
     endpoint_materialization_behind: Optional[bool] = (
         None  # set when a materialized endpoint is past its data_freshness SLA
     )
 
     http_referer: Optional[str] = None
     http_request_id: Optional[uuid.UUID] = None
+    # The caller's W3C trace context, so a query_log row joins to the trace of the request that sent it.
+    traceparent: Optional[str] = None
     http_user_agent: Optional[str] = None
 
     # frontend UI context (from QueryLogTags)
     scene: Optional[str] = None
+    # Saved Web analytics filter preset the query was run under. Client-supplied and
+    # truncated at the boundary; the warming DAG validates it against Postgres before
+    # acting on it, so an invented id buys nothing.
+    preset_id: Optional[str] = None
 
     alert_config_id: Optional[uuid.UUID] = None
     # Cadence and query shape of the alert that triggered this run, tagged at evaluation
@@ -456,6 +508,25 @@ class QueryTags(BaseModel):
     # gate refused it with. A live read is otherwise indistinguishable from a precompute miss.
     # Web-only, so it carries the product prefix the shared fields above do not need.
     web_analytics_precompute_ineligible_reason: Optional[str] = None
+    # Why a web analytics read that tried the dimensional tables fell back: a `DimensionalIneligibleReason` value.
+    web_analytics_dimensional_ineligible_reason: Optional[str] = None
+    web_analytics_dimensional_top_k: Optional[str] = None
+    # True when a live web analytics read restricted its sessions side to the sessions the events side matched, and
+    # False when the restriction flag is on but the preflight declined, so query_log can compare the two.
+    web_analytics_sessions_restricted: Optional[bool] = None
+    # The session counts and wall time of the preflight that decided `web_analytics_sessions_restricted`, set on
+    # restricted and declined reads alike, so query_log can relate the speed-up to the share of sessions matched.
+    web_analytics_session_restriction_matching_sessions: Optional[int] = None
+    web_analytics_session_restriction_sessions_in_range: Optional[int] = None
+    web_analytics_session_restriction_preflight_ms: Optional[int] = None
+    # True when the counts came from the cache or from a concurrent read's preflight, so query_log can tell those
+    # reads apart from the ones that ran the preflight query.
+    web_analytics_session_restriction_preflight_cached: Optional[bool] = None
+    # Why a read declined without counting: "small_range" when the team's cached sessions per day put the range
+    # under half of the restriction's minimum, "matching_over_cap" when its cached web sessions per day put an
+    # unfiltered range over one and a half times the cap on matching sessions, "count_in_flight" when another
+    # read was still counting the same key after the wait.
+    web_analytics_session_restriction_preflight_skipped: Optional[str] = None
     entity_math: Optional[list[str]] = None
 
     # replays
@@ -482,7 +553,25 @@ class QueryTags(BaseModel):
     # in-session exposure evidence, which adds a live events scan and a GLOBAL IN set on top of the
     # population read. Separates that heavier read from a plain exposure listing in the query log.
     experiment_exposures_in_session: Optional[bool] = None
+    # Set on a recordings-list read whose event filters only match inside each recording's window.
+    # That path adds a GLOBAL JOIN on the per-recording bounds to every events subquery, so the tag
+    # separates its cost from the default session-scoped listing in the query log.
+    replay_event_match_scope: Optional[str] = None  # "recording"; absent for the default session scope
+    # Set on recordings-list reads with positive events-table filters, in both scopes, to compare the combined scan.
+    replay_event_query_strategy: Optional[Literal["separate", "combined"]] = None
+    replay_event_filter_count: Optional[int] = None
+    replay_event_query_property_filter_count: Optional[int] = None
+    replay_combined_event_query_eligible: Optional[bool] = None
+    replay_event_query_operand: Optional[Literal["AND", "OR"]] = None
+    replay_event_query_range_days: Optional[float] = None
+    # The sessions table version a recordings-list read used, to compare v2 and v3 in the query log.
+    replay_sessions_table_version: Optional[str] = None
     experiment_metric_events_path: Optional[str] = None  # "direct_scan", "precomputed", or "not_applicable"
+    # Why the metric-events side is not precomputable (set on the metric read when metric_events_path is
+    # "not_applicable"): "breakdown", "cuped", "data_warehouse", "funnel_order_type", "non_event_source",
+    # "session_property_math", "group_math", "unsupported_math", "retention_window", or "ratio_flag_off".
+    # None/absent when the metric-events side is precomputable.
+    experiment_metric_events_skip_reason: Optional[str] = None
     experiment_query_surface: Optional[str] = None  # "metric", "exposures_timeseries", "actors", "precompute_build"
     experiment_precompute_table: Optional[str] = None  # on precompute_build rows: "exposures" or "metric_events"
     # Why precompute was not used (set on the metric read). One of "override_direct", "team_disabled",
@@ -508,6 +597,7 @@ class QueryTags(BaseModel):
 
     # data quality
     data_quality_check_id: Optional[str] = None
+    data_quality_run_id: Optional[str] = None
     data_quality_check_type: Optional[str] = None  # not_null, unique, freshness, custom_sql, ...
     data_quality_subject_type: Optional[str] = None  # table or view
     data_quality_subject_id: Optional[str] = None
@@ -516,6 +606,12 @@ class QueryTags(BaseModel):
     trend_volume_display: Optional[str] = None
     table_id: Optional[uuid.UUID] = None
     warehouse_query: Optional[bool] = None
+    saved_query_ids: Optional[list[str]] = None
+    warehouse_table_ids: Optional[list[str]] = None
+    directly_read_ids: Optional[list[str]] = None
+    materialized_saved_query_id: Optional[str] = None
+
+    flag_calls_read: Optional[list[FlagCallsRead]] = None
 
     trend_volume_type: Optional[str] = None
 
@@ -526,6 +622,17 @@ class QueryTags(BaseModel):
     contains_user_hogql: Optional[bool] = None
 
     hogql_features: Optional[HogQLFeatures] = None
+
+    # Structural hash of the HogQL AST with literals stripped (posthog/hogql/cost/fingerprint.py), so
+    # query_log can group actual cost by plan shape and join it to the estimate recorded below.
+    plan_fingerprint: Optional[str] = None
+    # Hash of the tables, day-rounded events time range and event names a HogQL query reads
+    # (posthog/hogql/cost/read_signature.py), so query_log can show which queries repeat a read.
+    read_signature: Optional[str] = None
+    # Set by the HogQL cost planner before execution and compared against read_rows / read_bytes in
+    # query_log to calibrate it. None until the estimator runs.
+    estimated_rows: Optional[int] = None
+    estimated_bytes: Optional[int] = None
 
     modifiers: Optional[object] = None
     number_of_entities: Optional[int] = None
@@ -541,6 +648,7 @@ class QueryTags(BaseModel):
     user_email: Optional[str] = None
 
     is_impersonated: Optional[bool] = None
+    is_scout_experiment: Optional[bool] = None
 
     # request source and MCP metadata
     source: Optional[str] = None
@@ -560,6 +668,16 @@ class QueryTags(BaseModel):
     service_name: Optional[str] = None
 
     model_config = ConfigDict(validate_assignment=True, use_enum_values=True)
+
+    @field_validator("ch_user")
+    @classmethod
+    def _known_ch_user(cls, value: str | None) -> str | None:
+        # Rejected where the tag is set, so a bad value never reaches sync_execute.
+        from posthog.clickhouse.client.connection import (
+            ClickHouseUser,  # noqa: PLC0415 — connection imports this module via posthog.utils
+        )
+
+        return None if value is None else ClickHouseUser(value).value
 
     def update(self, **kwargs):
         for field, value in kwargs.items():
@@ -616,6 +734,11 @@ def get_query_tag_value(key: str) -> Optional[Any]:
         return getattr(get_query_tags(), key)
     except (AttributeError, KeyError):
         return None
+
+
+def get_http_request_id() -> str | None:
+    http_request_id = get_query_tag_value("http_request_id")
+    return str(http_request_id) if isinstance(http_request_id, uuid.UUID) else None
 
 
 # Tag snapshots are isolated copy-on-write: every mutation goes through a top-level attribute
@@ -828,6 +951,13 @@ class QueryCounter:
     def max_query_time_ms(self):
         return self.max_query_time * 1000
 
+    def record_query_time(self, elapsed: float) -> None:
+        self.total_query_time += elapsed
+        self.count += 1
+        self.max_query_time = max(self.max_query_time, elapsed)
+        if elapsed > self.SLOW_QUERY_THRESHOLD_S:
+            self.slow_count += 1
+
     def __call__(self, execute, *args, **kwargs):
         import time
 
@@ -836,13 +966,7 @@ class QueryCounter:
         try:
             return execute(*args, **kwargs)
         finally:
-            elapsed = time.perf_counter() - start_time
-            self.total_query_time += elapsed
-            self.count += 1
-            if elapsed > self.max_query_time:
-                self.max_query_time = elapsed
-            if elapsed > self.SLOW_QUERY_THRESHOLD_S:
-                self.slow_count += 1
+            self.record_query_time(time.perf_counter() - start_time)
 
 
 @contextmanager
@@ -870,6 +994,12 @@ def tags_context(**tags_to_set: Any) -> Generator[None]:
             query_tags.set(tags_copy)
 
 
+@contextmanager
+def private_capture_context() -> Generator[None]:
+    with tags_context(is_scout_experiment=True):
+        yield
+
+
 # Stack inspection for source_file / source_line tagging
 _THIS_FILE = os.path.abspath(__file__)
 _PROJECT_ROOT = os.path.normpath(os.path.join(os.path.dirname(_THIS_FILE), os.pardir, os.pardir))
@@ -880,6 +1010,8 @@ _SOURCE_SKIP_PREFIXES: tuple[str, ...] = (
     os.path.join(_PROJECT_ROOT, "posthog", "clickhouse", "client") + os.sep,
     _THIS_FILE,
     os.path.join(_PROJECT_ROOT, "posthog", "hogql", "query.py"),
+    os.path.join(_PROJECT_ROOT, "posthog", "hogql_client") + os.sep,
+    os.path.join(_PROJECT_ROOT, "posthog", "hogql_service") + os.sep,
     os.path.join(_PROJECT_ROOT, "posthog", "hogql_queries", "insights", "paginators.py"),
     os.path.join(_PROJECT_ROOT, "posthog", "queries", "insight.py"),
     os.path.join(_PROJECT_ROOT, "posthog", "utils.py"),

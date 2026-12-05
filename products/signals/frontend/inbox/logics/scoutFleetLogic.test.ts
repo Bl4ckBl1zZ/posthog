@@ -4,7 +4,10 @@ import { router } from 'kea-router'
 import { expectLogic } from 'kea-test-utils'
 import posthog from 'posthog-js'
 
+import { lemonToast } from '@posthog/lemon-ui'
+
 import { ApiError } from 'lib/api-error'
+import { FIRST_REPORT_SCOUT_NAME } from 'lib/constants'
 import { organizationLogic } from 'scenes/organizationLogic'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
@@ -15,40 +18,50 @@ import { initKeaTests } from '~/test/init'
 import {
     signalsScoutChatTasksCreate,
     signalsScoutConfigList,
+    signalsScoutConfigRun,
+    signalsScoutConfigStop,
     signalsScoutConfigSync,
     signalsScoutConfigUpdate,
     signalsScoutRunsRecentPerScout,
-    signalsScoutRunsTokenCosts,
 } from 'products/signals/frontend/generated/api'
 import type { SignalScoutConfigApi, UserBasicApi } from 'products/signals/frontend/generated/api.schemas'
+import { llmSkillsNamePublishCommunityCreate } from 'products/skills/frontend/generated/api'
 
 import { SignalScoutRunSummary } from '../types'
-import { scoutFleetLogic } from './scoutFleetLogic'
+import { SCOUT_RUNS_FLEET_COVERAGE_LIMIT } from '../utils/scoutRunsWindow'
+import { ScoutRosterSort, scoutFleetLogic } from './scoutFleetLogic'
 
 jest.mock('posthog-js')
 jest.mock('products/signals/frontend/generated/api', () => ({
     signalsScoutChatTasksCreate: jest.fn(),
     signalsScoutConfigDestroy: jest.fn(),
     signalsScoutConfigList: jest.fn(),
+    signalsScoutConfigRun: jest.fn(),
+    signalsScoutConfigStop: jest.fn(),
     signalsScoutConfigSync: jest.fn(),
     signalsScoutConfigUpdate: jest.fn(),
     signalsScoutRunsFindingsSummary: jest.fn(),
     signalsScoutRunsList: jest.fn(),
     signalsScoutRunsRecentPerScout: jest.fn(),
-    signalsScoutRunsTokenCosts: jest.fn(),
+}))
+jest.mock('products/skills/frontend/generated/api', () => ({
+    llmSkillsNameArchiveCreate: jest.fn(),
+    llmSkillsNamePublishCommunityCreate: jest.fn(),
 }))
 
 const mockSignalsScoutChatTasksCreate = signalsScoutChatTasksCreate as jest.MockedFunction<
     typeof signalsScoutChatTasksCreate
 >
 const mockSignalsScoutConfigList = signalsScoutConfigList as jest.MockedFunction<typeof signalsScoutConfigList>
+const mockSignalsScoutConfigRun = signalsScoutConfigRun as jest.MockedFunction<typeof signalsScoutConfigRun>
+const mockSignalsScoutConfigStop = signalsScoutConfigStop as jest.MockedFunction<typeof signalsScoutConfigStop>
 const mockSignalsScoutConfigSync = signalsScoutConfigSync as jest.MockedFunction<typeof signalsScoutConfigSync>
 const mockSignalsScoutConfigUpdate = signalsScoutConfigUpdate as jest.MockedFunction<typeof signalsScoutConfigUpdate>
 const mockSignalsScoutRunsRecentPerScout = signalsScoutRunsRecentPerScout as jest.MockedFunction<
     typeof signalsScoutRunsRecentPerScout
 >
-const mockSignalsScoutRunsTokenCosts = signalsScoutRunsTokenCosts as jest.MockedFunction<
-    typeof signalsScoutRunsTokenCosts
+const mockPublishCommunity = llmSkillsNamePublishCommunityCreate as jest.MockedFunction<
+    typeof llmSkillsNamePublishCommunityCreate
 >
 
 const BASE_CONFIG: SignalScoutConfigApi = {
@@ -56,10 +69,14 @@ const BASE_CONFIG: SignalScoutConfigApi = {
     skill_name: 'signals-scout-errors',
     description: 'Finds error trends.',
     scout_origin: 'canonical',
+    scout_role: 'specialist',
+    run_billing: 'billed',
     owners: [],
     enabled: true,
     status: 'active',
     pause_reason: null,
+    managed_by: 'team',
+    deprecation: null,
     emit: true,
     run_interval_minutes: 1440,
     run_cron_schedule: null,
@@ -67,15 +84,39 @@ const BASE_CONFIG: SignalScoutConfigApi = {
     structured_output_schema: null,
     mcp_gateway_server_ids: [],
     write_scopes: [],
+    report_actions: [],
+    max_report_actions_per_day: 3,
+    max_messages_per_day: null,
+    message_cap: 5,
+    message_cap_default: 5,
+    message_cap_ceiling: 24,
+    spend_limit_usd: null,
+    spend_limit_window: null,
+    spend_in_window_usd: null,
+    spend_limit_reached: false,
+    spend_limit_resumes_at: null,
+    allowed_mcp_tools: null,
+    tool_preset: null,
     last_run_at: null,
     consecutive_failure_count: 0,
     status_changed_at: null,
+    status_changed_by: null,
     auto_pause_exempt: false,
+    lifecycle_locked: false,
     network_access: 'trusted',
     model: null,
+    custom_image_id: null,
+    precheck_query: null,
+    precheck_disabled: false,
+    effective_precheck_query: null,
+    precheck_query_source: 'off',
+    last_precheck_at: null,
+    last_precheck_outcome: null,
+    last_precheck_row_count: null,
     source_product: null,
     source_id: null,
     created_at: '2026-07-22T00:00:00Z',
+    updated_at: '2026-07-22T00:00:00Z',
 }
 
 const OWNER: UserBasicApi = {
@@ -86,6 +127,7 @@ const OWNER: UserBasicApi = {
     last_name: 'Ellis',
     email: 'ada@example.com',
     is_email_verified: true,
+    type: 'human',
     hedgehog_config: null,
 }
 
@@ -95,6 +137,7 @@ const OWNED_CONFIG: SignalScoutConfigApi = { ...BASE_CONFIG, scout_origin: 'cust
 function makeRun(overrides: Partial<SignalScoutRunSummary> = {}): SignalScoutRunSummary {
     return {
         run_id: 'run-1',
+        total_spend: null,
         skill_name: BASE_CONFIG.skill_name,
         skill_version: 1,
         status: 'completed',
@@ -103,8 +146,10 @@ function makeRun(overrides: Partial<SignalScoutRunSummary> = {}): SignalScoutRun
         started_at: '2026-07-22T01:00:00Z',
         completed_at: '2026-07-22T01:02:00Z',
         summary: '',
+        summary_lead: '',
         emitted_count: 0,
         emitted_finding_ids: [],
+        sent_message_count: 0,
         emitted_report_ids: [],
         edited_report_ids: [],
         ...overrides,
@@ -125,13 +170,21 @@ describe('scoutFleetLogic', () => {
     let logic: ReturnType<typeof scoutFleetLogic.build>
 
     beforeEach(async () => {
+        // The roster filters persist to localStorage, which jsdom keeps between tests.
+        localStorage.clear()
         initKeaTests()
         mockSignalsScoutChatTasksCreate.mockReset()
         mockSignalsScoutConfigList.mockReset().mockResolvedValue([])
+        mockSignalsScoutConfigRun.mockReset()
+        mockSignalsScoutConfigStop.mockReset()
         mockSignalsScoutConfigSync.mockReset().mockResolvedValue([])
         mockSignalsScoutConfigUpdate.mockReset()
         mockSignalsScoutRunsRecentPerScout.mockReset().mockResolvedValue([])
-        mockSignalsScoutRunsTokenCosts.mockReset().mockResolvedValue({ costs: [], available: true })
+        mockPublishCommunity.mockReset().mockResolvedValue({
+            pr_url: 'https://github.com/PostHog/community-skills/pull/1',
+            pr_number: 1,
+            branch: 'community-skill/signals-scout-errors',
+        })
         logic = scoutFleetLogic()
         logic.mount()
         await expectLogic(logic).toFinishAllListeners()
@@ -140,6 +193,21 @@ describe('scoutFleetLogic', () => {
 
     afterEach(() => {
         logic?.unmount()
+        jest.useRealTimers()
+    })
+
+    it.each([false, true])('keeps the first-report scout out of the normal UI unless staff=%s', async (isStaff) => {
+        userLogic.actions.loadUserSuccess({ ...MOCK_DEFAULT_USER, is_staff: isStaff })
+        const firstReport = { ...BASE_CONFIG, id: 'first-report', skill_name: FIRST_REPORT_SCOUT_NAME }
+        const configs = [BASE_CONFIG, firstReport]
+        mockSignalsScoutConfigList.mockResolvedValue(configs)
+        mockSignalsScoutConfigSync.mockResolvedValue(configs)
+        const expected = isStaff ? configs : [BASE_CONFIG]
+
+        await expectLogic(logic, () => logic.actions.loadScoutConfigs()).toFinishAllListeners()
+        expect(logic.values.scoutConfigs).toEqual(expected)
+        await expectLogic(logic, () => logic.actions.syncScoutFleet()).toFinishAllListeners()
+        expect(logic.values.scoutConfigs).toEqual(expected)
     })
 
     it('queues updates for a scout while its previous update is in flight', async () => {
@@ -178,6 +246,148 @@ describe('scoutFleetLogic', () => {
         )
         expect(logic.values.scoutConfigs?.[0]).toEqual(finalConfig)
         expect(logic.values.updatingScoutIds).toEqual([])
+    })
+
+    it.each([
+        [
+            'a tool list after write access',
+            { write_scopes: ['dashboard:write'] },
+            { allowed_mcp_tools: ['insight-get'] },
+        ],
+        [
+            'write access after a tool preset',
+            { tool_preset: 'read_only' as const },
+            { write_scopes: ['insight:write'] },
+        ],
+    ])('never queues write access and a tool selection into one request, for %s', async (_name, earlier, later) => {
+        // The API rejects a request that carries both, which would drop the later edit too.
+        const firstRequest = deferred<SignalScoutConfigApi>()
+        mockSignalsScoutConfigUpdate.mockReturnValueOnce(firstRequest.promise).mockResolvedValueOnce(BASE_CONFIG)
+
+        logic.actions.updateScoutConfig(BASE_CONFIG.id, { enabled: false })
+        logic.actions.updateScoutConfig(BASE_CONFIG.id, earlier)
+        logic.actions.updateScoutConfig(BASE_CONFIG.id, later)
+        firstRequest.resolve({ ...BASE_CONFIG, enabled: false })
+        await expectLogic(logic).toFinishAllListeners()
+
+        expect(mockSignalsScoutConfigUpdate).toHaveBeenNthCalledWith(2, String(MOCK_TEAM_ID), BASE_CONFIG.id, later)
+    })
+
+    it('shows the refusal the API gives and keeps the saved grant when a report action grant is rejected', async () => {
+        // Only the person a scout's runs act as may grant report actions, and the client cannot tell
+        // who that is, so the API's message is the only place a person learns who can.
+        const refusal =
+            "Only the person this scout's runs act as can grant it report actions. A project admin can only remove them."
+        const errorToast = jest.spyOn(lemonToast, 'error').mockImplementation(() => 'toast')
+        mockSignalsScoutConfigUpdate.mockRejectedValueOnce(
+            new ApiError(refusal, 403, new Headers(), { detail: refusal, code: 'permission_denied' })
+        )
+
+        logic.actions.updateScoutConfig(BASE_CONFIG.id, { report_actions: ['make_it_green'] })
+        await expectLogic(logic).toFinishAllListeners()
+
+        expect(errorToast).toHaveBeenCalledWith(refusal)
+        expect(logic.values.scoutConfigs?.[0].report_actions).toEqual([])
+    })
+
+    it('publishes a scout against its canonical project and preserves its tags', async () => {
+        const config = { ...BASE_CONFIG, scout_origin: 'custom' as const, tags: ['errors'] }
+        logic.actions.loadScoutConfigsSuccess([config])
+
+        const reviewedSkill = { expected_skill_id: 'skill-1', expected_version: 3, expected_category: 'scout' }
+        logic.actions.publishScoutToCommunity(config.id, reviewedSkill)
+        await expectLogic(logic).toDispatchActions(['publishScoutToCommunityFinished'])
+
+        expect(mockPublishCommunity).toHaveBeenCalledWith(
+            String(teamLogic.values.currentProjectId),
+            config.skill_name,
+            expect.objectContaining({
+                ...reviewedSkill,
+                tags: ['errors'],
+                scout_config: expect.objectContaining({ tags: ['errors'] }),
+            })
+        )
+    })
+
+    it.each([
+        {
+            name: 'sends a trimmed note and clears the draft once the run starts',
+            note: '  focus on checkout  ',
+            fails: false,
+            body: { note: 'focus on checkout' },
+            draftAfter: undefined,
+            popoverOpenAfter: false,
+            capturedHasNote: [true],
+        },
+        {
+            name: 'sends no body for a blank note',
+            note: '   ',
+            fails: false,
+            body: undefined,
+            draftAfter: '   ',
+            popoverOpenAfter: true,
+            capturedHasNote: [false],
+        },
+        {
+            name: 'keeps the draft and the popover when the run is refused',
+            note: 'focus on checkout',
+            fails: true,
+            body: { note: 'focus on checkout' },
+            draftAfter: 'focus on checkout',
+            popoverOpenAfter: true,
+            capturedHasNote: [],
+        },
+    ])('run now with a note: $name', async ({ note, fails, body, draftAfter, popoverOpenAfter, capturedHasNote }) => {
+        if (fails) {
+            mockSignalsScoutConfigRun.mockRejectedValue({ detail: 'You need skill editor access' })
+        } else {
+            mockSignalsScoutConfigRun.mockResolvedValue({ status: 'started' } as any)
+        }
+        logic.actions.setRunNotePopoverConfigId(BASE_CONFIG.id)
+        logic.actions.setRunNoteDraft(BASE_CONFIG.id, note)
+
+        logic.actions.runScoutNow(BASE_CONFIG.id, note)
+        await expectLogic(logic).toDispatchActions(['runScoutNowFinished'])
+
+        expect(mockSignalsScoutConfigRun).toHaveBeenCalledWith(String(MOCK_TEAM_ID), BASE_CONFIG.id, body)
+        expect(logic.values.runNoteDrafts[BASE_CONFIG.id]).toEqual(draftAfter)
+        expect(logic.values.runNotePopoverConfigId).toEqual(popoverOpenAfter ? BASE_CONFIG.id : null)
+        const runNowEvents = jest
+            .mocked(posthog.capture)
+            .mock.calls.filter(([, properties]) => properties?.action_type === 'run_now')
+        expect(runNowEvents.map(([, properties]) => properties?.has_note)).toEqual(capturedHasNote)
+        expect(JSON.stringify(runNowEvents)).not.toContain('checkout')
+    })
+
+    it('keeps a stopped run in the stopping state until a poll sees it finish', async () => {
+        jest.useFakeTimers()
+        const live = makeRun({ status: 'in_progress', completed_at: null })
+        mockSignalsScoutConfigStop.mockResolvedValue(live as any)
+        mockSignalsScoutRunsRecentPerScout.mockResolvedValue([live])
+
+        logic.actions.stopScoutRun(BASE_CONFIG.id)
+        await expectLogic(logic).toDispatchActions(['stopScoutRunAccepted', 'loadScoutRunsForSkillSuccess'])
+        expect(logic.values.stoppingScoutRuns).toEqual({ [BASE_CONFIG.id]: live.run_id })
+
+        mockSignalsScoutRunsRecentPerScout.mockResolvedValue([{ ...live, status: 'cancelled' }])
+        jest.advanceTimersByTime(5_000)
+        await expectLogic(logic).toFinishAllListeners()
+        expect(logic.values.stoppingScoutRuns).toEqual({})
+    })
+
+    it.each([
+        ['a run cancelled before it started', () => Promise.resolve(makeRun({ status: 'cancelled' }) as any)],
+        ['a run that already finished', () => Promise.resolve(makeRun() as any)],
+        ['no run in progress', () => Promise.reject({ status: 404 })],
+        ['an unreachable workflow', () => Promise.reject({ status: 503, detail: 'Try again.' })],
+    ])('leaves the stopping state at once for %s', async (_name, respond) => {
+        mockSignalsScoutConfigStop.mockImplementation(respond)
+
+        logic.actions.stopScoutRun(BASE_CONFIG.id)
+        expect(logic.values.stoppingScoutRuns).toEqual({ [BASE_CONFIG.id]: null })
+        await expectLogic(logic).toDispatchActions(['stopScoutRunFinished'])
+
+        expect(logic.values.stoppingScoutRuns).toEqual({})
     })
 
     // The roster is the only consumer of the tag filter, so assert through the rows it renders.
@@ -228,6 +438,59 @@ describe('scoutFleetLogic', () => {
         expect(logic.values.selectedScoutOwner).toEqual(OWNER.uuid)
         expect(logic.values.activeScoutOwner).toBeNull()
         expect(rosterConfigIds()).toHaveLength(2)
+    })
+
+    // The card shows `display_name`, falling back to the prettified `skill_name`. Matching anything
+    // else returns cards whose names miss the query, which reads as a broken search.
+    const CHECKOUT_WATCH = {
+        ...BASE_CONFIG,
+        id: 'checkout-watch',
+        skill_name: 'signals-scout-logs',
+        display_name: 'Checkout watch',
+        description: 'error spikes and new failure patterns in application logs',
+    }
+    const FALLBACK_NAME = { ...BASE_CONFIG, id: 'fallback-name', skill_name: 'signals-scout-error-tracking' }
+
+    it.each([
+        ['a partial name', 'check', ['checkout-watch']],
+        ['a mixed-case name', 'ChEcKoUt', ['checkout-watch']],
+        ['a padded query', '  check  ', ['checkout-watch']],
+        // "Error tracking" is the fallback name; the raw slug it comes from has no space in it.
+        ['the fallback name', 'error track', ['fallback-name']],
+        ['a hidden skill_name', 'logs', []],
+        ['a description', 'failure patterns', []],
+        ['a whitespace-only query', '   ', ['checkout-watch', 'fallback-name']],
+        ['an empty query', '', ['checkout-watch', 'fallback-name']],
+    ])('resolves %s to the cards whose name matches', (_label, search, expected) => {
+        logic.actions.loadScoutConfigsSuccess([CHECKOUT_WATCH, FALLBACK_NAME])
+
+        logic.actions.setScoutSearch(search)
+
+        expect(rosterConfigIds()).toEqual(expected)
+    })
+
+    it('narrows the same sorted rows as it searches, and keeps the other filters when cleared', () => {
+        logic.actions.loadScoutConfigsSuccess([
+            CHECKOUT_WATCH,
+            FALLBACK_NAME,
+            { ...BASE_CONFIG, id: 'checkout-off', skill_name: 'signals-scout-checkout-health', enabled: false },
+        ])
+        logic.actions.setScoutEnabledFilter('enabled')
+        const unsearched = logic.values.rosterScouts
+        const matchingRow = unsearched.find((row) => row.config.id === 'checkout-watch')
+
+        logic.actions.setScoutSearch('check')
+
+        // The turned-off scout stays out, so search narrows the filtered roster rather than the fleet.
+        expect(rosterConfigIds()).toEqual(['checkout-watch'])
+        // Re-sorting or rebuilding the rows on a keystroke would hand the list new objects and
+        // re-render every card that did not change.
+        expect(logic.values.rosterScouts[0]).toBe(matchingRow)
+
+        logic.actions.setScoutSearch('')
+
+        expect(logic.values.rosterScouts).toBe(unsearched)
+        expect(logic.values.scoutEnabledFilter).toEqual('enabled')
     })
 
     it('lists the whole roster A→Z and tags each row with its lifecycle group', () => {
@@ -302,6 +565,54 @@ describe('scoutFleetLogic', () => {
         }
     })
 
+    const RECENCY_FLEET: SignalScoutConfigApi[] = [
+        {
+            ...BASE_CONFIG,
+            id: 'alpha',
+            skill_name: 'signals-scout-alpha',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-08-20T00:00:00Z',
+            last_run_at: '2026-08-01T00:00:00Z',
+        },
+        {
+            ...BASE_CONFIG,
+            id: 'zulu',
+            skill_name: 'signals-scout-zulu',
+            created_at: '2026-08-10T00:00:00Z',
+            updated_at: '2026-08-11T00:00:00Z',
+            last_run_at: '2026-08-25T00:00:00Z',
+        },
+        {
+            ...BASE_CONFIG,
+            id: 'mike',
+            skill_name: 'signals-scout-mike',
+            created_at: '2026-05-05T00:00:00Z',
+            updated_at: '2026-08-30T00:00:00Z',
+            last_run_at: null,
+        },
+        {
+            ...BASE_CONFIG,
+            id: 'bravo',
+            skill_name: 'signals-scout-bravo',
+            created_at: '2026-08-10T00:00:00Z',
+            updated_at: '2026-01-02T00:00:00Z',
+            last_run_at: '2026-08-25T00:00:00Z',
+        },
+    ]
+
+    it.each<[ScoutRosterSort, string[]]>([
+        ['name', ['alpha', 'bravo', 'mike', 'zulu']],
+        ['created', ['bravo', 'zulu', 'mike', 'alpha']],
+        ['updated', ['mike', 'alpha', 'zulu', 'bravo']],
+        ['last_run', ['bravo', 'zulu', 'alpha', 'mike']],
+    ])('orders the roster by %s', (sort, expected) => {
+        logic.actions.loadScoutConfigsSuccess(RECENCY_FLEET)
+
+        logic.actions.setScoutRosterSort(sort)
+
+        expect(rosterConfigIds()).toEqual(expected)
+    })
+
     it('keeps configs unresolved until the current team is available', async () => {
         logic.unmount()
         teamLogic.actions.loadCurrentTeamSuccess(null)
@@ -347,14 +658,14 @@ describe('scoutFleetLogic', () => {
 
     // The whole point of materializing on open: a project the coordinator never reached has no
     // configs at all, and the roster has no other way to get any.
-    it('fills an empty roster from the fleet the sync materializes', async () => {
+    it.each(['roster', 'onboarding'] as const)('fills an empty fleet for %s', async (surface) => {
         mockSignalsScoutConfigSync.mockResolvedValue([BASE_CONFIG])
         logic.actions.loadScoutConfigsSuccess([])
 
-        logic.actions.materializeScoutFleet()
+        logic.actions.materializeScoutFleet(surface)
 
         await expectLogic(logic).toDispatchActions(['syncScoutFleetSuccess'])
-        expect(mockSignalsScoutConfigSync).toHaveBeenCalledWith(String(MOCK_TEAM_ID), { surface: 'roster' })
+        expect(mockSignalsScoutConfigSync).toHaveBeenCalledWith(String(MOCK_TEAM_ID), { surface })
         expect(logic.values.scoutConfigs).toEqual([BASE_CONFIG])
         expect(logic.values.scoutFleetSynced).toBe(true)
         expect(logic.values.scoutFleetSyncOutcome).toBe('synced')
@@ -474,6 +785,68 @@ describe('scoutFleetLogic', () => {
         // The endpoint enforces no consent check of its own, so dropping the guard here would
         // start an agent sandbox for an organization that declined AI data processing.
         expect(mockSignalsScoutChatTasksCreate).not.toHaveBeenCalled()
+    })
+
+    it.each([
+        {
+            refusal: 'the daily cap',
+            makeError: () =>
+                new ApiError('Request was throttled.', 429, new Headers({ 'Retry-After': '3600' }), {
+                    code: 'throttled',
+                }),
+            code: 'throttled',
+            reason: /^You've reached today's limit for scout chats\. Try again after /,
+        },
+        {
+            refusal: 'the team usage limit',
+            makeError: () =>
+                new ApiError("You've reached your PostHog Desktop usage limit.", 429, new Headers(), {
+                    type: 'rate_limited',
+                    code: 'usage_limit_exceeded',
+                    error: "You've reached your PostHog Desktop usage limit.",
+                    reset_at: new Date(Date.now() + 3600 * 1000).toISOString(),
+                }),
+            code: 'usage_limit_exceeded',
+            reason: /^You've reached your PostHog Desktop usage limit\. Try again after /,
+        },
+    ])('disables every scout chat after $refusal refusal until its retry time', async ({ makeError, code, reason }) => {
+        jest.useFakeTimers()
+        try {
+            mockSignalsScoutChatTasksCreate.mockRejectedValue(makeError())
+
+            logic.actions.startScoutChatTask('author_scout', 'scout authoring task')
+            await jest.advanceTimersByTimeAsync(0)
+            expect(logic.values.scoutChatDisabledReason).toMatch(reason)
+            expect(posthog.capture).toHaveBeenCalledWith(
+                'Scout chat start failed',
+                expect.objectContaining({ chat_type: 'author_scout', status: 429, code, limited: true }),
+                undefined
+            )
+
+            logic.actions.startScoutChatTask('fleet_overview', 'fleet overview task')
+            await jest.advanceTimersByTimeAsync(0)
+            expect(mockSignalsScoutChatTasksCreate).toHaveBeenCalledTimes(1)
+
+            await jest.advanceTimersByTimeAsync(3600 * 1000)
+            expect(logic.values.scoutChatDisabledReason).toBeNull()
+        } finally {
+            jest.useRealTimers()
+        }
+    })
+
+    it('keeps scout chats disabled after a billing limit refusal with no reset time', async () => {
+        mockSignalsScoutChatTasksCreate.mockRejectedValue(
+            new ApiError('Your organization has been deactivated.', 429, new Headers(), {
+                type: 'billing_limit',
+                code: 'organization_deactivated',
+                error: 'Your organization has been deactivated.',
+            })
+        )
+
+        logic.actions.startScoutChatTask('author_scout', 'scout authoring task')
+        await expectLogic(logic).toDispatchActions(['startScoutChatTaskFailure'])
+
+        expect(logic.values.scoutChatDisabledReason).toEqual('Your organization has been deactivated.')
     })
 
     it('reports roster filtering with the search length, not the term', async () => {
@@ -622,6 +995,34 @@ describe('scoutFleetLogic', () => {
         expect(router.values.searchParams.scoutEnabled).toEqual('enabled')
     })
 
+    it('restores the persisted roster filters and sort on a fresh visit to the bare roster URL', async () => {
+        logic.actions.setScoutEnabledFilter('enabled')
+        logic.actions.setScoutTagFilter(['revenue'])
+        logic.actions.setScoutOwnerFilter(OWNER.uuid)
+        logic.actions.setScoutRosterSort('last_run')
+        logic.actions.setScoutSearch('rev')
+        logic.unmount()
+
+        // A new tab: a fresh store mounts the roster on the bare URL, which kea-router reports as a POP.
+        initKeaTests()
+        router.actions.push(urls.inbox('scouts'))
+        logic = scoutFleetLogic()
+        logic.mount()
+
+        expect(logic.values).toMatchObject({
+            scoutEnabledFilter: 'enabled',
+            selectedScoutTags: ['revenue'],
+            selectedScoutOwner: OWNER.uuid,
+            scoutRosterSort: 'last_run',
+            scoutSearch: '',
+        })
+        expect(router.values.searchParams).toEqual({
+            scoutEnabled: 'enabled',
+            scoutTags: 'revenue',
+            scoutOwner: OWNER.uuid,
+        })
+    })
+
     it('drops a typed search that a URL hydration has already replaced', async () => {
         jest.useFakeTimers()
         try {
@@ -638,6 +1039,30 @@ describe('scoutFleetLogic', () => {
 
             expect(capture.mock.calls.filter(([event]) => event === 'Scout action')).toEqual([])
             expect(router.values.searchParams.scoutSearch).toEqual('rev')
+        } finally {
+            jest.useRealTimers()
+        }
+    })
+
+    it.each([
+        ['a trailing space', 'checkout ', 'checkout'],
+        ['a trailing space after a number', '123 ', '123'],
+        ['only spaces', '  ', undefined],
+    ])('keeps %s in the search box after the debounced URL write', async (_, typed, written) => {
+        jest.useFakeTimers()
+        try {
+            // The enabled filter keeps a roster param in the URL, so the search write reaches the
+            // shared-link hydration path.
+            router.actions.push(urls.inbox('scouts'), { scoutEnabled: 'enabled' })
+            logic.actions.setScoutSearch(typed)
+            await jest.advanceTimersByTimeAsync(600)
+
+            expect(router.values.searchParams.scoutSearch).toEqual(written)
+            expect(logic.values.scoutSearch).toEqual(typed)
+
+            // The filter controls push the URL, so a push must not trim the search either.
+            logic.actions.setScoutEnabledFilter('disabled')
+            expect(logic.values.scoutSearch).toEqual(typed)
         } finally {
             jest.useRealTimers()
         }
@@ -791,6 +1216,44 @@ describe('scoutFleetLogic', () => {
             }
         })
 
+        it('keeps a newer single-scout read when an earlier fleet read lands after it', async () => {
+            const fleetRequest = deferred<SignalScoutRunSummary[]>()
+            mockSignalsScoutRunsRecentPerScout.mockImplementationOnce(() => fleetRequest.promise)
+            logic.actions.loadScoutRuns()
+            mockSignalsScoutRunsRecentPerScout.mockResolvedValueOnce([makeRun({ run_id: 'run-fresh' })])
+            logic.actions.loadScoutRunsForSkill(BASE_CONFIG.skill_name)
+            await expectLogic(logic).toDispatchActions(['loadScoutRunsForSkillSuccess'])
+
+            fleetRequest.resolve([
+                makeRun({ run_id: 'run-stale' }),
+                makeRun({ run_id: 'run-other', skill_name: 'signals-scout-surveys' }),
+            ])
+            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess'])
+
+            expect(logic.values.scoutRuns.map((run) => run.run_id).sort()).toEqual(['run-fresh', 'run-other'])
+        })
+
+        it('keeps a single-scout read that a fleet read past the probe bound did not cover', async () => {
+            const otherConfigs = Array.from({ length: SCOUT_RUNS_FLEET_COVERAGE_LIMIT }, (_, index) => ({
+                ...BASE_CONFIG,
+                id: `config-other-${index}`,
+                skill_name: `signals-scout-other-${index}`,
+            }))
+            logic.actions.loadScoutConfigsSuccess([BASE_CONFIG, ...otherConfigs])
+            expect(logic.values.scoutRunsCoverFleet).toBe(false)
+            mockSignalsScoutRunsRecentPerScout.mockResolvedValueOnce([makeRun({ run_id: 'run-own' })])
+            logic.actions.loadScoutRunsForSkill(BASE_CONFIG.skill_name)
+            await expectLogic(logic).toDispatchActions(['loadScoutRunsForSkillSuccess'])
+
+            mockSignalsScoutRunsRecentPerScout.mockResolvedValueOnce([
+                makeRun({ run_id: 'run-other', skill_name: 'signals-scout-other-0' }),
+            ])
+            logic.actions.loadScoutRuns()
+            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess'])
+
+            expect(logic.values.scoutRuns.map((run) => run.run_id).sort()).toEqual(['run-other', 'run-own'])
+        })
+
         it('keeps the runs array and settled run references when a poll changes nothing', async () => {
             const settledRun = makeRun({ run_id: 'run-settled', status: 'completed' })
             mockSignalsScoutRunsRecentPerScout.mockImplementation(async () => [JSON.parse(JSON.stringify(settledRun))])
@@ -833,134 +1296,6 @@ describe('scoutFleetLogic', () => {
             expect(second.find((run) => run.run_id === 'run-live')).not.toBe(
                 first.find((run) => run.run_id === 'run-live')
             )
-        })
-    })
-    describe('staff-only run costs', () => {
-        const mountAsStaff = async (isStaff: boolean): Promise<void> => {
-            logic.unmount()
-            userLogic.mount()
-            userLogic.actions.loadUserSuccess({ ...MOCK_DEFAULT_USER, is_staff: isStaff })
-            logic = scoutFleetLogic()
-            logic.mount()
-            await expectLogic(logic).toFinishAllListeners()
-        }
-
-        it('annotates staff runs with the cost of the runs that have spend attributed', async () => {
-            mockSignalsScoutRunsRecentPerScout.mockResolvedValue([
-                makeRun({ run_id: 'run-priced' }),
-                makeRun({ run_id: 'run-unpriced' }),
-            ])
-            mockSignalsScoutRunsTokenCosts.mockResolvedValue({
-                costs: [
-                    { run_id: 'run-priced', token_cost_usd: 4.03 },
-                    // A run with nothing attributed is dropped, so its tooltip says nothing about
-                    // cost rather than claiming the run was free.
-                    { run_id: 'run-unpriced', token_cost_usd: null },
-                ],
-                available: true,
-            })
-            await mountAsStaff(true)
-
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess', 'loadScoutRunCostsSuccess'])
-
-            expect(mockSignalsScoutRunsTokenCosts).toHaveBeenCalledWith(String(MOCK_TEAM_ID), {
-                run_ids: ['run-priced', 'run-unpriced'],
-            })
-            expect(logic.values.scoutRunCosts.get('run-priced')).toBe(4.03)
-            expect(logic.values.scoutRunCosts.has('run-unpriced')).toBe(false)
-        })
-
-        it('keeps the cost map when a poll re-derives the same numbers, and replaces it when one moves', async () => {
-            // Every roster card subscribes to this map and ScoutRunBoxes keys its tooltip memo on it,
-            // so a fresh map each poll re-renders the whole roster for nothing. Reusing it too
-            // eagerly is the worse failure though: the roster would show a frozen cost forever.
-            mockSignalsScoutRunsRecentPerScout.mockResolvedValue([makeRun({ run_id: 'run-priced' })])
-            mockSignalsScoutRunsTokenCosts.mockResolvedValue({
-                costs: [{ run_id: 'run-priced', token_cost_usd: 4.03 }],
-                available: true,
-            })
-            await mountAsStaff(true)
-
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess', 'loadScoutRunCostsSuccess'])
-            const first = logic.values.scoutRunCosts
-            expect(first.get('run-priced')).toBe(4.03)
-
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess', 'loadScoutRunCostsSuccess'])
-            expect(logic.values.scoutRunCosts).toBe(first)
-
-            mockSignalsScoutRunsTokenCosts.mockResolvedValue({
-                costs: [{ run_id: 'run-priced', token_cost_usd: 5.11 }],
-                available: true,
-            })
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess', 'loadScoutRunCostsSuccess'])
-            expect(logic.values.scoutRunCosts).not.toBe(first)
-            expect(logic.values.scoutRunCosts.get('run-priced')).toBe(5.11)
-        })
-
-        it('sends no further batches once the deployment reports it cannot price runs', async () => {
-            // `available: false` is the same answer for every batch, and each one costs the backend
-            // a run-row read and a traceback, so asking again buys nothing.
-            const runIds = Array.from({ length: 201 }, (_, index) => `run-${index}`)
-            mockSignalsScoutRunsRecentPerScout.mockResolvedValue(runIds.map((run_id) => makeRun({ run_id })))
-            mockSignalsScoutRunsTokenCosts.mockResolvedValue({ costs: [], available: false })
-            await mountAsStaff(true)
-
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess', 'loadScoutRunCostsSuccess'])
-
-            expect(mockSignalsScoutRunsTokenCosts).toHaveBeenCalledTimes(1)
-            expect(logic.values.scoutRunCosts.size).toBe(0)
-        })
-
-        it('keeps the batches that answered when a later batch fails', async () => {
-            // A materialized fleet is more run ids than one request carries, so the loader sends
-            // several. Discarding the whole load over one failed batch blanks every tooltip in the
-            // roster instead of only the runs that batch was pricing.
-            const runIds = Array.from({ length: 201 }, (_, index) => `run-${index}`)
-            mockSignalsScoutRunsRecentPerScout.mockResolvedValue(runIds.map((run_id) => makeRun({ run_id })))
-            mockSignalsScoutRunsTokenCosts.mockImplementation(async (_projectId, body) => {
-                if (!body.run_ids.includes('run-0')) {
-                    throw new ApiError('nope', 500)
-                }
-                return { costs: [{ run_id: 'run-0', token_cost_usd: 4.03 }], available: true }
-            })
-            await mountAsStaff(true)
-
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess', 'loadScoutRunCostsSuccess'])
-
-            expect(logic.values.scoutRunCosts.get('run-0')).toBe(4.03)
-        })
-
-        // Recovering in the loader skips the gate `initKea` applies to loader failures, so the
-        // loader reapplies it. A backend fault must still leave a client-side exception behind, and
-        // a gateway blip must not, since filing those buries the crashes worth seeing.
-        it.each([
-            ['a backend fault, which reaches error tracking', 500, true],
-            ['a gateway blip, which does not', 503, false],
-        ])('recovers from %s', async (_name: string, status: number, reported: boolean) => {
-            mockSignalsScoutRunsRecentPerScout.mockResolvedValue([makeRun({ run_id: 'run-priced' })])
-            mockSignalsScoutRunsTokenCosts.mockRejectedValue(new ApiError('nope', status))
-            await mountAsStaff(true)
-
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess', 'loadScoutRunCostsSuccess'])
-
-            expect(jest.mocked(posthog.captureException).mock.calls.length > 0).toBe(reported)
-        })
-
-        it('never asks for costs on behalf of a non-staff user', async () => {
-            mockSignalsScoutRunsRecentPerScout.mockResolvedValue([makeRun({ run_id: 'run-priced' })])
-            await mountAsStaff(false)
-
-            logic.actions.loadScoutRuns()
-            await expectLogic(logic).toDispatchActions(['loadScoutRunsSuccess']).toFinishAllListeners()
-
-            expect(mockSignalsScoutRunsTokenCosts).not.toHaveBeenCalled()
         })
     })
 })

@@ -1,4 +1,4 @@
-import { AdminClient, CODES, LibrdKafkaError } from 'node-rdkafka'
+import { AdminClient, CODES, KafkaConsumer, LibrdKafkaError, Message, Metadata, WatermarkOffsets } from 'node-rdkafka'
 
 import { defaultConfig, overrideWithEnv } from '~/common/config/config'
 import {
@@ -16,7 +16,6 @@ import {
     KAFKA_EVENTS_DEAD_LETTER_QUEUE,
     KAFKA_EVENTS_JSON,
     KAFKA_EVENTS_PLUGIN_INGESTION,
-    KAFKA_EVENTS_PLUGIN_INGESTION_ASYNC,
     KAFKA_EVENTS_PLUGIN_INGESTION_DLQ,
     KAFKA_EVENTS_PLUGIN_INGESTION_OVERFLOW,
     KAFKA_EVENTS_RECENT_JSON,
@@ -31,6 +30,7 @@ import {
     KAFKA_PERSON_MERGE_EVENTS,
     KAFKA_PERSON_UNIQUE_ID,
     KAFKA_PLUGIN_LOG_ENTRIES,
+    KAFKA_REALTIME_ONLY_EVENTS_JSON,
     KAFKA_SESSION_RECORDING_SNAPSHOT_ITEM_EVENTS,
 } from '~/common/config/kafka-topics'
 
@@ -88,7 +88,6 @@ export const TEST_KAFKA_TOPICS = [
     KAFKA_EVENTS_DEAD_LETTER_QUEUE,
     KAFKA_EVENTS_PLUGIN_INGESTION_DLQ,
     KAFKA_EVENTS_PLUGIN_INGESTION_OVERFLOW,
-    KAFKA_EVENTS_PLUGIN_INGESTION_ASYNC,
     KAFKA_INGESTION_WARNINGS,
     KAFKA_CLICKHOUSE_HEATMAP_EVENTS,
     KAFKA_APP_METRICS_2,
@@ -103,6 +102,7 @@ export const TEST_KAFKA_TOPICS = [
     KAFKA_COHORT_MEMBERSHIP_CHANGED,
     KAFKA_PERSON_MERGE_EVENTS,
     KAFKA_CLICKHOUSE_TOPHOG,
+    KAFKA_REALTIME_ONLY_EVENTS_JSON,
 ]
 
 // Builds a unique topic name for a test so each test can produce to and consume from an
@@ -124,4 +124,106 @@ export async function ensureKafkaTopics(
     const client = AdminClient.create(kafkaConfig)
     await createTopicsWithClient(client, topics)
     client.disconnect()
+}
+
+/**
+ * Delete topics a test created for itself, per-test or per-run names only:
+ * a shared topic deleted here pulls the output out from under whatever else
+ * is mid-test. A local broker has a partition budget, so topics left behind
+ * eventually stop every suite from creating more.
+ */
+export async function deleteKafkaTopics(
+    topics: string[],
+    extraServerConfig?: Partial<PluginsServerConfig>
+): Promise<void> {
+    const client = AdminClient.create(buildKafkaConfig(extraServerConfig))
+    try {
+        for (const topic of topics) {
+            await new Promise<void>((resolve, reject) => {
+                client.deleteTopic(topic, 10_000, (error: LibrdKafkaError) => {
+                    if (error && error.code !== CODES.ERRORS.ERR_UNKNOWN_TOPIC_OR_PART) {
+                        reject(error)
+                    } else {
+                        resolve()
+                    }
+                })
+            })
+        }
+    } finally {
+        client.disconnect()
+    }
+}
+
+export interface KafkaTopicTail {
+    /** Every message produced to the topic since the tail opened. */
+    read: () => Promise<Message[]>
+    close: () => Promise<void>
+}
+
+/** Follows a topic from its current end, so a suite reads only what its own actions produce to a shared topic. */
+export async function tailKafkaTopic(topic: string): Promise<KafkaTopicTail> {
+    const consumer = new KafkaConsumer(
+        {
+            ...buildKafkaConfig(),
+            'group.id': `nodejs-test-tail-${Date.now()}-${Math.random().toString(16).slice(2)}`,
+            'enable.auto.commit': false,
+        },
+        {}
+    )
+    await new Promise<void>((resolve, reject) =>
+        consumer.connect({}, (error: LibrdKafkaError) => (error ? reject(error) : resolve()))
+    )
+    try {
+        const metadata = await new Promise<Metadata>((resolve, reject) =>
+            consumer.getMetadata({ topic, timeout: 10_000 }, (error: LibrdKafkaError, result: Metadata) =>
+                error ? reject(error) : resolve(result)
+            )
+        )
+        const partitions = metadata.topics.find((entry) => entry.name === topic)?.partitions
+        if (!partitions?.length) {
+            throw new Error(`Kafka topic ${topic} was not found in metadata`)
+        }
+        consumer.assign(
+            await Promise.all(
+                partitions.map(
+                    ({ id }) =>
+                        new Promise<{ topic: string; partition: number; offset: number }>((resolve, reject) =>
+                            consumer.queryWatermarkOffsets(
+                                topic,
+                                id,
+                                10_000,
+                                (error: LibrdKafkaError, offsets: WatermarkOffsets) =>
+                                    error
+                                        ? reject(error)
+                                        : resolve({ topic, partition: id, offset: offsets.highOffset })
+                            )
+                        )
+                )
+            )
+        )
+    } catch (error) {
+        consumer.disconnect()
+        throw error
+    }
+    // A short wait, so a read returns what has arrived instead of holding out for a full batch.
+    consumer.setDefaultConsumeTimeout(100)
+
+    const seen: Message[] = []
+    return {
+        read: async () => {
+            for (;;) {
+                const batch = await new Promise<Message[]>((resolve, reject) =>
+                    consumer.consume(100, (error: LibrdKafkaError, messages: Message[]) =>
+                        error ? reject(error) : resolve(messages)
+                    )
+                )
+                if (batch.length === 0) {
+                    return [...seen]
+                }
+                seen.push(...batch)
+            }
+        },
+        close: () =>
+            new Promise<void>((resolve, reject) => consumer.disconnect((error) => (error ? reject(error) : resolve()))),
+    }
 }

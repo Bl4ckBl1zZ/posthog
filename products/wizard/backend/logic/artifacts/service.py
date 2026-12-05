@@ -1,18 +1,23 @@
-import logging
 from hashlib import sha256
 from uuid import UUID
 
 from django.conf import settings
+
+import structlog
 
 from posthog.dataclasses import frozen
 from posthog.storage import object_storage
 
 from products.wizard.backend.facade.config import WIZARD_GIT_DIFF_CONTENT_TYPE
 from products.wizard.backend.facade.contracts import (
+    CreateNotebookArtifactInput,
     CreatePullRequestArtifactInput,
     WizardRunArtifactDTO,
     WizardRunGitDiffArtifactDTO,
+    WizardRunNotebookArtifactDTO,
     WizardRunPullRequestArtifactDTO,
+    WizardRunSpendProjectionArtifactDTO,
+    WizardSpendProjection,
 )
 from products.wizard.backend.facade.errors import WizardRunArtifactNotFoundError, WizardRunArtifactTooLargeError
 from products.wizard.backend.logic.artifacts import store
@@ -20,7 +25,7 @@ from products.wizard.backend.logic.artifacts.config import MAX_GIT_DIFF_BYTES, M
 from products.wizard.backend.logic.runs import store as run_store
 from products.wizard.backend.observability.service import wizard_observability as run_observability
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 @frozen
@@ -81,6 +86,32 @@ def create_pull_request_artifact(params: CreatePullRequestArtifactInput) -> Wiza
     return artifact
 
 
+def create_notebook_artifact(params: CreateNotebookArtifactInput) -> WizardRunNotebookArtifactDTO:
+    run = run_store.get_run(params.team_id, params.run_id)
+
+    artifact = store.upsert_notebook(
+        team_id=params.team_id,
+        run_id=run.id,
+        short_id=params.short_id,
+        dashboard_ids=params.dashboard_ids,
+        insight_ids=params.insight_ids,
+    )
+
+    run_observability.artifact_created(run, artifact)
+    return artifact
+
+
+def create_spend_projection_artifact(
+    team_id: int, run_id: UUID, projection: WizardSpendProjection
+) -> WizardRunSpendProjectionArtifactDTO:
+    run = run_store.get_run(team_id, run_id)
+
+    artifact = store.upsert_spend_projection(team_id=team_id, run_id=run.id, projection=projection)
+
+    run_observability.artifact_created(run, artifact)
+    return artifact
+
+
 def list_run_artifacts(team_id: int, run_id: UUID) -> list[WizardRunArtifactDTO]:
     run = run_store.get_run(team_id, run_id)
 
@@ -110,7 +141,9 @@ def get_git_diff_artifact_content(team_id: int, run_id: UUID, artifact_id: UUID)
     if content_hash != stored_artifact.content_hash:
         logger.error(
             "wizard_git_diff_integrity_check_failed",
-            extra={"team_id": team_id, "run_id": str(run_id), "artifact_id": str(artifact_id)},
+            team_id=team_id,
+            run_id=str(run_id),
+            artifact_id=str(artifact_id),
         )
         raise ValueError("Stored Wizard diff failed its integrity check")
 

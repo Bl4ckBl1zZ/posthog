@@ -30,7 +30,7 @@ function createProcessedEvent(
 }
 
 describe('split-ai-events-step', () => {
-    const step = createSplitAiEventsStep()
+    const step = createSplitAiEventsStep({ retentionDaysByTeam: new Map([[7, 90]]) })
 
     it('should split an event with large AI properties into stripped + full', async () => {
         const event = createProcessedEvent({
@@ -98,23 +98,48 @@ describe('split-ai-events-step', () => {
         expect(eventsToEmit[1].output).toBe(AI_EVENTS_OUTPUT)
     })
 
-    it.each(['$ai_feedback', '$ai_evaluation', '$ai_generation', '$ai_span', '$ai_trace', '$ai_embedding'])(
-        'should send %s without large properties to both outputs',
-        async (eventName) => {
-            const event = createProcessedEvent({ $ai_model: 'gpt-4' }, { event: eventName })
+    it('should strip large properties from the events copy of an unlisted $ai_* event', async () => {
+        const event = createProcessedEvent(
+            { $ai_input: 'large input', $ai_model: 'gpt-4' },
+            { event: '$ai_custom_step' }
+        )
 
-            const result = await step({ eventsToEmit: [{ event, output: EVENTS_OUTPUT }], teamId: 1 })
-            expect(isOkResult(result)).toBe(true)
-            if (!isOkResult(result)) {
-                return
-            }
-
-            const { eventsToEmit } = result.value
-            expect(eventsToEmit).toHaveLength(2)
-            expect(eventsToEmit[0].output).toBe(EVENTS_OUTPUT)
-            expect(eventsToEmit[1].output).toBe(AI_EVENTS_OUTPUT)
+        const result = await step({ eventsToEmit: [{ event, output: EVENTS_OUTPUT }], teamId: 1 })
+        expect(isOkResult(result)).toBe(true)
+        if (!isOkResult(result)) {
+            return
         }
-    )
+
+        const { eventsToEmit } = result.value
+        expect(eventsToEmit).toHaveLength(2)
+        expect(eventsToEmit[0].output).toBe(EVENTS_OUTPUT)
+        expect(eventsToEmit[0].event.properties).toEqual({ $ai_model: 'gpt-4' })
+        expect(eventsToEmit[1].output).toBe(AI_EVENTS_OUTPUT)
+        expect(eventsToEmit[1].event.properties).toEqual({ $ai_input: 'large input', $ai_model: 'gpt-4' })
+    })
+
+    it.each([
+        '$ai_feedback',
+        '$ai_evaluation',
+        '$ai_generation',
+        '$ai_span',
+        '$ai_trace',
+        '$ai_embedding',
+        '$ai_custom_step',
+    ])('should send %s without large properties to both outputs', async (eventName) => {
+        const event = createProcessedEvent({ $ai_model: 'gpt-4' }, { event: eventName })
+
+        const result = await step({ eventsToEmit: [{ event, output: EVENTS_OUTPUT }], teamId: 1 })
+        expect(isOkResult(result)).toBe(true)
+        if (!isOkResult(result)) {
+            return
+        }
+
+        const { eventsToEmit } = result.value
+        expect(eventsToEmit).toHaveLength(2)
+        expect(eventsToEmit[0].output).toBe(EVENTS_OUTPUT)
+        expect(eventsToEmit[1].output).toBe(AI_EVENTS_OUTPUT)
+    })
 
     it.each([
         { props: { $browser: 'Chrome' }, desc: 'without large AI properties' },
@@ -132,6 +157,44 @@ describe('split-ai-events-step', () => {
         expect(eventsToEmit).toHaveLength(1)
         expect(eventsToEmit[0].event).toBe(event)
         expect(eventsToEmit[0].output).toBe(EVENTS_OUTPUT)
+    })
+
+    it.each([
+        {
+            desc: 'configured team, heavy AI event',
+            teamId: 7,
+            event: '$ai_generation',
+            props: { $ai_input: 'large input', $ai_retention_days: 9999 },
+            expected: [undefined, { 'retention-days': '90' }],
+        },
+        {
+            desc: 'configured team, light AI event',
+            teamId: 7,
+            event: '$ai_metric',
+            props: { $ai_model: 'gpt-4' },
+            expected: [undefined, { 'retention-days': '90' }],
+        },
+        {
+            desc: 'configured team, non-AI event',
+            teamId: 7,
+            event: '$pageview',
+            props: { $browser: 'Chrome' },
+            expected: [undefined],
+        },
+        {
+            desc: 'unconfigured team, AI event',
+            teamId: 1,
+            event: '$ai_generation',
+            props: { $ai_input: 'large input', $ai_retention_days: 9999 },
+            expected: [undefined, undefined],
+        },
+    ])('sets the retention header only on the AI copy: $desc', async ({ teamId, event, props, expected }) => {
+        const result = await step({
+            eventsToEmit: [{ event: createProcessedEvent(props, { event, team_id: teamId }), output: EVENTS_OUTPUT }],
+            teamId,
+        })
+
+        expect(isOkResult(result) && result.value.eventsToEmit.map((entry) => entry.headers)).toEqual(expected)
     })
 
     it('should handle multiple events independently', async () => {

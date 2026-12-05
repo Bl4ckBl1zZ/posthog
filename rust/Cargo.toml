@@ -7,12 +7,14 @@ members = [
   "capture",
   "capture-load-gen",
   "capture-logs",
+  "capture-apm-metrics",
   "cohort-core",
   "cohort-event-shuffler",
   "cohort-seeder",
   "cohort-stream-processor",
   "common/alloc",
   "common/assignment-coordination",
+  "common/cohort-team-access",
   "common/k8s-awareness",
   "common/keyed-stash",
   "common/cache",
@@ -24,6 +26,7 @@ members = [
   "common/kafka",
   "common/kafka-consumer",
   "common/liveness",
+  "common/log-redaction",
   "common/lifecycle",
   "common/limiters",
   "common/metrics",
@@ -38,6 +41,7 @@ members = [
   "common/types",
   "common/compression",
   "common/hypercache",
+  "common/sqlx-macros",
   "feature-flags",
   "flags-consumer",
   "hypercache-server",
@@ -50,6 +54,7 @@ members = [
   "embedding-worker",
   "common/geoip",
   "common/hogvm",
+  "common/ingestion-response",
   "common/ingestion_warnings",
   "deltalite/core",
   "deltalite/python",
@@ -57,9 +62,12 @@ members = [
   "kafka-assigner",
   "kafka-assigner-proto",
   "ingestion-consumer",
+  "ingestion-framework-node-port",
+  "logs-ingestion",
   "ingestion-control-plane",
   "ingestion-worker-proto",
   "kafka-deduplicator",
+  "personhog-changelog-relay",
   "personhog-common",
   "personhog-coordination",
   "personhog-identity",
@@ -75,6 +83,10 @@ members = [
   "property-vals-rs",
   "pgcollector",
   "pgapi",
+  "ai-research/replay-core-v4",
+  "ai-research/replay-core-v4-node",
+  "ai-research/replay-recorder-v4",
+  "ai-research/replay-parquet-sink-v4",
 ]
 
 # NOTE: cargo allows only one crate with `links = "python"` (i.e. one pyo3 version) per
@@ -100,11 +112,6 @@ enum_glob_use = "deny"
 # `cohort-stream-processor`, whose list confines async code to the `StoreHandle` facade).
 disallowed_methods = "deny"
 
-# this is needed until getsentry/symbolic update the js-source-scopes to >0.6.0
-# I made a PR for the upstream fix here https://github.com/getsentry/symbolic/pull/945
-[patch.crates-io]
-js-source-scopes = { git = "https://github.com/getsentry/js-source-scopes", rev = "abea51a0e74840a8d1ec96a61ff36b488994f68c" }
-
 # Emit DWARF line tables in release builds so backtrace-rs can resolve frame
 # symbols for continuous profiling (pyroscope). Without this, release binaries
 # on Linux expose raw _ZN…E names in the pyroscope UI because gimli-symbolize
@@ -114,6 +121,21 @@ js-source-scopes = { git = "https://github.com/getsentry/js-source-scopes", rev 
 # (no split-debuginfo) since backtrace-rs reads it at runtime.
 [profile.release]
 debug = "line-tables-only"
+
+# Neon 1.1 deletes each napi async work inside `debug_assert_eq!` (src/sys/async_work.rs), so a
+# release build without debug assertions leaks every `cx.task()`, with the two V8 global handles
+# that hold its resource object and async context frame.
+[profile.release.package.neon]
+debug-assertions = true
+
+# Dependency debug info doubles the size of a dev target dir.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+# Cargo strips proc-macro dylibs when debug is off, and dyld rejects them after Apple ld-27106 links them.
+strip = false
 
 # The stateright model checker exhaustively explores millions of protocol
 # states; its hot loop (state hashing, BTreeMap clones) is ~11x slower
@@ -155,7 +177,7 @@ async-stream = "0.3"
 async-trait = "0.1.74"
 axum = { version = "0.7.5", features = ["http2", "macros", "matched-path"] }
 axum-client-ip = "0.6.0"
-base64 = "0.22.0"
+base64 = "0.23.1"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 chrono = { version = "0.4.44", features = ["default", "serde"] }
@@ -223,12 +245,15 @@ thiserror = { version = "2.0" }
 tokio = { version = "1.51.1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["time"] }
 tower = { version = "0.4.13", features = ["limit", "timeout", "util"] }
-tower-http = { version = "0.5.2", features = ["cors", "decompression-br", "decompression-deflate", "decompression-gzip", "decompression-zstd", "limit", "trace"] }
+tower-http = { version = "0.5.2", features = ["cors", "decompression-br", "decompression-deflate", "decompression-gzip", "decompression-zstd", "limit", "sensitive-headers", "trace"] }
 tracing = "0.1.44"
 tracing-opentelemetry = "0.23.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 url = "2.5.0"
 uuid = { version = "1.23.0", features = ["v4", "v5", "v7", "serde"] }
+proc-macro2 = "1"
+quote = "1"
+syn = { version = "2", features = ["full"] }
 zstd = "0.13"
 neon = "1"
 quick_cache = "0.6.21"
@@ -236,11 +261,12 @@ ahash = "0.8.11"
 aws-config = { version = "1.1.7", features = ["behavior-version-latest"] }
 aws-sdk-s3 = "1.58.0"
 aws-sdk-dynamodb = "1.55.0"
+aws-sdk-kms = "1"
 aws-smithy-runtime-api = { version = "1.11.5", features = ["client"] }
 aws-smithy-http-client = { version = "1.1.11", features = ["rustls-aws-lc"] }
-mockall = "0.13.0"
+mockall = "0.15.0"
 moka = { version = "0.12.15", features = ["sync", "future"] }
-posthog-rs = { version = "0.25.4", features = ["async-client", "capture-v1"] }
+posthog = { version = "1.17.0", features = ["async-client"] }
 redis = { version = "0.32.7", features = [
   "tokio-comp",
   "cluster",

@@ -1,9 +1,11 @@
+import time
 import uuid
 import datetime
 
 from posthog.test.base import BaseTest
 from unittest.mock import patch
 
+from django.test import SimpleTestCase
 from django.utils import timezone
 
 from parameterized import parameterized
@@ -35,7 +37,7 @@ from products.business_knowledge.backend.models import (
 )
 
 
-class TestChunker(BaseTest):
+class TestChunker(SimpleTestCase):
     @parameterized.expand(
         [
             ("empty", "", 0),
@@ -64,6 +66,14 @@ class TestChunker(BaseTest):
         assert len(chunks) >= 2
         for c in chunks:
             assert len(c.content) <= CHUNK_HARD_MAX_CHARS
+
+    def test_hard_split_of_a_long_unbroken_paragraph_stays_fast(self) -> None:
+        pieces = 4_000
+        started = time.monotonic()
+        chunks = chunk_text("a" * (CHUNK_HARD_MAX_CHARS * pieces))
+        assert time.monotonic() - started < 5
+        assert len(chunks) == pieces
+        assert all(len(chunk.content) == CHUNK_HARD_MAX_CHARS for chunk in chunks)
 
     def test_ordinals_are_zero_indexed_and_contiguous(self) -> None:
         text = "\n\n".join(f"para-{i}" * 200 for i in range(5))
@@ -336,8 +346,7 @@ class TestHasMaintainedSources(BaseTest):
         self._create_source(live_chunks=50)
         assert has_maintained_sources(other_team.id) is False
 
-    @patch("products.business_knowledge.backend.logic.has_feature_flag", return_value=True)
-    def test_child_team_resolves_to_canonical_parent(self, _flag: object) -> None:
+    def test_child_team_resolves_to_canonical_parent(self) -> None:
         # A scout can run against a child environment, but knowledge rows are project-scoped under
         # the canonical parent — the facade must resolve the child before reading them, or a child
         # run sees an empty base and drops the section despite a maintained one on the parent.

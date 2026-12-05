@@ -1,11 +1,17 @@
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from decimal import Decimal
+from io import BytesIO
+from threading import Barrier, Event
+from uuid import UUID
 
+import time_machine
 from posthog.test.base import (
     APIBaseTest,
     BaseTest,
     ClickhouseTestMixin,
+    NonAtomicBaseTest,
     _create_person,
     get_index_from_explain,
     get_inner_person_subquery_clickhouse_sql,
@@ -14,11 +20,15 @@ from posthog.test.base import (
 )
 from unittest.mock import patch
 
-from django.db import transaction
+from django.core.cache import cache
+from django.core.files.uploadedfile import SimpleUploadedFile
+from django.db import close_old_connections, connection, transaction
+from django.db.utils import IntegrityError
 from django.test import SimpleTestCase
 from django.utils import timezone
 
 from parameterized import parameterized
+from PIL import Image
 from rest_framework import status
 
 from posthog.schema import HogQLQueryModifiers, MaterializationMode
@@ -26,27 +36,47 @@ from posthog.schema import HogQLQueryModifiers, MaterializationMode
 from posthog.hogql import ast
 from posthog.hogql.query import execute_hogql_query
 
-from posthog.models import ActivityLog, Comment, Organization, Tag, Team, User
+from posthog.api.tagged_item import TAG_NAME_MAX_LENGTH
+from posthog.models import ActivityLog, Comment, Organization, Tag, TaggedItem, Team, User
+from posthog.models.oauth import OAuthAccessToken, OAuthApplication
 from posthog.models.personal_api_key import PersonalAPIKey
+from posthog.models.uploaded_media import UploadedMedia
 from posthog.models.utils import generate_random_token_personal, hash_key_value
+from posthog.rate_limit import TicketTagsBurstThrottle
 from posthog.redis import get_client
 from posthog.test.persons import create_person
 
 from products.access_control.backend.models.access_control import AccessControl
 from products.access_control.backend.models.role import Role
+from products.conversations.backend import reply_dedupe
 from products.conversations.backend.api.ticket_filters import query_params_to_view_filters
-from products.conversations.backend.api.tickets import ComposeTicketSerializer, TicketReplyRequestSerializer
+from products.conversations.backend.api.tickets import (
+    MAX_TAGS_ADDED_PER_UPDATE,
+    ComposeTicketSerializer,
+    TicketPagination,
+    TicketReplyRequestSerializer,
+    TicketUpdateRequestSerializer,
+    TicketViewSet,
+)
 from products.conversations.backend.models import (
     EmailChannel,
     EmailChannelKind,
     EmailMessageMapping,
+    EmailOutboxMessage,
     Ticket,
     TicketAssignment,
     TicketView,
 )
 from products.conversations.backend.models.constants import Channel, ChannelDetail, Priority, Status
 from products.conversations.backend.person_lookup import PERSON_EMAIL_LOOKUP_QUERY, _get_persons_by_email
-from products.conversations.backend.reply_dedupe import REPLY_IN_PROGRESS_ERROR_TYPE, ReplyFingerprint, reserve
+from products.conversations.backend.reply_dedupe import (
+    REPLY_IN_PROGRESS_ERROR_TYPE,
+    ComposeFingerprint,
+    ReplyFingerprint,
+    reserve,
+)
+from products.conversations.backend.services.attachments import CONVERSATIONS_ATTACHMENT_MEDIA_PURPOSE
+from products.dashboards.backend.facade.testing import create_dashboard
 
 from ee.clickhouse.materialized_columns.columns import get_bloom_filter_lower_index_name
 
@@ -63,8 +93,8 @@ class TestComposeTicketSerializer(SimpleTestCase):
 
     def test_rejects_more_than_100_tags(self):
         # The compose write applies each tag inside the ticket-creation transaction, which
-        # holds a team-row lock. An unbounded list would fan out that work under the lock, so
-        # the field is capped at 100 before any DB work starts.
+        # holds the ticket-number allocation lock. An unbounded list would fan out that work
+        # under the lock, so the field is capped at 100 before any DB work starts.
         serializer = ComposeTicketSerializer(data=self._payload(tags=[f"t{i}" for i in range(101)]))
         assert not serializer.is_valid()
         assert set(serializer.errors) == {"tags"}
@@ -72,6 +102,32 @@ class TestComposeTicketSerializer(SimpleTestCase):
     def test_accepts_up_to_100_tags(self):
         serializer = ComposeTicketSerializer(data=self._payload(tags=[f"t{i}" for i in range(100)]))
         assert serializer.is_valid(), serializer.errors
+
+
+class TestTicketUpdateRequestSerializer(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("at_the_cap", MAX_TAGS_ADDED_PER_UPDATE, True),
+            ("over_the_cap", MAX_TAGS_ADDED_PER_UPDATE + 1, False),
+        ]
+    )
+    def test_caps_new_tags_and_not_the_list_length(self, _name: str, new_tag_count: int, expected_valid: bool) -> None:
+        current = [f"current-{i}" for i in range(MAX_TAGS_ADDED_PER_UPDATE + 50)]
+        ticket = Ticket()
+        ticket.prefetched_tags = [TaggedItem(tag=Tag(name=name)) for name in current]  # type: ignore[attr-defined]
+        resent = [f" {name.upper()} " for name in current]
+        tags = [*resent, *(f"new-{i}" for i in range(new_tag_count))]
+
+        serializer = TicketUpdateRequestSerializer(ticket, data={"tags": tags}, partial=True)
+
+        assert serializer.is_valid() is expected_valid, serializer.errors
+
+    @parameterized.expand([("list", []), ("text", "Jane")])
+    def test_rejects_customer_details_that_are_not_an_object(self, _name: str, traits: object) -> None:
+        serializer = TicketUpdateRequestSerializer(Ticket(), data={"anonymous_traits": traits}, partial=True)
+
+        assert not serializer.is_valid()
+        assert serializer.errors["anonymous_traits"][0].code == "invalid"
 
 
 # Patch on_commit to execute immediately in tests
@@ -91,11 +147,128 @@ class TestTicketAPI(APIBaseTest):
             status=Status.NEW,
         )
 
+    def test_delete_soft_deletes_and_logs_who(self, mock_on_commit):
+        from products.conversations.backend.cache import get_cached_tickets, set_cached_tickets
+
+        comment = Comment.objects.create(
+            team=self.team,
+            scope="conversations_ticket",
+            item_id=str(self.ticket.id),
+            content="Customer wrote this",
+            created_by=self.user,
+        )
+        outbox = EmailOutboxMessage.objects.create(
+            team=self.team, ticket=self.ticket, comment=comment, message_id="<reply@example.com>"
+        )
+        set_cached_tickets(
+            self.team.id,
+            self.ticket.widget_session_id,
+            {"count": 1, "results": [{"id": str(self.ticket.id)}]},
+        )
+
+        response = self.client.delete(f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/")
+        self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT, response.content)
+
+        self.ticket.refresh_from_db()
+        self.assertIsNotNone(self.ticket.deleted_at)
+        self.assertEqual(self.ticket.deleted_by_id, self.user.id)
+        self.assertFalse(Ticket.objects.filter(id=self.ticket.id).exists())
+
+        log = ActivityLog.objects.get(
+            team_id=self.team.id, scope="Ticket", item_id=str(self.ticket.id), activity="deleted"
+        )
+        self.assertEqual(log.user_id, self.user.id)
+        assert log.detail is not None
+        self.assertEqual(log.detail["name"], f"Ticket #{self.ticket.ticket_number}")
+        outbox.refresh_from_db()
+        self.assertEqual(outbox.status, EmailOutboxMessage.Status.FAILED_PERMANENT)
+
+        listed = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/")
+        self.assertEqual(listed.json()["count"], 0)
+        retrieved = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/")
+        self.assertEqual(retrieved.status_code, status.HTTP_404_NOT_FOUND)
+        messages = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/messages/")
+        self.assertEqual(messages.status_code, status.HTTP_404_NOT_FOUND)
+        comment_detail = self.client.get(f"/api/projects/{self.team.id}/comments/{comment.id}/")
+        self.assertEqual(comment_detail.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertIsNone(get_cached_tickets(self.team.id, self.ticket.widget_session_id))
+
+    @time_machine.travel("2026-01-15T12:00:00Z", tick=False)
+    def test_update_after_delete_keeps_ticket_deleted(self, mock_on_commit):
+        load_ticket = TicketViewSet.get_object
+
+        def load_then_delete(view: TicketViewSet) -> Ticket:
+            ticket = load_ticket(view)
+            Ticket.all_objects.filter(id=ticket.id).update(deleted_at=timezone.now())
+            return ticket
+
+        with patch.object(TicketViewSet, "get_object", load_then_delete):
+            response = self.client.patch(
+                f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/", {"status": Status.RESOLVED}
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND, response.content)
+        ticket = Ticket.all_objects.get(id=self.ticket.id)
+        self.assertIsNotNone(ticket.deleted_at)
+        self.assertEqual(ticket.status, Status.NEW)
+
+    @time_machine.travel("2026-01-15T12:00:00Z", tick=False)
+    def test_soft_deleted_ticket_number_is_not_reused(self, mock_on_commit):
+        deleted_number = self.ticket.ticket_number
+        self.ticket.deleted_at = timezone.now()
+        self.ticket.save(update_fields=["deleted_at"])
+
+        nxt = Ticket.objects.create_with_number(
+            team=self.team,
+            channel_source=Channel.WIDGET,
+            widget_session_id="next-session",
+            distinct_id="user-next",
+        )
+        self.assertEqual(nxt.ticket_number, deleted_number + 1)
+
     def test_list_tickets(self, mock_on_commit):
         response = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json()["count"], 1)
         self.assertEqual(response.json()["results"][0]["id"], str(self.ticket.id))
+
+    @parameterized.expand(
+        [
+            ("no_messages", [], None, False),
+            ("customer_last", [("teammate", False), ("customer", False)], "customer", False),
+            ("teammate_last", [("customer", False), ("teammate", False)], "teammate", True),
+            ("private_note_skipped", [("customer", False), ("teammate", True)], "customer", False),
+            ("ai_last", [("customer", False), ("AI", False)], "ai", False),
+        ]
+    )
+    def test_list_tickets_reports_who_wrote_the_last_public_message(
+        self, mock_on_commit, _name, messages, expected_from, expect_author_id
+    ):
+        start = timezone.now() - timedelta(hours=1)
+        for index, (author, is_private) in enumerate(messages):
+            item_context: dict = {"author_type": "human" if author == "teammate" else author}
+            if is_private:
+                item_context["is_private"] = True
+            comment = Comment.objects.create(
+                team=self.team,
+                scope="conversations_ticket",
+                item_id=str(self.ticket.id),
+                content=f"Message {index}",
+                created_by=self.user if author == "teammate" else None,
+                item_context=item_context,
+            )
+            Comment.objects.filter(id=comment.id).update(created_at=start + timedelta(minutes=index))
+
+        response = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        result = response.json()["results"][0]
+        self.assertEqual(result["last_message_from"], expected_from)
+        self.assertEqual(result["last_message_author_id"], self.user.id if expect_author_id else None)
+
+        detail = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/").json()
+        self.assertEqual(detail["last_message_from"], expected_from)
+        self.assertEqual(detail["last_message_author_id"], self.user.id if expect_author_id else None)
 
     @parameterized.expand(["session", "personal_api_key"])
     def test_create_ticket_not_allowed(self, mock_on_commit, auth):
@@ -214,6 +387,27 @@ class TestTicketAPI(APIBaseTest):
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json()["status"], "resolved")
 
+    @parameterized.expand(
+        [
+            ("inbound_markers", {"name": "Jane", "email_relayed": True, "email_forwarded": True}),
+            ("malformed_stored_traits", ["x"]),
+        ]
+    )
+    def test_editing_customer_details_keeps_inbound_email_traits(self, mock_on_commit, _name: str, stored: object):
+        inbound = {"email_relayed": True, "email_forwarded": True} if isinstance(stored, dict) else {}
+        self.ticket.anonymous_traits = stored
+        self.ticket.save(update_fields=["anonymous_traits"])
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/",
+            {"anonymous_traits": {"name": "Jane Doe", "email": "jane@example.net"}},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_200_OK
+        self.ticket.refresh_from_db()
+        assert self.ticket.anonymous_traits == {"name": "Jane Doe", "email": "jane@example.net", **inbound}
+
     def test_retrieve_ticket_marks_as_read(self, mock_on_commit):
         self.ticket.unread_team_count = 5
         self.ticket.save()
@@ -317,6 +511,75 @@ class TestTicketAPI(APIBaseTest):
 
         self.ticket.refresh_from_db()
         self.assertEqual(getattr(self.ticket, field_name), expected_response_value)
+
+    @parameterized.expand(
+        [
+            ("default_replaces", ["bug"], {"tags": ["urgent"]}, ["urgent"]),
+            ("set_replaces", ["bug"], {"tags": ["urgent"], "tags_mode": "set"}, ["urgent"]),
+            ("add_keeps_existing", ["bug"], {"tags": ["urgent"], "tags_mode": "add"}, ["bug", "urgent"]),
+            (
+                "remove_deletes_only_named",
+                ["bug", "urgent", "billing"],
+                {"tags": ["bug", "billing"], "tags_mode": "remove"},
+                ["urgent"],
+            ),
+        ]
+    )
+    def test_update_tags_mode(self, mock_on_commit, _name, existing_tags, payload, expected_tags):
+        for name in existing_tags:
+            self.ticket.tagged_items.create(tag=Tag.objects.create(name=name, team_id=self.team.id))
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/",
+            payload,
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(sorted(response.json()["tags"]), expected_tags)
+        self.assertEqual(sorted(self.ticket.tagged_items.values_list("tag__name", flat=True)), expected_tags)
+
+    @parameterized.expand(
+        [
+            ("set_too_long", "set", TAG_NAME_MAX_LENGTH + 1, status.HTTP_400_BAD_REQUEST),
+            ("add_too_long", "add", TAG_NAME_MAX_LENGTH + 1, status.HTTP_400_BAD_REQUEST),
+            ("remove_too_long", "remove", TAG_NAME_MAX_LENGTH + 1, status.HTTP_400_BAD_REQUEST),
+            ("add_at_limit", "add", TAG_NAME_MAX_LENGTH, status.HTTP_200_OK),
+        ]
+    )
+    def test_update_tags_name_length(self, mock_on_commit, _name, tags_mode, length, expected_status):
+        name = "a" * length
+
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/",
+            {"tags": [name], "tags_mode": tags_mode},
+            format="json",
+        )
+
+        self.assertEqual(response.status_code, expected_status)
+        expected_tags = [name] if expected_status == status.HTTP_200_OK else []
+        self.assertEqual(list(self.ticket.tagged_items.values_list("tag__name", flat=True)), expected_tags)
+
+    @parameterized.expand(
+        [
+            ("add", {"tags": ["urgent"], "tags_mode": "add"}, ["bug", "urgent"]),
+            ("remove", {"tags": ["urgent"], "tags_mode": "remove"}, ["bug"]),
+        ]
+    )
+    def test_update_tags_add_and_remove_ignore_the_tags_loaded_with_the_ticket(
+        self, mock_on_commit, _name, payload, expected_tags
+    ):
+        self.ticket.tagged_items.create(tag=Tag.objects.create(name="bug", team_id=self.team.id))
+        self.ticket.tagged_items.create(tag=Tag.objects.create(name="urgent", team_id=self.team.id))
+        # Another request tagged the ticket after this one loaded it, so the loaded tags are stale.
+        # add and remove must not write from them, or they delete that request's tag.
+        self.ticket.prefetched_tags = []
+
+        serializer = TicketUpdateRequestSerializer(self.ticket, data=payload, partial=True)
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        serializer.save()
+
+        self.assertEqual(sorted(self.ticket.tagged_items.values_list("tag__name", flat=True)), expected_tags)
 
     @parameterized.expand(
         [
@@ -877,7 +1140,7 @@ class TestTicketAPI(APIBaseTest):
 
         # Person reads go through personhog, so both page sizes should use the same database queries.
         for limit in (2, 3):
-            with self.subTest(limit=limit), self.assertNumQueries(10):
+            with self.subTest(limit=limit), self.assertNumQueries(8):
                 response = self.client.get(f"{list_url}?limit={limit}")
                 self.assertEqual(response.status_code, status.HTTP_200_OK)
                 self.assertEqual(response.json()["count"], 3)
@@ -889,6 +1152,32 @@ class TestTicketAPI(APIBaseTest):
                     self.assertIn("last_message_text", ticket_data)
                     self.assertIn("assignee", ticket_data)
                     self.assertIn("person", ticket_data)
+
+    def test_send_test_creates_a_tagged_ticket_with_a_customer_message(self, mock_on_commit):
+        self.team.conversations_enabled = True
+        self.team.save()
+
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/conversations/tickets/send_test/",
+            {"message": "Does this work?"},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_201_CREATED
+        ticket = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/{response.json()['id']}/").json()
+        assert ticket["channel_source"] == "widget"
+        assert ticket["tags"] == ["test"]
+        assert ticket["last_message_text"] == "Does this work?"
+        assert ticket["anonymous_traits"]["email"] == self.user.email
+        assert ActivityLog.objects.filter(
+            scope="Ticket", activity="created", item_id=ticket["id"], user=self.user
+        ).exists()
+
+    def test_send_test_is_rejected_while_support_is_off(self, mock_on_commit):
+        response = self.client.post(f"/api/projects/{self.team.id}/conversations/tickets/send_test/")
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert Ticket.objects.filter(team=self.team).count() == 1
 
 
 @patch.object(transaction, "on_commit", side_effect=immediate_on_commit)
@@ -1035,6 +1324,255 @@ class TestBulkUpdateStatus(APIBaseTest):
             format="json",
         )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+
+class TestBulkUpdateTicketTags(APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        self.tickets = [
+            Ticket.objects.create_with_number(
+                team=self.team,
+                channel_source=Channel.WIDGET,
+                widget_session_id=f"sess-{i}",
+                distinct_id=f"user-{i}",
+                status=Status.NEW,
+            )
+            for i in range(3)
+        ]
+
+    def _bulk_url(self) -> str:
+        return f"/api/projects/{self.team.id}/conversations/tickets/bulk_update_tags/"
+
+    def _ticket_tags(self, ticket: Ticket) -> set[str]:
+        return set(ticket.tagged_items.values_list("tag__name", flat=True))
+
+    def test_bulk_add_tags_with_uuid_ids(self):
+        ids = [str(t.id) for t in self.tickets]
+        response = self.client.post(
+            self._bulk_url(),
+            {"ids": ids, "action": "add", "tags": ["billing", "urgent"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual({row["id"] for row in data["updated"]}, set(ids))
+        self.assertEqual(data["skipped"], [])
+        for ticket in self.tickets:
+            self.assertEqual(self._ticket_tags(ticket), {"billing", "urgent"})
+
+    def test_other_team_ids_reported_not_found(self):
+        other_org = Organization.objects.create(name="Other Org")
+        other_team = self.create_team_with_organization(organization=other_org)
+        other_ticket = Ticket.objects.create_with_number(
+            team=other_team,
+            channel_source=Channel.WIDGET,
+            widget_session_id="other-sess",
+            distinct_id="other-user",
+            status=Status.NEW,
+        )
+        response = self.client.post(
+            self._bulk_url(),
+            {"ids": [str(self.tickets[0].id), str(other_ticket.id)], "action": "add", "tags": ["urgent"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        self.assertEqual([row["id"] for row in data["updated"]], [str(self.tickets[0].id)])
+        # Missing and inaccessible ids share one skip reason so callers can't probe which ids exist.
+        self.assertEqual(data["skipped"], [{"id": str(other_ticket.id), "reason": "Not found or no edit access"}])
+        self.assertEqual(self._ticket_tags(other_ticket), set())
+
+    def test_denied_ticket_skipped_with_permission_denied(self):
+        self.organization.available_product_features = [{"key": "access_control", "name": "Access control"}]
+        self.organization.save()
+        AccessControl.objects.create(
+            resource="ticket",
+            resource_id=str(self.tickets[0].id),
+            organization_member=self.user.organization_memberships.get(organization=self.organization),
+            team=self.team,
+            access_level="none",
+        )
+        ids = [str(t.id) for t in self.tickets]
+        response = self.client.post(
+            self._bulk_url(),
+            {"ids": ids, "action": "add", "tags": ["urgent"]},
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        data = response.json()
+        # Missing and inaccessible ids share one skip reason so callers can't probe which ids exist.
+        self.assertEqual(data["skipped"], [{"id": str(self.tickets[0].id), "reason": "Not found or no edit access"}])
+        self.assertEqual({row["id"] for row in data["updated"]}, {str(t.id) for t in self.tickets[1:]})
+        self.assertEqual(self._ticket_tags(self.tickets[0]), set())
+
+    def test_bulk_tags_mirror_activity_onto_ticket_timeline(self):
+        # Ticket-scope entries come from the TaggedItem mirror (RELATED_OBJECT_ACTIVITY_LOGGERS),
+        # so the bulk path must keep flowing through signal-firing TaggedItem writes — and exactly
+        # one entry per ticket per tag guards against the bulk endpoint double-logging.
+        ids = [str(t.id) for t in self.tickets[:2]]
+        self.client.post(
+            self._bulk_url(),
+            {"ids": ids, "action": "add", "tags": ["urgent"]},
+            format="json",
+        )
+        logs = ActivityLog.objects.filter(team_id=self.team.id, scope="Ticket", activity="updated")
+        self.assertEqual(logs.count(), 2)
+        self.assertEqual({log.item_id for log in logs}, set(ids))
+        for log in logs:
+            ticket = next(t for t in self.tickets if str(t.id) == log.item_id)
+            assert log.detail is not None
+            self.assertEqual(log.detail["name"], f"Ticket #{ticket.ticket_number}")
+            [change] = log.detail["changes"]
+            self.assertEqual(change["field"], "tag")
+            self.assertEqual(change["action"], "created")
+            self.assertEqual(change["after"], "urgent")
+
+
+class TestTicketTagsList(APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        self.tickets = [
+            Ticket.objects.create_with_number(
+                team=self.team,
+                channel_source=Channel.WIDGET,
+                widget_session_id=f"sess-{i}",
+                distinct_id=f"user-{i}",
+                status=Status.NEW,
+            )
+            for i in range(2)
+        ]
+
+    def _list(self, team: Team | None = None, **params: str) -> dict:
+        response = self.client.get(f"/api/projects/{(team or self.team).id}/conversations/tickets/tags/", params)
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        return response.json()
+
+    def _tag(self, ticket: Ticket, *names: str) -> None:
+        for name in names:
+            tag, _ = Tag.objects.get_or_create(name=name, team_id=ticket.team_id)
+            ticket.tagged_items.create(tag=tag)
+
+    def _names(self, team: Team | None = None, **params: str) -> list[str]:
+        return [row["name"] for row in self._list(team, **params)["results"]]
+
+    def _new_ticket(self, team: Team) -> Ticket:
+        return Ticket.objects.create_with_number(
+            team=team,
+            channel_source=Channel.WIDGET,
+            widget_session_id=f"sess-team-{team.id}",
+            distinct_id="user-elsewhere",
+            status=Status.NEW,
+        )
+
+    def test_lists_each_tag_once_in_name_order(self):
+        self._tag(self.tickets[0], "urgent", "billing")
+        self._tag(self.tickets[1], "billing", "feature-request")
+
+        assert self._names() == ["billing", "feature-request", "urgent"]
+
+    @parameterized.expand(["dashboard", "other_team_ticket", "deleted_ticket"])
+    def test_leaves_out_tags_on_no_visible_ticket_of_this_team(self, case):
+        self._tag(self.tickets[0], "billing")
+        if case == "dashboard":
+            create_dashboard(team_id=self.team.id, name="Weekly numbers", tags=["elsewhere"])
+        elif case == "other_team_ticket":
+            other_team = self.create_team_with_organization(organization=Organization.objects.create(name="Other"))
+            self._tag(self._new_ticket(other_team), "elsewhere")
+        else:
+            self._tag(self.tickets[1], "elsewhere")
+            Ticket.all_objects.filter(id=self.tickets[1].id).update(deleted_at=timezone.now())
+
+        assert self._names() == ["billing"]
+
+    def test_each_environment_lists_only_its_own_tickets_tags(self):
+        # Both tags are stored on the project's root team, so the child environment's call
+        # finds its tag only because the tag lookup is rewritten to the root team.
+        environment = Team.objects.create(organization=self.organization, project=self.project, parent_team=self.team)
+        self._tag(self.tickets[0], "billing")
+        self._tag(self._new_ticket(environment), "elsewhere")
+
+        assert self._names() == ["billing"]
+        assert self._names(environment) == ["elsewhere"]
+
+    def test_leaves_out_tags_only_on_tickets_the_caller_cannot_open(self):
+        self.organization.available_product_features = [{"key": "access_control", "name": "Access control"}]
+        self.organization.save()
+        AccessControl.objects.create(
+            resource="ticket",
+            resource_id=str(self.tickets[1].id),
+            organization_member=self.user.organization_memberships.get(organization=self.organization),
+            team=self.team,
+            access_level="none",
+        )
+        self._tag(self.tickets[0], "billing", "shared")
+        self._tag(self.tickets[1], "restricted", "shared")
+
+        assert self._names() == ["billing", "shared"]
+
+    @parameterized.expand(
+        [
+            ("substring", "ill", ["billing"]),
+            ("case_insensitive", "URG", ["urgent"]),
+            ("no_match", "nothing", []),
+            ("empty_lists_all", "", ["billing", "urgent"]),
+        ]
+    )
+    def test_search(self, _name, search, expected):
+        self._tag(self.tickets[0], "billing", "urgent")
+
+        assert self._names(search=search) == expected
+
+    def test_pages_with_limit_and_offset(self):
+        self._tag(self.tickets[0], "alpha", "bravo", "charlie")
+
+        page = self._list(limit="2", offset="1")
+
+        assert page["count"] == 3
+        assert [row["name"] for row in page["results"]] == ["bravo", "charlie"]
+
+    @parameterized.expand(["session", "personal_api_key", "oauth"])
+    def test_throttles_every_kind_of_caller(self, auth):
+        if auth == "personal_api_key":
+            key = self.create_personal_api_key_with_scopes(["ticket:read"])
+        elif auth == "oauth":
+            application = OAuthApplication.objects.create(
+                name="Ticket tags test",
+                client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+                authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+                algorithm="RS256",
+                redirect_uris="https://example.com/callback",
+                organization=self.organization,
+                user=self.user,
+            )
+            key = "pha_ticket_tags_throttle_test"
+            OAuthAccessToken.objects.create(
+                user=self.user,
+                application=application,
+                token=key,
+                scope="ticket:read",
+                expires=timezone.now() + timedelta(hours=1),
+                scoped_teams=[self.team.id],
+            )
+        if auth != "session":
+            self.client.logout()
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {key}")
+        url = f"/api/projects/{self.team.id}/conversations/tickets/tags/"
+
+        cache.clear()
+        try:
+            with patch.object(TicketTagsBurstThrottle, "rate", "1/minute"):
+                assert self.client.get(url).status_code == status.HTTP_200_OK
+                assert self.client.get(url).status_code == status.HTTP_429_TOO_MANY_REQUESTS
+        finally:
+            cache.clear()
+
+    def test_limit_is_capped(self):
+        self._tag(self.tickets[0], "alpha", "bravo", "charlie")
+
+        with patch.object(TicketPagination, "max_limit", 2):
+            names = self._names(limit="50")
+
+        assert names == ["alpha", "bravo"]
 
 
 class TestTicketAssignment(APIBaseTest):
@@ -1556,6 +2094,111 @@ class TestTicketManager(BaseTest):
         self.assertEqual(ticket1.ticket_number, 1)
         self.assertEqual(ticket2.ticket_number, 2)
 
+    def test_unrelated_integrity_error_propagates(self):
+        Ticket.objects.create_with_number(
+            team=self.team,
+            channel_source=Channel.GITHUB,
+            widget_session_id="",
+            distinct_id="github:octocat",
+            github_repo="org/repo",
+            github_issue_number=42,
+        )
+        with self.assertRaises(IntegrityError):
+            Ticket.objects.create_with_number(
+                team=self.team,
+                channel_source=Channel.GITHUB,
+                widget_session_id="",
+                distinct_id="github:octocat",
+                github_repo="org/repo",
+                github_issue_number=42,
+            )
+        remaining = Ticket.objects.get(team=self.team)
+        self.assertEqual(remaining.ticket_number, 1)
+        self.assertEqual(remaining.github_issue_number, 42)
+
+
+class TestTicketNumberAllocationConcurrency(NonAtomicBaseTest):
+    CLASS_DATA_LEVEL_SETUP = False
+
+    @patch("products.conversations.backend.signals.capture_ticket_created")
+    def test_concurrent_creates_get_unique_sequential_numbers(self, _mock_capture):
+        worker_count = 4
+        team_id = self.team.id
+        start_barrier = Barrier(worker_count)
+
+        def create_one(index: int) -> int:
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout = '10s'")
+                    cursor.execute("SET statement_timeout = '15s'")
+                team = Team.objects.get(id=team_id)
+                start_barrier.wait(timeout=5)
+                ticket = Ticket.objects.create_with_number(
+                    team=team,
+                    channel_source=Channel.WIDGET,
+                    widget_session_id=f"session-{index}",
+                    distinct_id=f"user-{index}",
+                )
+                return ticket.ticket_number
+            finally:
+                close_old_connections()
+
+        with ThreadPoolExecutor(max_workers=worker_count) as executor:
+            futures = [executor.submit(create_one, i) for i in range(worker_count)]
+            numbers = [future.result(timeout=20) for future in futures]
+
+        self.assertEqual(sorted(numbers), list(range(1, worker_count + 1)))
+        self.assertEqual(Ticket.objects.filter(team_id=team_id).count(), worker_count)
+
+    @patch("products.conversations.backend.signals.capture_ticket_created")
+    def test_create_does_not_lock_the_team_row(self, _mock_capture):
+        # Concurrent uniqueness still passes if allocation takes Team FOR UPDATE again.
+        # Pause before the insert so the advisory lock is held and the Team row is not.
+        paused = Event()
+        resume = Event()
+        real_create = type(Ticket.all_objects).create
+
+        def pausing_create(manager, *args, **kwargs):
+            paused.set()
+            if not resume.wait(timeout=5):
+                raise TimeoutError("test did not resume allocation")
+            return real_create(manager, *args, **kwargs)
+
+        def allocate() -> None:
+            close_old_connections()
+            try:
+                with connection.cursor() as cursor:
+                    cursor.execute("SET lock_timeout = '10s'")
+                    cursor.execute("SET statement_timeout = '15s'")
+                Ticket.objects.create_with_number(
+                    team=self.team,
+                    channel_source=Channel.WIDGET,
+                    widget_session_id="session-team-lock",
+                    distinct_id="user-team-lock",
+                )
+            finally:
+                close_old_connections()
+
+        with patch.object(type(Ticket.all_objects), "create", pausing_create):
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(allocate)
+                if not paused.wait(timeout=5):
+                    resume.set()
+                    future.result(timeout=1)
+                    self.fail("allocator did not pause before insert")
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SET lock_timeout = '250ms'")
+                    with transaction.atomic():
+                        Team.objects.select_for_update().get(id=self.team.id)
+                finally:
+                    with connection.cursor() as cursor:
+                        cursor.execute("RESET lock_timeout")
+                    resume.set()
+                future.result(timeout=5)
+        self.assertTrue(Ticket.objects.filter(team=self.team, widget_session_id="session-team-lock").exists())
+
 
 @patch.object(transaction, "on_commit", side_effect=immediate_on_commit)
 class TestTicketPersonData(APIBaseTest):
@@ -1637,30 +2280,49 @@ class TestTicketEmailFallbackPersonLookup(ClickhouseTestMixin, APIBaseTest):
     matches the ticket's email_from field.
     """
 
-    def _create_email_ticket(self, email_from, distinct_id=None):
+    def _create_email_ticket(self, email_from, distinct_id=None, anonymous_traits=None, identity_verified=False):
         return Ticket.objects.create_with_number(
             team=self.team,
             channel_source=Channel.EMAIL,
             distinct_id=distinct_id or email_from,
             email_from=email_from,
             status=Status.NEW,
+            anonymous_traits=anonymous_traits or {},
+            identity_verified=identity_verified,
         )
 
-    def test_email_fallback_matches_person_by_email_property(self, mock_on_commit):
+    @parameterized.expand(
+        [
+            ("direct_email", {}, False, True),
+            ("unverified_relayed_email", {"email_relayed": True}, False, False),
+            ("verified_relayed_email", {"email_relayed": True}, True, True),
+        ]
+    )
+    def test_email_fallback_matches_person_by_email_property(
+        self, mock_on_commit, _name, anonymous_traits, identity_verified, expect_person
+    ):
         _create_person(
             team=self.team,
             distinct_ids=["some-other-id"],
             properties={"email": "alice@example.com"},
             immediate=True,
         )
-        self._create_email_ticket(email_from="alice@example.com", distinct_id="alice@example.com")
+        self._create_email_ticket(
+            email_from="alice@example.com",
+            distinct_id="alice@example.com",
+            anonymous_traits=anonymous_traits,
+            identity_verified=identity_verified,
+        )
 
         response = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/")
 
         assert response.status_code == status.HTTP_200_OK
         person_data = response.json()["results"][0]["person"]
-        assert person_data is not None
-        assert person_data["properties"]["email"] == "alice@example.com"
+        if expect_person:
+            assert person_data is not None
+            assert person_data["properties"]["email"] == "alice@example.com"
+        else:
+            assert person_data is None
 
     def test_email_fallback_not_triggered_when_distinct_id_matches(self, mock_on_commit):
         person = _create_person(
@@ -1867,6 +2529,9 @@ class TestComposeTicketAPI(APIBaseTest):
             domain_verified=True,
             inbound_token="test-token-compose",
         )
+        # fakeredis keeps one FakeServer per process, so dedupe reservations would otherwise leak
+        # between tests.
+        get_client().flushall()
 
     def _compose(self, data):
         return self.client.post(
@@ -1989,6 +2654,22 @@ class TestComposeTicketAPI(APIBaseTest):
         assert response.status_code == status.HTTP_400_BAD_REQUEST
         assert not Ticket.objects.filter(team=self.team).exists()
 
+    @parameterized.expand([("with_default_channel", True), ("without_default_channel", False)])
+    def test_compose_without_channel_id_uses_the_default_support_channel(
+        self, mock_on_commit, _name, has_default
+    ) -> None:
+        self.email_config.is_default = has_default
+        self.email_config.save()
+
+        response = self._compose({"recipient_email": "someone@test.com", "message": "Hello!"})
+
+        if has_default:
+            assert response.status_code == status.HTTP_201_CREATED
+            assert Ticket.objects.get(team=self.team).email_config_id == self.email_config.id
+        else:
+            assert response.status_code == status.HTTP_400_BAD_REQUEST
+            assert not Ticket.objects.filter(team=self.team).exists()
+
     def test_composed_ticket_is_not_born_verified(self, mock_on_commit):
         # The team typed the recipient address; the recipient never proved they control it,
         # so an outbound ticket must start with unknown identity (None) — never verified.
@@ -2021,6 +2702,237 @@ class TestComposeTicketAPI(APIBaseTest):
         assert search.status_code == status.HTTP_200_OK
         assert [t["id"] for t in search.json()["results"]] == [str(ticket.id)]
 
+    def test_compose_identical_request_is_idempotent(self, mock_on_commit):
+        # A caller that retries a slow compose (e.g. a workflow webhook whose fetch timed out) must
+        # get the same ticket back, not a second one — and the customer must not be emailed twice.
+        payload = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+            "email_subject": "Thanks for your pitch",
+            "message": "Great idea, we logged it.",
+        }
+
+        first = self._compose(payload)
+        second = self._compose(payload)
+
+        assert first.status_code == status.HTTP_201_CREATED
+        assert second.status_code == status.HTTP_200_OK
+        assert first.json() == second.json()
+        assert Ticket.objects.filter(team=self.team).count() == 1
+        assert Comment.objects.filter(scope="conversations_ticket", item_id=first.json()["id"]).count() == 1
+
+    def test_compose_recovers_the_existing_ticket_when_the_reservation_is_lost(self, mock_on_commit):
+        # The Redis reservation can vanish (eviction, restart) after a ticket commits. A retry then
+        # reserves cleanly and must recover the existing ticket from the database — via
+        # find_persisted_match — instead of opening a second one and re-emailing the customer.
+        payload = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+            "email_subject": "Thanks for your pitch",
+            "message": "Great idea, we logged it.",
+        }
+
+        first = self._compose(payload)
+        assert first.status_code == status.HTTP_201_CREATED
+        get_client().flushall()
+
+        second = self._compose(payload)
+
+        assert second.status_code == status.HTTP_200_OK
+        assert second.json() == first.json()
+        assert Ticket.objects.filter(team=self.team).count() == 1
+
+    def test_compose_distinct_messages_are_not_deduplicated(self, mock_on_commit):
+        base = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+        }
+
+        first = self._compose({**base, "message": "First idea"})
+        second = self._compose({**base, "message": "Second, different idea"})
+
+        assert first.status_code == status.HTTP_201_CREATED
+        assert second.status_code == status.HTTP_201_CREATED
+        assert first.json()["id"] != second.json()["id"]
+        assert Ticket.objects.filter(team=self.team).count() == 2
+
+    def test_compose_same_message_to_different_persons_is_not_deduplicated(self, mock_on_commit):
+        # Two people can share one email address (person merging leaves this common). A compose to
+        # each — same subject and body, different recipient_distinct_id — is two distinct tickets,
+        # each linked to its own person. The fingerprint must not collapse them onto one.
+        _create_person(
+            team=self.team,
+            distinct_ids=["person-a"],
+            properties={"email": "shared@test.com"},
+            immediate=True,
+        )
+        _create_person(
+            team=self.team,
+            distinct_ids=["person-b"],
+            properties={"email": "shared@test.com"},
+            immediate=True,
+        )
+        base = {
+            "recipient_email": "shared@test.com",
+            "email_config_id": str(self.email_config.id),
+            "message": "Same body",
+        }
+
+        first = self._compose({**base, "recipient_distinct_id": "person-a"})
+        second = self._compose({**base, "recipient_distinct_id": "person-b"})
+
+        assert first.status_code == status.HTTP_201_CREATED
+        assert second.status_code == status.HTTP_201_CREATED
+        assert first.json()["id"] != second.json()["id"]
+        assert Ticket.objects.filter(team=self.team).count() == 2
+        assert Ticket.objects.get(pk=first.json()["id"]).distinct_id == "person-a"
+        assert Ticket.objects.get(pk=second.json()["id"]).distinct_id == "person-b"
+
+    def test_compose_same_content_from_different_agents_is_not_deduplicated(self, mock_on_commit):
+        # Two support agents can each reach out to the same recipient with the same subject and body
+        # within the dedupe window. Those are two distinct tickets, each authored by its own agent,
+        # so the fingerprint must not collapse them onto one.
+        other_user = User.objects.create_and_join(self.organization, "other-agent@posthog.com", None)
+        payload = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+            "message": "Same body",
+        }
+
+        first = self._compose(payload)
+        self.client.force_login(other_user)
+        second = self._compose(payload)
+
+        assert first.status_code == status.HTTP_201_CREATED
+        assert second.status_code == status.HTTP_201_CREATED
+        assert first.json()["id"] != second.json()["id"]
+        assert Ticket.objects.filter(team=self.team).count() == 2
+
+    def test_compose_same_content_with_different_tags_is_deduplicated(self, mock_on_commit):
+        # Tags are not part of the dedupe identity, so the same content to the same recipient
+        # replays the first ticket. A replay does not re-tag, so the first ticket's tags stand.
+        base = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+            "message": "Great idea, we logged it.",
+        }
+
+        first = self._compose({**base, "tags": ["roadmap_pitch"]})
+        second = self._compose({**base, "tags": ["bug_report"]})
+
+        assert first.status_code == status.HTTP_201_CREATED
+        assert second.status_code == status.HTTP_200_OK
+        assert first.json()["id"] == second.json()["id"]
+        assert Ticket.objects.filter(team=self.team).count() == 1
+
+        detail = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/{first.json()['id']}/")
+        assert detail.json()["tags"] == ["roadmap_pitch"]
+
+    def test_compose_replays_after_the_ticket_gains_a_system_tag(self, mock_on_commit):
+        # The system tags a composed ticket after it is created (plan tier at creation, then
+        # triage). A retry must still replay the original ticket, not open a duplicate.
+        payload = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+            "message": "Great idea, we logged it.",
+            "tags": ["roadmap_pitch"],
+        }
+
+        first = self._compose(payload)
+        assert first.status_code == status.HTTP_201_CREATED
+
+        ticket = Ticket.objects.get(pk=first.json()["id"])
+        plan_tag, _ = Tag.objects.get_or_create(name="plan_free", team_id=self.team.id)
+        ticket.tagged_items.create(tag=plan_tag)
+
+        second = self._compose(payload)
+
+        assert second.status_code == status.HTTP_200_OK
+        assert second.json()["id"] == first.json()["id"]
+        assert Ticket.objects.filter(team=self.team).count() == 1
+
+    def test_compose_recovers_the_existing_ticket_past_newer_unrelated_tickets(self, mock_on_commit):
+        # A burst of newer, unrelated tickets to the same channel must not crowd out the real match.
+        payload = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+            "email_subject": "Thanks for your pitch",
+            "message": "Great idea, we logged it.",
+        }
+
+        first = self._compose(payload)
+        assert first.status_code == status.HTTP_201_CREATED
+        get_client().flushall()
+
+        # The burst exceeds the compose endpoint's rate limit; unrelated rows need no
+        # ticket-number allocation or comment side effects.
+        first_ticket_number = first.json()["ticket_number"]
+        noise_tickets = Ticket.objects.bulk_create(
+            [
+                Ticket(
+                    team=self.team,
+                    ticket_number=first_ticket_number + i + 1,
+                    channel_source=Channel.EMAIL,
+                    distinct_id="pitch@test.com",
+                    status=Status.OPEN,
+                    widget_session_id=f"noise-session-{i}",
+                    email_config=self.email_config,
+                    email_from="pitch@test.com",
+                    email_subject=f"Unrelated subject {i}",
+                    anonymous_traits={"email": "pitch@test.com"},
+                    identity_verified=None,
+                )
+                for i in range(20)
+            ]
+        )
+        Comment.objects.bulk_create(
+            [
+                Comment(
+                    team=self.team,
+                    created_by=self.user,
+                    scope="conversations_ticket",
+                    item_id=str(noise_ticket.id),
+                    content="Unrelated content",
+                    item_context={"author_type": "human", "is_private": False},
+                )
+                for noise_ticket in noise_tickets
+            ]
+        )
+        get_client().flushall()
+
+        second = self._compose(payload)
+
+        assert second.status_code == status.HTTP_200_OK
+        assert second.json() == first.json()
+        assert Ticket.objects.filter(team=self.team).count() == 21
+
+    def test_compose_conflicts_while_an_identical_request_is_in_flight(self, mock_on_commit):
+        payload = {
+            "recipient_email": "pitch@test.com",
+            "email_config_id": str(self.email_config.id),
+            "message": "Great idea, we logged it.",
+        }
+        fingerprint = ComposeFingerprint.build(
+            team_id=self.team.id,
+            email_config_id=str(self.email_config.id),
+            recipient_email="pitch@test.com",
+            email_subject="",
+            message="Great idea, we logged it.",
+            rich_content=None,
+            distinct_id="pitch@test.com",
+            creator_id=self.user.id,
+        )
+        assert fingerprint is not None
+        # Another request holds the reservation and hasn't finished creating yet.
+        held = reply_dedupe.reserve(fingerprint)
+        assert held.state is reply_dedupe.ReservationState.ACQUIRED
+
+        response = self._compose(payload)
+
+        assert response.status_code == status.HTTP_409_CONFLICT
+        assert response.json()["error_type"] == reply_dedupe.COMPOSE_IN_PROGRESS_ERROR_TYPE
+        assert not Ticket.objects.filter(team=self.team).exists()
+
     def test_compose_applies_tags_to_the_new_ticket(self, mock_on_commit):
         # Tags let support filter composed tickets by source (e.g. roadmap pitches). If compose
         # drops the field, the ticket lands untagged and that filtering breaks.
@@ -2040,8 +2952,28 @@ class TestComposeTicketAPI(APIBaseTest):
 
 
 class TestTicketPersonalAPIKeyScopes(APIBaseTest):
-    def _auth_with_pak(self, scopes: list[str]) -> None:
-        key = self.create_personal_api_key_with_scopes(scopes)
+    def _auth_with_scopes(self, scopes: list[str]) -> None:
+        if "signal_scout_internal:write" in scopes:
+            application = OAuthApplication.objects.create(
+                name="Ticket scout test",
+                client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+                authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+                algorithm="RS256",
+                redirect_uris="https://example.com/callback",
+                organization=self.organization,
+                user=self.user,
+            )
+            key = "pha_ticket_scout_test"
+            OAuthAccessToken.objects.create(
+                user=self.user,
+                application=application,
+                token=key,
+                scope=" ".join(scopes),
+                expires=timezone.now() + timedelta(hours=1),
+                scoped_teams=[self.team.id],
+            )
+        else:
+            key = self.create_personal_api_key_with_scopes(scopes)
         self.client.logout()
         self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {key}")
 
@@ -2068,10 +3000,13 @@ class TestTicketPersonalAPIKeyScopes(APIBaseTest):
             ("list_wrong_scope", "list", "get", None, ["insight:read"], status.HTTP_403_FORBIDDEN),
             ("retrieve_wrong_scope", "retrieve", "get", True, ["insight:read"], status.HTTP_403_FORBIDDEN),
             ("unread_count_wrong_scope", "unread_count", "get", None, ["insight:read"], status.HTTP_403_FORBIDDEN),
+            ("tags_with_read", "tags", "get", None, ["ticket:read"], status.HTTP_200_OK),
+            ("tags_with_write", "tags", "get", None, ["ticket:write"], status.HTTP_200_OK),
+            ("tags_wrong_scope", "tags", "get", None, ["insight:read"], status.HTTP_403_FORBIDDEN),
         ]
     )
     def test_read_actions(self, _name, action, method, use_detail, scopes, expected_status):
-        self._auth_with_pak(scopes)
+        self._auth_with_scopes(scopes)
 
         base = f"/api/projects/{self.team.id}/conversations/tickets/"
         if use_detail:
@@ -2087,12 +3022,13 @@ class TestTicketPersonalAPIKeyScopes(APIBaseTest):
     @parameterized.expand(
         [
             ("compose_with_write", "compose", ["ticket:write"], status.HTTP_400_BAD_REQUEST),
+            ("scout_compose", "compose", ["ticket:write", "signal_scout_internal:write"], status.HTTP_403_FORBIDDEN),
             ("compose_with_read", "compose", ["ticket:read"], status.HTTP_403_FORBIDDEN),
             ("compose_wrong_scope", "compose", ["insight:write"], status.HTTP_403_FORBIDDEN),
         ]
     )
     def test_write_actions(self, _name, action, scopes, expected_status):
-        self._auth_with_pak(scopes)
+        self._auth_with_scopes(scopes)
         url = f"/api/projects/{self.team.id}/conversations/tickets/{action}/"
         response = self.client.post(url, {}, format="json")
         assert response.status_code == expected_status, f"{_name}: {response.status_code} != {expected_status}"
@@ -2119,10 +3055,18 @@ class TestTicketPersonalAPIKeyScopes(APIBaseTest):
             ("reply_with_write", "reply", "post", ["ticket:write"], status.HTTP_201_CREATED),
             ("reply_with_read_only", "reply", "post", ["ticket:read"], status.HTTP_403_FORBIDDEN),
             ("reply_wrong_scope", "reply", "post", ["insight:write"], status.HTTP_403_FORBIDDEN),
+            ("ai_rerun_with_read_only", "ai_rerun", "post", ["ticket:read"], status.HTTP_403_FORBIDDEN),
+            (
+                "scout_ai_rerun",
+                "ai_rerun",
+                "post",
+                ["ticket:write", "signal_scout_internal:write"],
+                status.HTTP_403_FORBIDDEN,
+            ),
         ]
     )
     def test_messages_and_reply_scopes(self, _name, action, method, scopes, expected_status):
-        self._auth_with_pak(scopes)
+        self._auth_with_scopes(scopes)
 
         url = f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/{action}/"
         if method == "post":
@@ -2134,11 +3078,15 @@ class TestTicketPersonalAPIKeyScopes(APIBaseTest):
     @parameterized.expand(
         [
             ("note_with_write", "patch", ["ticket:write"], status.HTTP_200_OK),
+            ("scout_edit_note", "patch", ["ticket:write", "signal_scout_internal:write"], status.HTTP_403_FORBIDDEN),
+            ("scout_delete_note", "delete", ["ticket:write", "signal_scout_internal:write"], status.HTTP_403_FORBIDDEN),
             ("note_with_read_only", "patch", ["ticket:read"], status.HTTP_403_FORBIDDEN),
             ("note_wrong_scope", "patch", ["insight:write"], status.HTTP_403_FORBIDDEN),
             ("delete_note_with_write", "delete", ["ticket:write"], status.HTTP_204_NO_CONTENT),
             ("delete_note_with_read_only", "delete", ["ticket:read"], status.HTTP_403_FORBIDDEN),
             ("delete_note_wrong_scope", "delete", ["insight:write"], status.HTTP_403_FORBIDDEN),
+            ("create_note_with_write", "post", ["ticket:write"], status.HTTP_201_CREATED),
+            ("create_note_with_read_only", "post", ["ticket:read"], status.HTTP_403_FORBIDDEN),
         ]
     )
     def test_note_scopes(self, _name, method, scopes, expected_status):
@@ -2150,13 +3098,95 @@ class TestTicketPersonalAPIKeyScopes(APIBaseTest):
             content="Original note",
             item_context={"author_type": "support", "is_private": True},
         )
-        self._auth_with_pak(scopes)
+        self._auth_with_scopes(scopes)
         url = f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/notes/{note.id}/"
-        if method == "patch":
+        if method == "post":
+            self.team.conversations_enabled = True
+            self.team.save(update_fields=["conversations_enabled"])
+            response = self.client.post(
+                f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/notes/",
+                {"message": "New note"},
+                format="json",
+            )
+        elif method == "patch":
             response = self.client.patch(url, {"message": "Updated note"}, format="json")
         else:
             response = self.client.delete(url)
         assert response.status_code == expected_status, f"{_name}: {response.status_code} != {expected_status}"
+
+    @parameterized.expand(
+        [
+            ("omitted", {}, status.HTTP_403_FORBIDDEN),
+            ("public", {"is_private": False}, status.HTTP_403_FORBIDDEN),
+            ("private", {"is_private": True}, status.HTTP_201_CREATED),
+        ]
+    )
+    def test_scout_reply(self, _name: str, fields: dict[str, object], expected_status: int) -> None:
+        self._auth_with_scopes(["ticket:write", "signal_scout_internal:write"])
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/reply/",
+            {"message": "Private investigation result", **fields},
+            format="json",
+        )
+        assert response.status_code == expected_status
+        messages = Comment.objects.filter(team=self.team, item_id=str(self.ticket.id))
+        if expected_status == status.HTTP_201_CREATED:
+            assert messages.get().item_context["is_private"] is True
+        else:
+            assert not messages.exists()
+
+    @parameterized.expand(
+        [
+            ("identity", {"anonymous_traits": {"email": "other@example.com"}}, status.HTTP_403_FORBIDDEN),
+            ("status", {"status": Status.RESOLVED}, status.HTTP_200_OK),
+        ]
+    )
+    def test_scout_update(self, _name: str, fields: dict[str, object], expected_status: int) -> None:
+        self._auth_with_scopes(["ticket:write", "signal_scout_internal:write"])
+        original_traits = self.ticket.anonymous_traits
+        response = self.client.patch(
+            f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/", fields, format="json"
+        )
+        assert response.status_code == expected_status
+        self.ticket.refresh_from_db()
+        assert self.ticket.anonymous_traits == original_traits
+        if expected_status == status.HTTP_200_OK:
+            assert self.ticket.status == Status.RESOLVED
+
+    @parameterized.expand(
+        [
+            ("create", "post", "conversations_ticket", ""),
+            ("update", "patch", "conversations_ticket", "{id}/"),
+            ("send_to_slack", "post", "Ticket", "{id}/send_to_slack/"),
+        ]
+    )
+    @patch("posthog.api.comments.CommentViewSet._slack_mirror_flag_enabled", return_value=True)
+    def test_scout_cannot_write_generic_ticket_comments(
+        self, _name: str, method: str, scope: str, path: str, _flag: object
+    ) -> None:
+        note = Comment.objects.create(
+            team=self.team,
+            created_by=self.user,
+            scope=scope,
+            item_id=str(self.ticket.id),
+            content="Original note",
+            item_context={"author_type": "support", "is_private": True},
+        )
+        self._auth_with_scopes(["ticket:write", "signal_scout_internal:write"])
+        response = getattr(self.client, method)(
+            f"/api/projects/{self.team.id}/comments/{path.format(id=note.id)}",
+            {
+                "scope": scope,
+                "item_id": str(self.ticket.id),
+                "content": "Changed note",
+                "item_context": {"author_type": "customer"},
+            },
+            format="json",
+        )
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        note.refresh_from_db()
+        assert note.content == "Original note"
+        assert Comment.objects.filter(team=self.team, item_id=str(self.ticket.id)).count() == 1
 
 
 @patch.object(transaction, "on_commit", side_effect=immediate_on_commit)
@@ -2201,11 +3231,14 @@ class TestTicketMessagesAPI(APIBaseTest):
         assert body[0]["author_type"] == "customer"
         assert body[0]["author_name"] == "Alice"
         assert body[0]["is_private"] is False
+        assert body[0]["message_type"] == "customer_message"
         assert body[1]["content"] == "Hi there!"
         assert body[1]["author_type"] == "support"
         assert body[1]["is_private"] is False
+        assert body[1]["message_type"] == "sent_reply"
         assert body[2]["content"] == "Internal note"
         assert body[2]["is_private"] is True
+        assert body[2]["message_type"] == "internal_note"
 
     def test_messages_includes_private_notes(self, mock_on_commit):
         Comment.objects.create(
@@ -2261,6 +3294,7 @@ class TestTicketMessagesAPI(APIBaseTest):
         msg = response.json()["results"][0]
         assert set(msg.keys()) == {
             "id",
+            "message_type",
             "content",
             "rich_content",
             "author_type",
@@ -2350,6 +3384,13 @@ class TestTicketMessagesAPI(APIBaseTest):
                 "customer",
                 {"slack_author_name": "Chris"},
                 "Chris",
+            ),
+            (
+                "github_comment_author",
+                {"name": "Mark"},
+                "customer",
+                {"from_github": True, "github_login": "chris"},
+                "chris",
             ),
             (
                 "zendesk_import_author",
@@ -2476,15 +3517,25 @@ class TestTicketMessagesAPI(APIBaseTest):
 
     def test_messages_pagination(self, mock_on_commit):
         base = timezone.now()
-        for i in range(5):
-            comment = Comment.objects.create(
+        # msg-2 and msg-3 tie on created_at, and msg-3 holds the lower id. The ids are
+        # explicit so the row order in the table contradicts the expected order.
+        rows = [
+            ("msg-0", UUID("00000000-0000-7000-8000-000000000001"), 0),
+            ("msg-1", UUID("00000000-0000-7000-8000-000000000002"), 1),
+            ("msg-2", UUID("00000000-0000-7000-8000-000000000009"), 2),
+            ("msg-3", UUID("00000000-0000-7000-8000-000000000003"), 2),
+            ("msg-4", UUID("00000000-0000-7000-8000-000000000004"), 3),
+        ]
+        for content, comment_id, offset in rows:
+            Comment.objects.create(
+                id=comment_id,
                 team=self.team,
                 scope="conversations_ticket",
                 item_id=str(self.ticket.id),
-                content=f"msg-{i}",
+                content=content,
                 item_context={"author_type": "customer"},
             )
-            Comment.objects.filter(id=comment.id).update(created_at=base + timedelta(seconds=i))
+            Comment.objects.filter(id=comment_id).update(created_at=base + timedelta(seconds=offset))
 
         response = self.client.get(self.url, {"limit": 2})
         assert response.status_code == status.HTTP_200_OK
@@ -2498,6 +3549,15 @@ class TestTicketMessagesAPI(APIBaseTest):
         body = response.json()
         assert len(body["results"]) == 1
         assert body["results"][0]["content"] == "msg-4"
+
+        # Walk every page. Tied rows must keep one stable position, so no message is
+        # lost between pages and none appears twice.
+        walked: list[str] = []
+        for offset in range(0, len(rows), 2):
+            page = self.client.get(self.url, {"limit": 2, "offset": offset}).json()
+            walked.extend(message["id"] for message in page["results"])
+
+        assert walked == [str(comment_id) for _, comment_id, _ in sorted(rows, key=lambda row: (row[2], row[1]))]
 
 
 @patch.object(transaction, "on_commit", side_effect=immediate_on_commit)
@@ -2556,6 +3616,55 @@ class TestTicketReplyAPI(APIBaseTest):
 
     @parameterized.expand(
         [
+            ("own_team_upload", "personal_api_key", "own", status.HTTP_201_CREATED),
+            ("other_team_upload", "personal_api_key", "other_team", status.HTTP_400_BAD_REQUEST),
+            ("external_url", "personal_api_key", "https://attacker.example.com/pixel.png", status.HTTP_400_BAD_REQUEST),
+            ("relative_path", "personal_api_key", "own_relative", status.HTTP_400_BAD_REQUEST),
+            ("trailing_slash", "personal_api_key", "own_trailing_slash", status.HTTP_400_BAD_REQUEST),
+            ("malformed_url", "personal_api_key", "https://[invalid/image.png", status.HTTP_400_BAD_REQUEST),
+            ("in_app_external_url", "session", "https://example.com/pasted.png", status.HTTP_201_CREATED),
+            # Before the rollout, API callers keep sending any image, as they could before.
+            ("flag_off_external_url", "personal_api_key", "https://example.com/pasted.png", status.HTTP_201_CREATED),
+        ]
+    )
+    def test_reply_rich_content_image_must_be_own_team_upload(
+        self, mock_on_commit, _name, auth, source, expected_status
+    ):
+        flag_patch = patch(
+            "posthog.api.uploaded_media.posthoganalytics.feature_enabled", return_value=not _name.startswith("flag_off")
+        )
+        flag_patch.start()
+        self.addCleanup(flag_patch.stop)
+        if auth == "personal_api_key":
+            raw_key = generate_random_token_personal()
+            PersonalAPIKey.objects.create(
+                label="ticket-write",
+                user=self.user,
+                secure_value=hash_key_value(raw_key),
+                scopes=["ticket:write"],
+            )
+            self.client.logout()
+            self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {raw_key}")
+        other_team = Team.objects.create(organization=self.organization, name="Other")
+        own_media = UploadedMedia.objects.create(team=self.team, file_name="own.png", content_type="image/png")
+        other_media = UploadedMedia.objects.create(team=other_team, file_name="other.png", content_type="image/png")
+        src = {
+            "own": own_media.get_absolute_url(),
+            "other_team": other_media.get_absolute_url(),
+            "own_relative": f"/uploaded_media/{own_media.id}",
+            "own_trailing_slash": f"{own_media.get_absolute_url()}/",
+        }.get(source, source)
+        rich = {"type": "doc", "content": [{"type": "image", "attrs": {"src": src, "alt": "screenshot"}}]}
+
+        response = self.client.post(self.url, {"message": "See image", "rich_content": rich}, format="json")
+
+        assert response.status_code == expected_status, response.json()
+        if expected_status == status.HTTP_400_BAD_REQUEST:
+            assert response.json()["attr"] == "rich_content"
+            assert not Comment.objects.filter(item_id=str(self.ticket.id)).exists()
+
+    @parameterized.expand(
+        [
             ("blank", {"message": "   "}),
             ("missing", {}),
             ("rich_content_too_large", {"message": "hi", "rich_content": {"x": "y" * 200_000}}),
@@ -2585,13 +3694,14 @@ class TestTicketReplyAPI(APIBaseTest):
 
     @parameterized.expand(
         [
-            ("public_reply_is_emailed", False, True),
-            ("private_note_is_not_emailed", True, False),
+            ("public_reply_is_emailed", "reply", {"is_private": False}, True),
+            ("private_note_is_not_emailed", "reply", {"is_private": True}, False),
+            ("note_endpoint_ignores_is_private", "notes", {"is_private": False}, False),
         ]
     )
     @patch("products.conversations.backend.signals.send_email_reply")
     def test_reply_fans_out_to_customer_only_when_public(
-        self, _name, is_private, expect_delivery, mock_send_email_reply, mock_on_commit
+        self, _name, path, extra, expect_delivery, mock_send_email_reply, mock_on_commit
     ):
         # The post_save signal only delivers over email when the ticket is an
         # email channel with email enabled and a sender address.
@@ -2600,8 +3710,10 @@ class TestTicketReplyAPI(APIBaseTest):
         self.team.conversations_settings = {"email_enabled": True}
         self.team.save(update_fields=["conversations_settings"])
 
-        response = self.client.post(self.url, {"message": "Reply body", "is_private": is_private}, format="json")
+        url = f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/{path}/"
+        response = self.client.post(url, {"message": "Reply body", **extra}, format="json")
         assert response.status_code == status.HTTP_201_CREATED
+        assert response.json()["is_private"] is not expect_delivery
 
         if expect_delivery:
             mock_send_email_reply.delay.assert_called_once()
@@ -2642,6 +3754,24 @@ class TestTicketReplyAPI(APIBaseTest):
         assert second.status_code == status.HTTP_200_OK
         assert second.json() == first.json()
         assert Comment.objects.filter(scope="conversations_ticket", item_id=str(self.ticket.id)).count() == 1
+        mock_send_email_reply.delay.assert_called_once()
+
+    @patch("products.conversations.backend.signals.send_email_reply")
+    def test_outbox_failure_rolls_back_comment_and_allows_retry(self, mock_send_email_reply, mock_on_commit):
+        with patch(
+            "products.conversations.backend.signals.EmailOutboxMessage.objects.get_or_create",
+            side_effect=RuntimeError("outbox write failed"),
+        ):
+            response = self.client.post(self.url, {"message": "On it now"}, format="json")
+
+        assert response.status_code == status.HTTP_500_INTERNAL_SERVER_ERROR
+        assert not Comment.objects.filter(scope="conversations_ticket", item_id=str(self.ticket.id)).exists()
+        assert not EmailOutboxMessage.objects.filter(ticket=self.ticket).exists()
+        mock_send_email_reply.delay.assert_not_called()
+
+        retry = self.client.post(self.url, {"message": "On it now"}, format="json")
+        assert retry.status_code == status.HTTP_201_CREATED
+        assert EmailOutboxMessage.objects.filter(ticket=self.ticket).count() == 1
         mock_send_email_reply.delay.assert_called_once()
 
     def test_reply_still_being_created_returns_a_conflict(self, mock_on_commit):
@@ -2700,6 +3830,116 @@ class TestTicketReplyAPI(APIBaseTest):
         assert Comment.objects.filter(scope="conversations_ticket", item_id=str(self.ticket.id)).count() == 1
 
 
+def _png_bytes() -> bytes:
+    buf = BytesIO()
+    Image.new("RGB", (1, 1), color="red").save(buf, format="PNG")
+    return buf.getvalue()
+
+
+@patch("products.conversations.backend.services.attachments.save_content_to_object_storage")
+class TestTicketAttachmentsAPI(APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        self.ticket = Ticket.objects.create_with_number(
+            team=self.team,
+            channel_source=Channel.SLACK,
+            widget_session_id="test-session",
+            distinct_id="user-1",
+            status=Status.OPEN,
+        )
+        self.url = f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/attachments/"
+
+    def _upload(self, upload: SimpleUploadedFile, url: str | None = None):
+        with self.settings(OBJECT_STORAGE_ENABLED=True):
+            return self.client.post(url or self.url, {"file": upload}, format="multipart")
+
+    @parameterized.expand(
+        [
+            ("pdf", "report.pdf", b"%PDF-1.4 test", "application/pdf", "application/pdf"),
+            ("log", "server.log", b"line one\nline two", "text/plain", "text/plain"),
+            ("png", "shot.png", None, "image/png", "image/png"),
+        ]
+    )
+    def test_upload_stores_file(self, _mock_save, _name, file_name, content, declared_type, expected_type):
+        upload = SimpleUploadedFile(file_name, content if content is not None else _png_bytes(), declared_type)
+
+        response = self._upload(upload)
+
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+        body = response.json()
+        assert body["name"] == file_name
+        assert body["content_type"] == expected_type
+        media = UploadedMedia.objects.get(team=self.team, file_name=file_name)
+        assert media.purpose == CONVERSATIONS_ATTACHMENT_MEDIA_PURPOSE
+        assert media.content_type == expected_type
+        assert body["id"] == str(media.id)
+        assert body["url"] == media.get_absolute_url()
+
+    def test_upload_rejects_widget_ticket(self, _mock_save):
+        widget_ticket = Ticket.objects.create_with_number(
+            team=self.team,
+            channel_source=Channel.WIDGET,
+            widget_session_id="widget-session",
+            distinct_id="user-2",
+            status=Status.OPEN,
+        )
+
+        response = self._upload(
+            SimpleUploadedFile("report.pdf", b"%PDF-1.4", "application/pdf"),
+            url=f"/api/projects/{self.team.id}/conversations/tickets/{widget_ticket.id}/attachments/",
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["code"] == "channel_not_supported"
+        assert not UploadedMedia.objects.filter(team=self.team).exists()
+
+    def test_upload_rejects_disguised_image(self, _mock_save):
+        response = self._upload(SimpleUploadedFile("shot.png", b"<script>alert(1)</script>", "image/png"))
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["code"] == "invalid_image"
+        assert not UploadedMedia.objects.filter(team=self.team).exists()
+
+    def test_upload_rejects_large_file(self, _mock_save):
+        with patch("products.conversations.backend.api.tickets.CONVERSATIONS_MAX_IMAGE_BYTES", 4):
+            response = self._upload(SimpleUploadedFile("report.pdf", b"%PDF-1.4", "application/pdf"))
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["code"] == "file_too_large"
+
+    def test_upload_requires_object_storage(self, _mock_save):
+        with self.settings(OBJECT_STORAGE_ENABLED=False):
+            response = self.client.post(
+                self.url, {"file": SimpleUploadedFile("report.pdf", b"%PDF-1.4", "application/pdf")}, format="multipart"
+            )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["code"] == "object_storage_required"
+
+    def test_upload_requires_file(self, _mock_save):
+        with self.settings(OBJECT_STORAGE_ENABLED=True):
+            response = self.client.post(self.url, {}, format="multipart")
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_upload_cross_team_404(self, _mock_save):
+        other_team = Team.objects.create(organization=self.organization, name="Other")
+        other_ticket = Ticket.objects.create_with_number(
+            team=other_team,
+            channel_source=Channel.SLACK,
+            widget_session_id="other-session",
+            distinct_id="user-3",
+            status=Status.OPEN,
+        )
+
+        response = self._upload(
+            SimpleUploadedFile("report.pdf", b"%PDF-1.4", "application/pdf"),
+            url=f"/api/projects/{self.team.id}/conversations/tickets/{other_ticket.id}/attachments/",
+        )
+
+        assert response.status_code == status.HTTP_404_NOT_FOUND
+
+
 @patch.object(transaction, "on_commit", side_effect=immediate_on_commit)
 class TestAiFeedbackAPI(APIBaseTest):
     def setUp(self):
@@ -2719,7 +3959,7 @@ class TestAiFeedbackAPI(APIBaseTest):
         )
         self.url = f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/ai_feedback/"
 
-    @patch("products.conversations.backend.api.tickets.posthoganalytics.capture")
+    @patch("products.conversations.backend.api.tickets.posthoganalytics.capture_ai")
     def test_ai_feedback_captures_metric_on_rating(self, mock_capture, mock_on_commit):
         response = self.client.post(
             self.url,
@@ -2740,31 +3980,44 @@ class TestAiFeedbackAPI(APIBaseTest):
 
     @parameterized.expand(
         [
-            ("bad_without_text", {"message_id": "msg-1", "rating": "bad"}, "$ai_metric", 0),
+            ("bad_without_text", {"message_id": "msg-1", "rating": "bad"}, "$ai_metric", {"$ai_metric_value": 0}),
             (
                 "bad_with_text",
                 {"message_id": "msg-1", "rating": "bad", "feedback_text": "Wrong answer"},
                 "$ai_feedback",
-                None,
+                {"$ai_feedback_text": "Wrong answer", "feedback_reasons": []},
+            ),
+            (
+                "bad_with_reasons_only",
+                {"message_id": "msg-1", "rating": "bad", "reasons": ["wrong_tone", "wrong_facts"]},
+                "$ai_feedback",
+                {"$ai_feedback_text": "", "feedback_reasons": ["wrong_facts", "wrong_tone"]},
+            ),
+            (
+                "good_ignores_reasons",
+                {"message_id": "msg-1", "rating": "good", "reasons": ["wrong_facts"]},
+                "$ai_metric",
+                {"$ai_metric_value": 1},
             ),
         ]
     )
-    @patch("products.conversations.backend.api.tickets.posthoganalytics.capture")
-    def test_ai_feedback_metric_vs_text_are_mutually_exclusive(
-        self, _name, payload, expected_event, expected_metric_value, mock_capture, mock_on_commit
+    @patch("products.conversations.backend.api.tickets.posthoganalytics.capture_ai")
+    def test_ai_feedback_metric_vs_details_are_mutually_exclusive(
+        self, _name, payload, expected_event, expected_properties, mock_capture, mock_on_commit
     ):
         response = self.client.post(self.url, payload, format="json")
         assert response.status_code == status.HTTP_202_ACCEPTED
         mock_capture.assert_called_once()
         _, kwargs = mock_capture.call_args
         assert kwargs["event"] == expected_event
+        assert kwargs["groups"]["project"] == str(self.team.uuid)
+        assert kwargs["properties"]["$ai_trace_id"] == "trace-abc"
+        for key, value in expected_properties.items():
+            assert kwargs["properties"][key] == value
         if expected_event == "$ai_metric":
-            assert kwargs["properties"]["$ai_metric_value"] == expected_metric_value
             assert "$ai_feedback_text" not in kwargs["properties"]
         else:
-            assert kwargs["properties"]["$ai_feedback_text"] == "Wrong answer"
             assert "$ai_metric_name" not in kwargs["properties"]
-            assert kwargs["properties"]["$ai_trace_id"] == "trace-abc"
 
     def test_ai_feedback_rejects_invalid_rating(self, mock_on_commit):
         response = self.client.post(
@@ -2773,6 +4026,33 @@ class TestAiFeedbackAPI(APIBaseTest):
             format="json",
         )
         assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    def test_ai_feedback_rejects_unknown_reason(self, mock_on_commit):
+        response = self.client.post(
+            self.url,
+            {"message_id": "msg-1", "rating": "bad", "reasons": ["made_up"]},
+            format="json",
+        )
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+
+    @patch("products.conversations.backend.api.tickets.posthoganalytics.capture_ai")
+    def test_ai_feedback_rejects_automated_update(self, mock_capture, mock_on_commit):
+        update = Comment.objects.create(
+            team=self.team,
+            scope="conversations_ticket",
+            item_id=str(self.ticket.id),
+            content="Pull request update",
+            item_context={"author_type": "AI", "is_private": True, "automated_update_key": "pr-123"},
+        )
+
+        response = self.client.post(
+            self.url,
+            {"message_id": str(update.id), "rating": "good"},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        mock_capture.assert_not_called()
 
 
 class TestTicketAccessControl(APIBaseTest):
@@ -2813,6 +4093,51 @@ class TestTicketAccessControl(APIBaseTest):
         response = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/")
         self.assertEqual(response.status_code, expected_status)
 
+    @parameterized.expand(
+        [
+            ("viewer", status.HTTP_403_FORBIDDEN),
+            ("editor", status.HTTP_403_FORBIDDEN),
+            ("manager", status.HTTP_204_NO_CONTENT),
+        ]
+    )
+    def test_delete_requires_manager(self, access_level: str, expected_status: int) -> None:
+        self._set_resource_level(access_level)
+        response = self.client.delete(f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/")
+        self.assertEqual(response.status_code, expected_status)
+        self.ticket.refresh_from_db()
+        if expected_status == status.HTTP_204_NO_CONTENT:
+            self.assertIsNotNone(self.ticket.deleted_at)
+        else:
+            self.assertIsNone(self.ticket.deleted_at)
+
+    def test_delete_api_key_without_manager_is_forbidden(self) -> None:
+        self._set_resource_level("editor")
+        raw_key = generate_random_token_personal()
+        PersonalAPIKey.objects.create(
+            label="ticket-write",
+            user=self.member,
+            secure_value=hash_key_value(raw_key),
+            scopes=["ticket:write"],
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {raw_key}")
+        response = self.client.delete(f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.ticket.refresh_from_db()
+        self.assertIsNone(self.ticket.deleted_at)
+
+    def test_delete_read_api_key_is_forbidden(self) -> None:
+        self._set_resource_level("manager")
+        raw_key = generate_random_token_personal()
+        PersonalAPIKey.objects.create(
+            label="ticket-read",
+            user=self.member,
+            secure_value=hash_key_value(raw_key),
+            scopes=["ticket:read"],
+        )
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {raw_key}")
+        response = self.client.delete(f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
     @parameterized.expand([("viewer", status.HTTP_403_FORBIDDEN), ("editor", status.HTTP_200_OK)])
     def test_update_access_by_resource_level(self, access_level: str, expected_status: int) -> None:
         self._set_resource_level(access_level)
@@ -2829,6 +4154,32 @@ class TestTicketAccessControl(APIBaseTest):
         response = self.client.post(
             f"/api/projects/{self.team.id}/conversations/tickets/{self.ticket.id}/reply/",
             {"message": "A reply"},
+            format="json",
+        )
+        self.assertEqual(response.status_code, expected_status, response.json())
+
+    @parameterized.expand(
+        [
+            ("none", status.HTTP_403_FORBIDDEN),
+            ("viewer", status.HTTP_403_FORBIDDEN),
+            ("editor", status.HTTP_201_CREATED),
+        ]
+    )
+    def test_send_test_needs_resource_level_editor(self, access_level: str, expected_status: int) -> None:
+        self._set_resource_level(access_level)
+        self._grant_object_level(self.ticket, "editor")
+        response = self.client.post(f"/api/projects/{self.team.id}/conversations/tickets/send_test/")
+        self.assertEqual(response.status_code, expected_status, response.json())
+        self.assertEqual(Ticket.objects.filter(team=self.team).count(), 2 if expected_status == 201 else 1)
+
+    # This team has no email channel, so a request that passes the permission check stops at the 400.
+    @parameterized.expand([("viewer", status.HTTP_403_FORBIDDEN), ("editor", status.HTTP_400_BAD_REQUEST)])
+    def test_compose_needs_resource_level_editor(self, access_level: str, expected_status: int) -> None:
+        self._set_resource_level(access_level)
+        self._grant_object_level(self.ticket, "editor")
+        response = self.client.post(
+            f"/api/projects/{self.team.id}/conversations/tickets/compose/",
+            {"recipient_email": "customer@example.com", "message": "Hello"},
             format="json",
         )
         self.assertEqual(response.status_code, expected_status, response.json())
@@ -2928,6 +4279,27 @@ class TestTicketAccessControl(APIBaseTest):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json()["count"], 2)
+
+    def test_ai_handoff_counts_exclude_tickets_blocked_at_object_level(self) -> None:
+        handoff = {"status": "done", "result": "suggested"}
+        blocked = Ticket.objects.create_with_number(
+            team=self.team,
+            channel_source=Channel.WIDGET,
+            widget_session_id="ac-handoff-blocked",
+            distinct_id="user-ac-handoff",
+            status=Status.OPEN,
+            ai_triage=handoff,
+        )
+        self.ticket.status = Status.OPEN
+        self.ticket.ai_triage = handoff
+        self.ticket.save(update_fields=["status", "ai_triage"])
+        self._set_resource_level("viewer")
+        self._grant_object_level(blocked, "none")
+
+        response = self.client.get(f"/api/projects/{self.team.id}/conversations/tickets/ai_handoff_counts/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["total"], 1)
 
     def test_object_access_controls_endpoint_exists(self) -> None:
         # The per-ticket access_controls route (side-panel object permissions) is wired by the mixin.

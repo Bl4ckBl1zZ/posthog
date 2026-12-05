@@ -1,6 +1,10 @@
 import { expectLogic } from 'kea-test-utils'
 import posthog from 'posthog-js'
 
+import { FEATURE_FLAGS } from 'lib/constants'
+import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
+
+import { useMocks } from '~/mocks/jest'
 import { dataNodeCollectionLogic } from '~/queries/nodes/DataNode/dataNodeCollectionLogic'
 import { initKeaTests } from '~/test/init'
 
@@ -13,7 +17,18 @@ describe('webAnalyticsLoadTimeLogic', () => {
     let logic: ReturnType<typeof webAnalyticsLoadTimeLogic.build>
     let collection: ReturnType<typeof dataNodeCollectionLogic.build>
 
+    let recordedVisits: unknown[]
+
     beforeEach(() => {
+        recordedVisits = []
+        useMocks({
+            post: {
+                '/api/projects/:team_id/web_analytics_achievements/record_visit/': async ({ request }) => {
+                    recordedVisits.push(await request.json())
+                    return [200, { recorded: true }]
+                },
+            },
+        })
         initKeaTests()
         collection = dataNodeCollectionLogic({ key: WEB_ANALYTICS_DATA_COLLECTION_NODE_ID })
         collection.mount()
@@ -23,14 +38,45 @@ describe('webAnalyticsLoadTimeLogic', () => {
     })
 
     afterEach(() => {
-        logic.unmount()
+        if (logic.isMounted()) {
+            logic.unmount()
+        }
         collection.unmount()
+    })
+
+    it.each([
+        ['off', false],
+        ['on', true],
+    ])('records the visit with achievements %s, recomputing only when they are on', async (_, achievementsOn) => {
+        logic.unmount()
+        featureFlagLogic.actions.setFeatureFlags([], { [FEATURE_FLAGS.WEB_ANALYTICS_ACHIEVEMENTS]: achievementsOn })
+        recordedVisits = []
+
+        logic = webAnalyticsLoadTimeLogic()
+        logic.mount()
+
+        await expectLogic(logic).toFinishAllListeners()
+        expect(recordedVisits).toEqual([{ recompute_achievements: achievementsOn }])
     })
 
     it('captures dashboard_mounted on mount', () => {
         expect(posthog.capture).toHaveBeenCalledWith(
             'web_analytics_dashboard_mounted',
-            expect.objectContaining({ tile_skeletons_enabled: expect.any(Boolean) })
+            expect.objectContaining({ tile_skeletons_enabled: expect.any(Boolean), visit_id: expect.any(String) })
+        )
+    })
+
+    it('reports a dashboard left before any query as no_load under the mounted visit_id', () => {
+        const [, mounted] = (posthog.capture as jest.Mock).mock.calls.find(
+            ([event]) => event === 'web_analytics_dashboard_mounted'
+        )
+
+        logic.unmount()
+
+        expect(posthog.capture).toHaveBeenCalledWith(
+            'time to see data',
+            expect.objectContaining({ status: 'no_load', visit_id: mounted.visit_id }),
+            undefined
         )
     })
 

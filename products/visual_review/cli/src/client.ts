@@ -5,11 +5,15 @@
  * Uses generated types from the frontend package.
  */
 import type {
+    AddSnapshotsInputApi,
+    AddSnapshotsResultApi,
     ApproveSnapshotInputApi,
     ArtifactApi,
     CreateRunInputApi,
     CreateRunResultApi,
     FinalizeResultApi,
+    NoRunNeededInputApi,
+    NoRunNeededResultApi,
     PaginatedSnapshotListApi,
     RunApi,
     SnapshotApi,
@@ -21,6 +25,8 @@ import type {
 export type {
     ArtifactApi as Artifact,
     CreateRunResultApi as CreateRunResult,
+    NoRunNeededInputApi as NoRunNeededInput,
+    NoRunNeededResultApi as NoRunNeededResult,
     RunApi as Run,
     SnapshotApi as Snapshot,
     SnapshotManifestItemApi as SnapshotManifestItem,
@@ -140,10 +146,17 @@ export class VisualReviewClient {
         })
     }
 
+    async reportNoRunNeeded(input: NoRunNeededInputApi): Promise<NoRunNeededResultApi> {
+        return this.request<NoRunNeededResultApi>('/visual_review/runs/skip/', {
+            method: 'POST',
+            body: JSON.stringify(input),
+        })
+    }
+
     /**
      * Upload artifact to S3 using presigned URL from createRun response.
      */
-    async uploadToS3(uploadTarget: UploadTargetApi, data: Buffer): Promise<void> {
+    async uploadToS3(uploadTarget: UploadTargetApi, data: Buffer, contentType = 'image/png'): Promise<void> {
         const formData = new FormData()
 
         // Add all presigned fields
@@ -152,10 +165,10 @@ export class VisualReviewClient {
         }
 
         // Content-Type must be in form data (required by presigned POST policy)
-        formData.append('Content-Type', 'image/png')
+        formData.append('Content-Type', contentType)
 
         // Add file data (must be last field in form data for S3)
-        formData.append('file', new Blob([new Uint8Array(data)], { type: 'image/png' }))
+        formData.append('file', new Blob([new Uint8Array(data)], { type: contentType }))
 
         const response = await fetch(uploadTarget.url, {
             method: 'POST',
@@ -174,22 +187,28 @@ export class VisualReviewClient {
         runId: string,
         input: {
             snapshots: SnapshotManifestItemApi[]
+            storyIndexHash?: string
         }
-    ): Promise<{ added: number; uploads: UploadTargetApi[] }> {
-        return this.request(`/visual_review/runs/${runId}/add-snapshots/`, {
+    ): Promise<AddSnapshotsResultApi> {
+        const body: AddSnapshotsInputApi = {
+            snapshots: input.snapshots,
+            story_index_hash: input.storyIndexHash,
+        }
+        return this.request<AddSnapshotsResultApi>(`/visual_review/runs/${runId}/add-snapshots/`, {
             method: 'POST',
-            body: JSON.stringify({
-                snapshots: input.snapshots,
-            }),
+            body: JSON.stringify(body),
         })
     }
 
     /**
      * Complete a run: detect removals, verify uploads, trigger diff processing.
+     *
+     * `checkRunId` names the CI job that calls this, so a recompute re-runs only that job.
      */
-    async completeRun(runId: string): Promise<RunApi> {
+    async completeRun(runId: string, checkRunId?: string): Promise<RunApi> {
         return this.request<RunApi>(`/visual_review/runs/${runId}/complete/`, {
             method: 'POST',
+            body: JSON.stringify(checkRunId ? { check_run_id: checkRunId } : {}),
         })
     }
 

@@ -13,20 +13,28 @@ import {
     selectors,
 } from 'kea'
 import { loaders } from 'kea-loaders'
+import { router, urlToAction } from 'kea-router'
+import posthog from 'posthog-js'
 
 import { lemonToast, type PaginationManual, type Sorting } from '@posthog/lemon-ui'
 
 import { ApiError } from 'lib/api-error'
+import { trackedActionToUrl } from 'lib/logic/scenes/trackedActionToUrl'
+import { objectsEqual } from 'lib/utils/objects'
 import { teamLogic } from 'scenes/teamLogic'
+import { urls } from 'scenes/urls'
 import { userLogic } from 'scenes/userLogic'
 
 import type { UserType } from '~/types'
 
 import {
     accountsList,
+    accountsRetrieve,
     customerTasksArchiveCreate,
+    customerTasksBulkUpdateCreate,
     customerTasksCreate,
     customerTasksList,
+    customerTasksRetrieve,
     customerTasksPartialUpdate,
     customerTasksRestoreCreate,
 } from 'products/customer_analytics/frontend/generated/api'
@@ -34,21 +42,34 @@ import type {
     AccountApi,
     CustomerTaskApi,
     CustomerTaskCreateApi,
+    CustomerTaskBulkPatchApi,
     CustomerTaskPageApi,
     CustomerTaskUserApi,
     PaginatedAccountListApi,
     PatchedCustomerTaskUpdateApi,
 } from 'products/customer_analytics/frontend/generated/api.schemas'
 
+import { getTileRecord, getTileString, type AccountViewTileLogicProps } from '../Accounts/accountViewTileConfig'
 import {
+    areTagListsEqual,
+    CUSTOMER_TASK_FILTER_URL_KEYS,
+    CUSTOMER_TASK_ORDERINGS,
+    CUSTOMER_TASK_URL_KEYS,
+    customerTaskAssigneeMode,
+    customerTaskSearchParams,
+    CustomerTaskEvents,
+    isRoleAssigneeFilter,
     customerTasksQuery,
     DEFAULT_CUSTOMER_TASK_ORDERING,
     defaultCustomerTaskFilters,
     hasCustomerTaskFilters,
+    parseCustomerTaskSearchParams,
     type CustomerTaskAccountFilter,
+    type CustomerTaskAssigneeFilter,
     type CustomerTaskFilters,
     type CustomerTaskOrdering,
     type CustomerTasksContext,
+    type CustomerTaskUrlState,
     customerTaskOrderingToSorting,
     customerTaskSortingToOrdering,
 } from './customerTaskFilters'
@@ -57,7 +78,7 @@ const ACCOUNT_PAGE_SIZE = 20
 const INBOX_PAGE_SIZE = 50
 const ACCOUNT_OPTIONS_LIMIT = 50
 
-export interface CustomerTasksLogicProps {
+export interface CustomerTasksLogicProps extends AccountViewTileLogicProps {
     context: CustomerTasksContext
     accountId?: string
     canViewAll?: boolean
@@ -68,6 +89,7 @@ export interface customerTasksLogicValues {
     accountOptionsResponse: PaginatedAccountListApi | null
     accountOptionsResponseLoading: boolean
     accountFilterOpen: boolean
+    bulkAccountOpen: boolean
     currentTeamId: number | null
     filters: CustomerTaskFilters
     hasActiveFilters: boolean
@@ -89,13 +111,21 @@ export interface customerTasksLogicValues {
     draftAccount: CustomerTaskAccountFilter | null
     draftAssignedTo: CustomerTaskUserApi | null
     draftDueAt: string | null
+    draftTags: string[]
     user: UserType | null
 }
 export interface customerTasksLogicActions {
+    bulkUpdateTasks: (
+        taskIds: string[],
+        patch: CustomerTaskBulkPatchApi,
+        onComplete: (failedIds: string[]) => void
+    ) => { taskIds: string[]; patch: CustomerTaskBulkPatchApi; onComplete: (failedIds: string[]) => void }
+    openTaskFromUrl: (taskId: string) => { taskId: string }
     closeModal: () => void
     createTask: (task: CustomerTaskCreateApi) => { task: CustomerTaskCreateApi }
     loadAccountOptions: (payload: { query: string }) => { query: string }
     loadTaskPage: () => { value: true }
+    loadTaskPageFailure: (error: string, errorObject?: any) => { error: string; errorObject?: any }
     mutationFinished: (key: string) => { key: string }
     mutationStarted: (key: string) => { key: string }
     openCreateModal: () => void
@@ -105,7 +135,12 @@ export interface customerTasksLogicActions {
     archiveTask: (taskId: string) => { taskId: string }
     setAccountFilter: (account: CustomerTaskAccountFilter | null) => { account: CustomerTaskAccountFilter | null }
     setAccountFilterOpen: (open: boolean) => { open: boolean }
+    setBulkAccountOpen: (open: boolean) => { open: boolean }
+    setAssignee: (assignee: CustomerTaskAssigneeFilter) => { assignee: CustomerTaskAssigneeFilter }
     setFilters: (filters: Partial<CustomerTaskFilters>) => { filters: Partial<CustomerTaskFilters> }
+    addTagToFilter: (tag: string) => { tag: string }
+    setFiltersFromUrl: (state: CustomerTaskUrlState) => { state: CustomerTaskUrlState }
+    setAccountFilterName: (name: string) => { name: string }
     setTaskOrdering: (ordering: CustomerTaskOrdering) => { ordering: CustomerTaskOrdering }
     setTaskSorting: (sorting: Sorting | null) => { sorting: Sorting | null }
     setPage: (page: number) => { page: number }
@@ -115,6 +150,7 @@ export interface customerTasksLogicActions {
     setDraftDescription: (description: string) => { description: string }
     setDraftDueAt: (dueAt: string | null) => { dueAt: string | null }
     setDraftName: (name: string) => { name: string }
+    setDraftTags: (tags: string[]) => { tags: string[] }
     submitModal: () => void
     updateTask: (
         taskId: string,
@@ -126,6 +162,25 @@ export type customerTasksLogicType = MakeLogicType<
     customerTasksLogicActions,
     CustomerTasksLogicProps
 >
+
+function getInitialFilters(props: CustomerTasksLogicProps): CustomerTaskFilters {
+    const defaults = defaultCustomerTaskFilters(props.context)
+    const saved = props.context === 'account' ? getTileRecord(props.initialConfig, 'filters') : null
+    return saved ? ({ ...defaults, ...saved, account: null } as CustomerTaskFilters) : defaults
+}
+
+function getInitialOrdering(props: CustomerTasksLogicProps): CustomerTaskOrdering {
+    const ordering = getTileString(props.initialConfig, 'ordering')
+    return CUSTOMER_TASK_ORDERINGS.find((candidate) => candidate === ordering) ?? DEFAULT_CUSTOMER_TASK_ORDERING
+}
+
+function taskConfig(values: customerTasksLogicValues): Record<string, unknown> {
+    return { filters: { ...values.filters, account: null }, ordering: values.ordering }
+}
+
+function taskUrlState(values: customerTasksLogicValues): CustomerTaskUrlState {
+    return { filters: values.filters, ordering: values.ordering, page: values.page }
+}
 
 // A rejected task write answers with the message a person needs, either as `detail` or against the
 // field at fault, so show that instead of asking for a retry the server will refuse again.
@@ -143,18 +198,32 @@ function taskWriteFailureMessage(error: unknown, fallback: string): string {
 
 export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<customerTasksLogicType>([
     props({} as CustomerTasksLogicProps),
-    key((p) => 'customer-tasks-' + p.context + '-' + (p.accountId ?? p.persistPrefix ?? 'all')),
+    key(
+        (p) =>
+            'customer-tasks-' +
+            p.context +
+            '-' +
+            (p.accountId ?? p.persistPrefix ?? 'all') +
+            '-' +
+            (p.instanceId ?? 'default')
+    ),
     path(['products', 'customer_analytics', 'frontend', 'components', 'CustomerTasks', 'customerTasksLogic']),
     connect(() => ({ values: [teamLogic, ['currentTeamId', 'timezone'], userLogic, ['user']] })),
     actions({
+        openTaskFromUrl: (taskId: string) => ({ taskId }),
         loadTaskPage: true,
         loadAccountOptions: (payload: { query: string }) => payload,
+        setAssignee: (assignee: CustomerTaskAssigneeFilter) => ({ assignee }),
         setFilters: (filters: Partial<CustomerTaskFilters>) => ({ filters }),
+        addTagToFilter: (tag: string) => ({ tag }),
+        setFiltersFromUrl: (state: CustomerTaskUrlState) => ({ state }),
+        setAccountFilterName: (name: string) => ({ name }),
         setTaskOrdering: (ordering: CustomerTaskOrdering) => ({ ordering }),
         setTaskSorting: (sorting: Sorting | null) => ({ sorting }),
         setSearch: (search: string) => ({ search }),
         setAccountFilter: (account: CustomerTaskAccountFilter | null) => ({ account }),
         setAccountFilterOpen: (open: boolean) => ({ open }),
+        setBulkAccountOpen: (open: boolean) => ({ open }),
         setPage: (page: number) => ({ page }),
         resetFilters: () => ({}),
         openCreateModal: () => ({}),
@@ -165,9 +234,15 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
         setDraftAccount: (account: CustomerTaskAccountFilter | null) => ({ account }),
         setDraftAssignedTo: (assignedTo: CustomerTaskUserApi | null) => ({ assignedTo }),
         setDraftDueAt: (dueAt: string | null) => ({ dueAt }),
+        setDraftTags: (tags: string[]) => ({ tags }),
         submitModal: () => ({}),
         createTask: (task: CustomerTaskCreateApi) => ({ task }),
         updateTask: (taskId: string, patch: PatchedCustomerTaskUpdateApi) => ({ taskId, patch }),
+        bulkUpdateTasks: (
+            taskIds: string[],
+            patch: CustomerTaskBulkPatchApi,
+            onComplete: (failedIds: string[]) => void
+        ) => ({ taskIds, patch, onComplete }),
         archiveTask: (taskId: string) => ({ taskId }),
         restoreTask: (taskId: string) => ({ taskId }),
         mutationStarted: (key: string) => ({ key }),
@@ -182,21 +257,27 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
                     if (values.currentTeamId === null) {
                         return null
                     }
-                    const result = await customerTasksList(
-                        String(values.currentTeamId),
-                        customerTasksQuery(
-                            values.filters,
-                            props.context,
-                            props.accountId,
-                            values.page,
-                            values.pageSize,
-                            values.timezone,
-                            props.canViewAll,
-                            values.ordering
+                    try {
+                        const result = await customerTasksList(
+                            String(values.currentTeamId),
+                            customerTasksQuery(
+                                values.filters,
+                                props.context,
+                                props.accountId,
+                                values.page,
+                                values.pageSize,
+                                values.timezone,
+                                props.canViewAll,
+                                values.ordering
+                            )
                         )
-                    )
-                    breakpoint()
-                    return result
+                        breakpoint()
+                        return result
+                    } catch (error) {
+                        // A superseded request must not reach loadTaskPageFailure, which would act on newer filters.
+                        breakpoint()
+                        throw error
+                    }
                 },
             },
         ],
@@ -223,7 +304,7 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
             props.context === 'inbox' && props.persistPrefix ? { persist: true, prefix: props.persistPrefix } : {}
         return {
             filters: [
-                defaultCustomerTaskFilters(props.context),
+                getInitialFilters(props),
                 persist,
                 {
                     setFilters: (s: CustomerTaskFilters, a: { filters: Partial<CustomerTaskFilters> }) => ({
@@ -235,14 +316,25 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
                         ...s,
                         account: a.account,
                     }),
+                    setAccountFilterName: (s: CustomerTaskFilters, a: { name: string }) =>
+                        s.account ? { ...s, account: { ...s.account, name: a.name } } : s,
+                    setFiltersFromUrl: (_: CustomerTaskFilters, a: { state: CustomerTaskUrlState }) => a.state.filters,
                     resetFilters: () => defaultCustomerTaskFilters(props.context),
                 },
             ],
-            ordering: [DEFAULT_CUSTOMER_TASK_ORDERING, { setTaskOrdering: (_, { ordering }) => ordering }],
+            ordering: [
+                getInitialOrdering(props),
+                {
+                    setTaskOrdering: (_, { ordering }) => ordering,
+                    setFiltersFromUrl: (_: CustomerTaskOrdering, a: { state: CustomerTaskUrlState }) =>
+                        a.state.ordering,
+                },
+            ],
             page: [
                 1,
                 {
                     setPage: (_: number, a: { page: number }) => a.page,
+                    setFiltersFromUrl: (_: number, a: { state: CustomerTaskUrlState }) => a.state.page,
                     setFilters: () => 1,
                     setSearch: () => 1,
                     setAccountFilter: () => 1,
@@ -251,6 +343,7 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
                 },
             ],
             accountFilterOpen: [false, { setAccountFilterOpen: (_, { open }) => open }],
+            bulkAccountOpen: [false, { setBulkAccountOpen: (_, { open }) => open, bulkUpdateTasks: () => false }],
             mutationKeys: [
                 {} as Record<string, boolean>,
                 {
@@ -330,6 +423,15 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
                     closeModal: () => null,
                 },
             ],
+            draftTags: [
+                [] as string[],
+                {
+                    openCreateModal: () => [],
+                    openEditModal: (_: string[], a: { task: CustomerTaskApi }) => [...a.task.tags],
+                    setDraftTags: (_: string[], a: { tags: string[] }) => a.tags,
+                    closeModal: () => [],
+                },
+            ],
         }
     }),
     selectors(({ actions, props }) => ({
@@ -360,18 +462,106 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
         ],
     })),
     listeners(({ actions, props, values }) => ({
-        setFilters: () => actions.loadTaskPage(),
-        setSearch: () => actions.loadTaskPage(),
+        bulkUpdateTasks: async ({ taskIds, patch, onComplete }) => {
+            if (values.currentTeamId === null || values.mutationKeys.bulk || values.taskPageLoading) {
+                return
+            }
+            const projectId = String(values.currentTeamId)
+            const selectionScope = JSON.stringify(taskUrlState(values))
+            const tasks = values.tasks.filter((task) => taskIds.includes(task.id))
+            if (tasks.length === 0 || tasks.some((task) => values.mutationKeys[task.id])) {
+                return
+            }
+            actions.mutationStarted('bulk')
+            tasks.forEach((task) => actions.mutationStarted(task.id))
+            try {
+                await customerTasksBulkUpdateCreate(projectId, {
+                    task_ids: tasks.map((task) => task.id),
+                    updates: patch,
+                })
+                onComplete([])
+                actions.loadTaskPage()
+            } catch (error) {
+                onComplete(JSON.stringify(taskUrlState(values)) === selectionScope ? tasks.map((task) => task.id) : [])
+                lemonToast.error(taskWriteFailureMessage(error, 'Could not update the tasks. Try again.'))
+            } finally {
+                tasks.forEach((task) => actions.mutationFinished(task.id))
+                actions.mutationFinished('bulk')
+            }
+        },
+        openTaskFromUrl: async ({ taskId }, breakpoint) => {
+            if (values.currentTeamId === null) {
+                return
+            }
+            try {
+                const task = await customerTasksRetrieve(String(values.currentTeamId), taskId)
+                breakpoint()
+                actions.openEditModal(task)
+            } catch (error) {
+                breakpoint()
+                lemonToast.error(
+                    taskWriteFailureMessage(error, 'Could not open the task. Refresh the page to try again.')
+                )
+            }
+        },
+        setAssignee: ({ assignee }) => {
+            posthog.capture(CustomerTaskEvents.AssigneeFilterChanged, { mode: customerTaskAssigneeMode(assignee) })
+            actions.setFilters({ assignee })
+        },
+        setFilters: () => {
+            props.onConfigChange?.(taskConfig(values))
+            actions.loadTaskPage()
+        },
+        loadTaskPageFailure: ({ errorObject }) => {
+            // A role deleted after someone saved or shared the filter makes every request fail,
+            // so fall back to the default view instead of an error that never clears.
+            const body = errorObject instanceof ApiError ? (errorObject.data as Record<string, unknown> | null) : null
+            if (body?.assigned_to && isRoleAssigneeFilter(values.filters.assignee)) {
+                actions.setFilters({ assignee: defaultCustomerTaskFilters(props.context).assignee })
+            }
+        },
+        setFiltersFromUrl: async () => {
+            actions.loadTaskPage()
+            const account = values.filters.account
+            if (!account || account.name || values.currentTeamId === null) {
+                return
+            }
+            try {
+                const resolved = await accountsRetrieve(String(values.currentTeamId), account.id)
+                if (values.filters.account?.id === account.id) {
+                    actions.setAccountFilterName(resolved.name)
+                }
+            } catch {
+                // The account filter still applies; the control falls back to its generic label.
+            }
+        },
+        setSearch: async (_, breakpoint) => {
+            await breakpoint(300)
+            props.onConfigChange?.(taskConfig(values))
+            actions.loadTaskPage()
+        },
         setAccountFilter: () => actions.loadTaskPage(),
         setPage: () => actions.loadTaskPage(),
-        setTaskOrdering: () => actions.loadTaskPage(),
+        setTaskOrdering: () => {
+            props.onConfigChange?.(taskConfig(values))
+            actions.loadTaskPage()
+        },
         setTaskSorting: ({ sorting }) => {
             const ordering = customerTaskSortingToOrdering(sorting)
             if (ordering) {
                 actions.setTaskOrdering(ordering)
             }
         },
-        resetFilters: () => actions.loadTaskPage(),
+        addTagToFilter: ({ tag }: { tag: string }) => {
+            const tags = values.filters.tags ?? []
+            if (!tags.includes(tag)) {
+                actions.setFilters({ tags: [...tags, tag] })
+            }
+        },
+        resetFilters: () => {
+            props.onConfigChange?.(taskConfig(values))
+            actions.loadTaskPage()
+        },
         openCreateModal: () => {
             if (props.context === 'inbox' && values.filters.assignee === 'me' && values.user) {
                 actions.setDraftAssignedTo({
@@ -407,6 +597,9 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
                 if (values.draftDueAt !== values.modalTask.due_at) {
                     patch.due_at = values.draftDueAt
                 }
+                if (!areTagListsEqual(values.draftTags, values.modalTask.tags)) {
+                    patch.tags = values.draftTags
+                }
                 if (Object.keys(patch).length === 0) {
                     actions.closeModal()
                     return
@@ -419,6 +612,7 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
                     description,
                     assigned_to_id: assignedToId,
                     due_at: values.draftDueAt,
+                    tags: values.draftTags,
                 })
             }
         },
@@ -443,13 +637,14 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
                 return
             }
             const changed = current
-                ? Object.entries(patch).some(
-                      ([key, value]) =>
-                          (key === 'assigned_to_id'
-                              ? (current.assigned_to?.id ?? null)
-                              : key === 'account_id'
-                                ? (current.account?.id ?? null)
-                                : current[key as keyof CustomerTaskApi]) !== value
+                ? Object.entries(patch).some(([key, value]) =>
+                      key === 'tags'
+                          ? !areTagListsEqual(value as string[], current.tags)
+                          : (key === 'assigned_to_id'
+                                ? (current.assigned_to?.id ?? null)
+                                : key === 'account_id'
+                                  ? (current.account?.id ?? null)
+                                  : current[key as keyof CustomerTaskApi]) !== value
                   )
                 : true
             if (!changed || values.mutationKeys[taskId] || values.currentTeamId === null) {
@@ -502,10 +697,65 @@ export const customerTasksLogic: LogicWrapper<customerTasksLogicType> = kea<cust
             }
         },
     })),
+    trackedActionToUrl(({ props, values }) => {
+        if (props.context !== 'inbox') {
+            return {}
+        }
+        const toUrl = (): [string, Record<string, any>, any, { replace: boolean }] => {
+            const searchParams = { ...router.values.searchParams }
+            for (const key of CUSTOMER_TASK_URL_KEYS) {
+                delete searchParams[key]
+            }
+            Object.assign(searchParams, customerTaskSearchParams(taskUrlState(values)))
+            return [router.values.location.pathname, searchParams, router.values.hashParams, { replace: true }]
+        }
+        return {
+            setFilters: toUrl,
+            setSearch: toUrl,
+            setAccountFilter: toUrl,
+            setPage: toUrl,
+            setTaskOrdering: toUrl,
+            resetFilters: toUrl,
+        }
+    }),
+    urlToAction(({ actions, props, values }) => {
+        if (props.context !== 'inbox') {
+            return {}
+        }
+        return {
+            [urls.customerAnalyticsTasks()]: (_, searchParams) => {
+                if (typeof searchParams.task_id === 'string' && searchParams.task_id !== values.modalTask?.id) {
+                    actions.openTaskFromUrl(searchParams.task_id)
+                }
+                const parsed = parseCustomerTaskSearchParams(searchParams)
+                // A link that names a filter decides the whole view, so its filters replace the ones
+                // the person left behind. A link that only sorts or pages leaves them alone.
+                const hasFiltersInUrl = CUSTOMER_TASK_FILTER_URL_KEYS.some((key) => searchParams[key] !== undefined)
+                const next: CustomerTaskUrlState = {
+                    filters: hasFiltersInUrl ? parsed.filters : values.filters,
+                    ordering: parsed.ordering,
+                    page: parsed.page,
+                }
+                const current = customerTaskSearchParams(taskUrlState(values))
+                if (!objectsEqual(current, customerTaskSearchParams(next))) {
+                    actions.setFiltersFromUrl(next)
+                }
+            },
+        }
+    }),
     afterMount(({ actions, props }) => {
         actions.loadTaskPage()
         if (props.context === 'inbox') {
             actions.loadAccountOptions({ query: '' })
+            const { source, ...rest } = router.values.searchParams
+            posthog.capture(CustomerTaskEvents.InboxViewed, {
+                source: typeof source === 'string' ? source : null,
+            })
+            // Drop the source so a second visit in the same session, and any link the person copies,
+            // are not attributed to whatever brought them here first.
+            if (source !== undefined) {
+                router.actions.replace(router.values.location.pathname, rest, router.values.hashParams)
+            }
         }
     }),
 ])

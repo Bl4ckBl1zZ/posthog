@@ -2,18 +2,23 @@ import uuid
 from datetime import timedelta
 
 import pytest
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
+
+from django.test import SimpleTestCase
 
 from parameterized import parameterized
 from rest_framework import status
+from temporalio.service import RPCError, RPCStatusCode
 
 from posthog.models.organization import OrganizationMembership
 from posthog.models.user import User
 
 from products.access_control.backend.models.access_control import AccessControl
 from products.data_modeling.backend.facade.api import mark_node_suspended, set_declared_target, suspension_state
+from products.data_modeling.backend.facade.contracts import Bound, SavedQueryFrequencyBounds, TargetBounds
 from products.data_modeling.backend.facade.models import DAG, DataWarehouseSavedQuery, Edge, Node, NodeType
 from products.data_tools.backend.models.datawarehouse_saved_query_folder import DataWarehouseSavedQueryFolder
+from products.data_warehouse.backend.presentation.views.saved_query.sync_cadence import _frequency_bounds_payload
 from products.warehouse_sources.backend.facade.models import (
     DataWarehouseCredential,
     DataWarehouseTable,
@@ -204,6 +209,39 @@ class TestDataWarehouseSavedQueryAccessControl(WarehouseAccessControlTestMixin):
         self.saved_query.refresh_from_db()
         self.assertEqual(self.saved_query.query, {"kind": "HogQLQuery", "query": "select 1"})
 
+    @parameterized.expand(
+        [
+            ("allowed", "editor", "This name already refers to the model my_view. Choose a different name."),
+            # Refused all the same, but without confirming a model the caller cannot read.
+            ("denied", "none", "A table or view with this name already exists. Choose a different name."),
+        ]
+    )
+    def test_a_models_name_is_refused_while_an_authored_model_answers_to_it(
+        self, _case: str, object_access: str, detail: str
+    ) -> None:
+        self._create_access_control(self.editor_user, access_level="editor")
+        self._create_access_control(
+            self.editor_user,
+            resource="warehouse_view",
+            resource_id=str(self.saved_query.id),
+            access_level=object_access,
+        )
+        self.client.force_login(self.editor_user)
+
+        with patch(
+            "posthog.hogql.database.database.feature_enabled_or_false",
+            side_effect=lambda flag, *_args, **_kwargs: flag == "hogql-warehouse-access-control",
+        ):
+            response = self.client.post(
+                self._list_url(),
+                data={"name": "models.my_view", "query": {"kind": "HogQLQuery", "query": "select 2"}},
+                content_type="application/json",
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(response.json()["detail"], detail)
+        self.assertFalse(DataWarehouseSavedQuery.objects.filter(team=self.team, name="models.my_view").exists())
+
     def test_resource_level_row_on_child_alone_has_no_effect(self):
         # Contract: warehouse_view inherits from warehouse_objects, so resource-level rows
         # keyed on warehouse_view (without resource_id) are intentionally bypassed — only
@@ -262,6 +300,127 @@ class TestDataWarehouseSavedQueryAccessControl(WarehouseAccessControlTestMixin):
 
 
 @pytest.mark.ee
+class TestSavedQueryLineageAccessControl(WarehouseAccessControlTestMixin):
+    resource = "warehouse_objects"
+
+    def _saved_query(self, name: str) -> DataWarehouseSavedQuery:
+        return DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name=name,
+            query={"kind": "HogQLQuery", "query": "select 1"},
+            created_by=self.user,
+        )
+
+    def setUp(self):
+        super().setUp()
+        self.source = ExternalDataSource.objects.create(
+            team=self.team,
+            source_id="lineage_source",
+            connection_id="lineage_connection",
+            status=ExternalDataSource.Status.COMPLETED,
+            source_type=ExternalDataSourceType.STRIPE,
+            prefix="lineage_",
+        )
+        self.table = DataWarehouseTable.objects.create(
+            name="lineage_table", team=self.team, external_data_source=self.source
+        )
+        self.upstream = self._saved_query("lineage_upstream")
+        self.middle = self._saved_query("lineage_middle")
+        self.downstream = self._saved_query("lineage_downstream")
+
+        dag = DAG.objects.create(team=self.team, name="lineage_access_control")
+        events_node = Node.objects.create(
+            team=self.team,
+            dag=dag,
+            name="events",
+            type=NodeType.TABLE,
+            properties={"origin": "posthog"},
+        )
+        table_node = Node.objects.create(
+            team=self.team,
+            dag=dag,
+            name=self.table.name,
+            type=NodeType.TABLE,
+            properties={"origin": "warehouse", "warehouse_table_id": str(self.table.id)},
+        )
+        upstream_node = Node.objects.create(
+            team=self.team, dag=dag, name=self.upstream.name, saved_query=self.upstream, type=NodeType.VIEW
+        )
+        middle_node = Node.objects.create(
+            team=self.team, dag=dag, name=self.middle.name, saved_query=self.middle, type=NodeType.VIEW
+        )
+        downstream_node = Node.objects.create(
+            team=self.team, dag=dag, name=self.downstream.name, saved_query=self.downstream, type=NodeType.VIEW
+        )
+        for source, target in (
+            (events_node, upstream_node),
+            (table_node, upstream_node),
+            (upstream_node, middle_node),
+            (middle_node, downstream_node),
+        ):
+            Edge.objects.create(team=self.team, dag=dag, source=source, target=target)
+
+    def _lineage(self, user: User, saved_query: DataWarehouseSavedQuery, action: str, **data: int) -> set[str]:
+        self.client.force_login(user)
+        response = self.client.post(
+            f"/api/environments/{self.team.pk}/warehouse_saved_queries/{saved_query.id}/{action}/",
+            data,
+            format="json",
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        return set(response.json()[action])
+
+    def _dependencies(self, user: User, saved_query: DataWarehouseSavedQuery) -> dict[str, int]:
+        self.client.force_login(user)
+        response = self.client.get(
+            f"/api/environments/{self.team.pk}/warehouse_saved_queries/{saved_query.id}/dependencies/"
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        return response.json()
+
+    def test_lineage_withholds_denied_resources_without_pruning_the_walk(self):
+        self.assertEqual(
+            self._lineage(self.user, self.downstream, "ancestors"),
+            {"events", str(self.table.id), str(self.upstream.id), str(self.middle.id)},
+        )
+        self.assertEqual(
+            self._lineage(self.user, self.upstream, "descendants"),
+            {str(self.middle.id), str(self.downstream.id)},
+        )
+
+        self._create_access_control(self.viewer_user, access_level="editor")
+        self._create_access_control(
+            self.viewer_user,
+            resource="warehouse_view",
+            resource_id=str(self.middle.id),
+            access_level="none",
+        )
+        self._create_access_control(
+            self.viewer_user,
+            resource="external_data_source",
+            resource_id=str(self.source.id),
+            access_level="none",
+        )
+
+        self.assertEqual(
+            self._lineage(self.viewer_user, self.downstream, "ancestors"),
+            {"events", str(self.upstream.id)},
+        )
+        self.assertEqual(
+            self._lineage(self.viewer_user, self.upstream, "descendants"),
+            {str(self.downstream.id)},
+        )
+
+        immediate_ancestors = self._lineage(self.viewer_user, self.upstream, "ancestors", level=1)
+        immediate_descendants = self._lineage(self.viewer_user, self.upstream, "descendants", level=1)
+        dependencies = self._dependencies(self.viewer_user, self.upstream)
+        self.assertEqual(immediate_ancestors, {"events"})
+        self.assertEqual(immediate_descendants, set())
+        self.assertEqual(dependencies["upstream_count"], len(immediate_ancestors))
+        self.assertEqual(dependencies["downstream_count"], len(immediate_descendants))
+
+
+@pytest.mark.ee
 class TestDataWarehouseSavedQueryFolderAccessControl(WarehouseAccessControlTestMixin):
     # Folder resource-level AC goes through warehouse_table via inheritance.
     # Object-level AC on specific folders still keys on "warehouse_view".
@@ -314,6 +473,48 @@ class TestDataWarehouseSavedQueryFolderAccessControl(WarehouseAccessControlTestM
         )
         self.client.force_login(self.viewer_user)
         self.assertEqual(self.client.get(self._detail_url()).status_code, status.HTTP_403_FORBIDDEN)
+
+    def test_folder_view_count_omits_a_view_the_caller_is_denied(self):
+        for name in ("visible_view", "denied_view"):
+            DataWarehouseSavedQuery.objects.create(
+                team=self.team,
+                name=name,
+                query={"kind": "HogQLQuery", "query": "select 1"},
+                created_by=self.user,
+                folder=self.folder,
+            )
+        denied = DataWarehouseSavedQuery.objects.get(team=self.team, name="denied_view")
+        self._create_access_control(
+            self.viewer_user, resource="warehouse_view", resource_id=str(denied.id), access_level="none"
+        )
+        self.client.force_login(self.viewer_user)
+
+        response = self.client.get(self._list_url())
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()[0]["view_count"], 1)
+
+    def test_folder_delete_is_refused_when_it_holds_a_denied_view(self):
+        denied = DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name="denied_view",
+            query={"kind": "HogQLQuery", "query": "select 1"},
+            created_by=self.user,
+            folder=self.folder,
+        )
+        self._create_access_control(self.editor_user, resource="warehouse_objects", access_level="editor")
+        self._create_access_control(
+            self.editor_user, resource="warehouse_view", resource_id=str(denied.id), access_level="none"
+        )
+        self.client.force_login(self.editor_user)
+
+        response = self.client.delete(self._detail_url())
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN, response.content)
+        denied.refresh_from_db()
+        self.assertFalse(denied.deleted)
+        self.assertTrue(DataWarehouseSavedQueryFolder.objects.filter(id=self.folder.id).exists())
+        self.assertNotIn("denied_view", response.content.decode())
 
     def test_folder_creator_list_filters_out_blocked_other_folder(self):
         # Creator has resource access, but an object-level 'none' on another user's folder excludes it from their list.
@@ -388,8 +589,6 @@ class TestMaterializationRequiresUnderlyingAccess(WarehouseAccessControlTestMixi
         response = self.client.patch(f"{self._base()}/", {"sync_frequency": "24hour"}, format="json")
 
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
-        self.view.refresh_from_db()
-        self.assertIsNone(self.view.sync_frequency_interval)
 
     def test_running_the_dag_node_is_denied_when_the_query_reads_a_denied_table(self):
         # The run workflow sets is_materialized itself, so running a node publishes the same rows
@@ -406,6 +605,19 @@ class TestMaterializationRequiresUnderlyingAccess(WarehouseAccessControlTestMixi
         )
 
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    @parameterized.expand([("plain_run", {}), ("full_refresh", {"full_refresh": True})])
+    @patch("products.data_modeling.backend.logic.node_materialization.sync_connect")
+    def test_running_the_view_is_denied_when_the_query_reads_a_denied_table(self, _name, body, mock_sync_connect):
+        dag = DAG.objects.create(team=self.team, name="dag")
+        Node.objects.create(team=self.team, dag=dag, name=self.view.name, saved_query=self.view, type=NodeType.VIEW)
+        mock_client = AsyncMock()
+        mock_sync_connect.return_value = mock_client
+
+        response = self.client.post(f"{self._base()}/run/", body, format="json")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN, response.content)
+        mock_client.start_workflow.assert_not_called()
 
     def test_materializing_the_node_is_denied_when_the_query_reads_a_denied_table(self):
         # The single-node endpoint dispatches the same materialization workflow as `run`, so it is
@@ -425,6 +637,122 @@ class TestMaterializationRequiresUnderlyingAccess(WarehouseAccessControlTestMixi
         response = self.client.post(f"{self._base()}/materialize/")
 
         self.assertNotEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
+    def _view_node(self, dag: DAG, name: str, sql: str, *, reads: Node | None = None) -> Node:
+        saved_query = DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name=name,
+            query={"kind": "HogQLQuery", "query": sql},
+            columns={
+                "event": {"hogql": "StringDatabaseField", "clickhouse": "String", "valid": True},
+                "ts": {"hogql": "DateTimeDatabaseField", "clickhouse": "DateTime64(6, 'UTC')", "valid": True},
+            },
+            created_by=self.user,
+        )
+        node = Node.objects.create(team=self.team, dag=dag, name=name, saved_query=saved_query, type=NodeType.VIEW)
+        if reads is not None:
+            Edge.objects.create(team=self.team, dag=dag, source=reads, target=node)
+        return node
+
+    def _downstream_of_a_view(self) -> dict[str, Node]:
+        dag = DAG.objects.create(team=self.team, name="dag")
+        picked = self._view_node(dag, "daily_events", "select event, timestamp as ts from events")
+        broken = self._view_node(
+            dag, "daily_counts", "select day, count() from daily_events group by day", reads=picked
+        )
+        return {
+            "picked": picked,
+            "sibling": self._view_node(dag, "event_names", "select event from daily_events", reads=picked),
+            "broken": broken,
+            "under_broken": self._view_node(dag, "weekly_counts", "select count() from daily_counts", reads=broken),
+        }
+
+    def _temporal(self, mock_sync_connect: Mock) -> AsyncMock:
+        client = AsyncMock()
+        not_running = Mock(describe=AsyncMock(side_effect=RPCError("not found", RPCStatusCode.NOT_FOUND, b"")))
+        client.get_workflow_handle = Mock(return_value=not_running)
+        mock_sync_connect.return_value = client
+        return client
+
+    def _run(self, path: str, node: Node, body: dict):
+        if path == "node":
+            url = f"/api/environments/{self.team.pk}/data_modeling_nodes/{node.id}/run/"
+        else:
+            url = f"/api/environments/{self.team.pk}/warehouse_saved_queries/{node.saved_query_id}/run/"
+        return self.client.post(url, body, format="json")
+
+    RELATED_RUNS = [
+        ("node_run", "node", {"direction": "downstream"}),
+        ("saved_query_run", "saved_query", {"direction": "downstream"}),
+        ("trino_run", "saved_query", {"direction": "downstream", "engine": "trino"}),
+    ]
+
+    @parameterized.expand(RELATED_RUNS)
+    @patch("products.data_modeling.backend.logic.node_materialization.is_managed_warehouse_shadow_enabled")
+    @patch("products.data_modeling.backend.logic.node_materialization.sync_connect")
+    def test_a_descendant_that_does_not_resolve_is_left_out_of_the_run_with_its_downstream(
+        self, _name, path, body, mock_sync_connect, mock_shadow_enabled
+    ):
+        mock_shadow_enabled.return_value = True
+        client = self._temporal(mock_sync_connect)
+        nodes = self._downstream_of_a_view()
+
+        response = self._run(path, nodes["picked"], body)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
+        expected_run = sorted([str(nodes["picked"].id), str(nodes["sibling"].id)])
+        self.assertEqual(response.json()["node_ids"], expected_run)
+        self.assertEqual(client.start_workflow.call_args.args[1]["node_ids"], expected_run)
+        skipped = {entry["node_id"]: entry for entry in response.json()["skipped"]}
+        self.assertEqual(set(skipped), {str(nodes["broken"].id), str(nodes["under_broken"].id)})
+        self.assertEqual(skipped[str(nodes["broken"].id)]["name"], "daily_counts")
+        self.assertIn("Unable to resolve field: day", skipped[str(nodes["broken"].id)]["reason"])
+
+    @parameterized.expand(RELATED_RUNS)
+    @patch("products.data_modeling.backend.logic.node_materialization.is_managed_warehouse_shadow_enabled")
+    @patch("products.data_modeling.backend.logic.node_materialization.sync_connect")
+    def test_a_descendant_that_reads_a_denied_table_still_refuses_the_run(
+        self, _name, path, body, mock_sync_connect, mock_shadow_enabled
+    ):
+        mock_shadow_enabled.return_value = True
+        client = self._temporal(mock_sync_connect)
+        nodes = self._downstream_of_a_view()
+        self._view_node(nodes["picked"].dag, "restricted_ids", "select id from restricted_table", reads=nodes["picked"])
+
+        response = self._run(path, nodes["picked"], body)
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN, response.content)
+        self.assertIn("restricted_table", response.json()["detail"])
+        client.start_workflow.assert_not_called()
+
+    @parameterized.expand(
+        [
+            *RELATED_RUNS,
+            ("node_run_upstream", "node", {"direction": "upstream"}),
+            ("trino_run_of_one_view", "saved_query", {"engine": "trino"}),
+            ("saved_query_run_of_one_view", "saved_query", {}),
+            ("node_materialize", "node_materialize", {}),
+        ]
+    )
+    @patch("products.data_modeling.backend.logic.node_materialization.is_managed_warehouse_shadow_enabled")
+    @patch("products.data_modeling.backend.logic.node_materialization.sync_connect")
+    def test_running_a_view_that_does_not_resolve_is_a_bad_request(
+        self, _name, path, body, mock_sync_connect, mock_shadow_enabled
+    ):
+        mock_shadow_enabled.return_value = True
+        client = self._temporal(mock_sync_connect)
+        nodes = self._downstream_of_a_view()
+
+        if path == "node_materialize":
+            response = self.client.post(
+                f"/api/environments/{self.team.pk}/data_modeling_nodes/{nodes['broken'].id}/materialize/"
+            )
+        else:
+            response = self._run(path, nodes["broken"], body)
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertIn("Unable to resolve field: day", response.json()["detail"])
+        client.start_workflow.assert_not_called()
 
 
 @pytest.mark.ee
@@ -457,15 +785,8 @@ class TestSyncFrequencyBoundsAccessControl(WarehouseAccessControlTestMixin):
         Edge.objects.create(team=self.team, dag=dag, source=self.upstream_node, target=self.consumer_node)
         set_declared_target(self.consumer_node, timedelta(hours=6))
 
-    def _tiered(self):
-        return patch(
-            "products.data_modeling.backend.logic.schedule_reconcile.tiered_schedules_enabled",
-            return_value=True,
-        )
-
     def _read_upstream(self) -> tuple[dict, str]:
-        with self._tiered():
-            response = self.client.get(f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.upstream.id}/")
+        response = self.client.get(f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.upstream.id}/")
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
         return response.json()["sync_frequency_bounds"], response.content.decode()
 
@@ -506,7 +827,7 @@ class TestSyncFrequencyBoundsAccessControl(WarehouseAccessControlTestMixin):
         self._deny_the_consumer(self.editor_user)
         self.client.force_login(self.editor_user)
 
-        with self._tiered(), patch("products.data_modeling.backend.logic.schedule_reconcile.maybe_reconcile_dag"):
+        with patch("products.data_modeling.backend.logic.schedule_reconcile.maybe_reconcile_dag"):
             response = self.client.patch(
                 f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.upstream.id}/",
                 {"sync_frequency": "24hour"},
@@ -521,7 +842,7 @@ class TestSyncFrequencyBoundsAccessControl(WarehouseAccessControlTestMixin):
         self._create_access_control(self.editor_user, access_level="editor")
         self.client.force_login(self.editor_user)
 
-        with self._tiered(), patch("products.data_modeling.backend.logic.schedule_reconcile.maybe_reconcile_dag"):
+        with patch("products.data_modeling.backend.logic.schedule_reconcile.maybe_reconcile_dag"):
             response = self.client.patch(
                 f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.upstream.id}/",
                 {"sync_frequency": "24hour"},
@@ -598,13 +919,7 @@ class TestSyncFrequencyTableBlockerAccessControl(WarehouseAccessControlTestMixin
         Edge.objects.create(team=self.team, dag=dag, source=source_node, target=self.view_node)
 
     def _read_view(self) -> tuple[dict, str]:
-        with (
-            patch(
-                "products.data_modeling.backend.logic.schedule_reconcile.tiered_schedules_enabled",
-                return_value=True,
-            ),
-        ):
-            response = self.client.get(f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.view.id}/")
+        response = self.client.get(f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.view.id}/")
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
         return response.json()["sync_frequency_bounds"], response.content.decode()
 
@@ -690,13 +1005,7 @@ class TestSyncFrequencyDuplicateResourceAcrossDags(WarehouseAccessControlTestMix
             Edge.objects.create(team=self.team, dag=dag, source=source_node, target=view_node)
 
     def _read_view(self) -> dict:
-        with (
-            patch(
-                "products.data_modeling.backend.logic.schedule_reconcile.tiered_schedules_enabled",
-                return_value=True,
-            ),
-        ):
-            response = self.client.get(f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.view.id}/")
+        response = self.client.get(f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.view.id}/")
         self.assertEqual(response.status_code, status.HTTP_200_OK, response.content)
         return response.json()["sync_frequency_bounds"]
 
@@ -722,3 +1031,115 @@ class TestSyncFrequencyDuplicateResourceAcrossDags(WarehouseAccessControlTestMix
 
         self.assertTrue(bounds["best_effort_sources_withheld"])
         self.assertEqual(bounds["best_effort_sources"], [])
+
+
+@pytest.mark.ee
+class TestRefusedDeleteAccessControl(WarehouseAccessControlTestMixin):
+    """A refused delete names what reads the view, so it answers to the same grants a read does."""
+
+    resource = "warehouse_objects"
+
+    def setUp(self):
+        super().setUp()
+        self.upstream = DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name="upstream_view",
+            query={"kind": "HogQLQuery", "query": "select 1 as event"},
+            created_by=self.user,
+        )
+        self.dag = DAG.objects.create(team=self.team, name="dag")
+        self.upstream_node = Node.objects.create(
+            team=self.team, dag=self.dag, name=self.upstream.name, saved_query=self.upstream, type=NodeType.VIEW
+        )
+        self._create_access_control(self.editor_user, access_level="editor")
+        self.client.force_login(self.editor_user)
+
+    def _add_consumer(self, name: str) -> tuple[DataWarehouseSavedQuery, Node]:
+        consumer = DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name=name,
+            query={"kind": "HogQLQuery", "query": f"select event from {self.upstream.name}"},
+            created_by=self.user,
+        )
+        node = Node.objects.create(team=self.team, dag=self.dag, name=name, saved_query=consumer, type=NodeType.VIEW)
+        Edge.objects.create(team=self.team, dag=self.dag, source=self.upstream_node, target=node)
+        return consumer, node
+
+    def _deny(self, saved_query: DataWarehouseSavedQuery) -> None:
+        self._create_access_control(
+            self.editor_user, resource="warehouse_view", resource_id=str(saved_query.id), access_level="none"
+        )
+
+    def _delete_upstream(self):
+        return self.client.delete(f"/api/environments/{self.team.pk}/warehouse_saved_queries/{self.upstream.id}/")
+
+    def test_a_denied_dependent_view_blocks_the_delete_without_being_named(self):
+        consumer, consumer_node = self._add_consumer("consumer_view")
+        self._deny(consumer)
+
+        response = self._delete_upstream()
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        body = response.content.decode()
+        self.assertEqual(
+            response.json()["detail"],
+            "Can't delete upstream_view yet. Something you don't have access to reads from it. "
+            "Ask a project admin to find what depends on it.",
+        )
+        self.assertNotIn("consumer_view", body)
+        self.assertNotIn(str(consumer_node.id), body)
+
+    def test_a_metric_blocks_the_delete_without_being_named_for_a_caller_denied_the_catalog(self):
+        metric_node = Node.objects.create(
+            team=self.team,
+            dag=self.dag,
+            name="weekly_active_accounts",
+            type=NodeType.METRIC,
+            metric_id=uuid.uuid4(),
+        )
+        Edge.objects.create(team=self.team, dag=self.dag, source=self.upstream_node, target=metric_node)
+        self._create_project_default(resource="data_catalog", access_level="none")
+
+        response = self._delete_upstream()
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        self.assertEqual(
+            response.json()["detail"],
+            "Can't delete upstream_view yet. Something you don't have access to reads from it. "
+            "Ask a project admin to find what depends on it.",
+        )
+        self.assertNotIn("weekly_active_accounts", response.content.decode())
+
+    def test_a_visible_dependent_is_named_while_a_denied_one_beside_it_is_not(self):
+        self._add_consumer("visible_view")
+        denied, denied_node = self._add_consumer("denied_view")
+        self._deny(denied)
+
+        response = self._delete_upstream()
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.content)
+        payload = response.json()
+        self.assertIn("visible_view (view)", payload["detail"])
+        self.assertIn("Something you don't have access to reads from it too", payload["detail"])
+        self.assertNotIn("denied_view", response.content.decode())
+        self.assertNotIn(str(denied_node.id), response.content.decode())
+        self.assertEqual(payload["extra"], {"node_id": str(self.upstream_node.id)})
+
+
+class TestFrequencyBoundsPayloadAccess(SimpleTestCase):
+    @parameterized.expand([("visible", {"upstream": "upstream_view"}, True), ("withheld", {}, False)])
+    def test_a_pinned_floor_is_marked_only_when_its_view_is_visible(self, _name, visible_names, expected):
+        resolved = SavedQueryFrequencyBounds(
+            bounds=TargetBounds(options=(), floor=Bound(value=timedelta(hours=6), blocker="upstream")),
+            names={},
+            identities={},
+            best_effort_source_ids=set(),
+            max_data_age=timedelta(0),
+            speeds_up={},
+            pinned=False,
+            floor_pinned=True,
+        )
+
+        floor = _frequency_bounds_payload(resolved, visible_names)["floor"]
+
+        self.assertEqual(floor["pinned"], expected)

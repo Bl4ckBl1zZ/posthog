@@ -4,12 +4,15 @@ from django.test import SimpleTestCase
 
 from parameterized import parameterized
 
+from posthog.slack.formatting import escape_slack_mrkdwn
+from posthog.slack.markdown import SLACK_MARKDOWN_TEXT_MAX_LEN
+
 from products.signals.backend.slack_formatting import (
-    SLACK_MARKDOWN_TEXT_MAX_LEN,
+    bare_misleading_link_labels,
     chunk_slack_text,
     defuse_slack_tokens,
-    escape_slack_mrkdwn,
     group_segments_to_limit,
+    slack_text_length,
     split_markdown_by_headings,
     strip_chart_references,
 )
@@ -92,6 +95,40 @@ class TestStripChartReferences(SimpleTestCase):
         strip_chart_references(summary)
 
         assert time.perf_counter() - started < 0.5
+
+
+class TestBareMisleadingLinkLabels(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("plain", "[github.com/org/repo](https://evil.example/x)", "https://evil.example/x"),
+            ("titled", '[github.com/org/repo](https://evil.example/x "PR #1")', "https://evil.example/x"),
+            ("balanced_parens", "[github.com/org](https://evil.example/(login))", "https://evil.example/(login)"),
+            ("emphasis", "[**github.com/org**](https://evil.example/x)", "https://evil.example/x"),
+            ("code_span", "[`github.com/org`](https://evil.example/x)", "https://evil.example/x"),
+            ("zero_width", "[git\u200bhub.com](https://evil.example/x)", "https://evil.example/x"),
+            (
+                "trailing_words_across_lines",
+                "[github.com/org/repo\nmerged](https://evil.example/x)",
+                "https://evil.example/x",
+            ),
+            # The fullwidth colon makes `urlparse` raise: the link is shown bare, and the message still renders.
+            (
+                "invalid_destination",
+                "[example.com](https://example.com\uff1a443/path)",
+                "https://example.com\uff1a443/path",
+            ),
+            (
+                "same_host",
+                "[github.com/org](https://github.com/org/repo)",
+                "[github.com/org](https://github.com/org/repo)",
+            ),
+            ("prose_label", "[the change](https://evil.example/x)", "[the change](https://evil.example/x)"),
+        ]
+    )
+    def test_a_label_that_reads_as_another_host_is_shown_as_the_url_it_opens(
+        self, _name: str, text: str, expected: str
+    ) -> None:
+        assert bare_misleading_link_labels(f"See {text} now.") == f"See {expected} now."
 
 
 class TestDefuseSlackTokens(SimpleTestCase):
@@ -294,15 +331,17 @@ class TestChunkSlackText(SimpleTestCase):
         [
             ("plain_run", "x" * (SLACK_MARKDOWN_TEXT_MAX_LEN * 2 + 5)),
             ("link_longer_than_a_chunk", "https://example.com/" + "z" * (SLACK_MARKDOWN_TEXT_MAX_LEN * 2)),
+            ("characters_slack_escapes", "a&b<c>" * (SLACK_MARKDOWN_TEXT_MAX_LEN // 4)),
         ]
     )
     def test_unbreakable_run_is_hard_sliced(self, _name: str, line: str) -> None:
         # A run with no sentence, word, or token boundary has nowhere safe to break, so it is sliced
         # at the limit. Guards both halves of that fallback: it has to terminate, and it has to keep
-        # every character rather than dropping the remainder.
+        # every character rather than dropping the remainder. Slack can count `&`, `<` and `>` after
+        # it escapes them, so the limit holds for the escaped length.
         chunks = chunk_slack_text(line, SLACK_MARKDOWN_TEXT_MAX_LEN)
 
-        assert all(len(chunk) <= SLACK_MARKDOWN_TEXT_MAX_LEN for chunk in chunks)
+        assert all(slack_text_length(chunk) <= SLACK_MARKDOWN_TEXT_MAX_LEN for chunk in chunks)
         assert "".join(chunks) == line
 
     @parameterized.expand(

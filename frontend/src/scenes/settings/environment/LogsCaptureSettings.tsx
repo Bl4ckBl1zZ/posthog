@@ -1,18 +1,26 @@
 import { useActions, useValues } from 'kea'
+import { useId } from 'react'
 
-import { LemonDialog, LemonSegmentedButton, LemonSegmentedButtonOption, LemonSwitch } from '@posthog/lemon-ui'
+import { LemonDialog, LemonSwitch } from '@posthog/lemon-ui'
+import { Field, FieldLabel, Switch, Text } from '@posthog/quill'
 
 import { AccessControlAction } from 'lib/components/AccessControlAction'
 import { RestrictionScope, useRestrictedArea } from 'lib/components/RestrictedArea'
 import { TeamMembershipLevel } from 'lib/constants'
-import { dayjs } from 'lib/dayjs'
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { teamLogic } from 'scenes/teamLogic'
-import { userLogic } from 'scenes/userLogic'
 
-import { AccessControlLevel, AccessControlResourceType, AvailableFeature } from '~/types'
+import { AccessControlLevel, AccessControlResourceType } from '~/types'
 
-const VALID_RETENTION_DAYS = [14, 30] as const
-type LogsRetentionDays = (typeof VALID_RETENTION_DAYS)[number]
+import {
+    LOGS_RETENTION_DEFAULT_DAYS,
+    isValidLogsRetentionDays,
+    logsRetentionDaysLabel,
+    retentionThrottleReason,
+} from 'products/logs/frontend/components/LogsRetention/logsRetentionPeriod'
+import { LogsRetentionPeriodPicker } from 'products/logs/frontend/components/LogsRetention/LogsRetentionPeriodPicker'
+import { LogsRetentionSection } from 'products/logs/frontend/components/LogsRetention/LogsRetentionSection'
+import { LogsFeatureFlagKeys } from 'products/logs/frontend/logsFeatureFlagKeys'
 
 export function LogsCaptureSettings(): JSX.Element {
     const { updateCurrentTeam } = useActions(teamLogic)
@@ -21,16 +29,41 @@ export function LogsCaptureSettings(): JSX.Element {
         scope: RestrictionScope.Project,
         minimumAccessLevel: TeamMembershipLevel.Admin,
     })
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
+    const switchId = useId()
+
+    const handleChange = (checked: boolean): void => {
+        updateCurrentTeam({
+            logs_settings: { ...currentTeam?.logs_settings, capture_console_logs: checked },
+        })
+    }
+
+    if (todayRailNav) {
+        return (
+            <Field orientation="horizontal" className="w-fit">
+                <AccessControlAction
+                    resourceType={AccessControlResourceType.Logs}
+                    minAccessLevel={AccessControlLevel.Editor}
+                >
+                    <Switch
+                        id={switchId}
+                        data-attr="opt-in-logs-capture-console-log-switch"
+                        onCheckedChange={handleChange}
+                        checked={!!currentTeam?.logs_settings?.capture_console_logs}
+                        disabled={currentTeamLoading}
+                        disabledReason={restrictedReason}
+                    />
+                </AccessControlAction>
+                <FieldLabel htmlFor={switchId}>Capture console logs to Logs product</FieldLabel>
+            </Field>
+        )
+    }
 
     return (
         <AccessControlAction resourceType={AccessControlResourceType.Logs} minAccessLevel={AccessControlLevel.Editor}>
             <LemonSwitch
                 data-attr="opt-in-logs-capture-console-log-switch"
-                onChange={(checked) => {
-                    updateCurrentTeam({
-                        logs_settings: { ...currentTeam?.logs_settings, capture_console_logs: checked },
-                    })
-                }}
+                onChange={handleChange}
                 label="Capture console logs to Logs product"
                 bordered
                 checked={!!currentTeam?.logs_settings?.capture_console_logs}
@@ -49,7 +82,37 @@ export function LogsJsonParseSettings(): JSX.Element {
         minimumAccessLevel: TeamMembershipLevel.Admin,
     })
 
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
+    const switchId = useId()
+
     const isJsonParseLogs = currentTeam?.logs_settings?.json_parse_logs ?? false
+
+    const handleChange = (checked: boolean): void => {
+        updateCurrentTeam({
+            logs_settings: { ...currentTeam?.logs_settings, json_parse_logs: checked },
+        })
+    }
+
+    if (todayRailNav) {
+        return (
+            <Field orientation="horizontal" className="w-fit">
+                <AccessControlAction
+                    resourceType={AccessControlResourceType.Logs}
+                    minAccessLevel={AccessControlLevel.Editor}
+                >
+                    <Switch
+                        id={switchId}
+                        data-attr="logs-json-parse-switch"
+                        onCheckedChange={handleChange}
+                        checked={isJsonParseLogs}
+                        disabled={currentTeamLoading}
+                        disabledReason={restrictedReason}
+                    />
+                </AccessControlAction>
+                <FieldLabel htmlFor={switchId}>JSON parse logs</FieldLabel>
+            </Field>
+        )
+    }
 
     return (
         <>
@@ -59,11 +122,7 @@ export function LogsJsonParseSettings(): JSX.Element {
             >
                 <LemonSwitch
                     data-attr="logs-json-parse-switch"
-                    onChange={(checked) => {
-                        updateCurrentTeam({
-                            logs_settings: { ...currentTeam?.logs_settings, json_parse_logs: checked },
-                        })
-                    }}
+                    onChange={handleChange}
                     label="JSON parse logs"
                     bordered
                     checked={isJsonParseLogs}
@@ -82,6 +141,43 @@ export function LogsPiiScrubSettings(): JSX.Element {
         scope: RestrictionScope.Project,
         minimumAccessLevel: TeamMembershipLevel.Admin,
     })
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
+    const switchId = useId()
+
+    const handleChange = (checked: boolean): void => {
+        updateCurrentTeam({
+            logs_settings: { ...currentTeam?.logs_settings, pii_scrub_logs: checked },
+        })
+    }
+
+    if (todayRailNav) {
+        return (
+            <div className="flex flex-col gap-2">
+                <Field orientation="horizontal" className="w-fit">
+                    <AccessControlAction
+                        resourceType={AccessControlResourceType.Logs}
+                        minAccessLevel={AccessControlLevel.Editor}
+                    >
+                        <Switch
+                            id={switchId}
+                            data-attr="logs-pii-scrub-switch"
+                            onCheckedChange={handleChange}
+                            checked={!!currentTeam?.logs_settings?.pii_scrub_logs}
+                            disabled={currentTeamLoading}
+                            disabledReason={restrictedReason}
+                        />
+                    </AccessControlAction>
+                    <FieldLabel htmlFor={switchId}>Scrub PII in logs at ingestion</FieldLabel>
+                </Field>
+                <Text size="xs" variant="muted" render={<p className="m-0 max-w-200" />}>
+                    When enabled, we scrub common sensitive patterns from the log message body before storage: email
+                    addresses, Bearer-style authorization tokens, and Stripe secret key shapes. This is best-effort:
+                    values that do not match these patterns, or bank card numbers, may still appear. Redaction is
+                    permanent and one-way. Redacted values are replaced with {'{{REDACTED}}'}.
+                </Text>
+            </div>
+        )
+    }
 
     return (
         <>
@@ -91,11 +187,7 @@ export function LogsPiiScrubSettings(): JSX.Element {
             >
                 <LemonSwitch
                     data-attr="logs-pii-scrub-switch"
-                    onChange={(checked) => {
-                        updateCurrentTeam({
-                            logs_settings: { ...currentTeam?.logs_settings, pii_scrub_logs: checked },
-                        })
-                    }}
+                    onChange={handleChange}
                     label="Scrub PII in logs at ingestion"
                     bordered
                     checked={!!currentTeam?.logs_settings?.pii_scrub_logs}
@@ -116,61 +208,28 @@ export function LogsPiiScrubSettings(): JSX.Element {
 export function LogsRetentionSettings(): JSX.Element {
     const { updateCurrentTeam } = useActions(teamLogic)
     const { currentTeam, currentTeamLoading } = useValues(teamLogic)
-    const { hasAvailableFeature } = useValues(userLogic)
+    const allowCustomRetention = useFeatureFlag(LogsFeatureFlagKeys.customRetention)
     const restrictedReason = useRestrictedArea({
         scope: RestrictionScope.Project,
         minimumAccessLevel: TeamMembershipLevel.Admin,
     })
 
-    const storedRetentionDays = currentTeam?.logs_settings?.retention_days ?? 14
-    const currentRetention: LogsRetentionDays = VALID_RETENTION_DAYS.includes(storedRetentionDays as LogsRetentionDays)
-        ? (storedRetentionDays as LogsRetentionDays)
-        : 14
+    const storedRetentionDays = currentTeam?.logs_settings?.retention_days ?? LOGS_RETENTION_DEFAULT_DAYS
+    // Show any stored period the backend accepts, even when the flag that offered it is now off.
+    const currentRetention = isValidLogsRetentionDays(storedRetentionDays, true)
+        ? storedRetentionDays
+        : LOGS_RETENTION_DEFAULT_DAYS
     const retentionLastUpdated = currentTeam?.logs_settings?.retention_last_updated
 
-    const getThrottleReason = (): string | undefined => {
-        if (!retentionLastUpdated) {
-            return undefined
-        }
-        const hoursSinceUpdate = dayjs().diff(dayjs(retentionLastUpdated), 'hours')
-        if (hoursSinceUpdate < 24) {
-            const hoursRemaining = Math.max(1, 24 - hoursSinceUpdate)
-            return `You can update retention again in ${hoursRemaining} hour${hoursRemaining !== 1 ? 's' : ''}`
-        }
-        return undefined
-    }
+    const disabledReason = currentTeamLoading
+        ? 'Loading...'
+        : (restrictedReason ?? retentionThrottleReason(retentionLastUpdated))
 
-    const throttleReason = getThrottleReason()
-    const retentionFeatureDisabledReason = (retentionDays: LogsRetentionDays): string | undefined => {
-        if (retentionDays === 30 && !hasAvailableFeature(AvailableFeature.LOGS_RETENTION_30D)) {
-            return 'Upgrade to a paid plan to use 30-day retention'
-        }
-        return undefined
-    }
-
-    const renderOptions = (): LemonSegmentedButtonOption<LogsRetentionDays>[] => {
-        const disabledReason = currentTeamLoading ? 'Loading...' : (restrictedReason ?? throttleReason ?? undefined)
-        return [
-            {
-                value: 14,
-                label: '14 days (default)',
-                disabledReason,
-                'data-attr': 'logs-retention-button-14d',
-            },
-            {
-                value: 30,
-                label: '30 days',
-                disabledReason: disabledReason ?? retentionFeatureDisabledReason(30),
-                'data-attr': 'logs-retention-button-30d',
-            },
-        ]
-    }
-
-    const handleRetentionChange = (retentionDays: LogsRetentionDays): void => {
+    const handleRetentionChange = (retentionDays: number): void => {
         if (retentionDays === currentRetention) {
             return
         }
-        const label = renderOptions().find((o) => o.value === retentionDays)?.label ?? `${retentionDays} days`
+        const label = logsRetentionDaysLabel(retentionDays)
         LemonDialog.open({
             title: 'Change logs retention period?',
             description:
@@ -191,12 +250,24 @@ export function LogsRetentionSettings(): JSX.Element {
 
     return (
         <AccessControlAction resourceType={AccessControlResourceType.Logs} minAccessLevel={AccessControlLevel.Editor}>
-            <LemonSegmentedButton
+            <LogsRetentionPeriodPicker
                 value={currentRetention}
-                onChange={(val) => handleRetentionChange(val)}
-                options={renderOptions()}
-                disabledReason={restrictedReason ?? undefined}
+                onChange={handleRetentionChange}
+                allowCustom={allowCustomRetention}
+                disabledReason={disabledReason}
+                customCommit="apply"
             />
         </AccessControlAction>
+    )
+}
+
+export function LogsRetentionSettingsBlock(): JSX.Element {
+    // `LogsRetentionSection` gates itself on the retention-rules flag, so the environment
+    // default below stays visible to everyone.
+    return (
+        <div className="flex flex-col gap-4">
+            <LogsRetentionSettings />
+            <LogsRetentionSection />
+        </div>
     )
 }

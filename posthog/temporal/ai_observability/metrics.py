@@ -1,9 +1,9 @@
 import typing
-import datetime as dt
 
 from django.conf import settings
 
 from temporalio import activity, workflow
+from temporalio.exceptions import ApplicationError
 from temporalio.worker import (
     ActivityInboundInterceptor,
     ExecuteActivityInput,
@@ -13,11 +13,17 @@ from temporalio.worker import (
     WorkflowInterceptorClassInput,
 )
 
+from posthog.temporal.ai_observability.evaluation_types import STOPPED_EVALUATION_ERROR_TYPES
 from posthog.temporal.common.logger import get_write_only_logger
 
 # Generic temporal metric helpers live in common so other subsystems (e.g. session-replay
 # delete-recordings) can import them without pulling this package's eager worker registration.
-from posthog.temporal.common.metrics import Attributes, ExecutionTimeRecorder, get_metric_meter
+from posthog.temporal.common.metrics import (
+    Attributes,
+    ExecutionTimeRecorder,
+    get_metric_meter,
+    record_schedule_to_start_latency,
+)
 
 __all__ = ["Attributes", "ExecutionTimeRecorder", "get_metric_meter"]
 
@@ -159,15 +165,20 @@ def increment_emit_event_outcome(outcome: str) -> None:
     counter.add(1)
 
 
-def record_schedule_to_start_latency(activity_type: str, latency_ms: int) -> None:
-    """Record queue depth indicator for alerting."""
-    meter = get_metric_meter({"activity_type": activity_type})
-    hist = meter.create_histogram_timedelta(
-        name="llma_eval_activity_schedule_to_start_latency",
-        description="Time between activity scheduling and start (queue depth indicator)",
-        unit="ms",
+def increment_backfill_remainder_outcome(outcome: str) -> None:
+    """Track whether a backfill learned what its window still owed (success/failed).
+
+    The walk is done either way, so a failure here is swallowed rather than retried, and the row
+    keeps a null count. Without this counter the only trace is one workflow log line.
+    """
+    if not activity.in_activity() and not workflow.in_workflow():
+        return
+    meter = get_metric_meter({"outcome": outcome})
+    counter = meter.create_counter(
+        "llma_eval_backfill_remainder_outcome",
+        "Outcome of the backfill remainder measurement (success/failed)",
     )
-    hist.record(dt.timedelta(milliseconds=latency_ms))
+    counter.add(1)
 
 
 class EvalsMetricsInterceptor(Interceptor):
@@ -193,11 +204,13 @@ class _EvalsMetricsActivityInboundInterceptor(ActivityInboundInterceptor):
             return await super().execute_activity(input)
 
         # Record schedule-to-start latency (queue depth indicator)
-        scheduled_time = activity_info.scheduled_time
-        started_time = activity_info.started_time
-        if scheduled_time and started_time:
-            schedule_to_start_ms = int((started_time - scheduled_time).total_seconds() * 1000)
-            record_schedule_to_start_latency(activity_type, schedule_to_start_ms)
+        record_schedule_to_start_latency(
+            "llma_eval_activity_schedule_to_start_latency",
+            scheduled_time=activity_info.scheduled_time,
+            started_time=activity_info.started_time,
+            description="Time between activity scheduling and start (queue depth indicator)",
+            attributes={"activity_type": activity_type},
+        )
 
         histogram_attributes: Attributes = {"activity_type": activity_type}
 
@@ -253,7 +266,12 @@ class _EvalsMetricsWorkflowInterceptor(WorkflowInboundInterceptor):
                 increment_workflow_finished(status, evaluation_type)
                 return result
 
-            except Exception:
-                status = "FAILED"
-                increment_workflow_finished(status)
+            except Exception as error:
+                # A backfill run stopped by a disabled or deleted evaluation fails on purpose, so it
+                # still counts as a skip.
+                if isinstance(error, ApplicationError) and error.type in STOPPED_EVALUATION_ERROR_TYPES:
+                    details = error.details[0] if error.details else {}
+                    increment_workflow_finished("SKIPPED", details.get("evaluation_type", "llm_judge"))
+                else:
+                    increment_workflow_finished("FAILED")
                 raise

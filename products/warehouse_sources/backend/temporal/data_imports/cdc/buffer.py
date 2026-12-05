@@ -18,14 +18,13 @@ Replay semantics: micro-batch boundaries are NOT deterministic across activity
 attempts (the flush budget spans tables, the slot micro-advances mid-run, and a
 soft deadline cuts runs on wall clock), so a retried attempt may cover the same
 positions with differently-shaped files. Writers therefore call
-`cleanup_superseded_files` before their first write per schema: anything at or
-past the position the retry re-reads from is superseded and removed. A schema
-reset (TRUNCATE / lost slot) invalidates the whole prefix — `purge_buffer_prefix`.
+`cleanup_superseded_files` before their first write per schema: every file that
+reaches the position the retry re-reads from is superseded and removed, and a file
+that straddles that position first has its settled rows rewritten under a narrower
+range. A schema reset (TRUNCATE / lost slot) invalidates the whole prefix —
+`purge_buffer_prefix`.
 
-Two lanes write here. Shadow (the `dwh-cdc-buffer-shadow` feature flag, per team,
-evaluated once per extraction run and fail-closed) writes a validation copy while
-legacy delivery stays authoritative. Buffered ingress (`cdc_ingest_mode="buffered"`
-in the source's `job_inputs`) writes the same files as the ONLY delivery — the
+Capture writes these files as the only delivery of a table's changes: the table's
 scheduled sync consumes them, and a write failure fails the run rather than being
 swallowed, because the slot is about to advance past those changes.
 
@@ -39,6 +38,12 @@ from __future__ import annotations
 
 import re
 import time
+import typing
+import asyncio
+import hashlib
+import datetime as dt
+import functools
+from collections.abc import Collection
 from contextlib import suppress
 from dataclasses import dataclass
 
@@ -47,7 +52,7 @@ from django.conf import settings
 import pyarrow as pa
 import pyarrow.compute as pc
 import pyarrow.parquet as pq
-import posthoganalytics
+from fsspec.asyn import sync
 from structlog.types import FilteringBoundLogger
 
 from posthog.dataclasses import frozen
@@ -60,10 +65,8 @@ from products.warehouse_sources.backend.temporal.data_imports.pipelines.pipeline
 )
 
 BUFFER_ROOT_FOLDER = "cdc_producer"
-
-# Per-team gate for the shadow lane — the single on/off control. Fail-closed on
-# evaluation errors, so the soak can only ever shrink, never grow, by accident.
-SHADOW_WRITE_FLAG = "dwh-cdc-buffer-shadow"
+# How long the lifecycle rule in the module docstring keeps a buffer file after it is written.
+BUFFER_FILE_RETENTION = dt.timedelta(days=14)
 
 _SEQ_WIDTH = 20  # zero-pad width covering the full u64 range
 _INDEX_WIDTH = 6
@@ -71,42 +74,17 @@ _INDEX_WIDTH = 6
 # ASCII digits only: int() also accepts "+", "_", whitespace, and Unicode digits,
 # any of which would break "lexicographic order equals numeric order".
 _FILE_NAME_RE = re.compile(rf"([0-9]{{{_SEQ_WIDTH}}})-([0-9]{{{_SEQ_WIDTH}}})-([0-9]{{{_INDEX_WIDTH}}})\.parquet")
+# A trimmed replacement is written under this suffix first. The consumer parses names, so it
+# never reads a staged file, and the original can be removed before the replacement appears.
+_STAGING_SUFFIX = ".staging"
 
 
-def is_shadow_write_enabled(team_id: int, logger: FilteringBoundLogger) -> bool:
-    """Whether the shadow lane may write for this team, evaluated once per run.
-
-    Never raises: a flag-service failure leaves the lane off, which costs a gap in
-    validation data — the legacy path is unaffected either way.
-    """
-    from posthog.models.team import Team
-
-    try:
-        team = Team.objects.get(pk=team_id)
-        return bool(
-            posthoganalytics.feature_enabled(
-                SHADOW_WRITE_FLAG,
-                str(team.uuid),
-                groups={"organization": str(team.organization_id), "project": str(team.id)},
-                # team_id drives the release conditions (the warehouse convention for
-                # per-team rollouts); the group context is passed for consistency with
-                # the other warehouse flags and for org-wide kill switches.
-                person_properties={"team_id": str(team.id)},
-                group_properties={
-                    "organization": {"id": str(team.organization_id)},
-                    "project": {"id": str(team.id)},
-                },
-                only_evaluate_locally=False,
-                send_feature_flag_events=False,
-            )
-        )
-    except Exception:
-        logger.warning("cdc_shadow_flag_check_failed", team_id=team_id, exc_info=True)
-        return False
+def get_team_buffer_prefix(team_id: int) -> str:
+    return f"s3://{settings.DATAWAREHOUSE_BUCKET}/{BUFFER_ROOT_FOLDER}/{team_id}"
 
 
 def get_buffer_prefix(team_id: int, schema_id: str) -> str:
-    return f"s3://{settings.DATAWAREHOUSE_BUCKET}/{BUFFER_ROOT_FOLDER}/{team_id}/{schema_id}"
+    return f"{get_team_buffer_prefix(team_id)}/{schema_id}"
 
 
 def build_buffer_file_name(start_seq: int, end_seq: int, file_index: int) -> str:
@@ -220,13 +198,12 @@ class CDCBufferWriter:
         )
 
     def cleanup_superseded_files(self, *, team_id: int, schema_id: str, restart_seq: int) -> int:
-        """Remove files a retried attempt is about to regenerate.
+        """Remove every file that reaches `restart_seq`, the position a retry re-reads from.
 
-        Called before the first write per schema in a run: every file whose
-        start_seq >= the position this run reads from (`restart_seq`) belongs to
-        a superseded attempt whose batch boundaries may differ. Files strictly
-        below restart_seq are settled — their WAL was released and will never be
-        re-produced. Returns the number of files removed.
+        A file that straddles it holds settled rows the WAL no longer has beside a
+        transaction head the retry re-emits, so its settled rows are rewritten first.
+        A surviving superseded file means a second copy of every position the retry
+        writes, so failures propagate and the attempt retries. Returns files removed.
         """
         prefix = strip_s3_protocol(get_buffer_prefix(team_id, schema_id))
         try:
@@ -236,33 +213,102 @@ class CDCBufferWriter:
         except FileNotFoundError:
             return 0
 
+        keys = self._promote_staged_files(keys)
         removed = 0
+        trimmed = 0
         for key in keys:
             parsed = parse_buffer_file_name(key.rsplit("/", 1)[-1])
-            if parsed is None:
+            if parsed is None or parsed.end_seq < restart_seq:
                 continue
-            if parsed.start_seq >= restart_seq:
-                with suppress(Exception):
-                    self._s3.rm(key)
-                    removed += 1
+            staged = None
+            if parsed.start_seq < restart_seq:
+                staged = self._stage_settled_rows(key, file_index=parsed.file_index, restart_seq=restart_seq)
+                if staged is not None:
+                    trimmed += 1
+            # The consumer may already have deleted an applied file.
+            with suppress(FileNotFoundError):
+                self._s3.rm(key)
+            removed += 1
+            if staged is not None:
+                self._promote(staged)
         if removed:
             self._logger.info(
                 "cdc_buffer_superseded_files_removed",
                 schema_id=schema_id,
                 restart_seq=restart_seq,
                 removed=removed,
+                trimmed=trimmed,
             )
         return removed
+
+    def _stage_settled_rows(self, key: str, *, file_index: int, restart_seq: int) -> str | None:
+        """Write a straddling file's rows below `restart_seq` to a staged file, and return its key.
+
+        The final name keeps the original's start and index under a narrowed range, so it sorts
+        where the original did. Staged first because a listing that saw both the original and
+        the replacement would hand the history table the settled rows twice.
+        """
+        try:
+            with self._s3.open(key, "rb") as f:
+                table = pq.read_table(f)
+        except FileNotFoundError:
+            return None
+        settled = table.filter(pc.less(table.column(CDC_SEQ_COLUMN), pa.scalar(restart_seq, type=pa.int64())))
+        if settled.num_rows == 0:
+            return None
+        start_seq = pc.min(settled.column(CDC_SEQ_COLUMN)).as_py()
+        end_seq = pc.max(settled.column(CDC_SEQ_COLUMN)).as_py()
+        final_key = f"{key.rsplit('/', 1)[0]}/{build_buffer_file_name(start_seq, end_seq, file_index)}"
+        staged_key = final_key + _STAGING_SUFFIX
+        with self._s3.open(staged_key, "wb") as f:
+            pq.write_table(settled, f, compression="zstd")
+        return staged_key
+
+    def _promote(self, staged_key: str) -> None:
+        with self._s3.open(staged_key, "rb") as f:
+            table = pq.read_table(f)
+        with self._s3.open(staged_key.removesuffix(_STAGING_SUFFIX), "wb") as f:
+            pq.write_table(table, f, compression="zstd")
+        with suppress(FileNotFoundError):
+            self._s3.rm(staged_key)
+
+    def _promote_staged_files(self, keys: list[str]) -> list[str]:
+        """Finish a cleanup a crash interrupted: a staged file always holds settled rows.
+
+        If its original is still there, the crash came before the delete, so the original goes
+        first. Returns the listing without the staged names and their originals.
+        """
+        remaining = list(keys)
+        for key in keys:
+            if not key.endswith(_STAGING_SUFFIX):
+                continue
+            final_key = key.removesuffix(_STAGING_SUFFIX)
+            final = parse_buffer_file_name(final_key.rsplit("/", 1)[-1])
+            if final is None:
+                continue
+            for other in keys:
+                span = parse_buffer_file_name(other.rsplit("/", 1)[-1])
+                if span is None or span == final:
+                    continue
+                if span.start_seq == final.start_seq and span.file_index == final.file_index:
+                    with suppress(FileNotFoundError):
+                        self._s3.rm(other)
+                    if other in remaining:
+                        remaining.remove(other)
+            self._promote(key)
+            remaining.remove(key)
+            remaining.append(final_key)
+        return remaining
 
 
 def purge_buffer_prefix(team_id: int, schema_id: str, logger: FilteringBoundLogger, *, strict: bool = False) -> None:
     """Remove a schema's entire buffer prefix.
 
-    Called on schema reset (TRUNCATE / lost-slot re-snapshot) and again right before the
-    snapshot→streaming flip: the table is wiped and re-seeded through the snapshot lane the
-    buffer never sees, so every existing buffer file predates a discontinuity no consumer
-    could order across. Best-effort by default; `strict` propagates failures (except a
-    missing prefix) for callers where a survived stale file would corrupt the table.
+    Called when a table is emptied for a new snapshot (TRUNCATE, lost slot, repair), when capture
+    starts a snapshot in the buffer, and at the snapshot→streaming flip of a snapshot capture never
+    started there: every buffer file then predates a gap no consumer could order across.
+    Best-effort by default; `strict` propagates failures (except a missing prefix) for callers where
+    a survived stale file would corrupt the table.
     """
     prefix = strip_s3_protocol(get_buffer_prefix(team_id, schema_id))
     try:
@@ -275,3 +321,81 @@ def purge_buffer_prefix(team_id: int, schema_id: str, logger: FilteringBoundLogg
         if strict:
             raise
         logger.warning("cdc_buffer_prefix_purge_failed", schema_id=schema_id, exc_info=True)
+
+
+@frozen
+class BufferBacklog:
+    files: int
+    bytes: int
+    oldest_written_at: dt.datetime | None
+    oldest_schema_id: str | None
+
+    @classmethod
+    def empty(cls) -> BufferBacklog:
+        return cls(files=0, bytes=0, oldest_written_at=None, oldest_schema_id=None)
+
+    def merge(self, other: BufferBacklog) -> BufferBacklog:
+        oldest = min(
+            (b for b in (self, other) if b.oldest_written_at is not None),
+            key=lambda b: typing.cast(dt.datetime, b.oldest_written_at),
+            default=None,
+        )
+        return BufferBacklog(
+            files=self.files + other.files,
+            bytes=self.bytes + other.bytes,
+            oldest_written_at=oldest.oldest_written_at if oldest else None,
+            oldest_schema_id=oldest.oldest_schema_id if oldest else None,
+        )
+
+
+# A source's backlog is measured on one run per window, so its S3 listings stay few.
+BACKLOG_MEASUREMENT_WINDOW = dt.timedelta(minutes=30)
+BACKLOG_LISTING_CONCURRENCY = 8
+
+
+def measures_backlog_this_run(source_id: str, scheduled_start: dt.datetime, interval: dt.timedelta) -> bool:
+    """Whether the run the schedule started at `scheduled_start` measures the source's backlog.
+
+    Picks one run per window without stored state. Each source owns a slot one run interval wide,
+    at an offset in the window taken from a hash of its id. The schedule starts runs exactly one
+    interval apart, so one start lands in each slot, or two when the interval does not divide the
+    window. A source that runs less often than the window measures on every run.
+    """
+    window = max(BACKLOG_MEASUREMENT_WINDOW, interval).total_seconds()
+    phase = int(hashlib.sha256(source_id.encode()).hexdigest(), 16) % int(window)
+    return (scheduled_start.timestamp() - phase) % window < interval.total_seconds()
+
+
+def measure_buffer_backlog(team_id: int, schema_ids: Collection[str]) -> BufferBacklog:
+    """Buffer files still waiting under the given schemas' prefixes.
+
+    Lists each schema's prefix, a few at a time. Pages are folded in as they arrive and never enter
+    the client's directory cache. A consumer deletes the files it settled on its next run, so a
+    healthy table still shows up to about two of its ticks of files here.
+    """
+    s3 = get_s3_client()
+    bucket, root, _ = s3.split_path(strip_s3_protocol(get_team_buffer_prefix(team_id)))
+
+    async def scan_schema(schema_id: str, slots: asyncio.Semaphore) -> BufferBacklog:
+        files = 0
+        total_bytes = 0
+        oldest: dt.datetime | None = None
+        async with slots:
+            async for entry in s3._iterdir(bucket, delimiter="", prefix=f"{root}/{schema_id}/"):
+                if parse_buffer_file_name(entry["name"].rsplit("/", 1)[-1]) is None:
+                    continue
+                files += 1
+                total_bytes += int(entry.get("size") or 0)
+                written_at = entry.get("LastModified")
+                if isinstance(written_at, dt.datetime) and (oldest is None or written_at < oldest):
+                    oldest = written_at
+        return BufferBacklog(
+            files=files, bytes=total_bytes, oldest_written_at=oldest, oldest_schema_id=schema_id if oldest else None
+        )
+
+    async def scan() -> BufferBacklog:
+        slots = asyncio.Semaphore(BACKLOG_LISTING_CONCURRENCY)
+        parts = await asyncio.gather(*(scan_schema(schema_id, slots) for schema_id in schema_ids))
+        return functools.reduce(BufferBacklog.merge, parts, BufferBacklog.empty())
+
+    return sync(s3.loop, scan)

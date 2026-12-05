@@ -22,6 +22,11 @@ Shortcuts taken to ship the first version. Revisit when they bite.
 - **Tracked and ignored segments are independent.** They use separate snapshots, retries, and
   completion markers. Churned accounts are excluded from both. Only staged-file cleanup waits for
   both markers.
+- **Each segment run holds its account external IDs in memory.**
+  A run loads the segment's external IDs once and diffs only the staged keys in that set, so rows for other segments cost no account lookups.
+  Worker memory grows with the segment's account count.
+  With per-source fanout, each source activity loads its own copy, so a view with N sources scans the segment N times and up to `source_concurrency` copies are in memory at once.
+  Filtering the staged keys once per segment before the fanout would remove both costs.
 - **No save-time column validation.** Creating/updating a source does not check that `source_column`
   / `key_column` exist in the view's schema. A bad column surfaces as a per-source sync error (and
   advances the auto-disable streak) on the next run, not as a 400 on save. Validate against the saved
@@ -138,6 +143,16 @@ once the command has run everywhere.
   per-team and owned by conversations: the bot's `auth.test` response carries the workspace `url`
   (same call `get_bot_user_id_cached` already caches a field from), so the fix is a cached lookup
   in conversations exposed through its facade, consumed here and by the frontend.
+
+## Workflow task signing key
+
+- **Account actions and task creation share a signing key.** Both use `CUSTOMER_ANALYTICS_ACCOUNTS_JWT_SECRET` to avoid provisioning another key for workflow task creation.
+  Task tokens retain the `posthog:customer-tasks:create` audience and project, workflow, and invocation claims.
+  Account tokens cannot call the task endpoint, and task creation still checks the workflow owner's permissions.
+- **Key access and rotation are shared.** A service with the signing key can mint tokens for either audience.
+  A key compromise therefore affects both surfaces, and rotating the key affects both.
+  Use a dedicated task signing key when these surfaces need separate service access or independent rotation.
+- **Task creation has no legacy fallback.** If the shared key is unset, task creation fails even when account actions work through the project secret API token.
 
 ## Tech debt
 

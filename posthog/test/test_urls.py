@@ -1,18 +1,45 @@
+import json
 import uuid
+import importlib.util
+from itertools import product
+from pathlib import Path
 
 from posthog.test.base import APIBaseTest
 
+from django.template.loader import render_to_string
 from django.test import RequestFactory, SimpleTestCase, override_settings
-from django.urls import resolve
+from django.urls import URLResolver, resolve
+from django.urls.resolvers import RegexPattern
 
 from parameterized import parameterized
 from rest_framework import status
 
-from posthog.models.instance_setting import override_instance_config
-from posthog.urls import region_host_from_current_instance
+from posthog import urls
+from posthog.api.playwright_setup import delete_events
+from posthog.frontend_views import (
+    home,
+    home_with_region_redirect,
+    public_page_metadata_context,
+    region_host_from_current_instance,
+)
+from posthog.models.user import User, UserType
+from posthog.temporal.codec_server import decode_payloads
+from posthog.views import handler500, metrics_view
+
+from products.ai_observability.backend.api.personal_spend import PersonalSpendEUProxyViewSet
 
 
 class TestUrls(APIBaseTest):
+    @override_settings(AUTO_LOGIN=True)
+    def test_auto_login_skips_service_accounts(self) -> None:
+        self.client.logout()
+        User.objects.all().update(type=UserType.SERVICE_ACCOUNT)
+
+        response = self.client.get("/")
+
+        self.assertRedirects(response, "/login", fetch_redirect_response=False)
+        self.assertNotIn("_auth_user_id", self.client.session)
+
     def test_logged_out_user_is_redirected_to_login(self):
         self.client.logout()
 
@@ -61,21 +88,22 @@ class TestUrls(APIBaseTest):
         # With no region cookie, REDIRECT_APP_TO_US routes app.posthog.com to US before the auth gate.
         self.client.logout()
         self.client.cookies.pop("ph_current_instance", None)
-        with override_instance_config("REDIRECT_APP_TO_US", True):
+        with override_settings(REDIRECT_APP_TO_US=True):
             response = self.client.get("/organization/billing", HTTP_HOST="app.posthog.com", follow=False)
         self.assertEqual(response.status_code, status.HTTP_302_FOUND)
         self.assertEqual(response["Location"], "https://us.posthog.com/organization/billing")
 
-    def test_integration_connect_redirect_authenticated(self):
+    @parameterized.expand([("slack",), ("mcp",), ("oauth_setup_step",)])
+    def test_integration_connect_redirect_authenticated(self, connect_from: str):
         response = self.client.get(
-            f"/integrations/connect/github/?project_id={self.team.id}&connect_from=slack", follow=False
+            f"/integrations/connect/github/?project_id={self.team.id}&connect_from={connect_from}", follow=False
         )
         self.assertEqual(response.status_code, status.HTTP_302_FOUND)
         location = response["Location"]
         self.assertIn(f"/api/projects/{self.team.id}/integrations/authorize/", location)
         self.assertIn("kind=github", location)
         self.assertIn("account-connected", location)
-        self.assertIn("connect_from%3Dslack", location)
+        self.assertIn(f"connect_from%3D{connect_from}", location)
 
     def test_integration_connect_redirect_requires_login(self):
         self.client.logout()
@@ -91,6 +119,12 @@ class TestUrls(APIBaseTest):
         response = self.client.get(f"/integrations/connect/github/?project_id={self.team.id}&connect_from=evil")
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
+    def test_product_tours_sdk_endpoint_returns_no_tours(self):
+        self.client.logout()
+        response = self.client.get(f"/api/product_tours/?token={self.team.api_token}")
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json(), {"product_tours": []})
+
     def test_unauthenticated_routes_get_loaded_on_the_frontend(self):
         self.client.logout()
 
@@ -105,6 +139,34 @@ class TestUrls(APIBaseTest):
 
         response = self.client.get(f"/login")
         self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+    @parameterized.expand(
+        [
+            ("app_route_redirect", "/project/1/settings", status.HTTP_302_FOUND, "noindex"),
+            ("admin_redirect", "/admin/", status.HTTP_302_FOUND, "noindex"),
+            ("invite_signup", f"/signup/{uuid.uuid4()}", status.HTTP_200_OK, "noindex"),
+            ("login", "/login?next=/project/1/settings", status.HTTP_200_OK, None),
+            ("signup", "/signup/", status.HTTP_200_OK, None),
+        ]
+    )
+    @override_settings(ADMIN_PORTAL_ENABLED=True)
+    def test_only_login_and_signup_are_indexable(self, _name, request_path, expected_status, expected_robots_tag):
+        self.client.logout()
+
+        response = self.client.get(request_path, follow=False)
+
+        self.assertEqual(response.status_code, expected_status)
+        self.assertEqual(response.headers.get("X-Robots-Tag"), expected_robots_tag)
+
+    @override_settings(SECURE_SSL_REDIRECT=True)
+    def test_https_redirect_of_an_app_route_is_not_indexable(self):
+        self.client.logout()
+
+        response = self.client.get("/project/1/settings", follow=False)
+
+        self.assertEqual(response.status_code, status.HTTP_301_MOVED_PERMANENTLY)
+        self.assertEqual(response["Location"], "https://testserver/project/1/settings")
+        self.assertEqual(response.headers.get("X-Robots-Tag"), "noindex")
 
     @parameterized.expand(
         [
@@ -140,12 +202,22 @@ class TestUrls(APIBaseTest):
         response = self.client.get(
             "/authorize_and_redirect/?redirect=https://not-permitted.com",
             headers={"referer": "https://not-permitted.com"},
+            follow=True,
         )
+        self.assertEqual(response.redirect_chain, [("/toolbar_oauth/error", 302)])
         self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
-        content = response.content.decode()
-        self.assertIn("Domain not authorized", content)
-        self.assertIn("not-permitted.com", content)
-        self.assertIn("/settings/project-toolbar#authorized-urls", content)
+        self.assertEqual(
+            response.context["posthog_app_context"]["toolbar_oauth_error"],
+            {
+                "title": "Domain not authorized",
+                "message": "The toolbar cannot authenticate on this domain because it is not in your project's authorized URLs.",
+                "detail": (
+                    "The hostname not-permitted.com needs to be added to your project's "
+                    "authorized URLs before the toolbar can be used on this site."
+                ),
+                "links_to_authorized_urls": True,
+            },
+        )
 
         response = self.client.get(
             "/authorize_and_redirect/?redirect=https://domain.com", headers={"referer": "https://not.com"}
@@ -183,6 +255,42 @@ class TestUrls(APIBaseTest):
         # )
 
 
+class TestStockTwoFactorViewsAreNotMounted(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("login", "/account/login/"),
+            ("setup", "/account/two_factor/setup/"),
+            ("setup_complete", "/account/two_factor/setup/complete/"),
+            ("backup_tokens", "/account/two_factor/backup/tokens/"),
+            ("profile", "/account/two_factor/"),
+            ("disable", "/account/two_factor/disable/"),
+        ]
+    )
+    def test_path_does_not_resolve_to_a_stock_two_factor_view(self, _name: str, path: str) -> None:
+        view = resolve(path).func
+        view_module = getattr(view, "view_class", view).__module__
+
+        self.assertFalse(view_module.startswith("two_factor."), f"{path} resolves to {view_module}")
+
+
+class TestAccountLoginPath(APIBaseTest):
+    def test_account_login_path_does_not_start_a_session(self) -> None:
+        self.client.logout()
+
+        self.client.post(
+            "/account/login/",
+            {
+                "login_view-current_step": "auth",
+                "auth-username": self.CONFIG_EMAIL,
+                "auth-password": self.CONFIG_PASSWORD,
+            },
+            format="multipart",
+        )
+
+        self.assertNotIn("_auth_user_id", self.client.session)
+        self.assertEqual(self.client.get("/api/users/@me/").status_code, status.HTTP_401_UNAUTHORIZED)
+
+
 class TestRegionHostFromCurrentInstance(SimpleTestCase):
     @parameterized.expand(
         [
@@ -199,6 +307,51 @@ class TestRegionHostFromCurrentInstance(SimpleTestCase):
     )
     def test_region_host_from_current_instance(self, _name, cookie_value, expected):
         self.assertEqual(region_host_from_current_instance(cookie_value), expected)
+
+
+class TestPublicPageMetadata(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("login_with_next", "/login?next=/insights", "Log in • PostHog", "/login"),
+            ("signup_with_email", "/signup/?email=someone%40example.com", "Sign up • PostHog", "/signup"),
+            ("preflight", "/preflight", "PostHog", None),
+            ("invite_signup", "/signup/0b8e1f2a-1111-4c2d-9e3f-123456789abc", "PostHog", None),
+        ]
+    )
+    @override_settings(SITE_URL="https://us.example.com", CLOUD_DEPLOYMENT="US")
+    def test_head_renders_search_metadata(self, _name, request_path, expected_title, expected_canonical_path):
+        request = RequestFactory().get(request_path)
+        html = render_to_string("head.html", public_page_metadata_context(request))
+
+        self.assertIn(f"<title>{expected_title}</title>", html)
+        if expected_canonical_path is None:
+            self.assertNotIn('rel="canonical"', html)
+            self.assertNotIn('name="description"', html)
+            self.assertNotIn("application/ld+json", html)
+        else:
+            canonical_url = f"https://us.example.com{expected_canonical_path}"
+            self.assertIn(f'<link rel="canonical" href="{canonical_url}">', html)
+            self.assertIn(f'<meta property="og:url" content="{canonical_url}">', html)
+            self.assertIn('<meta name="description" content="', html)
+            self.assertIn('<meta property="og:image" content="https://posthog.com/images/og/default.png">', html)
+            self.assertIn('<meta name="twitter:site" content="@PostHog">', html)
+            structured_data = json.loads(html.split('<script type="application/ld+json">')[1].split("</script>")[0])
+            self.assertEqual(structured_data["@type"], "WebPage")
+            self.assertEqual(structured_data["url"], canonical_url)
+            self.assertEqual(structured_data["name"], expected_title)
+
+    @parameterized.expand([("login", "/login?next=/insights"), ("signup", "/signup/")])
+    @override_settings(SITE_URL="https://hobby.example.com", CLOUD_DEPLOYMENT=None)
+    def test_head_on_self_hosted_has_no_preview_image_or_posthog_marketing_metadata(self, _name, request_path):
+        request = RequestFactory().get(request_path)
+        html = render_to_string("head.html", public_page_metadata_context(request))
+
+        self.assertNotIn("og:image", html)
+        self.assertIn('<meta name="twitter:card" content="summary">', html)
+        self.assertNotIn("posthog.com", html)
+        self.assertNotIn("twitter:site", html)
+        self.assertNotIn("application/ld+json", html)
+        self.assertNotIn("free tier", html)
 
 
 class TestLegacyDuckgresAdminUrls(SimpleTestCase):
@@ -250,3 +403,64 @@ class TestLegacyDuckgresAdminUrls(SimpleTestCase):
 
         assert response.status_code == 302
         assert response["Location"] == expected_location
+
+
+class TestAgentDiscoveryFiles(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("llms_txt_on_cloud", "/llms.txt", "US", 200),
+            ("llms_txt_on_local_dev", "/llms.txt", "LOCAL", 200),
+            ("llms_txt_on_hobby", "/llms.txt", None, 404),
+            ("ai_catalog", "/ai-catalog.json", "US", 404),
+            ("well_known_ai_catalog", "/.well-known/ai-catalog.json", "US", 404),
+        ]
+    )
+    def test_agent_discovery_files_do_not_fall_through_to_the_app(
+        self, _name: str, request_path: str, region: str | None, expected_status: int
+    ) -> None:
+        request = RequestFactory().get(request_path)
+        match = resolve(request.path)
+
+        with override_settings(CLOUD_DEPLOYMENT=region, SITE_URL="https://us.example.com"):
+            response = match.func(request, *match.args, **match.kwargs)
+
+        assert response.status_code == expected_status
+        if expected_status == 200:
+            body = response.content.decode()
+            assert body.startswith("# ")
+            assert "](https://mcp.posthog.com/mcp)" in body
+            assert "](https://us.example.com/settings/user-api-keys)" in body
+
+    @parameterized.expand([("no_slash", "/.well-known/security.txt"), ("trailing_slash", "/.well-known/security.txt/")])
+    def test_security_txt_redirects_to_the_posthog_com_copy(self, _name: str, request_path: str) -> None:
+        request = RequestFactory().get(request_path)
+        match = resolve(request.path)
+
+        response = match.func(request, *match.args, **match.kwargs)
+
+        assert response.status_code == 301
+        assert response["Location"] == "https://posthog.com/.well-known/security.txt"
+
+
+class TestConditionalRoutes(SimpleTestCase):
+    @parameterized.expand(list(product([False, True], [False, True], ["US", "EU"])))
+    def test_route_gates_and_precedence(self, debug: bool, test: bool, region: str) -> None:
+        with override_settings(DEBUG=debug, TEST=test, CLOUD_DEPLOYMENT=region):
+            spec = importlib.util.spec_from_file_location("posthog._test_urls", Path(urls.__file__))
+            assert spec is not None and spec.loader is not None
+            urlconf = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(urlconf)
+        patterns = urlconf.urlpatterns
+        resolver = URLResolver(RegexPattern(r"^/"), patterns)
+        self.assertIs(resolver.resolve("/_metrics").func, metrics_view if debug else home_with_region_redirect)
+        self.assertIs(resolver.resolve("/delete_events/").func, delete_events if test else home_with_region_redirect)
+        self.assertIs(resolver.resolve("/decode").func, decode_payloads if debug or test else home_with_region_redirect)
+        self.assertEqual(
+            sum(pattern.name == "temporal_decode" for pattern in patterns if hasattr(pattern, "name")),
+            int(debug or test),
+        )
+        spend = resolver.resolve("/api/llm_analytics/@me/spend/")
+        self.assertEqual(getattr(spend.func, "cls", None) is PersonalSpendEUProxyViewSet, region == "EU")
+        self.assertIs(resolver.resolve("/login").func, home)
+        self.assertIs(resolver.resolve("/events").func, home_with_region_redirect)
+        self.assertIs(urlconf.handler500, handler500)

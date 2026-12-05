@@ -3,13 +3,12 @@ import { z } from 'zod'
 
 import type { Schemas } from '@/api/generated'
 import * as orvalSchemas from '@/generated/tasks/api'
-import { ChannelInstructionsBaseVersionSchema } from '@/schema/tool-inputs'
-import { getConfirmedActionRuntime } from '@/tools/confirmed-action-registry'
 import {
-    executeConfirmedAction,
-    prepareConfirmedAction,
-    type PrepareConfirmedActionResult,
-} from '@/tools/confirmed-action-runtime'
+    ChannelInstructionsBaseVersionSchema,
+    TaskAgentCreateSchema,
+    TaskAgentRunCreateSchema,
+} from '@/schema/tool-inputs'
+import { normalizeParamAliases } from '@/tools/cast-helpers'
 import { withPostHogUrl, pickResponseFields, omitResponseFields, type WithPostHogUrl } from '@/tools/tool-utils'
 import type { Context, ToolBase, ZodObjectAny } from '@/tools/types'
 
@@ -26,6 +25,12 @@ const channelCreate = (): ToolBase<ReturnType<typeof ChannelCreateSchema>, Schem
         const body: Record<string, unknown> = {}
         if (params.name !== undefined) {
             body['name'] = params.name
+        }
+        if (params.channel_type !== undefined) {
+            body['channel_type'] = params.channel_type
+        }
+        if (params.member_ids !== undefined) {
+            body['member_ids'] = params.member_ids
         }
         if (params.star !== undefined) {
             body['star'] = params.star
@@ -106,12 +111,12 @@ const ChannelListSchema = () => {
     return TaskChannelsListQueryParams
 }
 
-const channelList = (): ToolBase<ReturnType<typeof ChannelListSchema>, Schemas.PaginatedChannelDTOList> => ({
+const channelList = (): ToolBase<ReturnType<typeof ChannelListSchema>, Schemas.ChannelListResponse> => ({
     name: 'channel-list',
     schema: ChannelListSchema(),
     handler: async (context: Context, params: z.infer<ReturnType<typeof ChannelListSchema>>) => {
         const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.PaginatedChannelDTOList>({
+        const result = await context.api.request<Schemas.ChannelListResponse>({
             method: 'GET',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/task_channels/`,
             query: {
@@ -143,129 +148,153 @@ const channelRetrieve = (): ToolBase<ReturnType<typeof ChannelRetrieveSchema>, S
     },
 })
 
-const LoopChannelInstructionsRetrieveSchema = () => {
-    const TaskChannelsInstructionsRetrieveParams = orvalSchemas.TaskChannelsInstructionsRetrieveParams()
-    return TaskChannelsInstructionsRetrieveParams.omit({ project_id: true }).extend({
-        id: TaskChannelsInstructionsRetrieveParams.shape['id'].describe("ID of the loop's context channel."),
-    })
+const InboxRepoRoutingRulesCreateSchema = () => {
+    const TasksRepoRoutingRulesCreateBody = orvalSchemas.TasksRepoRoutingRulesCreateBody()
+    return TasksRepoRoutingRulesCreateBody
 }
 
-const loopChannelInstructionsRetrieve = (): ToolBase<
-    ReturnType<typeof LoopChannelInstructionsRetrieveSchema>,
-    Schemas.ChannelInstructionsDTO
+const inboxRepoRoutingRulesCreate = (): ToolBase<
+    ReturnType<typeof InboxRepoRoutingRulesCreateSchema>,
+    Schemas.RepoRoutingRule
 > => ({
-    name: 'loop-channel-instructions-retrieve',
-    schema: LoopChannelInstructionsRetrieveSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopChannelInstructionsRetrieveSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.ChannelInstructionsDTO>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/task_channels/${encodeURIComponent(String(params.id))}/instructions/`,
-        })
-        return result
-    },
-})
-
-const LoopChannelInstructionsUpdateSchema = () => {
-    const TaskChannelsInstructionsUpdateBody = orvalSchemas.TaskChannelsInstructionsUpdateBody()
-    const TaskChannelsInstructionsUpdateParams = orvalSchemas.TaskChannelsInstructionsUpdateParams()
-    return TaskChannelsInstructionsUpdateParams.omit({ project_id: true })
-        .extend(TaskChannelsInstructionsUpdateBody.shape)
-        .extend({
-            id: TaskChannelsInstructionsUpdateParams.shape['id'].describe("ID of the loop's context channel."),
-            base_version: ChannelInstructionsBaseVersionSchema,
-        })
-}
-
-const loopChannelInstructionsUpdate = (): ToolBase<
-    ReturnType<typeof LoopChannelInstructionsUpdateSchema>,
-    Schemas.ChannelInstructionsDTO
-> => ({
-    name: 'loop-channel-instructions-update',
-    schema: LoopChannelInstructionsUpdateSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopChannelInstructionsUpdateSchema>>) => {
+    name: 'inbox-repo-routing-rules-create',
+    schema: InboxRepoRoutingRulesCreateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof InboxRepoRoutingRulesCreateSchema>>) => {
         const projectId = await context.stateManager.getProjectId()
         const body: Record<string, unknown> = {}
-        if (params.content !== undefined) {
-            body['content'] = params.content
+        if (params.rule_text !== undefined) {
+            body['rule_text'] = params.rule_text
         }
-        if (params.base_version !== undefined) {
-            body['base_version'] = params.base_version
+        if (params.repository !== undefined) {
+            body['repository'] = params.repository
         }
-        const result = await context.api.request<Schemas.ChannelInstructionsDTO>({
-            method: 'PUT',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/task_channels/${encodeURIComponent(String(params.id))}/instructions/`,
+        const result = await context.api.request<Schemas.RepoRoutingRule>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/repo_routing_rules/`,
             body,
         })
         return result
     },
 })
 
-const LoopsCreateSchema = () => {
-    const LoopsCreateBody = orvalSchemas.LoopsCreateBody()
-    return LoopsCreateBody
+const InboxRepoRoutingRulesDeleteSchema = () => {
+    const TasksRepoRoutingRulesDestroyParams = orvalSchemas.TasksRepoRoutingRulesDestroyParams()
+    return TasksRepoRoutingRulesDestroyParams.omit({ project_id: true }).extend({
+        id: TasksRepoRoutingRulesDestroyParams.shape['id'].describe(
+            'ID of the routing rule to delete, from inbox-repo-routing-rules-list.'
+        ),
+    })
 }
 
-const LoopsCreateSchemaExecute = z.strictObject({
-    confirmation_hash: z
-        .string()
-        .describe('The confirmation_hash returned by the matching -prepare tool. Pass it back verbatim.'),
-    confirmation: z.string().describe('The literal string "confirm", typed by the user in chat. Required to proceed.'),
-})
-
-const loopsCreatePrepare = (): ToolBase<ReturnType<typeof LoopsCreateSchema>, PrepareConfirmedActionResult> => ({
-    name: 'loops-create-prepare',
-    schema: LoopsCreateSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsCreateSchema>>) => {
-        const __runtime = getConfirmedActionRuntime()
-        const __scopeProjectId = await context.stateManager.getProjectId()
-        return await prepareConfirmedAction(context, {
-            args: params,
-            purpose: 'loops-create',
-            actionLabel: 'create loop',
-            messageTemplate:
-                "About to create the loop '{name}', a persistent automation that will run unattended with your GitHub and connector access whenever its triggers fire. Reply 'confirm' to create it.\n",
-            codec: __runtime.codec,
-            stash: __runtime.stash,
-            boundScope: { projectId: String(__scopeProjectId) },
+const inboxRepoRoutingRulesDelete = (): ToolBase<ReturnType<typeof InboxRepoRoutingRulesDeleteSchema>, unknown> => ({
+    name: 'inbox-repo-routing-rules-delete',
+    schema: InboxRepoRoutingRulesDeleteSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof InboxRepoRoutingRulesDeleteSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const result = await context.api.request<unknown>({
+            method: 'DELETE',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/repo_routing_rules/${encodeURIComponent(String(params.id))}/`,
         })
+        return result
     },
 })
 
-const loopsCreateExecute = (): ToolBase<typeof LoopsCreateSchemaExecute, Schemas.LoopDTO> => ({
-    name: 'loops-create-execute',
-    schema: LoopsCreateSchemaExecute,
-    handler: async (context: Context, confirmationParams: z.infer<typeof LoopsCreateSchemaExecute>) => {
-        const __runtime = getConfirmedActionRuntime()
-        const __scopeProjectId = await context.stateManager.getProjectId()
-        const __guard = await executeConfirmedAction<z.infer<ReturnType<typeof LoopsCreateSchema>>>(context, {
-            incomingArgs: confirmationParams,
-            purpose: 'loops-create',
-            codec: __runtime.codec,
-            ledger: __runtime.ledger,
-            stash: __runtime.stash,
-            expectedScope: { projectId: String(__scopeProjectId) },
+const InboxRepoRoutingRulesListSchema = () => z.object({})
+
+const inboxRepoRoutingRulesList = (): ToolBase<
+    ReturnType<typeof InboxRepoRoutingRulesListSchema>,
+    Schemas.RepoRoutingRule[]
+> => ({
+    name: 'inbox-repo-routing-rules-list',
+    schema: InboxRepoRoutingRulesListSchema(),
+    handler: async (context: Context, _params: z.infer<ReturnType<typeof InboxRepoRoutingRulesListSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const result = await context.api.request<Schemas.RepoRoutingRule[]>({
+            method: 'GET',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/repo_routing_rules/`,
         })
-        if (!__guard.ok) {
-            return __guard.result as never
-        }
-        const params = __guard.verifiedArgs
-        const projectId = __scopeProjectId
+        return result
+    },
+})
+
+const InboxRepoRoutingRulesUpdateSchema = () => {
+    const TasksRepoRoutingRulesPartialUpdateBody = orvalSchemas.TasksRepoRoutingRulesPartialUpdateBody()
+    const TasksRepoRoutingRulesPartialUpdateParams = orvalSchemas.TasksRepoRoutingRulesPartialUpdateParams()
+    return TasksRepoRoutingRulesPartialUpdateParams.omit({ project_id: true })
+        .extend(TasksRepoRoutingRulesPartialUpdateBody.shape)
+        .extend({
+            id: TasksRepoRoutingRulesPartialUpdateParams.shape['id'].describe(
+                'ID of the routing rule to update, from inbox-repo-routing-rules-list.'
+            ),
+        })
+}
+
+const inboxRepoRoutingRulesUpdate = (): ToolBase<
+    ReturnType<typeof InboxRepoRoutingRulesUpdateSchema>,
+    Schemas.RepoRoutingRule
+> => ({
+    name: 'inbox-repo-routing-rules-update',
+    schema: InboxRepoRoutingRulesUpdateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof InboxRepoRoutingRulesUpdateSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
         const body: Record<string, unknown> = {}
-        if (params.name !== undefined) {
-            body['name'] = params.name
+        if (params.rule_text !== undefined) {
+            body['rule_text'] = params.rule_text
         }
-        if (params.description !== undefined) {
-            body['description'] = params.description
+        if (params.repository !== undefined) {
+            body['repository'] = params.repository
         }
-        if (params.take_ownership !== undefined) {
-            body['take_ownership'] = params.take_ownership
+        const result = await context.api.request<Schemas.RepoRoutingRule>({
+            method: 'PATCH',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/repo_routing_rules/${encodeURIComponent(String(params.id))}/`,
+            body,
+        })
+        return result
+    },
+})
+
+const TasksConfigAgentInstructionsCreateSchema = () => {
+    const TasksConfigAgentInstructionsCreateBody = orvalSchemas.TasksConfigAgentInstructionsCreateBody()
+    return TasksConfigAgentInstructionsCreateBody
+}
+
+const tasksConfigAgentInstructionsCreate = (): ToolBase<
+    ReturnType<typeof TasksConfigAgentInstructionsCreateSchema>,
+    Schemas.TasksAgentInstructions
+> => ({
+    name: 'tasks-config-agent-instructions-create',
+    schema: TasksConfigAgentInstructionsCreateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof TasksConfigAgentInstructionsCreateSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.agent_instructions !== undefined) {
+            body['agent_instructions'] = params.agent_instructions
         }
-        if (params.visibility !== undefined) {
-            body['visibility'] = params.visibility
-        }
-        if (params.instructions !== undefined) {
-            body['instructions'] = params.instructions
+        const result = await context.api.request<Schemas.TasksAgentInstructions>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/config/agent_instructions/`,
+            body,
+        })
+        return result
+    },
+})
+
+const TasksConfigCreateSchema = () => {
+    const TasksConfigCreateBody = orvalSchemas.TasksConfigCreateBody()
+    return TasksConfigCreateBody
+}
+
+const tasksConfigCreate = (): ToolBase<
+    ReturnType<typeof TasksConfigCreateSchema>,
+    Schemas.TasksTeamConfigResponse
+> => ({
+    name: 'tasks-config-create',
+    schema: TasksConfigCreateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof TasksConfigCreateSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.runtime !== undefined) {
+            body['runtime'] = params.runtime
         }
         if (params.runtime_adapter !== undefined) {
             body['runtime_adapter'] = params.runtime_adapter
@@ -276,249 +305,34 @@ const loopsCreateExecute = (): ToolBase<typeof LoopsCreateSchemaExecute, Schemas
         if (params.reasoning_effort !== undefined) {
             body['reasoning_effort'] = params.reasoning_effort
         }
-        if (params.repositories !== undefined) {
-            body['repositories'] = params.repositories
-        }
-        if (params.sandbox_environment !== undefined) {
-            body['sandbox_environment'] = params.sandbox_environment
-        }
-        if (params.enabled !== undefined) {
-            body['enabled'] = params.enabled
-        }
-        if (params.overlap_policy !== undefined) {
-            body['overlap_policy'] = params.overlap_policy
-        }
-        if (params.behaviors !== undefined) {
-            body['behaviors'] = params.behaviors
-        }
-        if (params.connectors !== undefined) {
-            body['connectors'] = params.connectors
-        }
-        if (params.notifications !== undefined) {
-            body['notifications'] = params.notifications
-        }
-        if (params.context_target !== undefined) {
-            body['context_target'] = params.context_target
-        }
-        if (params.triggers !== undefined) {
-            body['triggers'] = params.triggers
-        }
-        const result = await context.api.request<Schemas.LoopDTO>({
+        const result = await context.api.request<Schemas.TasksTeamConfigResponse>({
             method: 'POST',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/`,
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/config/`,
             body,
         })
         return result
     },
 })
 
-const LoopsDestroySchema = () => {
-    const LoopsDestroyParams = orvalSchemas.LoopsDestroyParams()
-    return LoopsDestroyParams.omit({ project_id: true })
+const TasksConfigListSchema = () => {
+    const TasksConfigListQueryParams = orvalSchemas.TasksConfigListQueryParams()
+    return TasksConfigListQueryParams
 }
 
-const loopsDestroy = (): ToolBase<ReturnType<typeof LoopsDestroySchema>, unknown> => ({
-    name: 'loops-destroy',
-    schema: LoopsDestroySchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsDestroySchema>>) => {
+const tasksConfigList = (): ToolBase<ReturnType<typeof TasksConfigListSchema>, Schemas.TasksTeamConfigResponse> => ({
+    name: 'tasks-config-list',
+    schema: TasksConfigListSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof TasksConfigListSchema>>) => {
         const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<unknown>({
-            method: 'DELETE',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/${encodeURIComponent(String(params.id))}/`,
-        })
-        return result
-    },
-})
-
-const LoopsListSchema = () => {
-    const LoopsListQueryParams = orvalSchemas.LoopsListQueryParams()
-    return LoopsListQueryParams
-}
-
-const loopsList = (): ToolBase<ReturnType<typeof LoopsListSchema>, WithPostHogUrl<Schemas.PaginatedLoopDTOList>> => ({
-    name: 'loops-list',
-    schema: LoopsListSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsListSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.PaginatedLoopDTOList>({
+        const result = await context.api.request<Schemas.TasksTeamConfigResponse>({
             method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/`,
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/config/`,
             query: {
                 limit: params.limit,
                 offset: params.offset,
             },
         })
-        return await withPostHogUrl(context, result, '/tasks')
-    },
-})
-
-const LoopsPartialUpdateSchema = () => {
-    const LoopsPartialUpdateBody = orvalSchemas.LoopsPartialUpdateBody()
-    const LoopsPartialUpdateParams = orvalSchemas.LoopsPartialUpdateParams()
-    return LoopsPartialUpdateParams.omit({ project_id: true }).extend(LoopsPartialUpdateBody.shape)
-}
-
-const loopsPartialUpdate = (): ToolBase<ReturnType<typeof LoopsPartialUpdateSchema>, Schemas.LoopDTO> => ({
-    name: 'loops-partial-update',
-    schema: LoopsPartialUpdateSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsPartialUpdateSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const body: Record<string, unknown> = {}
-        if (params.name !== undefined) {
-            body['name'] = params.name
-        }
-        if (params.description !== undefined) {
-            body['description'] = params.description
-        }
-        if (params.take_ownership !== undefined) {
-            body['take_ownership'] = params.take_ownership
-        }
-        if (params.visibility !== undefined) {
-            body['visibility'] = params.visibility
-        }
-        if (params.instructions !== undefined) {
-            body['instructions'] = params.instructions
-        }
-        if (params.runtime_adapter !== undefined) {
-            body['runtime_adapter'] = params.runtime_adapter
-        }
-        if (params.model !== undefined) {
-            body['model'] = params.model
-        }
-        if (params.reasoning_effort !== undefined) {
-            body['reasoning_effort'] = params.reasoning_effort
-        }
-        if (params.repositories !== undefined) {
-            body['repositories'] = params.repositories
-        }
-        if (params.sandbox_environment !== undefined) {
-            body['sandbox_environment'] = params.sandbox_environment
-        }
-        if (params.enabled !== undefined) {
-            body['enabled'] = params.enabled
-        }
-        if (params.overlap_policy !== undefined) {
-            body['overlap_policy'] = params.overlap_policy
-        }
-        if (params.behaviors !== undefined) {
-            body['behaviors'] = params.behaviors
-        }
-        if (params.connectors !== undefined) {
-            body['connectors'] = params.connectors
-        }
-        if (params.notifications !== undefined) {
-            body['notifications'] = params.notifications
-        }
-        if (params.context_target !== undefined) {
-            body['context_target'] = params.context_target
-        }
-        if (params.triggers !== undefined) {
-            body['triggers'] = params.triggers
-        }
-        const result = await context.api.request<Schemas.LoopDTO>({
-            method: 'PATCH',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/${encodeURIComponent(String(params.id))}/`,
-            body,
-        })
         return result
-    },
-})
-
-const LoopsPreviewCreateSchema = () => {
-    const LoopsPreviewCreateBody = orvalSchemas.LoopsPreviewCreateBody()
-    const LoopsPreviewCreateParams = orvalSchemas.LoopsPreviewCreateParams()
-    return LoopsPreviewCreateParams.omit({ project_id: true }).extend(LoopsPreviewCreateBody.shape)
-}
-
-const loopsPreviewCreate = (): ToolBase<ReturnType<typeof LoopsPreviewCreateSchema>, Schemas.LoopPreviewDTO> => ({
-    name: 'loops-preview-create',
-    schema: LoopsPreviewCreateSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsPreviewCreateSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const body: Record<string, unknown> = {}
-        if (params.trigger_type !== undefined) {
-            body['trigger_type'] = params.trigger_type
-        }
-        if (params.payload !== undefined) {
-            body['payload'] = params.payload
-        }
-        const result = await context.api.request<Schemas.LoopPreviewDTO>({
-            method: 'POST',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/${encodeURIComponent(String(params.id))}/preview/`,
-            body,
-        })
-        return result
-    },
-})
-
-const LoopsRetrieveSchema = () => {
-    const LoopsRetrieveParams = orvalSchemas.LoopsRetrieveParams()
-    return LoopsRetrieveParams.omit({ project_id: true })
-}
-
-const loopsRetrieve = (): ToolBase<ReturnType<typeof LoopsRetrieveSchema>, WithPostHogUrl<Schemas.LoopDTO>> => ({
-    name: 'loops-retrieve',
-    schema: LoopsRetrieveSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsRetrieveSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.LoopDTO>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/${encodeURIComponent(String(params.id))}/`,
-        })
-        return await withPostHogUrl(context, result, `/tasks/${result.id}`)
-    },
-})
-
-const LoopsRunCreateSchema = () => {
-    const LoopsRunCreateParams = orvalSchemas.LoopsRunCreateParams()
-    return LoopsRunCreateParams.omit({ project_id: true })
-}
-
-const loopsRunCreate = (): ToolBase<ReturnType<typeof LoopsRunCreateSchema>, Schemas.LoopFireResult> => ({
-    name: 'loops-run-create',
-    schema: LoopsRunCreateSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsRunCreateSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.LoopFireResult>({
-            method: 'POST',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/${encodeURIComponent(String(params.id))}/run/`,
-        })
-        return result
-    },
-})
-
-const LoopsRunsRetrieveSchema = () => {
-    const LoopsRunsRetrieveParams = orvalSchemas.LoopsRunsRetrieveParams()
-    const LoopsRunsRetrieveQueryParams = orvalSchemas.LoopsRunsRetrieveQueryParams()
-    return LoopsRunsRetrieveParams.omit({ project_id: true }).extend(LoopsRunsRetrieveQueryParams.shape)
-}
-
-const loopsRunsRetrieve = (): ToolBase<
-    ReturnType<typeof LoopsRunsRetrieveSchema>,
-    WithPostHogUrl<Schemas.LoopRunPage>
-> => ({
-    name: 'loops-runs-retrieve',
-    schema: LoopsRunsRetrieveSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof LoopsRunsRetrieveSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.LoopRunPage>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/loops/${encodeURIComponent(String(params.id))}/runs/`,
-            query: {
-                cursor: params.cursor,
-                limit: params.limit,
-            },
-        })
-        return await withPostHogUrl(
-            context,
-            {
-                ...result,
-                results: await Promise.all(
-                    (result.results ?? []).map((item) => withPostHogUrl(context, item, `/tasks/${item.id}/runs`))
-                ),
-            },
-            '/tasks'
-        )
     },
 })
 
@@ -529,6 +343,7 @@ const TasksCreateSchema = () => {
         origin_product: true,
         repositories: true,
         github_integration: true,
+        repository_integration: true,
         github_user_integration: true,
         signal_report: true,
         signal_report_task_relationship: true,
@@ -544,21 +359,32 @@ const TasksCreateSchema = () => {
         pending_user_artifact_ids: true,
         auto_publish: true,
         channel: true,
+        scheduled_at: true,
+        warm_submission_id: true,
+        warm_run_id: true,
+        start_run: true,
         signal_report_discussion_question: true,
         naming_source: true,
         sandbox_environment_id: true,
         custom_image_id: true,
         runtime: true,
+        profile: true,
+        options: true,
+        source: true,
+        idempotency_key: true,
     }).extend({
         description: TasksCreateBody.shape['description']
-            .unwrap()
+            .nonoptional()
             .describe(
                 'The task for the agent to carry out, written as a direct prompt (e.g. "Investigate the spike in $exception events on the checkout page and open a PR with a fix"). Passed verbatim to the agent as its instructions, so be specific.'
             ),
     })
 }
 
-const tasksCreate = (): ToolBase<ReturnType<typeof TasksCreateSchema>, WithPostHogUrl<Schemas.TaskDetailDTO>> => ({
+const tasksCreate = (): ToolBase<
+    ReturnType<typeof TasksCreateSchema>,
+    WithPostHogUrl<Schemas.TaskCreateResponseDTO>
+> => ({
     name: 'tasks-create',
     schema: TasksCreateSchema(),
     handler: async (context: Context, params: z.infer<ReturnType<typeof TasksCreateSchema>>) => {
@@ -573,7 +399,7 @@ const tasksCreate = (): ToolBase<ReturnType<typeof TasksCreateSchema>, WithPostH
         if (params.repository !== undefined) {
             body['repository'] = params.repository
         }
-        const result = await context.api.request<Schemas.TaskDetailDTO>({
+        const result = await context.api.request<Schemas.TaskCreateResponseDTO>({
             method: 'POST',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/`,
             body,
@@ -586,8 +412,43 @@ const tasksCreate = (): ToolBase<ReturnType<typeof TasksCreateSchema>, WithPostH
             'origin_product',
             'repository',
             'internal',
+            'latest_run.id',
+            'latest_run.stage',
+            'latest_run.status',
+            'run_error',
             'created_at',
             'updated_at',
+        ]) as typeof result
+        return await withPostHogUrl(context, filtered, `/tasks/${filtered.id}`)
+    },
+})
+
+const TasksCreateAndRunSchema = () => TaskAgentCreateSchema
+
+const tasksCreateAndRun = (): ToolBase<ReturnType<typeof TasksCreateAndRunSchema>, Schemas.TaskCreateResponseDTO> => ({
+    name: 'tasks-create-and-run',
+    schema: TasksCreateAndRunSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof TasksCreateAndRunSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const parsedParams = TasksCreateAndRunSchema().parse(params)
+        const result = await context.api.request<Schemas.TaskCreateResponseDTO>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/`,
+            body: parsedParams,
+        })
+        const filtered = pickResponseFields(result, [
+            'id',
+            'task_number',
+            'title',
+            'description',
+            'repository',
+            'latest_run.id',
+            'latest_run.stage',
+            'latest_run.status',
+            'run_error',
+            'latest_run.scheduled_at',
+            'latest_run.model',
+            'latest_run.reasoning_effort',
         ]) as typeof result
         return await withPostHogUrl(context, filtered, `/tasks/${filtered.id}`)
     },
@@ -600,20 +461,22 @@ const TasksListSchema = () => {
 
 const tasksList = (): ToolBase<
     ReturnType<typeof TasksListSchema>,
-    WithPostHogUrl<Schemas.PaginatedTaskDetailDTOList>
+    WithPostHogUrl<Schemas.PaginatedTaskListItemList>
 > => ({
     name: 'tasks-list',
     schema: TasksListSchema(),
     handler: async (context: Context, params: z.infer<ReturnType<typeof TasksListSchema>>) => {
         const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.PaginatedTaskDetailDTOList>({
+        const result = await context.api.request<Schemas.PaginatedTaskListItemList>({
             method: 'GET',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/`,
             query: {
                 all_team_tasks: params.all_team_tasks,
                 archived: params.archived,
+                basic: params.basic,
                 channel: params.channel,
                 ci_status: params.ci_status,
+                client_provenance: params.client_provenance,
                 commented_by: params.commented_by,
                 created_by: params.created_by,
                 exclude_origin_product: params.exclude_origin_product,
@@ -629,8 +492,10 @@ const tasksList = (): ToolBase<
                 pr_state: params.pr_state,
                 repository: params.repository,
                 search: params.search,
+                sources: params.sources,
                 stage: params.stage,
                 status: params.status,
+                task_status: params.task_status,
             },
         })
         const filtered = {
@@ -647,8 +512,14 @@ const tasksList = (): ToolBase<
                     'channel',
                     'created_by.first_name',
                     'created_by.last_name',
+                    'status',
+                    'status_reason',
+                    'status_detail',
                     'latest_run.id',
                     'latest_run.status',
+                    'latest_run.error_message',
+                    'latest_run.created_at',
+                    'latest_run.completed_at',
                     'created_at',
                     'updated_at',
                 ])
@@ -664,6 +535,106 @@ const tasksList = (): ToolBase<
             },
             '/tasks'
         )
+    },
+})
+
+const TasksMeConfigAgentInstructionsCreateSchema = () => {
+    const TasksMeConfigAgentInstructionsCreateBody = orvalSchemas.TasksMeConfigAgentInstructionsCreateBody()
+    return TasksMeConfigAgentInstructionsCreateBody
+}
+
+const tasksMeConfigAgentInstructionsCreate = (): ToolBase<
+    ReturnType<typeof TasksMeConfigAgentInstructionsCreateSchema>,
+    Schemas.TasksAgentInstructions
+> => ({
+    name: 'tasks-me-config-agent-instructions-create',
+    schema: TasksMeConfigAgentInstructionsCreateSchema(),
+    handler: async (
+        context: Context,
+        params: z.infer<ReturnType<typeof TasksMeConfigAgentInstructionsCreateSchema>>
+    ) => {
+        const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.agent_instructions !== undefined) {
+            body['agent_instructions'] = params.agent_instructions
+        }
+        const result = await context.api.request<Schemas.TasksAgentInstructions>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/@me/config/agent_instructions/`,
+            body,
+        })
+        return result
+    },
+})
+
+const TasksMeConfigCreateSchema = () => {
+    const TasksMeConfigCreateBody = orvalSchemas.TasksMeConfigCreateBody()
+    return TasksMeConfigCreateBody
+}
+
+const tasksMeConfigCreate = (): ToolBase<
+    ReturnType<typeof TasksMeConfigCreateSchema>,
+    Schemas.TasksUserConfigResponse
+> => ({
+    name: 'tasks-me-config-create',
+    schema: TasksMeConfigCreateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof TasksMeConfigCreateSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.runtime !== undefined) {
+            body['runtime'] = params.runtime
+        }
+        if (params.runtime_adapter !== undefined) {
+            body['runtime_adapter'] = params.runtime_adapter
+        }
+        if (params.model !== undefined) {
+            body['model'] = params.model
+        }
+        if (params.reasoning_effort !== undefined) {
+            body['reasoning_effort'] = params.reasoning_effort
+        }
+        const result = await context.api.request<Schemas.TasksUserConfigResponse>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/@me/config/`,
+            body,
+        })
+        return result
+    },
+})
+
+const TasksMeConfigListSchema = () => z.object({})
+
+const tasksMeConfigList = (): ToolBase<
+    ReturnType<typeof TasksMeConfigListSchema>,
+    Schemas.TasksUserConfigResponse
+> => ({
+    name: 'tasks-me-config-list',
+    schema: TasksMeConfigListSchema(),
+    handler: async (context: Context, _params: z.infer<ReturnType<typeof TasksMeConfigListSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const result = await context.api.request<Schemas.TasksUserConfigResponse>({
+            method: 'GET',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/@me/config/`,
+        })
+        return result
+    },
+})
+
+const TasksModelsRetrieveSchema = () => z.object({})
+
+const tasksModelsRetrieve = (): ToolBase<
+    ReturnType<typeof TasksModelsRetrieveSchema>,
+    Schemas.ModelCatalogueResponse
+> => ({
+    name: 'tasks-models-retrieve',
+    schema: TasksModelsRetrieveSchema(),
+    handler: async (context: Context, _params: z.infer<ReturnType<typeof TasksModelsRetrieveSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const result = await context.api.request<Schemas.ModelCatalogueResponse>({
+            method: 'GET',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/models/`,
+        })
+        return result
     },
 })
 
@@ -685,6 +656,44 @@ const tasksRetrieve = (): ToolBase<ReturnType<typeof TasksRetrieveSchema>, WithP
             'latest_run.log_url',
             'latest_run.state.sandbox_connect_token',
             'latest_run.state.sandbox_url',
+        ]) as typeof result
+        return await withPostHogUrl(context, filtered, `/tasks/${filtered.id}`)
+    },
+})
+
+const TasksRunCreateSchema = () => TaskAgentRunCreateSchema
+
+const tasksRunCreate = (): ToolBase<ReturnType<typeof TasksRunCreateSchema>, Schemas.TaskRunResponse> => ({
+    name: 'tasks-run-create',
+    schema: TasksRunCreateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof TasksRunCreateSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const parsedParams = TasksRunCreateSchema().parse(params)
+        const { id, ...body } = parsedParams
+        const result = await context.api.request<Schemas.TaskRunResponse>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/${encodeURIComponent(String(id))}/run/`,
+            body,
+        })
+        const filtered = pickResponseFields(result, [
+            'run_error',
+            'id',
+            'task_number',
+            'title',
+            'description',
+            'repository',
+            'run.id',
+            'run.stage',
+            'run.status',
+            'run.scheduled_at',
+            'run.model',
+            'run.reasoning_effort',
+            'latest_run.id',
+            'latest_run.stage',
+            'latest_run.status',
+            'latest_run.scheduled_at',
+            'latest_run.model',
+            'latest_run.reasoning_effort',
         ]) as typeof result
         return await withPostHogUrl(context, filtered, `/tasks/${filtered.id}`)
     },
@@ -724,6 +733,9 @@ const tasksRunsList = (): ToolBase<
                     'environment',
                     'error_message',
                     'state.sandbox_environment_id',
+                    'scheduled_at',
+                    'model',
+                    'reasoning_effort',
                     'created_at',
                     'updated_at',
                     'completed_at',
@@ -758,32 +770,47 @@ const tasksRunsRetrieve = (): ToolBase<ReturnType<typeof TasksRunsRetrieveSchema
 })
 
 const TasksRunsSessionLogsRetrieveSchema = () => {
-    const TasksRunsSessionLogsRetrieveParams = orvalSchemas.TasksRunsSessionLogsRetrieveParams()
-    const TasksRunsSessionLogsRetrieveQueryParams = orvalSchemas.TasksRunsSessionLogsRetrieveQueryParams()
-    return TasksRunsSessionLogsRetrieveParams.omit({ project_id: true })
-        .extend(TasksRunsSessionLogsRetrieveQueryParams.shape)
-        .extend({
-            limit: TasksRunsSessionLogsRetrieveQueryParams.shape['limit']
-                .default(100)
-                .optional()
-                .describe('Maximum number of entries to return (default 100, max 5000)'),
-        })
+    const TasksRunsLogEntriesRetrieveParams = orvalSchemas.TasksRunsLogEntriesRetrieveParams()
+    const TasksRunsLogEntriesRetrieveQueryParams = orvalSchemas.TasksRunsLogEntriesRetrieveQueryParams()
+    return z.preprocess(
+        normalizeParamAliases({ start: ['offset'] }),
+        TasksRunsLogEntriesRetrieveParams.omit({ project_id: true })
+            .extend(TasksRunsLogEntriesRetrieveQueryParams.omit({ before: true, tail_bytes: true, view: true }).shape)
+            .extend({
+                output: TasksRunsLogEntriesRetrieveQueryParams.shape['output']
+                    .default('json')
+                    .optional()
+                    .describe('Response format. Leave it as json, the only format this tool returns.'),
+                start: TasksRunsLogEntriesRetrieveQueryParams.shape['start'].describe(
+                    'Zero-based index of the first event to return (default 0). With a filter, it counts only the matching events.'
+                ),
+                limit: TasksRunsLogEntriesRetrieveQueryParams.shape['limit']
+                    .default(100)
+                    .optional()
+                    .describe('Maximum number of entries to return (default 100, max 5000)'),
+            })
+    )
 }
 
-const tasksRunsSessionLogsRetrieve = (): ToolBase<ReturnType<typeof TasksRunsSessionLogsRetrieveSchema>, unknown> => ({
+const tasksRunsSessionLogsRetrieve = (): ToolBase<
+    ReturnType<typeof TasksRunsSessionLogsRetrieveSchema>,
+    Schemas.TaskRunLogPageResponse
+> => ({
     name: 'tasks-runs-session-logs-retrieve',
     schema: TasksRunsSessionLogsRetrieveSchema(),
     handler: async (context: Context, params: z.infer<ReturnType<typeof TasksRunsSessionLogsRetrieveSchema>>) => {
         const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<unknown>({
+        const result = await context.api.request<Schemas.TaskRunLogPageResponse>({
             method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/${encodeURIComponent(String(params.task_id))}/runs/${encodeURIComponent(String(params.id))}/session_logs/`,
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/tasks/${encodeURIComponent(String(params.task_id))}/runs/${encodeURIComponent(String(params.id))}/log_entries/`,
             query: {
                 after: params.after,
                 event_types: params.event_types,
                 exclude_types: params.exclude_types,
                 limit: params.limit,
-                offset: params.offset,
+                output: params.output,
+                scope: params.scope,
+                start: params.start,
             },
         })
         return result
@@ -796,20 +823,22 @@ export const GENERATED_TOOLS: Record<string, () => ToolBase<ZodObjectAny>> = {
     'channel-instructions-update': channelInstructionsUpdate,
     'channel-list': channelList,
     'channel-retrieve': channelRetrieve,
-    'loop-channel-instructions-retrieve': loopChannelInstructionsRetrieve,
-    'loop-channel-instructions-update': loopChannelInstructionsUpdate,
-    'loops-create-prepare': loopsCreatePrepare,
-    'loops-create-execute': loopsCreateExecute,
-    'loops-destroy': loopsDestroy,
-    'loops-list': loopsList,
-    'loops-partial-update': loopsPartialUpdate,
-    'loops-preview-create': loopsPreviewCreate,
-    'loops-retrieve': loopsRetrieve,
-    'loops-run-create': loopsRunCreate,
-    'loops-runs-retrieve': loopsRunsRetrieve,
+    'inbox-repo-routing-rules-create': inboxRepoRoutingRulesCreate,
+    'inbox-repo-routing-rules-delete': inboxRepoRoutingRulesDelete,
+    'inbox-repo-routing-rules-list': inboxRepoRoutingRulesList,
+    'inbox-repo-routing-rules-update': inboxRepoRoutingRulesUpdate,
+    'tasks-config-agent-instructions-create': tasksConfigAgentInstructionsCreate,
+    'tasks-config-create': tasksConfigCreate,
+    'tasks-config-list': tasksConfigList,
     'tasks-create': tasksCreate,
+    'tasks-create-and-run': tasksCreateAndRun,
     'tasks-list': tasksList,
+    'tasks-me-config-agent-instructions-create': tasksMeConfigAgentInstructionsCreate,
+    'tasks-me-config-create': tasksMeConfigCreate,
+    'tasks-me-config-list': tasksMeConfigList,
+    'tasks-models-retrieve': tasksModelsRetrieve,
     'tasks-retrieve': tasksRetrieve,
+    'tasks-run-create': tasksRunCreate,
     'tasks-runs-list': tasksRunsList,
     'tasks-runs-retrieve': tasksRunsRetrieve,
     'tasks-runs-session-logs-retrieve': tasksRunsSessionLogsRetrieve,

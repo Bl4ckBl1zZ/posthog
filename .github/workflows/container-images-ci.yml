@@ -9,7 +9,7 @@ concurrency:
 
 jobs:
     changes:
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 5
         if: github.repository == 'PostHog/posthog'
         name: Determine need to run Docker checks
@@ -17,29 +17,29 @@ jobs:
             contents: read
             pull-requests: read
         outputs:
-            # The image is only consumed by ci-hobby.yml. Skip the long image build
-            # when ci-hobby would also skip, plus on changes to inputs that can
-            # only break inside the Docker build (workflow self-edits, frontend
-            # lockfile bumps that ci-hobby's filter ignores).
+            # Build for Hobby on PRs. In the merge queue, also check inputs that
+            # can break inside the Docker build, including frontend source.
             should_build: >-
                 ${{
                     steps.filter.outputs.hobby == 'true'
-                    || steps.filter.outputs.build_inputs == 'true'
+                    || (startsWith(github.head_ref, 'trunk-merge/') && steps.filter.outputs.build_inputs == 'true')
                     || contains(github.event.pull_request.labels.*.name, 'hobby-preview')
+                    || steps.filter.outputs.dagster_ml == 'true'
                 }}
+            dagster_ml_changed: ${{ steps.filter.outputs.dagster_ml }}
             dockerignore_changed: ${{ steps.filter.outputs.dockerignore }}
             # Drives the Dockerfile lint job: a boolean plus the shell-escaped, space-separated
             # list of changed Dockerfiles to hand straight to hadolint.
             dockerfiles_changed: ${{ steps.filter.outputs.dockerfiles }}
             dockerfiles_files: ${{ steps.filter.outputs.dockerfiles_files }}
         steps:
-            - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+            - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
               with:
                   sparse-checkout: .github/actions/paths-filter
                   sparse-checkout-cone-mode: false
-            - uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+            - uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
               id: app-token
-              if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+              if: github.repository == 'PostHog/posthog' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
               with:
                   client-id: ${{ vars.GH_APP_POSTHOG_PATHS_FILTER_APP_ID }}
                   private-key: ${{ secrets.GH_APP_POSTHOG_PATHS_FILTER_PRIVATE_KEY }}
@@ -67,7 +67,6 @@ jobs:
                         - 'bin/docker-worker-beat'
                         - 'bin/docker-worker-celery'
                         - 'bin/docker-server'
-                        - 'bin/docker-server-unit'
                         - 'bin/celery-queues.env'
                         - 'bin/migrate'
                         - 'bin/migrate-check'
@@ -77,18 +76,48 @@ jobs:
                         - uv.lock
                         - .github/workflows/ci-hobby.yml
                       # Inputs that can break inside the Docker build but aren't covered
-                      # by the `hobby:` filter — workflow self-edits, `.dockerignore`
-                      # (silently changes the build context), and `pnpm-lock.yaml` so
-                      # Renovate-style dep bumps are exercised on PR (otherwise they'd
-                      # only fail after merging). Root `package.json` carries the
-                      # `packageManager` pin the image seeds corepack from, and a pin-only
-                      # edit leaves the lockfile untouched.
+                      # by the `hobby:` filter. The merge queue checks these before
+                      # merging. Root `package.json` carries the `packageManager` pin
+                      # the image seeds corepack from, and a pin-only edit leaves the
+                      # lockfile untouched.
                       build_inputs:
                         - .github/workflows/container-images-ci.yml
+                        - .github/workflows/container-images-label-ci.yml
                         - .github/actions/build-n-cache-image/**
                         - .dockerignore
                         - pnpm-lock.yaml
                         - package.json
+                        - pnpm-workspace.yaml
+                        - tsconfig.json
+                        - turbo.json
+                        - bin/turbo
+                        - patches/**
+                        - frontend/**
+                        - products/**/frontend/**
+                        - products/**/*.ts
+                        - products/**/*.tsx
+                        - products/**/*.json
+                        - '!products/desktop/**'
+                        - common/esbuilder/**
+                        - common/hogvm/typescript/**
+                        - common/replay-shared/**
+                        - common/tailwind/**
+                        - packages/quill/**
+                        - packages/llm-normalizer/**
+                        - packages/agent/packages/agent-contracts/src/**
+                        - docs/onboarding/**
+                        - '!products/**/*.test.*'
+                        - '!products/**/*.spec.*'
+                        - '!products/**/*.stories.*'
+                        - '!frontend/src/**/*.test.*'
+                        - '!frontend/src/**/*.spec.*'
+                        - '!frontend/src/**/*.stories.*'
+                      # The Dagster ML image is the main image plus the inbox-ranking group, so
+                      # validating it needs the main image build of this PR too.
+                      dagster_ml:
+                        - Dockerfile
+                        - Dockerfile.dagster-ml
+                        - uv.lock
                       # Drives the fast PR-time guard below (models `COPY . .`, so it only reacts
                       # to .dockerignore — Dockerfile COPY changes are covered by the image boot check).
                       dockerignore:
@@ -106,7 +135,7 @@ jobs:
     dockerignore_guard:
         needs: changes
         name: Guard against dropped image files
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 10
         # Needs no secrets or docker login, so unlike the image build below it runs on fork PRs too.
         if: github.event_name == 'pull_request' && needs.changes.outputs.dockerignore_changed == 'true'
@@ -114,7 +143,7 @@ jobs:
             contents: read
         steps:
             - name: Check out
-              uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
             - name: Fetch base ref for comparison
               run: git fetch --no-tags --depth=1 origin "${{ github.event.pull_request.base.sha }}"
             - name: Check for non-test files dropped from the image
@@ -125,7 +154,7 @@ jobs:
         name: Build Docker image
         # run these on 4, if they're RAM constrained the FE build will fail randomly in Docker build
         runs-on: ubuntu-24.04
-        timeout-minutes: 30
+        timeout-minutes: 45
         permissions:
             id-token: write # allow issuing OIDC tokens for this workflow run
             contents: read # allow at least reading the repo contents, add other permissions if necessary
@@ -137,22 +166,24 @@ jobs:
 
         steps:
             - name: Check out
-              uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
             - name: Build and cache Docker image in Depot
               id: build
               uses: ./.github/actions/build-n-cache-image
               with:
                   actions-id-token-request-url: ${{ env.ACTIONS_ID_TOKEN_REQUEST_URL }}
-                  push-image: ${{ github.repository == 'PostHog/posthog' }} # Don't push on forks due to lack of credentials
-                  # PR-only publish role: any branch, but can ONLY push to posthog-cloud-prs (not posthog-cloud).
-                  aws-role-to-assume: ${{ vars.AWS_ECR_POSTHOG_PRS_PUBLISH_IAM_ROLE }}
+                  push-image: ${{ !startsWith(github.head_ref, 'trunk-merge/') }}
+                  # PR publish role in the shared-services ECR: any branch, but it can push only to the
+                  # *-prs repositories (posthog-cloud-prs here), never to posthog-cloud.
+                  aws-role-to-assume: ${{ secrets.AWS_ECR_SHARED_SERVICES_POSTHOG_PRS_PUBLISH_IAM_ROLE }}
                   dockerhub-username: ${{ secrets.DOCKERHUB_USER }}
                   dockerhub-password: ${{ secrets.DOCKERHUB_TOKEN }}
-                  pr-number: ${{ github.event.number }}
+                  pr-number: ${{ !startsWith(github.head_ref, 'trunk-merge/') && github.event.number || '' }}
                   no-cache: ${{ contains(github.event.pull_request.labels.*.name, 'no-depot-docker-cache') }}
 
             - name: Container image digest
+              if: ${{ !startsWith(github.head_ref, 'trunk-merge/') }}
               env:
                   IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
                   IMAGE_REGISTRY: ${{ steps.build.outputs.registry }}
@@ -167,22 +198,72 @@ jobs:
                   echo "- Commit: \`${{ github.sha }}\`" >> $GITHUB_STEP_SUMMARY
                   echo "- Digest: \`$IMAGE_DIGEST\`" >> $GITHUB_STEP_SUMMARY
 
+    # Validates Dockerfile.dagster-ml on the image this PR built. It builds but never pushes, and
+    # skips in the merge queue, where posthog_build pushes no image to build from.
+    dagster_ml_build:
+        needs: [changes, posthog_build]
+        name: Build Dagster ML image
+        runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'ubuntu-24.04' || 'ubuntu-24.04' }}
+        timeout-minutes: 30
+        permissions:
+            id-token: write
+            contents: read
+        if: needs.changes.outputs.dagster_ml_changed == 'true' && needs.posthog_build.outputs.digest != '' && !startsWith(github.head_ref, 'trunk-merge/')
+        steps:
+            - name: Check out
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+            - name: Set up Depot CLI
+              uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+
+            # Pull-only use of the PR role: the base image lives in posthog-cloud-prs.
+            - name: Configure AWS credentials
+              uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+              with:
+                  role-to-assume: ${{ secrets.AWS_ECR_SHARED_SERVICES_POSTHOG_PRS_PUBLISH_IAM_ROLE }}
+                  aws-region: us-east-1
+
+            - name: Login to Amazon ECR
+              id: aws-ecr
+              uses: aws-actions/amazon-ecr-login@7290e214a610b32bc0eef81748948b6d466a8783 # v2.2.0
+
+            - name: Build Dagster ML image
+              uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
+              with:
+                  context: .
+                  file: ./Dockerfile.dagster-ml
+                  push: false
+                  platforms: linux/amd64,linux/arm64
+                  build-args: |
+                      BASE_IMAGE=${{ steps.aws-ecr.outputs.registry }}/posthog-cloud-prs@${{ needs.posthog_build.outputs.digest }}
+
     lint:
         needs: changes
         name: Lint changed Dockerfiles
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 5
         permissions:
             contents: read
         steps:
             - name: Check out
-              uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+              if: needs.changes.outputs.dockerfiles_changed == 'true'
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+              with:
+                  sparse-checkout: |
+                      Dockerfile
+                      *.Dockerfile
+                      Dockerfile.*
+                      /.hadolint.yaml
+                      /.hadolint.yml
+                      /hadolint.yaml
+                      /hadolint.yml
+                  sparse-checkout-cone-mode: false
 
             # Changed-Dockerfile list comes from the shared paths-filter in `changes`, so no
             # second changed-files action or full-history checkout. The job still always runs
-            # (only the hadolint step is gated) to keep its required-check status reporting.
+            # to keep its required-check status reporting.
             - name: Lint changed Dockerfile(s) with Hadolint
               if: needs.changes.outputs.dockerfiles_changed == 'true'
-              uses: jbergstroem/hadolint-gh-action@2b00b87f8a56783930b6a4749837d7c45c567ff2 # v1.13.0
+              uses: jbergstroem/hadolint-gh-action@d2f58da7f4f242dc0b6c5ef882ad4f8e871ba96b # v1.15.0
               with:
                   dockerfile: '${{ needs.changes.outputs.dockerfiles_files }}'

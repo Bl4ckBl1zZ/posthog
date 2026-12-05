@@ -7,42 +7,20 @@ from pathlib import Path
 
 import pytest
 
-from hogli_commands.product import (
-    checks as checks_module,
-    gh as gh_module,
-)
+from hogli_commands.product import gh as gh_module
 from hogli_commands.product.checks import (
     BackendPackageMarkerCheck,
     CheckContext,
+    ContractCheckTaskCheck,
     FileFolderConflictsCheck,
-    ImportSurfaceCheck,
-    IsolationChainCheck,
     OrphanedTestFilesCheck,
     PackageJsonScriptsCheck,
     ProductYamlCheck,
     ProductYamlOwnersCheck,
+    SystemChecksCheck,
     _has_test_files,
     _is_noop_script,
-    _names_from_pattern,
     _parse_pytest_paths,
-    has_legacy_interface_leaks,
-    validate_facade_alternation,
-    validate_interface_blocks,
-    validate_tach_references,
-)
-from hogli_commands.product.isolation import (
-    MODEL_SURFACE_PREFIXES,
-    facade_carveout_modules,
-    facade_class_imports,
-    facade_model_crossings,
-    has_narrowed_turbo_inputs,
-    permanent_interface_modules,
-    routes_in_turbo_inputs,
-    uncovered_carveout_modules,
-    uncovered_permanent_modules,
-    unqualified_permanent_modules,
-    unwatched_garages,
-    unwatched_model_surface,
 )
 
 # ---------------------------------------------------------------------------
@@ -55,7 +33,7 @@ def _make_product(
     *,
     scripts: dict[str, str] | None = None,
     has_backend: bool = True,
-    isolated: bool = False,
+    strict: bool = False,
     test_files: list[str] | None = None,
     extra_dirs: list[str] | None = None,
 ) -> CheckContext:
@@ -67,7 +45,7 @@ def _make_product(
     if has_backend:
         backend_dir.mkdir()
 
-    if isolated:
+    if strict:
         (backend_dir / "facade").mkdir(parents=True, exist_ok=True)
         (backend_dir / "facade" / "contracts.py").write_text("")
         (backend_dir / "facade" / "api.py").write_text("def get_thing():\n    pass\n")
@@ -89,41 +67,9 @@ def _make_product(
         name="my_product",
         product_dir=product_dir,
         backend_dir=backend_dir,
-        is_isolated=isolated,
+        has_facade_contracts=strict,
         structure={},
-        detailed=False,
     )
-
-
-def _write_facade_product(
-    tmp_path: Path,
-    *,
-    name: str = "my_product",
-    facade_files: dict[str, str] | None = None,
-    sources: dict[str, str] | None = None,
-    turbo_inputs: list[str] | None = None,
-) -> tuple[Path, Path]:
-    """Build a product with a facade/ package plus arbitrary internal source files.
-
-    `facade_files` are written under backend/facade/; `sources` are backend-relative paths
-    (parents created), used both for the modules a facade re-exports from and for making a
-    garage directory exist. Returns (product_dir, backend_dir)."""
-    product_dir = tmp_path / name
-    backend_dir = product_dir / "backend"
-    facade = backend_dir / "facade"
-    facade.mkdir(parents=True)
-    (facade / "contracts.py").write_text("")
-    for fname, content in (facade_files or {}).items():
-        (facade / fname).write_text(content)
-    for rel, content in (sources or {}).items():
-        path = backend_dir / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-    if turbo_inputs is not None:
-        (product_dir / "turbo.json").write_text(
-            json.dumps({"tasks": {"backend:contract-check": {"inputs": turbo_inputs}}})
-        )
-    return product_dir, backend_dir
 
 
 check = PackageJsonScriptsCheck()
@@ -214,273 +160,11 @@ class TestPresenceChecks:
         result = check.run(ctx)
         assert not result.issues
 
-    def test_contract_check_required_for_isolated(self, tmp_path: Path) -> None:
-        ctx = _make_product(
-            tmp_path,
-            scripts={"backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short"},
-            isolated=True,
-            extra_dirs=["backend"],
-        )
-        result = check.run(ctx)
-        assert any("missing 'backend:contract-check'" in i for i in result.issues)
-
-    def test_contract_check_present_for_isolated_passes(self, tmp_path: Path) -> None:
-        ctx = _make_product(
-            tmp_path,
-            scripts={
-                "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short",
-                "backend:contract-check": "echo 'Contract files unchanged'",
-            },
-            isolated=True,
-            extra_dirs=["backend"],
-        )
-        result = check.run(ctx)
-        assert not result.issues
-
     def test_invalid_json_returns_issue(self, tmp_path: Path) -> None:
         ctx = _make_product(tmp_path, has_backend=True)
         (ctx.product_dir / "package.json").write_text("{invalid json")
         result = check.run(ctx)
         assert any("not valid JSON" in i for i in result.issues)
-
-
-# ---------------------------------------------------------------------------
-# Absence checks
-# ---------------------------------------------------------------------------
-
-
-class TestAbsenceChecks:
-    def test_contract_check_forbidden_for_non_isolated(self, tmp_path: Path) -> None:
-        """Non-isolated product with contract-check causes turbo-discover misclassification."""
-        ctx = _make_product(
-            tmp_path,
-            scripts={
-                "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short",
-                "backend:contract-check": "echo 'Contract files unchanged'",
-            },
-            isolated=False,
-            extra_dirs=["backend"],
-        )
-        result = check.run(ctx)
-        assert result.issues
-        assert any("turbo-discover" in i for i in result.issues)
-
-    def test_no_contract_check_for_non_isolated_passes(self, tmp_path: Path) -> None:
-        ctx = _make_product(
-            tmp_path,
-            scripts={"backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short"},
-            isolated=False,
-            extra_dirs=["backend"],
-        )
-        result = check.run(ctx)
-        assert not result.issues
-
-    def test_contract_check_forbidden_with_deferred_presentation_entries(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        """An isolated product still owing presentation-wave work can't opt into the skip."""
-        import hogli_commands.product.isolation as isolation_module
-
-        monkeypatch.setattr(isolation_module, "presentation_bypass_entries", lambda *_a, **_k: ["e1", "e2"])
-        ctx = _make_product(
-            tmp_path,
-            scripts={
-                "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short",
-                "backend:contract-check": "echo 'Contract files unchanged'",
-            },
-            isolated=True,
-            extra_dirs=["backend"],
-        )
-        result = check.run(ctx)
-        assert any("presentation-wave ignore_imports" in i for i in result.issues)
-        # and it must not nag the same product to *add* the script it can't have yet
-        assert not any("missing 'backend:contract-check'" in i for i in result.issues)
-
-
-# ---------------------------------------------------------------------------
-# Isolation chain: earned-but-not-turned-on enforcement
-# ---------------------------------------------------------------------------
-
-
-_NARROWED_TURBO = {
-    "extends": ["//"],
-    "tasks": {
-        "backend:contract-check": {
-            "inputs": ["backend/facade/**", "backend/presentation/**", "backend/migrations/**"],
-            "outputs": [],
-            "cache": True,
-        }
-    },
-}
-
-_NARROWED_TURBO_WITH_ROUTES = {
-    "extends": ["//"],
-    "tasks": {
-        "backend:contract-check": {
-            "inputs": ["backend/facade/**", "backend/presentation/**", "backend/routes.py", "backend/migrations/**"],
-            "outputs": [],
-            "cache": True,
-        }
-    },
-}
-
-chain_check = IsolationChainCheck()
-
-
-_WITH_SCRIPT = {
-    "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short",
-    "backend:contract-check": "echo 'Contract files unchanged'",
-}
-
-
-def _seal_externally(monkeypatch: pytest.MonkeyPatch) -> None:
-    # The tmp fixture product isn't declared in the repo's real tach.toml/pyproject.toml,
-    # so force compute_isolation_status to see an externally sealed, internally clean product.
-    import hogli_commands.product.isolation as isolation_module
-
-    monkeypatch.setattr(isolation_module, "has_tach_interface", lambda *_a, **_k: True)
-    monkeypatch.setattr(isolation_module, "has_legacy_interface_leaks", lambda *_a, **_k: False)
-    monkeypatch.setattr(isolation_module, "presentation_bypass_entries", lambda *_a, **_k: [])
-
-
-class TestIsolationChainTurnOn:
-    def test_eligible_with_script_but_no_narrowed_turbo_fails(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        result = chain_check.run(ctx)
-        assert any("inert" in i for i in result.issues)
-        assert result.file == "products/my_product/turbo.json"
-
-    def test_eligible_with_narrowed_turbo_passes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.product_dir / "turbo.json").write_text(json.dumps(_NARROWED_TURBO))
-        result = chain_check.run(ctx)
-        assert not result.issues
-
-    def test_eligible_without_script_is_not_nagged_to_narrow_turbo(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Eligible + sealed but the contract-check script isn't added yet: PackageJsonScriptsCheck
-        # owns nagging for the script, so IsolationChainCheck must not raise the turn-on issue
-        # (which would falsely claim the product "carries 'backend:contract-check'").
-        _seal_externally(monkeypatch)
-        ctx = _make_product(
-            tmp_path,
-            scripts={"backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short"},
-            isolated=True,
-        )
-        result = chain_check.run(ctx)
-        assert not any("inert" in i for i in result.issues)
-
-    def test_not_externally_sealed_does_not_demand_turbo(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Without the tach interface the product isn't externally sealed — TachCheck owns that
-        # failure, so the chain check must not pile on a turbo-narrowing demand.
-        import hogli_commands.product.isolation as isolation_module
-
-        monkeypatch.setattr(isolation_module, "has_tach_interface", lambda *_a, **_k: False)
-        monkeypatch.setattr(isolation_module, "has_legacy_interface_leaks", lambda *_a, **_k: False)
-        monkeypatch.setattr(isolation_module, "presentation_bypass_entries", lambda *_a, **_k: [])
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        result = chain_check.run(ctx)
-        assert not any("inert" in i for i in result.issues)
-
-
-class TestIsolationChainRoutes:
-    def test_narrowed_with_routes_not_in_inputs_fails(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.backend_dir / "routes.py").write_text("")
-        (ctx.product_dir / "turbo.json").write_text(json.dumps(_NARROWED_TURBO))
-        result = chain_check.run(ctx)
-        assert any("routes.py" in i for i in result.issues)
-        assert result.file == "products/my_product/turbo.json"
-
-    def test_narrowed_with_routes_in_inputs_passes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.backend_dir / "routes.py").write_text("")
-        (ctx.product_dir / "turbo.json").write_text(json.dumps(_NARROWED_TURBO_WITH_ROUTES))
-        result = chain_check.run(ctx)
-        assert not result.issues
-
-    def test_narrowed_with_routes_package_dir_not_in_inputs_fails(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # routes/ as a package directory (not a routes.py file) is the other form has_routes_module
-        # accepts — it must be demanded in the inputs the same way.
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.backend_dir / "routes").mkdir()
-        (ctx.product_dir / "turbo.json").write_text(json.dumps(_NARROWED_TURBO))
-        result = chain_check.run(ctx)
-        # the message must point at the package glob, not backend/routes.py
-        assert any("backend/routes/**" in i for i in result.issues)
-
-    def test_narrowed_without_routes_module_is_not_demanded(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # No routes.py at all — nothing to watch, so the routes demand must not fire.
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.product_dir / "turbo.json").write_text(json.dumps(_NARROWED_TURBO))
-        result = chain_check.run(ctx)
-        assert not any("routes.py" in i for i in result.issues)
-
-    def test_unnarrowed_with_routes_is_not_demanded(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        # Not narrowed (no turbo.json) — contract-check still watches all of backend/, so routes.py
-        # is already covered and the routes demand must not fire.
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.backend_dir / "routes.py").write_text("")
-        result = chain_check.run(ctx)
-        assert not any("routes.py" in i for i in result.issues)
-
-
-class TestNarrowedTurboDetection:
-    @pytest.mark.parametrize(
-        "inputs, expected",
-        [
-            (["backend/facade/**", "backend/presentation/**"], True),
-            (["backend/facade/**", "backend/presentation/**", "backend/routes.py"], True),
-            (["backend/presentation/**"], True),
-            (["backend/facade/**", "!backend/facade/**/__pycache__/**"], True),
-            # a broad glob alongside a surface glob keeps the skip inert — must not count as narrowed
-            (["backend/**", "backend/facade/**"], False),
-            (["backend/**"], False),
-            (["**/*.py"], False),
-            ([], False),
-            # near-misses must not pass as surface (anchored on the path separator)
-            (["backend/facade_legacy/**"], False),
-            (["backend/routesmap/**"], False),
-            # a routes input whose path merely contains "presentation" is not a facade/presentation surface
-            (["backend/routes/presentation_router.py"], False),
-        ],
-    )
-    def test_has_narrowed_turbo_inputs(self, tmp_path: Path, inputs: list[str], expected: bool) -> None:
-        (tmp_path / "turbo.json").write_text(json.dumps({"tasks": {"backend:contract-check": {"inputs": inputs}}}))
-        assert has_narrowed_turbo_inputs(tmp_path) is expected
-
-
-class TestRoutesInTurboInputs:
-    @pytest.mark.parametrize(
-        "inputs, expected",
-        [
-            (["backend/facade/**", "backend/routes.py"], True),
-            (["backend/routes/**"], True),
-            (["backend/facade/**", "backend/presentation/**"], False),
-            # 'routes' substring in an unrelated glob must NOT count as watching the routes module
-            (["backend/presentation/routes_views.py"], False),
-            (["backend/logic/routes_helpers/**"], False),
-            # a negated routes exclusion must NOT count as watched
-            (["backend/facade/**", "!backend/routes.py"], False),
-        ],
-    )
-    def test_routes_in_turbo_inputs(self, tmp_path: Path, inputs: list[str], expected: bool) -> None:
-        (tmp_path / "turbo.json").write_text(json.dumps({"tasks": {"backend:contract-check": {"inputs": inputs}}}))
-        assert routes_in_turbo_inputs(tmp_path) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -602,11 +286,8 @@ class TestCombinedScenarios:
     def test_fully_valid_isolated_product(self, tmp_path: Path) -> None:
         ctx = _make_product(
             tmp_path,
-            scripts={
-                "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/tests -v --tb=short",
-                "backend:contract-check": "echo 'Contract files unchanged'",
-            },
-            isolated=True,
+            scripts={"backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/tests -v --tb=short"},
+            strict=True,
             test_files=["tests/test_api.py"],
         )
         result = check.run(ctx)
@@ -617,7 +298,7 @@ class TestCombinedScenarios:
         ctx = _make_product(
             tmp_path,
             scripts={"backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short"},
-            isolated=False,
+            strict=False,
             extra_dirs=["backend"],
         )
         result = check.run(ctx)
@@ -629,268 +310,43 @@ class TestCombinedScenarios:
         ctx = _make_product(
             tmp_path,
             scripts={
-                "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/nonexistent -v --tb=short || true",
-                "backend:contract-check": "echo 'Contract files unchanged'",
+                "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/nonexistent -v --tb=short || true"
             },
-            isolated=False,
+            strict=False,
         )
         result = check.run(ctx)
-        # Should report: contract-check forbidden, || true, nonexistent path
-        assert len(result.issues) >= 3
+        # Should report: || true, nonexistent path
+        assert len(result.issues) >= 2
 
 
 # ---------------------------------------------------------------------------
-# has_legacy_interface_leaks
+# ContractCheckTaskCheck
 # ---------------------------------------------------------------------------
 
-_TACH_SAMPLE = """\
-[[modules]]
-path = "products.visual_review"
-depends_on = ["posthog"]
-layer = "modules"
 
-[[modules]]
-path = "products.experiments"
-depends_on = ["ee", "posthog"]
-layer = "modules"
-
-[[modules]]
-path = "products.mcp_store"
-depends_on = ["ee", "posthog"]
-layer = "modules"
-
-# Facade + views: canonical public surface
-[[interfaces]]
-expose = [
-    "backend\\.facade.*",
-    "backend\\.presentation\\.views.*",
-]
-from = [
-    "products\\.(experiments|mcp_store|visual_review)",
-]
-
-# Legacy leaks — experiments
-[[interfaces]]
-expose = [
-    "backend\\.models.*",
-    "stats\\..*",
-]
-from = [
-    "products.experiments",
-]
-
-# Legacy leaks — mcp_store
-[[interfaces]]
-expose = [
-    "backend\\.models.*",
-    "backend\\.oauth.*",
-]
-from = [
-    "products.mcp_store",
-]
-"""
-
-
-class TestLegacyInterfaceLeaks:
+class TestContractCheckTaskCheck:
     @pytest.mark.parametrize(
-        "module_path, expected",
+        "files,leftover",
         [
-            ("products.visual_review", False),
-            ("products.experiments", True),
-            ("products.mcp_store", True),
-            ("products.nonexistent", False),
+            ({"package.json": '{"scripts": {"backend:contract-check": "true"}}'}, "package.json"),
+            ({"turbo.json": '{"tasks": {"backend:contract-check": {"inputs": []}}}'}, "turbo.json"),
+            ({"package.json": '{"scripts": {"backend:test": "pytest"}}', "turbo.json": '{"tasks": {}}'}, None),
         ],
     )
-    def test_detection(self, module_path: str, expected: bool) -> None:
-        assert has_legacy_interface_leaks(_TACH_SAMPLE, module_path) == expected
-
-    def test_empty_tach(self) -> None:
-        assert has_legacy_interface_leaks("", "products.anything") is False
-
-    def test_only_facade_block(self) -> None:
-        tach = """\
-[[interfaces]]
-expose = [
-    "backend\\.facade.*",
-    "backend\\.presentation\\.views.*",
-]
-from = [
-    "products.clean_product",
-]
-"""
-        assert has_legacy_interface_leaks(tach, "products.clean_product") is False
-
-    def test_regex_from_does_not_false_positive(self) -> None:
-        assert has_legacy_interface_leaks(_TACH_SAMPLE, "products.mcp") is False
-
-
-# ---------------------------------------------------------------------------
-# permanent-interface marker
-# ---------------------------------------------------------------------------
-
-_TACH_PERMANENT = """\
-# Facade + views: canonical public surface
-[[interfaces]]
-expose = [
-    "backend\\.facade.*",
-    "backend\\.presentation\\.views.*",
-]
-from = [
-    "products\\.(error_tracking|experiments)",
-]
-
-# isolation:permanent-interface
-# error_tracking exposes its ClickHouse DDL to core's schema registry + frozen migrations.
-[[interfaces]]
-expose = [
-    "backend\\.embedding.*",
-    "backend\\.indexed_embedding.*",
-    "backend\\.sql.*",
-]
-from = [
-    "products.error_tracking",
-]
-
-# Legacy leaks — experiments (unmarked, a real leak)
-[[interfaces]]
-expose = [
-    "backend\\.models.*",
-]
-from = [
-    "products.experiments",
-]
-"""
-
-
-class TestPermanentInterface:
-    def test_marked_block_is_not_a_leak(self) -> None:
-        # The DDL exposure carries the marker, so it must not hold the external seal open.
-        assert has_legacy_interface_leaks(_TACH_PERMANENT, "products.error_tracking") is False
-
-    def test_unmarked_block_is_still_a_leak(self) -> None:
-        # The experiments block exposes internals with no marker — a genuine leak.
-        assert has_legacy_interface_leaks(_TACH_PERMANENT, "products.experiments") is True
-
-    def test_marker_does_not_leak_across_blocks(self) -> None:
-        # The marker sits above the error_tracking block; the previous block's body separates
-        # it from the facade block, so the facade block is not mistaken for permanent (and the
-        # experiments leak below stays a leak — already covered above).
-        assert permanent_interface_modules(_TACH_PERMANENT, "products.experiments") == set()
-
-    def test_exposed_modules_returned(self) -> None:
-        assert permanent_interface_modules(_TACH_PERMANENT, "products.error_tracking") == {
-            "backend.embedding",
-            "backend.indexed_embedding",
-            "backend.sql",
-        }
-
-    def test_unmarked_exposure_is_not_permanent(self) -> None:
-        assert permanent_interface_modules(_TACH_SAMPLE, "products.experiments") == set()
-
-    @pytest.mark.parametrize(
-        "inputs, expected",
-        [
-            # the three DDL modules + facade satisfy the extended-surface narrowing
-            (["backend/facade/**", "backend/sql.py", "backend/embedding.py", "backend/indexed_embedding.py"], True),
-            # facade alone still narrows (permanent modules are allowed, not required, here)
-            (["backend/facade/**"], True),
-            # a broad glob alongside still keeps the skip inert
-            (["backend/**", "backend/sql.py"], False),
-            # a permanent module without any facade/presentation glob is not a real surface
-            (["backend/sql.py"], False),
-        ],
-    )
-    def test_permanent_modules_count_as_extended_surface(
-        self, tmp_path: Path, inputs: list[str], expected: bool
-    ) -> None:
-        (tmp_path / "turbo.json").write_text(json.dumps({"tasks": {"backend:contract-check": {"inputs": inputs}}}))
-        permanent = frozenset({"backend.sql", "backend.embedding", "backend.indexed_embedding"})
-        assert has_narrowed_turbo_inputs(tmp_path, permanent) is expected
-
-    def test_uncovered_permanent_modules_detected(self, tmp_path: Path) -> None:
-        (tmp_path / "turbo.json").write_text(
-            json.dumps({"tasks": {"backend:contract-check": {"inputs": ["backend/facade/**", "backend/sql.py"]}}})
+    def test_names_a_leftover_task(self, tmp_path: Path, files: dict[str, str], leftover: str | None) -> None:
+        product_dir = tmp_path / "test_product"
+        product_dir.mkdir()
+        for name, text in files.items():
+            (product_dir / name).write_text(text)
+        ctx = CheckContext(
+            name="test_product",
+            product_dir=product_dir,
+            backend_dir=product_dir / "backend",
+            has_facade_contracts=False,
+            structure={},
         )
-        permanent = frozenset({"backend.sql", "backend.embedding", "backend.indexed_embedding"})
-        assert uncovered_permanent_modules(tmp_path, permanent) == {"backend.embedding", "backend.indexed_embedding"}
-
-    def test_all_permanent_modules_covered(self, tmp_path: Path) -> None:
-        (tmp_path / "turbo.json").write_text(
-            json.dumps(
-                {
-                    "tasks": {
-                        "backend:contract-check": {
-                            "inputs": ["backend/facade/**", "backend/sql.py", "backend/embedding.py"]
-                        }
-                    }
-                }
-            )
-        )
-        assert uncovered_permanent_modules(tmp_path, frozenset({"backend.sql", "backend.embedding"})) == set()
-
-
-def _make_ddl_repo(tmp_path: Path, *, migration_body: str = "", schema_body: str = "") -> Path:
-    migrations = tmp_path / "posthog" / "clickhouse" / "migrations"
-    migrations.mkdir(parents=True)
-    (migrations / "0001_x.py").write_text(migration_body)
-    (tmp_path / "posthog" / "clickhouse" / "schema.py").write_text(schema_body)
-    return tmp_path
-
-
-class TestPermanentInterfaceQualification:
-    @pytest.mark.parametrize(
-        "migration_body, schema_body, marked, expected",
-        [
-            # DDL module imported by a frozen migration qualifies.
-            ("from products.foo.backend.sql import CREATE_X", "", {"backend.sql"}, set()),
-            # A reference from the schema registry alone qualifies too.
-            ("", "from products.foo.backend.sql import CREATE_X", {"backend.sql"}, set()),
-            # A submodule import still counts as a reference to the root.
-            ("from products.foo.backend.sql.tables import CREATE_X", "", {"backend.sql"}, set()),
-            # The abuse case: an internal marked permanent with no DDL consumer is flagged.
-            ("", "", {"backend.models"}, {"backend.models"}),
-            # Word boundary: backend.sql_extra must not qualify backend.sql.
-            ("from products.foo.backend.sql_extra import CREATE_X", "", {"backend.sql"}, {"backend.sql"}),
-            # Leaf import form counts as a reference.
-            ("from products.foo.backend import sql", "", {"backend.sql"}, set()),
-            # An unrelated leaf-name token on a later line must not qualify the module.
-            ("from products.foo.backend import models\nsql = 1", "", {"backend.sql"}, {"backend.sql"}),
-            # A path mentioned only in a comment must not qualify — imports come from the AST.
-            ("# depends on products.foo.backend.models\nimport datetime", "", {"backend.models"}, {"backend.models"}),
-            # Same for a string literal (e.g. DDL text or a log message naming the module).
-            ('TABLE_SQL = "see products.foo.backend.models"', "", {"backend.models"}, {"backend.models"}),
-        ],
-    )
-    def test_qualification(
-        self, tmp_path: Path, migration_body: str, schema_body: str, marked: set[str], expected: set[str]
-    ) -> None:
-        repo_root = _make_ddl_repo(tmp_path, migration_body=migration_body, schema_body=schema_body)
-        assert unqualified_permanent_modules("products.foo", frozenset(marked), repo_root=repo_root) == expected
-
-    def test_exempt_product_skips_qualification(self, tmp_path: Path) -> None:
-        # warehouse_sources' marker is justified by a non-DDL channel; dropping the exemption
-        # would turn product:lint --all red for it.
-        repo_root = _make_ddl_repo(tmp_path)
-        assert (
-            unqualified_permanent_modules(
-                "products.warehouse_sources", frozenset({"backend.models"}), repo_root=repo_root
-            )
-            == set()
-        )
-
-    def test_unqualified_exposure_blocks_isolation_chain(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        # A marked module that no migration/schema-registry imports must hard-block, and the issue
-        # must point at tach.toml where the bogus marker lives.
-        _seal_externally(monkeypatch)
-        import hogli_commands.product.isolation as isolation_module
-
-        monkeypatch.setattr(isolation_module, "permanent_interface_modules", lambda *_a, **_k: {"backend.models"})
-        # Controlled corpus — don't let the assertion depend on the real repo's migrations.
-        monkeypatch.setattr(isolation_module, "_clickhouse_ddl_imports", lambda _root: frozenset())
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        result = chain_check.run(ctx)
-        assert any("don't qualify as a permanent interface" in i for i in result.issues)
-        assert result.file == "tach.toml"
+        issues = ContractCheckTaskCheck().run(ctx).issues
+        assert [issue.split(" ", 1)[0] for issue in issues] == ([leftover] if leftover else [])
 
 
 # ---------------------------------------------------------------------------
@@ -912,9 +368,8 @@ def _make_yaml_ctx(tmp_path: Path, yaml_content: str | None = None) -> CheckCont
         name="test_product",
         product_dir=product_dir,
         backend_dir=backend_dir,
-        is_isolated=False,
+        has_facade_contracts=False,
         structure={},
-        detailed=False,
     )
 
 
@@ -964,6 +419,12 @@ class TestProductYamlCheck:
         result = yaml_check.run(ctx)
         assert any("missing 'name'" in i for i in result.issues)
 
+    @pytest.mark.parametrize("value,valid", [("true", True), ("false", True), ("'true'", False), ("yes please", False)])
+    def test_sensitive_must_be_boolean(self, tmp_path: Path, value: str, valid: bool) -> None:
+        ctx = _make_yaml_ctx(tmp_path, f"name: My product\nowners:\n  - team-foo\nsensitive: {value}\n")
+        result = yaml_check.run(ctx)
+        assert (not result.issues) is valid, result.issues
+
 
 class TestProductYamlOwnersCheck:
     def test_skip_when_no_owners(self, tmp_path: Path) -> None:
@@ -978,25 +439,19 @@ class TestProductYamlOwnersCheck:
 
     def test_invalid_slug_reported(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ctx = _make_yaml_ctx(tmp_path, "name: My product\nowners:\n  - team-nonexistent\n")
-        monkeypatch.setattr(gh_module, "_fetch_attempted", True)
-        monkeypatch.setattr(gh_module, "_team_slugs", {"team-real"})
-        monkeypatch.setattr(gh_module, "_fetch_err", "")
+        monkeypatch.setattr(gh_module, "get_team_slugs", lambda: ({"team-real"}, ""))
         result = owners_check.run(ctx)
         assert any("team-nonexistent" in i for i in result.issues)
 
     def test_valid_slug_passes(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ctx = _make_yaml_ctx(tmp_path, "name: My product\nowners:\n  - team-real\n")
-        monkeypatch.setattr(gh_module, "_fetch_attempted", True)
-        monkeypatch.setattr(gh_module, "_team_slugs", {"team-real"})
-        monkeypatch.setattr(gh_module, "_fetch_err", "")
+        monkeypatch.setattr(gh_module, "get_team_slugs", lambda: ({"team-real"}, ""))
         result = owners_check.run(ctx)
         assert not result.issues
 
     def test_gh_unavailable_is_error(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ctx = _make_yaml_ctx(tmp_path, "name: My product\nowners:\n  - team-foo\n")
-        monkeypatch.setattr(gh_module, "_fetch_attempted", True)
-        monkeypatch.setattr(gh_module, "_team_slugs", None)
-        monkeypatch.setattr(gh_module, "_fetch_err", "gh CLI not found")
+        monkeypatch.setattr(gh_module, "get_team_slugs", lambda: (None, "gh CLI not found"))
         result = owners_check.run(ctx)
         assert result.issues
         assert any("gh CLI" in i for i in result.issues)
@@ -1037,77 +492,9 @@ def _make_backend(tmp_path: Path, files: list[str]) -> CheckContext:
         name="p",
         product_dir=product_dir,
         backend_dir=backend,
-        is_isolated=False,
+        has_facade_contracts=False,
         structure=_CONFLICT_STRUCTURE,
-        detailed=False,
     )
-
-
-class TestImportSurfaceCheck:
-    """The AST twin of the two import-linter contracts. Its reason to exist is the namespace
-    package: grimp cannot see a module under a directory without __init__.py, so a routed
-    view there passes the contract vacuously. None of the fixtures below carry a marker."""
-
-    def _ctx(
-        self, tmp_path: Path, files: dict[str, str], monkeypatch: pytest.MonkeyPatch, ignored=None
-    ) -> CheckContext:
-        ctx = _make_backend(tmp_path, list(files))
-        for path, content in files.items():
-            (ctx.backend_dir / path).write_text(content)
-        monkeypatch.setattr(checks_module, "ignored_import_edges", lambda: set(ignored or ()))
-        return ctx
-
-    @pytest.mark.parametrize(
-        "files, expected",
-        [
-            pytest.param(
-                {"routes.py": "from products.p.backend.presentation.views import V\n", "presentation/views.py": ""},
-                0,
-                id="routes_from_presentation",
-            ),
-            pytest.param(
-                {"routes.py": "from products.p.backend.services.views import V\n", "services/views.py": ""},
-                1,
-                id="routes_from_unmarked_package",
-            ),
-            pytest.param(
-                {"routes.py": "import products.p.backend.api as api\n", "api/__init__.py": ""},
-                1,
-                id="routes_plain_import",
-            ),
-            pytest.param(
-                {"presentation/views.py": "from products.p.backend.facade.api import f\n", "facade/api.py": ""},
-                0,
-                id="presentation_from_facade",
-            ),
-            pytest.param(
-                {"presentation/views.py": "from products.p.backend.services import thing\n", "services/thing.py": ""},
-                1,
-                id="presentation_from_unmarked_package",
-            ),
-            pytest.param(
-                {"presentation/views.py": "from products.p.backend import models\n", "models.py": ""},
-                1,
-                id="presentation_from_backend_root",
-            ),
-            pytest.param(
-                {"presentation/views.py": "from products.other.backend.models import M\n"},
-                0,
-                id="cross_product_is_tachs_job",
-            ),
-        ],
-    )
-    def test_surface(
-        self, tmp_path: Path, files: dict[str, str], expected: int, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        result = ImportSurfaceCheck().run(self._ctx(tmp_path, files, monkeypatch))
-        assert len(result.issues) == expected
-
-    def test_deferral_in_pyproject_is_honored(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        files = {"routes.py": "from products.p.backend.api import V\n", "api/__init__.py": ""}
-        edge = "products.p.backend.routes -> products.p.backend.api"
-        ctx = self._ctx(tmp_path, files, monkeypatch, ignored={edge})
-        assert ImportSurfaceCheck().run(ctx).issues == []
 
 
 class TestFileFolderConflictsCheck:
@@ -1118,9 +505,8 @@ class TestFileFolderConflictsCheck:
             name="p",
             product_dir=product_dir,
             backend_dir=product_dir / "backend",
-            is_isolated=False,
+            has_facade_contracts=False,
             structure=_CONFLICT_STRUCTURE,
-            detailed=False,
         )
         assert conflict_check.run(ctx).skip is True
 
@@ -1159,275 +545,6 @@ class TestFileFolderConflictsCheck:
 
 
 # ---------------------------------------------------------------------------
-# validate_facade_alternation — global tach.toml check
-# ---------------------------------------------------------------------------
-
-
-def _mkproduct(products_dir: Path, name: str, *, isolated: bool) -> None:
-    p = products_dir / name
-    (p / "backend").mkdir(parents=True)
-    (p / "__init__.py").write_text("")
-    (p / "backend" / "__init__.py").write_text("")
-    if isolated:
-        (p / "backend" / "facade").mkdir()
-        (p / "backend" / "facade" / "contracts.py").write_text("")
-
-
-_CANONICAL_BLOCK = """\
-[[interfaces]]
-expose = [
-    "backend\\\\.facade.*",
-    "backend\\\\.presentation\\\\.views.*",
-]
-from = [
-    "products\\\\.(alpha|beta)",
-]
-"""
-
-
-_LEGACY_ONLY_TACH = """\
-[[interfaces]]
-expose = ["backend\\\\.models.*"]
-from = ["products.alpha"]
-"""
-
-# Real tach.toml on disk uses literal `\\.` (two backslashes + dot).
-# `_CANONICAL_BLOCK` already encodes that form via escaped backslashes in
-# the Python source — `\\\\` in source is two literal backslashes at runtime.
-# This row uses a non-alternation single-name `from` so the parametrized
-# test additionally exercises that branch of `_names_from_pattern`.
-_CANONICAL_SINGLE_NAME_TACH = (
-    "[[interfaces]]\n"
-    'expose = [\n    "backend\\\\.facade.*",\n    "backend\\\\.presentation\\\\.views.*",\n]\n'
-    'from = [\n    "products\\\\.alpha",\n]\n'
-)
-
-
-class TestValidateFacadeAlternation:
-    @pytest.mark.parametrize(
-        "products, tach, expected_substrings",
-        [
-            # Empty tach — nothing to validate.
-            ([], "", []),
-            # Only a legacy-leak block — TachCheck handles per-product, this
-            # validator stays quiet.
-            ([("alpha", True)], _LEGACY_ONLY_TACH, []),
-            # Clean alternation: every listed product exists and is isolated.
-            ([("alpha", True), ("beta", True)], _CANONICAL_BLOCK, []),
-            # Stale entry: product listed but not on disk.
-            ([("alpha", True)], _CANONICAL_BLOCK, [("beta", "does not exist")]),
-            # Stale entry: product on disk but missing contracts.py.
-            (
-                [("alpha", True), ("beta", False)],
-                _CANONICAL_BLOCK,
-                [("beta", "contracts.py")],
-            ),
-            # On-disk single-name `from` (no alternation) parses.
-            ([("alpha", True)], _CANONICAL_SINGLE_NAME_TACH, []),
-            # Non-listed isolated products are tolerated — having
-            # facade/contracts.py is just scaffolding, not a commitment to
-            # canonical exposure.
-            (
-                [("alpha", True), ("beta", True), ("gamma", True)],
-                _CANONICAL_BLOCK,
-                [],
-            ),
-        ],
-        ids=[
-            "empty_tach",
-            "legacy_only_block_silent",
-            "clean_alternation",
-            "stale_entry_missing_on_disk",
-            "stale_entry_not_isolated",
-            "on_disk_single_name_form_parses",
-            "isolated_but_not_in_alternation_is_tolerated",
-        ],
-    )
-    def test_validate(
-        self,
-        tmp_path: Path,
-        products: list[tuple[str, bool]],
-        tach: str,
-        expected_substrings: list[tuple[str, ...]],
-    ) -> None:
-        for name, isolated in products:
-            _mkproduct(tmp_path, name, isolated=isolated)
-        issues = validate_facade_alternation(tach, tmp_path)
-        if not expected_substrings:
-            assert issues == []
-            return
-        for substrings in expected_substrings:
-            assert any(all(s in issue for s in substrings) for issue in issues), (
-                f"no issue matched all of {substrings!r}; got {issues!r}"
-            )
-
-
-class TestNamesFromPattern:
-    @pytest.mark.parametrize(
-        "pattern, expected",
-        [
-            ("products.experiments", {"experiments"}),
-            ("products\\.experiments", {"experiments"}),
-            ("products\\\\.experiments", {"experiments"}),
-            ("products\\.(a|b|c)", {"a", "b", "c"}),
-            ("products\\\\.(a|b|c)", {"a", "b", "c"}),
-            ("products\\.(experiments|mcp_store|tracing)", {"experiments", "mcp_store", "tracing"}),
-            ("posthog.api", set()),
-            ("products.something.deeper", set()),
-            ("", set()),
-        ],
-    )
-    def test_extraction(self, pattern: str, expected: set[str]) -> None:
-        assert _names_from_pattern(pattern) == expected
-
-
-# ---------------------------------------------------------------------------
-# validate_interface_blocks — per-block structural checks
-# ---------------------------------------------------------------------------
-
-
-def _iface(expose: list[str], frm: str = "products.x") -> str:
-    expose_str = ", ".join(f'"{e}"' for e in expose)
-    return f'[[interfaces]]\nexpose = [{expose_str}]\nfrom = ["{frm}"]\n'
-
-
-class TestValidateInterfaceBlocks:
-    @pytest.mark.parametrize(
-        "expose, expected_issue",
-        [
-            # Pure facade — clean.
-            (["backend\\\\.facade.*", "backend\\\\.presentation\\\\.views.*"], None),
-            # Pure legacy — clean.
-            (["backend\\\\.models.*", "backend\\\\.logic.*"], None),
-            # Mixed facade + internal — error.
-            (
-                ["backend\\\\.facade.*", "backend\\\\.models.*"],
-                "mixes facade/presentation",
-            ),
-            # Mixed presentation + internal — error.
-            (
-                ["backend\\\\.presentation\\\\.views.*", "backend\\\\.logic.*"],
-                "mixes facade/presentation",
-            ),
-            # Overly broad: backend.* (raw).
-            (["backend.*"], "overly broad"),
-            # Overly broad: backend\\..*  (tach regex form).
-            (["backend\\\\..*"], "overly broad"),
-            # Overly broad: backend.** (globstar).
-            (["backend\\\\.**"], "overly broad"),
-            # Specific submodule — not broad.
-            (["backend\\\\.models.*"], None),
-            # Facade + routes — routes is public surface, not a mix.
-            (["backend\\\\.facade.*", "backend\\\\.routes.*"], None),
-        ],
-        ids=[
-            "pure_facade",
-            "pure_legacy",
-            "mixed_facade_internal",
-            "mixed_presentation_internal",
-            "broad_raw",
-            "broad_tach_regex",
-            "broad_globstar",
-            "specific_submodule",
-            "facade_plus_routes",
-        ],
-    )
-    def test_blocks(self, expose: list[str], expected_issue: str | None) -> None:
-        tach = _iface(expose)
-        issues = validate_interface_blocks(tach)
-        if expected_issue is None:
-            assert issues == [], f"unexpected issues: {issues}"
-        else:
-            assert any(expected_issue in i for i in issues), (
-                f"expected substring {expected_issue!r} in issues; got {issues!r}"
-            )
-
-
-# ---------------------------------------------------------------------------
-# validate_tach_references — referential integrity
-# ---------------------------------------------------------------------------
-
-
-class TestValidateTachReferences:
-    @pytest.mark.parametrize(
-        "tach, expected_substrings",
-        [
-            # Clean: interface references existing module.
-            (
-                '[[modules]]\npath = "products.alpha"\ndepends_on = []\n\n'
-                '[[interfaces]]\nexpose = ["backend\\\\.models.*"]\nfrom = ["products.alpha"]\n',
-                [],
-            ),
-            # Dangling interface: references nonexistent module.
-            (
-                '[[modules]]\npath = "products.alpha"\ndepends_on = []\n\n'
-                '[[interfaces]]\nexpose = ["backend\\\\.models.*"]\nfrom = ["products.ghost"]\n',
-                [("products.ghost", "dangling interface")],
-            ),
-            # Dangling depends_on.
-            (
-                '[[modules]]\npath = "products.alpha"\ndepends_on = ["products.ghost"]\n',
-                [("products.ghost", "dangling dependency")],
-            ),
-            # Clean depends_on.
-            (
-                '[[modules]]\npath = "products.alpha"\ndepends_on = []\n\n'
-                '[[modules]]\npath = "products.beta"\ndepends_on = ["products.alpha"]\n',
-                [],
-            ),
-            # Both dangling.
-            (
-                '[[modules]]\npath = "products.a"\ndepends_on = ["products.missing_dep"]\n\n'
-                '[[interfaces]]\nexpose = ["backend\\\\.x.*"]\nfrom = ["products.missing_iface"]\n',
-                [("missing_dep", "dangling dependency"), ("missing_iface", "dangling interface")],
-            ),
-        ],
-        ids=[
-            "clean_interface",
-            "dangling_interface",
-            "dangling_depends_on",
-            "clean_depends_on",
-            "both_dangling",
-        ],
-    )
-    def test_references(self, tach: str, expected_substrings: list[tuple[str, str]]) -> None:
-        issues = validate_tach_references(tach)
-        if not expected_substrings:
-            assert issues == []
-            return
-        for substrings in expected_substrings:
-            assert any(all(s in issue for s in substrings) for issue in issues), (
-                f"no issue matched all of {substrings!r}; got {issues!r}"
-            )
-
-
-# ---------------------------------------------------------------------------
-# validate_facade_alternation — alphabetical sort check
-# ---------------------------------------------------------------------------
-
-
-class TestAlternationSorting:
-    def test_sorted_passes(self, tmp_path: Path) -> None:
-        _mkproduct(tmp_path, "alpha", isolated=True)
-        _mkproduct(tmp_path, "beta", isolated=True)
-        tach = _iface(
-            ["backend\\\\.facade.*", "backend\\\\.presentation\\\\.views.*"],
-            "products\\\\.(alpha|beta)",
-        )
-        assert validate_facade_alternation(tach, tmp_path) == []
-
-    def test_unsorted_fails(self, tmp_path: Path) -> None:
-        _mkproduct(tmp_path, "alpha", isolated=True)
-        _mkproduct(tmp_path, "beta", isolated=True)
-        tach = _iface(
-            ["backend\\\\.facade.*", "backend\\\\.presentation\\\\.views.*"],
-            "products\\\\.(beta|alpha)",
-        )
-        issues = validate_facade_alternation(tach, tmp_path)
-        assert any("not sorted" in i for i in issues)
-
-
-# ---------------------------------------------------------------------------
 # OrphanedTestFilesCheck — ensures every product test file is reachable by
 # either backend:test or a known external runner.
 # ---------------------------------------------------------------------------
@@ -1449,9 +566,8 @@ class TestOrphanedTestFilesCheck:
             name=name,
             product_dir=product_dir,
             backend_dir=backend_dir,
-            is_isolated=False,
+            has_facade_contracts=False,
             structure={},
-            detailed=False,
         )
 
     def test_skip_when_no_test_files(self, tmp_path: Path) -> None:
@@ -1533,482 +649,11 @@ class TestOrphanedTestFilesCheck:
         assert any("backend/temporal/tests/test_workflow.py" in i for i in result.issues)
 
 
-_IGNORE_IMPORTS_PYPROJECT = """
-[tool.importlinter]
-root_packages = ["products"]
-
-[[tool.importlinter.contracts]]
-name = "presentation must use facade"
-type = "forbidden"
-source_modules = ["products.*.backend.presentation"]
-forbidden_modules = ["products.*.backend"]
-ignore_imports = [
-    "products.**.backend.presentation.** -> products.**.backend.facade.**",
-    "products.logs.backend.presentation.views.api -> products.logs.backend.runner",
-    "products.logs.backend.presentation.views.alerts_api -> products.logs.backend.models",
-    "products.tracing.backend.presentation.views -> products.tracing.backend.logic",
-]
-
-[[tool.importlinter.contracts]]
-name = "routes must only import presentation"
-type = "forbidden"
-source_modules = ["products.*.backend.routes"]
-forbidden_modules = ["products.*.backend"]
-ignore_imports = [
-    "products.**.backend.routes -> products.**.backend.presentation.**",
-    "products.tracing.backend.routes -> products.tracing.backend.api",
-]
-"""
-
-
-@pytest.mark.parametrize(
-    "name,expected",
-    [
-        ("logs", 2),
-        ("tracing", 2),  # one presentation bypass + one routes -> backend/api/ deferral
-        ("wizard", 0),
-    ],
-)
-def test_presentation_bypass_entries(name: str, expected: int) -> None:
-    from hogli_commands.product.isolation import presentation_bypass_entries
-
-    assert len(presentation_bypass_entries(name, _IGNORE_IMPORTS_PYPROJECT)) == expected
-
-
-def test_presentation_bypass_entries_handles_broken_toml() -> None:
-    from hogli_commands.product.isolation import presentation_bypass_entries
-
-    assert presentation_bypass_entries("logs", "not = [valid") == []
-
-
-# ---------------------------------------------------------------------------
-# Wiring couplings — facade class re-exports and garage coverage
-# ---------------------------------------------------------------------------
-
-
-class TestFacadeClassImports:
-    @pytest.mark.parametrize(
-        "facade_files, sources, expected",
-        [
-            # a pure re-export module hands out every class it imports from a non-garage module
-            (
-                {"queries.py": "from ..logic import Thing\n__all__ = ['Thing']\n"},
-                {"logic.py": "class Thing:\n    pass\n"},
-                {"Thing"},
-            ),
-            # a class re-exported from a garage is sanctioned wiring, never flagged
-            (
-                {"queries.py": "from ..hogql_queries.runner import Runner\n__all__ = ['Runner']\n"},
-                {"hogql_queries/runner.py": "class Runner:\n    pass\n"},
-                set(),
-            ),
-            # a re-exported function is the designed delegation pattern, never flagged
-            (
-                {"helpers.py": "from ..logic import do_it\n__all__ = ['do_it']\n"},
-                {"logic.py": "def do_it():\n    pass\n"},
-                set(),
-            ),
-            # a third-party / core source is not product-internal
-            ({"queries.py": "from posthog.models import Team\n__all__ = ['Team']\n"}, {}, set()),
-            # a TYPE_CHECKING import is type-only — nothing crosses at runtime
-            (
-                {
-                    "queries.py": "from typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from ..logic import Thing\n"
-                },
-                {"logic.py": "class Thing:\n    pass\n"},
-                set(),
-            ),
-            # a data-capability module (has functions) without __all__ imports an internal class for
-            # its own use, not to hand out
-            (
-                {"api2.py": "from ..logic import Thing\n\n\ndef build():\n    return Thing()\n"},
-                {"logic.py": "class Thing:\n    pass\n"},
-                set(),
-            ),
-            # ...but the same module hands the class out once it advertises it in __all__
-            (
-                {
-                    "api2.py": "from ..logic import Thing\n\n\ndef build():\n    return 1\n\n\n__all__ = ['Thing', 'build']\n"
-                },
-                {"logic.py": "class Thing:\n    pass\n"},
-                {"Thing"},
-            ),
-            # ...or re-exports it with the explicit self-alias idiom (which also suppresses F401)
-            (
-                {"api2.py": "from ..logic import Thing as Thing\n\n\ndef build():\n    return 1\n"},
-                {"logic.py": "class Thing:\n    pass\n"},
-                {"Thing"},
-            ),
-            # a renaming alias is a private import for internal use, not the re-export idiom
-            (
-                {"api2.py": "from ..logic import Thing as _Thing\n\n\ndef build():\n    return _Thing()\n"},
-                {"logic.py": "class Thing:\n    pass\n"},
-                set(),
-            ),
-            # a PEP 562 lazy map hands out every class it maps
-            (
-                {
-                    "api2.py": "_LAZY = {'Thing': 'logic'}\n\n\ndef __getattr__(name):\n    import importlib\n\n    return getattr(importlib.import_module('x'), name)\n"
-                },
-                {"logic.py": "class Thing:\n    pass\n"},
-                {"Thing"},
-            ),
-            # a class surfaced through a package __init__ still resolves (one re-export hop)
-            (
-                {"queries.py": "from ..logic import Thing\n__all__ = ['Thing']\n"},
-                {"logic/__init__.py": "from .impl import Thing\n", "logic/impl.py": "class Thing:\n    pass\n"},
-                {"Thing"},
-            ),
-        ],
-    )
-    def test_detection(
-        self, tmp_path: Path, facade_files: dict[str, str], sources: dict[str, str], expected: set[str]
-    ) -> None:
-        _, backend = _write_facade_product(tmp_path, facade_files=facade_files, sources=sources)
-        assert {f.class_name for f in facade_class_imports(backend, "my_product")} == expected
-
-    def test_carveout_is_not_a_violation_but_is_tracked_for_coverage(self, tmp_path: Path) -> None:
-        facade = {
-            "team_extension.py": "from ..models.tcac import TeamCustomerAnalyticsConfig\n__all__ = ['TeamCustomerAnalyticsConfig']\n"
-        }
-        sources = {"models/tcac.py": "class TeamCustomerAnalyticsConfig:\n    pass\n"}
-        _, backend = _write_facade_product(tmp_path, name="customer_analytics", facade_files=facade, sources=sources)
-        assert facade_class_imports(backend, "customer_analytics") == []
-        assert facade_carveout_modules(backend, "customer_analytics") == {"backend/models/tcac.py"}
-
-    def test_carveout_class_is_an_ordinary_violation_for_a_product_that_does_not_own_it(self, tmp_path: Path) -> None:
-        # the carve-out is keyed (product, class): another product re-exporting the same class name
-        # gets no free pass.
-        facade = {
-            "team_extension.py": "from ..models.tcac import TeamCustomerAnalyticsConfig\n__all__ = ['TeamCustomerAnalyticsConfig']\n"
-        }
-        sources = {"models/tcac.py": "class TeamCustomerAnalyticsConfig:\n    pass\n"}
-        _, backend = _write_facade_product(tmp_path, name="unrelated_product", facade_files=facade, sources=sources)
-        assert {f.class_name for f in facade_class_imports(backend, "unrelated_product")} == {
-            "TeamCustomerAnalyticsConfig"
-        }
-
-
-class TestWatchedModelsAllowance:
-    _FACADE = {"models.py": "from ..models.table import DataWarehouseTable\n__all__ = ['DataWarehouseTable']\n"}
-    _SOURCES = {"models/table.py": "class DataWarehouseTable:\n    pass\n"}
-
-    def test_model_reexport_is_a_tracked_crossing_not_a_leak_for_an_allowance_product(self, tmp_path: Path) -> None:
-        # if this classification breaks, warehouse_sources' model re-exports re-arm the leak block
-        # and the restored narrowing silently forfeits (skip inert).
-        _, backend = _write_facade_product(
-            tmp_path, name="warehouse_sources", facade_files=self._FACADE, sources=self._SOURCES
-        )
-        assert facade_class_imports(backend, "warehouse_sources") == []
-        assert {c.class_name for c in facade_model_crossings(backend, "warehouse_sources")} == {"DataWarehouseTable"}
-
-    def test_model_reexport_stays_a_violation_for_a_product_not_on_the_allowance_list(self, tmp_path: Path) -> None:
-        _, backend = _write_facade_product(
-            tmp_path, name="unrelated_product", facade_files=self._FACADE, sources=self._SOURCES
-        )
-        assert {f.class_name for f in facade_class_imports(backend, "unrelated_product")} == {"DataWarehouseTable"}
-        assert facade_model_crossings(backend, "unrelated_product") == []
-
-    def test_unlisted_class_stays_a_violation_on_an_allowance_product(self, tmp_path: Path) -> None:
-        # the allowance is keyed per class, so a listed product cannot grow a new crossing without a
-        # doctrine amendment — the rot vector a product-keyed list left wide open
-        facade = {"models.py": "from ..models.table import BrandNewModel\n__all__ = ['BrandNewModel']\n"}
-        sources = {"models/table.py": "class BrandNewModel:\n    pass\n"}
-        _, backend = _write_facade_product(tmp_path, name="warehouse_sources", facade_files=facade, sources=sources)
-        assert {f.class_name for f in facade_class_imports(backend, "warehouse_sources")} == {"BrandNewModel"}
-        assert facade_model_crossings(backend, "warehouse_sources") == []
-
-    def test_allowance_is_scoped_to_the_model_package(self, tmp_path: Path) -> None:
-        # a class defined outside backend/models/ gets no free pass even for an allowance product
-        facade = {"models.py": "from ..logic.engine import Engine\n__all__ = ['Engine']\n"}
-        sources = {"logic/engine.py": "class Engine:\n    pass\n"}
-        _, backend = _write_facade_product(tmp_path, name="warehouse_sources", facade_files=facade, sources=sources)
-        assert {f.class_name for f in facade_class_imports(backend, "warehouse_sources")} == {"Engine"}
-
-    @pytest.mark.parametrize(
-        "turbo_inputs, expected",
-        [
-            # models + migrations watched -> covered
-            (["backend/facade/**", "backend/models/**", "backend/migrations/**"], set()),
-            # migrations forgotten -> a data migration would skip the suite
-            (["backend/facade/**", "backend/models/**"], {"backend/migrations/"}),
-            # models forgotten entirely -> the crossing classes' definitions are unwatched
-            (["backend/facade/**"], {"backend/migrations/", "backend/models/"}),
-            # a single model file is not the whole surface -> every other model file is unwatched
-            (["backend/facade/**", "backend/models/table.py", "backend/migrations/**"], {"backend/models/"}),
-            # a negation carving files out of the surface breaks whole-surface coverage
-            (
-                ["backend/facade/**", "backend/models/**", "backend/migrations/**", "!backend/models/secret.py"],
-                {"backend/models/"},
-            ),
-            # ./-prefixed negations normalize the same way — no bypass
-            (
-                ["backend/facade/**", "backend/models/**", "backend/migrations/**", "!./backend/models/secret.py"],
-                {"backend/models/"},
-            ),
-            # a wildcard negation that could match inside the surface is rejected conservatively
-            (
-                ["backend/facade/**", "backend/models/**", "backend/migrations/**", "!backend/**/secret.py"],
-                {"backend/migrations/", "backend/models/"},
-            ),
-            # a wildcard negation provably outside the surface stays allowed
-            (
-                [
-                    "backend/facade/**",
-                    "backend/models/**",
-                    "backend/migrations/**",
-                    "!backend/temporal/data_imports/sources/mysql/tests/**",
-                ],
-                set(),
-            ),
-        ],
-    )
-    def test_model_surface_coverage(self, tmp_path: Path, turbo_inputs: list[str], expected: set[str]) -> None:
-        sources = {**self._SOURCES, "migrations/0001_initial.py": ""}
-        product_dir, _ = _write_facade_product(
-            tmp_path, name="warehouse_sources", facade_files=self._FACADE, sources=sources, turbo_inputs=turbo_inputs
-        )
-        assert unwatched_model_surface(product_dir) == expected
-
-    def test_migrations_are_required_before_the_directory_exists(self, tmp_path: Path) -> None:
-        # a product with models but no migrations yet must still watch the glob, otherwise its first
-        # migration lands in an unwatched location and a data migration skips the suite
-        product_dir, _ = _write_facade_product(
-            tmp_path,
-            name="warehouse_sources",
-            facade_files=self._FACADE,
-            sources=self._SOURCES,
-            turbo_inputs=["backend/facade/**", "backend/models/**"],
-        )
-        assert not (product_dir / "backend/migrations").exists()
-        assert unwatched_model_surface(product_dir) == {"backend/migrations/"}
-
-    def test_model_surface_inputs_count_as_narrowing_only_when_passed(self, tmp_path: Path) -> None:
-        # the restored warehouse_sources turbo.json must register as narrowed — otherwise the skip
-        # is silently inert forever — but only via the allowance, never for arbitrary products.
-        inputs = ["backend/facade/**", "backend/models/**", "backend/migrations/**"]
-        product_dir, _ = _write_facade_product(tmp_path, turbo_inputs=inputs)
-        assert has_narrowed_turbo_inputs(product_dir) is False
-        assert has_narrowed_turbo_inputs(product_dir, model_surface=MODEL_SURFACE_PREFIXES) is True
-
-    def _allowance_ctx(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turbo_inputs: list[str]) -> CheckContext:
-        # end-to-end through IsolationChainCheck: guards the status wiring and the checks.py
-        # branches, which the helper tests above cannot see
-        import hogli_commands.product.isolation as isolation_module
-
-        _seal_externally(monkeypatch)
-        monkeypatch.setattr(isolation_module, "MODEL_CROSSINGS", frozenset({("my_product", "Table")}))
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.backend_dir / "facade" / "models.py").write_text("from ..models.table import Table\n__all__ = ['Table']\n")
-        (ctx.backend_dir / "models").mkdir()
-        (ctx.backend_dir / "models" / "table.py").write_text("class Table:\n    pass\n")
-        (ctx.backend_dir / "migrations").mkdir()
-        (ctx.product_dir / "turbo.json").write_text(
-            json.dumps({"tasks": {"backend:contract-check": {"inputs": turbo_inputs}}})
-        )
-        return ctx
-
-    def test_chain_check_narrows_with_standing_warning_when_surface_watched(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        ctx = self._allowance_ctx(
-            tmp_path, monkeypatch, ["backend/facade/**", "backend/models/**", "backend/migrations/**"]
-        )
-        result = chain_check.run(ctx)
-        assert not result.issues
-        assert any("watched-models allowance" in w for w in result.warnings)
-
-    def test_chain_check_blocks_when_surface_omitted(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        ctx = self._allowance_ctx(tmp_path, monkeypatch, ["backend/facade/**", "backend/models/**"])
-        result = chain_check.run(ctx)
-        assert any("model surface" in i and "backend/migrations/" in i for i in result.issues)
-        assert result.file == "products/my_product/turbo.json"
-
-    def _narrowed_ctx(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turbo_inputs: list[str]) -> CheckContext:
-        # a narrowed product with models but no allowance entry: the surface must still be watched
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.backend_dir / "models.py").write_text("class Table:\n    pass\n")
-        (ctx.backend_dir / "migrations").mkdir()
-        (ctx.product_dir / "turbo.json").write_text(
-            json.dumps({"tasks": {"backend:contract-check": {"inputs": turbo_inputs}}})
-        )
-        return ctx
-
-    @pytest.mark.parametrize(
-        "turbo_inputs, expected_uncovered",
-        [
-            (["backend/facade/**"], ["backend/migrations/", "backend/models.py"]),
-            (["backend/facade/**", "backend/models.py"], ["backend/migrations/"]),
-            (["backend/facade/**", "backend/models.py", "backend/migrations/**"], []),
-        ],
-    )
-    def test_chain_check_requires_the_model_surface_without_an_allowance(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, turbo_inputs: list[str], expected_uncovered: list[str]
-    ) -> None:
-        ctx = self._narrowed_ctx(tmp_path, monkeypatch, turbo_inputs)
-        result = chain_check.run(ctx)
-        surface_issues = [i for i in result.issues if "model surface" in i]
-        if not expected_uncovered:
-            assert surface_issues == []
-            return
-        assert len(surface_issues) == 1
-        assert all(location in surface_issues[0] for location in expected_uncovered)
-
-
-class TestUnwatchedGarages:
-    @pytest.mark.parametrize(
-        "garage_file, turbo_inputs, expected",
-        [
-            ("tasks/tasks.py", ["backend/facade/**"], {"backend/tasks/"}),  # garage present but not watched
-            ("tasks/tasks.py", ["backend/facade/**", "backend/tasks/**"], set()),  # watched — satisfied
-            # un-narrowed: contract-check watches everything, so nothing is "unwatched"
-            ("tasks/tasks.py", None, set()),
-            # the flat-file garage form is detected and satisfied the same way
-            ("tasks.py", ["backend/facade/**"], {"backend/tasks.py"}),
-            ("tasks.py", ["backend/facade/**", "backend/tasks.py"], set()),
-            # near-miss prefixes must not count as covering the directory garage
-            ("tasks/tasks.py", ["backend/facade/**", "backend/tasks.py"], {"backend/tasks/"}),
-            ("tasks/tasks.py", ["backend/facade/**", "backend/tasks_extra/**"], {"backend/tasks/"}),
-            # a flat-file garage needs an exact input, not a shared prefix
-            ("tasks.py", ["backend/facade/**", "backend/tasks.py.bak"], {"backend/tasks.py"}),
-        ],
-    )
-    def test_present_garage_coverage(
-        self, tmp_path: Path, garage_file: str, turbo_inputs: list[str] | None, expected: set[str]
-    ) -> None:
-        product_dir, _ = _write_facade_product(tmp_path, sources={garage_file: ""}, turbo_inputs=turbo_inputs)
-        assert unwatched_garages(product_dir) == expected
-
-    @pytest.mark.parametrize(
-        "garage_file, driven, expected",
-        [
-            # no evidence at all: every present garage must stay watched
-            ("hogql_queries/paths.py", None, {"backend/hogql_queries/"}),
-            # evidence says nothing outside drives the computed garage: it may leave the inputs
-            ("hogql_queries/paths.py", frozenset(), set()),
-            ("hogql_queries/paths.py", frozenset({"backend/hogql_queries/"}), {"backend/hogql_queries/"}),
-            # a garage whose drive channel is not scanned stays presence-watched whatever the evidence says
-            ("tasks/tasks.py", frozenset(), {"backend/tasks/"}),
-        ],
-    )
-    def test_computed_garage_follows_the_evidence(
-        self, tmp_path: Path, garage_file: str, driven: frozenset[str] | None, expected: set[str]
-    ) -> None:
-        product_dir, _ = _write_facade_product(tmp_path, sources={garage_file: ""}, turbo_inputs=["backend/facade/**"])
-        assert unwatched_garages(product_dir, driven) == expected
-
-
-class TestNarrowedTurboWiringSurface:
-    @pytest.mark.parametrize(
-        "inputs, expected",
-        [
-            (["backend/facade/**", "backend/hogql_queries/**"], True),  # a garage dir counts as narrowing surface
-            (["backend/facade/**", "backend/max_tools.py"], True),  # a single-file garage counts too
-            (["backend/facade/**", "backend/tasks.py"], True),  # the flat-file tasks garage form
-            (["backend/hogql_queries/**"], False),  # garage alone isn't a real contract surface
-            (["backend/facade/**", "backend/logic/**"], False),  # a non-wiring dir breaks the narrowing
-        ],
-    )
-    def test_garage_inputs_count_as_narrowing(self, tmp_path: Path, inputs: list[str], expected: bool) -> None:
-        product_dir, _ = _write_facade_product(tmp_path, turbo_inputs=inputs)
-        assert has_narrowed_turbo_inputs(product_dir) is expected
-
-    def test_carveout_module_is_accepted_surface_only_when_declared(self, tmp_path: Path) -> None:
-        # a carve-out defining module is an odd input (not facade/garage): it only counts as
-        # narrowing when the caller passes it as a known carve-out module.
-        product_dir, _ = _write_facade_product(tmp_path, turbo_inputs=["backend/facade/**", "backend/models/tcac.py"])
-        assert has_narrowed_turbo_inputs(product_dir) is False
-        assert has_narrowed_turbo_inputs(product_dir, frozenset(), frozenset({"backend/models/tcac.py"})) is True
-
-    @pytest.mark.parametrize(
-        "inputs, expected",
-        [
-            (["backend/facade/**", "backend/models/tcac.py"], set()),  # covered
-            (["backend/facade/**", "backend/models/**"], set()),  # a dir glob covers the file inside it
-            (["backend/facade/**", "backend/models_extra/**"], {"backend/models/tcac.py"}),  # sibling dir doesn't
-            (["backend/facade/**"], {"backend/models/tcac.py"}),  # missing -> uncovered
-        ],
-    )
-    def test_carveout_module_coverage(self, tmp_path: Path, inputs: list[str], expected: set[str]) -> None:
-        product_dir, _ = _write_facade_product(tmp_path, turbo_inputs=inputs)
-        assert uncovered_carveout_modules(product_dir, frozenset({"backend/models/tcac.py"})) == expected
-
-
-def _add_facade_reexport(ctx: CheckContext) -> None:
-    """Give the fixture product a wiring violation: a pure re-export facade module handing out a
-    non-garage internal class."""
-    (ctx.backend_dir / "facade" / "queries.py").write_text("from ..logic import Thing\n__all__ = ['Thing']\n")
-    (ctx.backend_dir / "logic.py").write_text("class Thing:\n    pass\n")
-
-
-class TestIsolationChainWiringGate:
-    def test_narrowed_facade_violation_blocks(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        _add_facade_reexport(ctx)
-        (ctx.product_dir / "turbo.json").write_text(json.dumps(_NARROWED_TURBO))
-        result = chain_check.run(ctx)
-        assert any("Thing" in i and "wiring location" in i for i in result.issues)
-
-    def test_unnarrowed_facade_violation_warns_and_suppresses_the_narrowing_nag(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # Un-narrowed: the skip is inert, so the leak is a warning, not a block. And the "you're
-        # eligible, narrow now" nag must be suppressed — the wiring gate would reject that narrowing.
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        _add_facade_reexport(ctx)
-        result = chain_check.run(ctx)
-        # the leak is a warning that also explains what blocks narrowing...
-        assert any("Thing" in w and "narrowing is blocked" in w for w in result.warnings)
-        assert not any("Thing" in i for i in result.issues)
-        # ...and the "you're eligible, narrow now" nag is suppressed.
-        assert not any("inert" in i for i in result.issues)
-
-    def test_narrowed_unwatched_garage_blocks(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        (ctx.backend_dir / "tasks").mkdir()
-        (ctx.backend_dir / "tasks" / "tasks.py").write_text("")
-        (ctx.product_dir / "turbo.json").write_text(json.dumps(_NARROWED_TURBO))
-        result = chain_check.run(ctx)
-        assert any("backend/tasks/" in i and "wiring location" in i for i in result.issues)
-
-
-class TestPackageJsonScriptsWiringWithheld:
-    def test_eligible_facade_violation_is_not_nagged_to_add_the_script(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # A demoted product (facade hands out unsanctioned classes) that dropped its script must not
-        # be told to add it back — it can't soundly narrow.
-        _seal_externally(monkeypatch)
-        ctx = _make_product(
-            tmp_path,
-            scripts={"backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short"},
-            isolated=True,
-        )
-        _add_facade_reexport(ctx)
-        result = check.run(ctx)
-        assert not any("contract-check" in i for i in result.issues)
-
-    def test_eligible_facade_violation_keeps_an_existing_script(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        # The un-narrowed script+broad products carry a facade violation too; the absence check keys
-        # on plain eligibility, so they must not be told to remove the script.
-        _seal_externally(monkeypatch)
-        ctx = _make_product(tmp_path, scripts=_WITH_SCRIPT, isolated=True)
-        _add_facade_reexport(ctx)
-        result = check.run(ctx)
-        assert not any("must not have" in i or "remove 'backend:contract-check'" in i for i in result.issues)
-
-
 class TestBackendPackageMarker:
     check = BackendPackageMarkerCheck()
 
     def _product(self, tmp_path: Path, *, markers: list[str], trees: list[str]) -> CheckContext:
-        ctx = _make_product(tmp_path, isolated=True)
+        ctx = _make_product(tmp_path, strict=True)
         for tree in trees:
             (ctx.backend_dir / tree).mkdir(parents=True, exist_ok=True)
             (ctx.backend_dir / tree / "views.py").write_text("x = 1\n")
@@ -2019,10 +664,10 @@ class TestBackendPackageMarker:
     @pytest.mark.parametrize(
         "markers, expected",
         [
-            # every level marked -> grimp reaches the whole contract surface
+            # every level marked -> each module has its full dotted name
             ([".", "facade", "presentation", "presentation/views"], set()),
-            # backend/ alone is not enough: grimp stops at the first unmarked level, so
-            # everything below is dropped and the contract passes for code it never saw
+            # backend/ alone is not enough: mypy stops at the first unmarked level, so
+            # every module below reads under a short name
             ([".", "facade", "presentation"], {"backend/presentation/views/"}),
             ([".", "facade"], {"backend/presentation/", "backend/presentation/views/"}),
             # missing at the root hides the entire backend
@@ -2035,7 +680,7 @@ class TestBackendPackageMarker:
 
     def test_directories_outside_the_contract_trees_are_left_alone(self, tmp_path: Path) -> None:
         # test dirs and generated trees are namespace packages on purpose — flagging them would
-        # mean thousands of pointless files, and no contract targets them
+        # mean thousands of pointless files
         ctx = self._product(tmp_path, markers=[".", "facade"], trees=[])
         (ctx.backend_dir / "temporal" / "sources" / "stripe").mkdir(parents=True)
         (ctx.backend_dir / "temporal" / "sources" / "stripe" / "source.py").write_text("x = 1\n")
@@ -2047,3 +692,138 @@ class TestBackendPackageMarker:
         ctx = self._product(tmp_path, markers=[".", "facade"], trees=[])
         (ctx.backend_dir / "facade" / "empty").mkdir()
         assert self.check._missing_markers(ctx) == []
+
+
+# ---------------------------------------------------------------------------
+# SystemChecksCheck — Django system checks live in backend/checks.py
+# ---------------------------------------------------------------------------
+
+_READY_IMPORTS_CHECKS = """
+from django.apps import AppConfig
+
+
+class PConfig(AppConfig):
+    name = "products.p.backend"
+
+    def ready(self):
+        from products.p.backend import checks  # noqa: F401
+"""
+
+_READY_WITHOUT_CHECKS = """
+from django.apps import AppConfig
+
+
+class PConfig(AppConfig):
+    name = "products.p.backend"
+"""
+
+_CHECKS_MODULE = """
+from posthog.checks import register_check
+
+P_CHECK = "{check_id}"
+
+
+@register_check(P_CHECK)
+def check_p(app_configs, **kwargs):
+    return []
+"""
+
+_DJANGO_REGISTER_ELSEWHERE = """
+from django.core import checks
+
+
+@checks.register()
+def check_p(app_configs, **kwargs):
+    return []
+"""
+
+
+def _system_checks_ctx(tmp_path: Path, files: dict[str, str]) -> CheckContext:
+    product_dir = tmp_path / "p"
+    backend = product_dir / "backend"
+    backend.mkdir(parents=True)
+    for rel, content in files.items():
+        (backend / rel).parent.mkdir(parents=True, exist_ok=True)
+        (backend / rel).write_text(content)
+    return CheckContext(
+        name="p",
+        product_dir=product_dir,
+        backend_dir=backend,
+        has_facade_contracts=False,
+        structure={},
+    )
+
+
+class TestSystemChecksCheck:
+    @pytest.mark.parametrize(
+        "files, expected",
+        [
+            ({"apps.py": _READY_WITHOUT_CHECKS}, []),
+            (
+                {"apps.py": _READY_IMPORTS_CHECKS, "checks.py": _CHECKS_MODULE.format(check_id="posthog.p.E001")},
+                [],
+            ),
+            (
+                {
+                    "apps.py": _READY_IMPORTS_CHECKS.replace(
+                        "from products.p.backend import checks", "from . import checks"
+                    ),
+                    "checks.py": _CHECKS_MODULE.format(check_id="posthog.p.W001"),
+                },
+                [],
+            ),
+            (
+                {"apps.py": _READY_WITHOUT_CHECKS, "logic/settings_guard.py": _DJANGO_REGISTER_ELSEWHERE},
+                ["backend/logic/settings_guard.py registers a Django system check"],
+            ),
+            (
+                {"apps.py": _READY_IMPORTS_CHECKS, "checks.py": _CHECKS_MODULE.format(check_id="p.E001")},
+                ["check ID 'p.E001'"],
+            ),
+            (
+                {"apps.py": _READY_IMPORTS_CHECKS, "checks.py": _CHECKS_MODULE.format(check_id="posthog.other.E001")},
+                ["check ID 'posthog.other.E001'"],
+            ),
+            (
+                {"apps.py": _READY_WITHOUT_CHECKS, "checks.py": _CHECKS_MODULE.format(check_id="posthog.p.E001")},
+                ["never imported by apps.py ready()"],
+            ),
+            (
+                {
+                    "apps.py": _READY_WITHOUT_CHECKS,
+                    "logic/guard.py": "import posthog.checks as checks\n\n\n@checks.register_check('posthog.p.W001')\n"
+                    "def check_p(app_configs, **kwargs):\n    return []\n",
+                },
+                ["backend/logic/guard.py registers a Django system check"],
+            ),
+            (
+                {
+                    "apps.py": _READY_IMPORTS_CHECKS.replace(
+                        "        from products.p.backend import checks",
+                        "        from typing import TYPE_CHECKING\n\n        if TYPE_CHECKING:\n"
+                        "            from products.p.backend import checks",
+                    ),
+                    "checks.py": _CHECKS_MODULE.format(check_id="posthog.p.E001"),
+                },
+                ["never imported by apps.py ready()"],
+            ),
+            (
+                {
+                    "apps.py": _READY_IMPORTS_CHECKS.replace(
+                        "        from products.p.backend import checks",
+                        "        import typing\n\n        if not typing.TYPE_CHECKING:\n"
+                        "            from products.p.backend import checks",
+                    ),
+                    "checks.py": _CHECKS_MODULE.format(check_id="posthog.p.E001"),
+                },
+                [],
+            ),
+        ],
+    )
+    def test_system_check_placement_ids_and_registration(
+        self, tmp_path: Path, files: dict[str, str], expected: list[str]
+    ) -> None:
+        issues = SystemChecksCheck().run(_system_checks_ctx(tmp_path, files)).issues
+        assert len(issues) == len(expected), issues
+        for fragment, issue in zip(expected, issues):
+            assert fragment in issue

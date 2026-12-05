@@ -1,9 +1,20 @@
-"""Dataclass inputs/outputs for evaluation reports activities."""
+"""Types for evaluation report activities."""
 
 import dataclasses
 from typing import Any
 
+from temporalio.exceptions import ApplicationError
+
 from posthog.dataclasses import frozen
+
+
+class AIDataProcessingNotApproved(ApplicationError):
+    def __init__(self) -> None:
+        super().__init__(
+            "Evaluation reports need AI data processing to be approved in organization settings.",
+            type="AIDataProcessingNotApproved",
+            non_retryable=True,
+        )
 
 
 @dataclasses.dataclass
@@ -68,6 +79,7 @@ class PrepareReportContextOutput:
     report_prompt_guidance: str = ""
     output_type: str = "boolean"
     true_is_failure: bool = False
+    output_config: dict[str, Any] = dataclasses.field(default_factory=dict)
 
 
 @frozen
@@ -85,6 +97,7 @@ class RunEvalReportAgentInput:
     report_prompt_guidance: str = ""
     output_type: str = "boolean"
     true_is_failure: bool = False
+    output_config: dict[str, Any] = dataclasses.field(default_factory=dict)
     trace_id: str = ""
     session_id: str = ""
 

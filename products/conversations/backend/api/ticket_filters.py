@@ -27,6 +27,7 @@ from rest_framework import serializers
 from posthog.models.comment import Comment
 from posthog.utils import relative_date_parse
 
+from products.conversations.backend.ai.handoff import AiHandoffReason, filter_ai_handoffs
 from products.conversations.backend.models.constants import Channel, Priority, Status
 
 if TYPE_CHECKING:
@@ -40,11 +41,17 @@ MAX_SEARCH_LENGTH = 200
 SLA_FILTER_VALUES = ["breached", "at-risk", "on-track"]
 AI_TRIAGE_FILTER_VALUES = [
     "persisted",
+    "suggested",
+    "escalated_with_findings",
     "escalated_with_best",
     "escalated_no_reply",
     "skipped_unactionable",
+    "skipped_team_replied",
+    "skipped_channel_excluded",
     "blocked_unsafe",
     "blocked_unsafe_reply",
+    "clarified",
+    "suggested_clarification",
     "in_progress",
 ]
 
@@ -53,10 +60,11 @@ ALLOWED_ORDER_COLUMNS = ("updated_at", "sla_due_at", "snoozed_until", "created_a
 VALID_STATUS_VALUES = frozenset(s.value for s in Status)
 VALID_PRIORITY_VALUES = frozenset(p.value for p in Priority)
 VALID_CHANNEL_VALUES = frozenset(c.value for c in Channel)
+VALID_AI_HANDOFF_REASONS = frozenset(AiHandoffReason.values)
 
 # Named choice sets for ChoiceFields below, registered in ENUM_NAME_OVERRIDES
 # (posthog/settings/web.py) so drf-spectacular doesn't mint generic globals like
-# ChannelEnum/SlaEnum/OrderEnum in the shared OpenAPI namespace.
+# ChannelEnum/SlaEnum in the shared OpenAPI namespace.
 TICKET_CHANNEL_FILTER_CHOICES = [*(c.value for c in Channel), "all"]
 TICKET_SLA_FILTER_CHOICES = [*SLA_FILTER_VALUES, "all"]
 
@@ -67,9 +75,11 @@ class TicketTagsMatch(models.TextChoices):
 
 
 TICKET_TAGS_MATCH_CHOICES = list(TicketTagsMatch.values)
-# Tuple pairs, not bare ints: drf-spectacular's override loader only accepts strings
-# in plain value lists and crashes on anything else.
-TICKET_SORT_ORDER_CHOICES = [(1, 1), (-1, -1)]
+
+
+class TicketSortOrder(models.IntegerChoices):
+    ASCENDING = 1, "1"
+    DESCENDING = -1, "-1"
 
 
 def _is_assignee_entry(value: Any) -> bool:
@@ -151,7 +161,7 @@ class TicketViewSortingSerializer(serializers.Serializer):
         help_text=f"Ticket column to sort by ({', '.join(ALLOWED_ORDER_COLUMNS)}). "
         "Unknown columns fall back to updated_at."
     )
-    order = serializers.ChoiceField(choices=TICKET_SORT_ORDER_CHOICES, help_text="1 for ascending, -1 for descending.")
+    order = serializers.ChoiceField(choices=TicketSortOrder.choices, help_text="1 for ascending, -1 for descending.")
 
 
 class TicketViewFiltersSerializer(serializers.Serializer):
@@ -182,13 +192,18 @@ class TicketViewFiltersSerializer(serializers.Serializer):
     aiTriageResult = serializers.ListField(
         child=serializers.ChoiceField(choices=AI_TRIAGE_FILTER_VALUES),
         required=False,
-        help_text="AI triage outcomes to include. 'in_progress' matches tickets still being triaged.",
+        help_text="AI triage outcomes to include. 'in_progress' matches tickets still being triaged. "
+        "Valid values: persisted, suggested, escalated_with_findings, escalated_with_best, "
+        "escalated_no_reply, skipped_unactionable, skipped_team_replied, skipped_channel_excluded, "
+        "blocked_unsafe, blocked_unsafe_reply, "
+        "clarified, suggested_clarification, in_progress.",
     )
     assignee = TicketViewAssigneeFilterField(
         required=False,
         help_text="Assignees to match (any of): 'unassigned', 'me' (resolved to the requesting user), "
-        "or an object with type ('user' or 'role') and id. The legacy single-value shape is accepted "
-        "and normalized to a list.",
+        "or an object with type ('user' or 'role') and id. Send a list. Views saved earlier can hold a "
+        "single value instead of a list, or the value 'all'. Wrap a single value in a list, and replace "
+        "'all' with an empty list to apply no assignee filter.",
     )
     tags = serializers.ListField(
         child=serializers.CharField(),
@@ -329,6 +344,14 @@ def query_params_to_view_filters(params: Mapping[str, str]) -> dict[str, Any]:
         results = [r.strip() for r in ai_triage_result_param.split(",") if r.strip() in AI_TRIAGE_FILTER_VALUES]
         if results:
             filters["aiTriageResult"] = results
+
+    ai_handoff_param = params.get("ai_handoff")
+    if ai_handoff_param:
+        reasons = [r.strip() for r in ai_handoff_param.split(",") if r.strip() in VALID_AI_HANDOFF_REASONS]
+        if reasons:
+            # Not part of the saved-view serializer contract: the AI handoffs tab owns this
+            # filter, and the saved views UI cannot render it.
+            filters["aiHandoff"] = reasons
 
     assignee_param = params.get("assignee")
     if assignee_param:
@@ -506,6 +529,10 @@ def apply_ticket_filters(queryset: QuerySet, filters: Mapping[str, Any], *, team
         if "in_progress" in triage_results:
             triage_q |= Q(ai_triage__status="in_progress")
         queryset = queryset.filter(triage_q)
+
+    ai_handoff_reasons = filters.get("aiHandoff") or []
+    if ai_handoff_reasons:
+        queryset = filter_ai_handoffs(queryset, team=team, reasons=ai_handoff_reasons)
 
     assignee_entries = normalize_assignee_filter(filters.get("assignee"))
     if assignee_entries:

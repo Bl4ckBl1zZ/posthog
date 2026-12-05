@@ -1,123 +1,53 @@
 import { Combobox } from '@base-ui/react/combobox'
 import { useActions, useValues } from 'kea'
-import { useCallback, useMemo, useRef, useState } from 'react'
+import { useCallback, useRef } from 'react'
 
-import { IconCheck, IconLetter, IconPlusSmall, IconSearch, IconX } from '@posthog/icons'
+import { IconCheck, IconExternal, IconPlusSmall, IconSearch, IconX } from '@posthog/icons'
 
-import { KeyboardShortcut } from 'lib/components/KeyboardShortcut/KeyboardShortcut'
 import { upgradeModalLogic } from 'lib/components/UpgradeModal/upgradeModalLogic'
 import { IconBlank } from 'lib/lemon-ui/icons'
-import { preflightLogic } from 'lib/logic/preflightLogic'
+import { KeyboardShortcut } from 'lib/lemon-ui/KeyboardShortcut/KeyboardShortcut'
+import { ScrollableShadows } from 'lib/lemon-ui/ScrollableShadows/ScrollableShadows'
 import { ButtonPrimitive } from 'lib/ui/Button/ButtonPrimitives'
 import { MenuSeparator } from 'lib/ui/Menus/Menus'
 import { cn } from 'lib/utils/css-classes'
 import { getProjectSwitchTargetUrl } from 'lib/utils/kea-router'
+import { identifierToHuman } from 'lib/utils/strings'
 import { organizationLogic } from 'scenes/organizationLogic'
+import { sectionTabPaths } from 'scenes/scenes'
 import { isAuthenticatedTeam, teamLogic } from 'scenes/teamLogic'
-import { urls } from 'scenes/urls'
 
 import { globalModalsLogic } from '~/layout/globalModalsLogic'
-import { AvailableFeature, TeamBasicType } from '~/types'
+import { AvailableFeature } from '~/types'
 
-import { ScrollableShadows } from '../ScrollableShadows/ScrollableShadows'
-import { newAccountMenuLogic } from './newAccountMenuLogic'
-import { pendingInvitesLogic, PendingInviteForCurrentUser } from './pendingInvitesLogic'
+import {
+    CreateProjectItem,
+    ExternalProjectItem,
+    ListItem,
+    newAccountMenuLogic,
+    openExternalProject,
+    ProjectListItem,
+} from './newAccountMenuLogic'
 import { ProjectFreshnessIndicator } from './ProjectFreshnessIndicator'
 import { ProjectName } from './ProjectMenu'
 
-interface ProjectListItem {
-    type: 'project'
-    id: number
-    team: TeamBasicType
-    isCurrent: boolean
-}
-
-interface PendingInviteListItem {
-    type: 'pending-invite'
-    id: string
-    invite: PendingInviteForCurrentUser
-}
-
-interface CreateProjectItem {
-    type: 'create'
-    id: 'create-new-project'
-    label: string
-}
-
-type ListItem = ProjectListItem | PendingInviteListItem | CreateProjectItem
-
 export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.Element | null {
-    const { preflight } = useValues(preflightLogic)
     const { guardAvailableFeature } = useValues(upgradeModalLogic)
     const { showCreateProjectModal } = useActions(globalModalsLogic)
     const { currentTeam } = useValues(teamLogic)
-    const { currentOrganization, projectCreationForbiddenReason } = useValues(organizationLogic)
-    const { pendingInvites } = useValues(pendingInvitesLogic)
-    const { closeProjectSwitcher, setAccountMenuOpen } = useActions(newAccountMenuLogic)
-    const [searchValue, setSearchValue] = useState('')
+    const { currentOrganizationProjectCount, projectCreationForbiddenReason } = useValues(organizationLogic)
+    const { closeProjectSwitcher, setAccountMenuOpen, setProjectSearchValue } = useActions(newAccountMenuLogic)
+    const {
+        projectSearchValue: searchValue,
+        filteredProjectItems: filteredItems,
+        projectGroups,
+        externalProjectItems,
+        hasProjectGroups,
+    } = useValues(newAccountMenuLogic)
     const inputRef = useRef<HTMLInputElement>(null!)
-
-    const allProjectItems: ProjectListItem[] = useMemo(() => {
-        const items: ProjectListItem[] = []
-
-        if (currentOrganization?.teams) {
-            for (const team of currentOrganization.teams) {
-                items.push({
-                    type: 'project',
-                    id: team.id,
-                    team,
-                    isCurrent: team.id === currentTeam?.id,
-                })
-            }
-        }
-
-        return items
-    }, [currentOrganization?.teams, currentTeam?.id])
-
-    const allPendingInviteItems: PendingInviteListItem[] = useMemo(
-        () =>
-            pendingInvites.map((invite) => ({
-                type: 'pending-invite' as const,
-                id: invite.id,
-                invite,
-            })),
-        [pendingInvites]
-    )
-
-    const filteredItems = useMemo(() => {
-        const searchLower = searchValue.trim().toLowerCase()
-
-        // Filter project items
-        const filteredProjects = searchLower
-            ? allProjectItems.filter((item) => item.team.name.toLowerCase().includes(searchLower))
-            : allProjectItems
-
-        const filteredInvites = searchLower
-            ? allPendingInviteItems.filter((item) => item.invite.organization_name.toLowerCase().includes(searchLower))
-            : allPendingInviteItems
-
-        // Create the "create" item - show different label based on search
-        const createItem: CreateProjectItem = {
-            type: 'create',
-            id: 'create-new-project',
-            label: 'New project',
-            // TODO: Uncomment this when we have a way to create projects with a name
-            // label: searchValue.trim() ? `Create '${searchValue.trim()}'` : 'New project',
-        }
-
-        return [...filteredProjects, ...filteredInvites, createItem] as ListItem[]
-    }, [allProjectItems, allPendingInviteItems, searchValue])
-
-    const currentProject = filteredItems.find((p): p is ProjectListItem => p.type === 'project' && p.isCurrent)
-    const otherProjects = filteredItems
-        .filter((p): p is ProjectListItem => p.type === 'project' && !p.isCurrent)
-        .sort((a, b) => a.team.name.localeCompare(b.team.name))
-    const pendingInviteItems = filteredItems
-        .filter((p): p is PendingInviteListItem => p.type === 'pending-invite')
-        .sort((a, b) => a.invite.organization_name.localeCompare(b.invite.organization_name))
     const createItem = filteredItems.find((p): p is CreateProjectItem => p.type === 'create')
 
-    const canCreateProject = preflight?.can_create_org !== false && !projectCreationForbiddenReason
+    const canCreateProject = !projectCreationForbiddenReason
 
     const handleItemClick = useCallback(
         (item: ListItem) => {
@@ -134,19 +64,20 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                         setAccountMenuOpen(false)
                     },
                     {
-                        currentUsage: currentOrganization?.teams?.length,
+                        currentUsage: currentOrganizationProjectCount,
                     }
                 )
                 closeProjectSwitcher()
-            } else if (item.type === 'pending-invite') {
+            } else if (item.type === 'external') {
                 closeProjectSwitcher()
-                window.location.href = urls.inviteSignup(item.invite.id)
+                openExternalProject(item)
             } else if (!item.isCurrent) {
                 const targetUrl = getProjectSwitchTargetUrl(
                     location.pathname,
                     item.team.id,
                     currentTeam?.project_id,
-                    item.team.project_id
+                    item.team.project_id,
+                    sectionTabPaths
                 )
                 closeProjectSwitcher()
                 window.location.href = targetUrl
@@ -157,7 +88,7 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
             closeProjectSwitcher,
             guardAvailableFeature,
             showCreateProjectModal,
-            currentOrganization?.teams?.length,
+            currentOrganizationProjectCount,
             setAccountMenuOpen,
             canCreateProject,
         ]
@@ -170,8 +101,8 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
         if (item.type === 'create') {
             return item.label
         }
-        if (item.type === 'pending-invite') {
-            return item.invite.organization_name
+        if (item.type === 'external') {
+            return item.name
         }
         return item.team.name
     }, [])
@@ -210,7 +141,7 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                         <Combobox.Input
                             ref={inputRef}
                             value={searchValue}
-                            onChange={(e) => setSearchValue(e.target.value)}
+                            onChange={(e) => setProjectSearchValue(e.target.value)}
                             aria-label="Search projects"
                             placeholder="Search projects..."
                             className="w-full px-1 py-1 text-sm focus:outline-none border-transparent"
@@ -222,7 +153,7 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                                     <ButtonPrimitive
                                         iconOnly
                                         size="sm"
-                                        onClick={() => setSearchValue('')}
+                                        onClick={() => setProjectSearchValue('')}
                                         aria-label="Clear search"
                                         className="-mr-1"
                                     >
@@ -244,31 +175,13 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                         className={`flex flex-col gap-px ${spacingClass} bg-surface-primary ${!dialog && 'pt-0.5'}`}
                         tabIndex={-1}
                     >
-                        {/* Current Project */}
-                        {currentProject && (
-                            <Combobox.Group items={[currentProject]}>
-                                <Combobox.Collection>
-                                    {(item: ProjectListItem) => (
-                                        <Combobox.Item
-                                            key={item.id}
-                                            value={item}
-                                            onClick={() => handleItemClick(item)}
-                                            render={(props) => (
-                                                <ButtonPrimitive {...props} menuItem active className="flex-1" truncate>
-                                                    <IconCheck className="text-tertiary" />
-                                                    <ProjectName team={item.team} className="flex-1 min-w-0" />
-                                                    <ProjectFreshnessIndicator teamId={item.team.id} />
-                                                </ButtonPrimitive>
-                                            )}
-                                        />
-                                    )}
-                                </Combobox.Collection>
-                            </Combobox.Group>
-                        )}
-
-                        {/* Other Projects */}
-                        {otherProjects.length > 0 && (
-                            <Combobox.Group items={otherProjects}>
+                        {projectGroups.map(({ name, projects }) => (
+                            <Combobox.Group key={name === null ? 'ungrouped' : `group:${name}`} items={projects}>
+                                {hasProjectGroups && (
+                                    <Combobox.GroupLabel className="px-2 pt-2 pb-1 text-xxs text-tertiary font-medium">
+                                        {name ? identifierToHuman(name, 'sentence') : 'Other projects'}
+                                    </Combobox.GroupLabel>
+                                )}
                                 <Combobox.Collection>
                                     {(item: ProjectListItem) => (
                                         <Combobox.Item
@@ -279,11 +192,16 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                                                 <ButtonPrimitive
                                                     {...props}
                                                     menuItem
+                                                    active={item.isCurrent}
                                                     className="flex-1"
                                                     tabIndex={-1}
                                                     hasSideActionRight
                                                 >
-                                                    <IconBlank />
+                                                    {item.isCurrent ? (
+                                                        <IconCheck className="text-tertiary" />
+                                                    ) : (
+                                                        <IconBlank />
+                                                    )}
                                                     <ProjectName team={item.team} className="flex-1 min-w-0" />
                                                     <ProjectFreshnessIndicator teamId={item.team.id} />
                                                 </ButtonPrimitive>
@@ -292,13 +210,15 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                                     )}
                                 </Combobox.Collection>
                             </Combobox.Group>
-                        )}
+                        ))}
 
-                        {/* Pending Invitations */}
-                        {pendingInviteItems.length > 0 && (
-                            <Combobox.Group items={pendingInviteItems}>
+                        {externalProjectItems.length > 0 && (
+                            <Combobox.Group items={externalProjectItems}>
+                                <Combobox.GroupLabel className="px-2 pt-2 pb-1 text-xxs text-tertiary font-medium">
+                                    Other regions
+                                </Combobox.GroupLabel>
                                 <Combobox.Collection>
-                                    {(item: PendingInviteListItem) => (
+                                    {(item: ExternalProjectItem) => (
                                         <Combobox.Item
                                             key={item.id}
                                             value={item}
@@ -309,16 +229,11 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                                                     menuItem
                                                     className="flex-1"
                                                     tabIndex={-1}
-                                                    tooltip={`Accept pending invitation to ${item.invite.organization_name}`}
-                                                    tooltipPlacement="right"
+                                                    data-attr="project-switcher-external-project"
                                                 >
-                                                    <IconLetter className="text-warning" />
-                                                    <span className="truncate flex-1">
-                                                        {item.invite.organization_name}
-                                                    </span>
-                                                    <span className="text-xxs text-tertiary shrink-0 ml-1">
-                                                        Pending invite
-                                                    </span>
+                                                    <IconBlank />
+                                                    <span className="flex-1 min-w-0 truncate">{item.name}</span>
+                                                    <IconExternal className="text-tertiary" />
                                                 </ButtonPrimitive>
                                             )}
                                         />
@@ -344,12 +259,7 @@ export function ProjectSwitcher({ dialog = true }: { dialog?: boolean }): JSX.El
                                                     menuItem
                                                     fullWidth
                                                     disabled={!canCreateProject}
-                                                    tooltip={
-                                                        !canCreateProject
-                                                            ? projectCreationForbiddenReason ||
-                                                              'You do not have permission to create a project'
-                                                            : undefined
-                                                    }
+                                                    tooltip={projectCreationForbiddenReason ?? undefined}
                                                     tooltipPlacement="right"
                                                 >
                                                     <IconPlusSmall className="text-tertiary" />

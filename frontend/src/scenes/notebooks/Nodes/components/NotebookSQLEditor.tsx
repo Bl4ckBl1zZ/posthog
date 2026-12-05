@@ -9,8 +9,9 @@ import { SQLEditor, SQLEditorPanel } from 'scenes/data-warehouse/editor/SQLEdito
 import { sqlEditorLogic } from 'scenes/data-warehouse/editor/sqlEditorLogic'
 import { SQLEditorMode } from 'scenes/data-warehouse/editor/sqlEditorModes'
 
+import { isDataVisualizationNode, isHogQLQuery } from '~/queries/schema/node-guards'
 import { DataVisualizationNode, HogQLQuery, NodeKind, ProductKey, QuerySchema } from '~/queries/schema/schema-general'
-import { convertDataTableNodeToDataVisualizationNode, isDataVisualizationNode, isHogQLQuery } from '~/queries/utils'
+import { convertDataTableNodeToDataVisualizationNode } from '~/queries/utils'
 import { ChartDisplayType } from '~/types'
 
 import { notebookKernelInfoLogic } from '../../Notebook/notebookKernelInfoLogic'
@@ -67,7 +68,11 @@ const withNotebookHogQLTags = (query: DataVisualizationNode): DataVisualizationN
 export const getSqlEditorSourceQuery = (query: QuerySchema): DataVisualizationNode | null => {
     const convertedQuery = convertDataTableNodeToDataVisualizationNode(query)
 
-    if (isDataVisualizationNode(convertedQuery) && isHogQLQuery(convertedQuery.source)) {
+    if (
+        isDataVisualizationNode(convertedQuery) &&
+        convertedQuery.kind === NodeKind.DataVisualizationNode &&
+        isHogQLQuery(convertedQuery.source)
+    ) {
         return withNotebookHogQLTags(convertedQuery)
     }
 
@@ -197,7 +202,7 @@ export function useNotebookQuerySQLEditorSync<T extends { query: QuerySchema }>(
                 isFirstSeed &&
                 !hasAlreadyRunSqlEditorSourceQuery(editorSourceQuery, lastRunQuery)
             ) {
-                runQuery(editorSourceQuery.source.query)
+                runQuery(editorSourceQuery.source.query, undefined, true, true)
             }
             return
         }
@@ -255,7 +260,7 @@ function useNotebookQuerySQLEditorOutputSync<T extends { query: QuerySchema }>({
         setQueryInput(editorSourceQuery.source.query)
         setSourceQuery(editorSourceQuery)
         if (isFirstSeed && !hasAlreadyRunSqlEditorSourceQuery(editorSourceQuery, lastRunQuery)) {
-            runQuery(editorSourceQuery.source.query)
+            runQuery(editorSourceQuery.source.query, undefined, true, true)
         }
     }, [editorSourceQuery, lastRunQuery, runQuery, setQueryInput, setSourceQuery, tabId])
 
@@ -504,6 +509,7 @@ export function NotebookSQLEditorSettings<T extends { query: QuerySchema }>({
                 mode={SQLEditorMode.Embedded}
                 panel={SQLEditorPanel.Query}
                 defaultShowDatabaseTree={false}
+                hostProduct={ProductKey.NOTEBOOKS}
                 queryPaneDefaultHeight={EMBEDDED_SQL_EDITOR_EDIT_DEFAULT_HEIGHT}
                 queryPaneMinHeight={EMBEDDED_SQL_EDITOR_QUERY_PANE_MIN_HEIGHT}
                 autoFocusQueryPane={autoFocusQueryPane}
@@ -571,6 +577,7 @@ export function NotebookCodeSQLEditorSettings<T extends { code: string } & Noteb
                 panel={SQLEditorPanel.Query}
                 defaultShowDatabaseTree={false}
                 extraTreeSections={extraTreeSections}
+                hostProduct={ProductKey.NOTEBOOKS}
                 autoFocusQueryPane={autoFocusQueryPane}
                 // Read the editor's current text and connection imperatively at run time. The
                 // Cmd+Enter keybinding fires a stale closure (and Monaco's keybinding value can come

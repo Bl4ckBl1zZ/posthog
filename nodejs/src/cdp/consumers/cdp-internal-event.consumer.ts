@@ -21,7 +21,7 @@ import { JobQueue } from '../services/job-queue/job-queue.interface'
 import { CyclotronJobInvocation, HogFunctionInvocationGlobals, HogFunctionTypeType } from '../types'
 import { convertInternalEventToHogFunctionInvocationGlobals } from '../utils'
 import { CdpConsumerBase, CdpConsumerBaseDeps } from './cdp-base.consumer'
-import { counterParseError } from './metrics'
+import { parseBatch } from './message-parsing'
 
 /**
  * Whether a GitHub delivery is a write PostHog's own GitHub App made, resolved from the `own_app`
@@ -59,29 +59,8 @@ export class CdpInternalEventsConsumer extends CdpConsumerBase {
             groupId: 'cdp-internal-events-consumer',
             topic: KAFKA_CDP_INTERNAL_EVENTS,
         })
-        this.hogFunctionPipeline = new HogFunctionInvocationPipeline(config, {
-            hogFunctionManager: this.hogFunctionManager,
-            hogInputsService: this.hogInputsService,
-            hogWatcher: this.hogWatcher,
-            hogWatcherMirror: this.hogWatcherMirror,
-            hogMasker: this.hogMasker,
-            hogFunctionMonitoringService: this.hogFunctionMonitoringService,
-            cdpUsageReporter: this.cdpUsageReporter,
-            quotaLimiting: deps.quotaLimiting,
-            redis: this.redis,
-            valkeyShadow: this.valkeyShadow,
-        })
-        this.hogFlowPipeline = new HogFlowInvocationPipeline(config, {
-            hogFlowManager: this.hogFlowManager,
-            hogFlowExecutor: this.hogFlowExecutor,
-            hogWatcher: this.hogWatcher,
-            hogWatcherMirror: this.hogWatcherMirror,
-            hogMasker: this.hogMasker,
-            hogFunctionMonitoringService: this.hogFunctionMonitoringService,
-            quotaLimiting: deps.quotaLimiting,
-            redis: this.redis,
-            valkeyShadow: this.valkeyShadow,
-        })
+        this.hogFunctionPipeline = this.createHogFunctionInvocationPipeline(config)
+        this.hogFlowPipeline = this.createHogFlowInvocationPipeline(config)
     }
 
     public async processBatch(
@@ -95,13 +74,14 @@ export class CdpInternalEventsConsumer extends CdpConsumerBase {
 
         const ownSlackMessages = await this.findOwnSlackMessages(invocationGlobals)
 
-        const [hogInvocations, hogflowInvocations] = await Promise.all([
-            this.hogFunctionPipeline.buildInvocations(invocationGlobals, {
+        const [hogInvocations, hogflowInvocations] = await this.buildAllOrRelease([
+            this.hogFunctionPipeline.buildInvocationsWithRelease(invocationGlobals, {
                 hogTypes: this.hogTypes,
                 filterFn: (fn) => getInternalEventFilterEventIds(fn.filters) !== null,
                 invocationFilterFn: (fn, globals) => hasMatchingInternalEventFilter(fn.filters, globals.event.event),
             }),
-            this.hogFlowPipeline.buildInvocations(invocationGlobals, {
+            this.hogFlowPipeline.buildInvocationsWithRelease(invocationGlobals, {
+                triggerTypes: ['internal-event'],
                 eligibilityFn: (flow, globals) =>
                     flow.trigger.type === 'internal-event' &&
                     hasMatchingInternalEventFilter(flow.trigger.filters, globals.event.event) &&
@@ -180,32 +160,18 @@ export class CdpInternalEventsConsumer extends CdpConsumerBase {
 
     @instrumented('cdpConsumer.handleEachBatch.parseKafkaMessages')
     public async _parseKafkaBatch(messages: Message[]): Promise<HogFunctionInvocationGlobals[]> {
-        const events: HogFunctionInvocationGlobals[] = []
-        await Promise.all(
-            messages.map(async (message) => {
-                try {
-                    const kafkaEvent = parseJSON(message.value!.toString()) as unknown
-                    const event = CdpInternalEventSchema.parse(kafkaEvent)
-
-                    const [teamHogFunctions, teamHogFlows, team] = await Promise.all([
-                        this.hogFunctionManager.getHogFunctionsForTeam(event.team_id, this.hogTypes),
-                        this.hogFlowManager.getHogFlowsForTeam(event.team_id),
-                        this.deps.teamManager.getTeam(event.team_id),
-                    ])
-
-                    if ((!teamHogFunctions.length && !teamHogFlows.length) || !team) {
-                        return
-                    }
-
-                    events.push(convertInternalEventToHogFunctionInvocationGlobals(event, team, this.config.SITE_URL))
-                } catch (e) {
-                    logger.error('Error parsing message', e)
-                    counterParseError.labels({ error: e.message }).inc()
+        return await parseBatch(messages, {
+            errorLog: 'Error parsing message',
+            parse: (message) => {
+                const event = CdpInternalEventSchema.parse(parseJSON(message.value!.toString()))
+                return {
+                    teamId: event.team_id,
+                    toGlobals: (team) =>
+                        convertInternalEventToHogFunctionInvocationGlobals(event, team, this.config.SITE_URL),
                 }
-            })
-        )
-
-        return events
+            },
+            loadTeam: (teamId) => this.loadTeamWithHogFunctionsOrFlows(teamId, this.hogTypes),
+        })
     }
 
     public override async start(): Promise<void> {

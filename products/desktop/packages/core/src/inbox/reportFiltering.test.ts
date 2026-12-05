@@ -4,10 +4,12 @@ import {
   buildArchiveListOrdering,
   buildPriorityFilterParam,
   buildSignalReportListOrdering,
+  buildSignalReportListSortParams,
   buildSuggestedReviewerFilterParam,
   filterReportsBySearch,
   INBOX_PIPELINE_STATUS_FILTER,
   INBOX_PIPELINE_STATUSES,
+  INBOX_REFETCH_INTERVAL_MS,
   sortInboxReports,
 } from "./reportFiltering";
 
@@ -16,6 +18,12 @@ describe("inbox pipeline statuses", () => {
     expect(INBOX_PIPELINE_STATUS_FILTER).toBe(
       INBOX_PIPELINE_STATUSES.join(","),
     );
+  });
+});
+
+describe("inbox polling", () => {
+  it("keeps the shared mobile refresh cadence", () => {
+    expect(INBOX_REFETCH_INTERVAL_MS).toBe(3_000);
   });
 });
 
@@ -138,6 +146,22 @@ describe("buildSignalReportListOrdering", () => {
   });
 });
 
+describe("buildSignalReportListSortParams", () => {
+  it.each([
+    ["recommended", true, { sort: "recommended" }],
+    ["recommended", false, { sort: "recommended" }],
+    ["priority", true, { ordering: "status,priority,-created_at" }],
+    ["created_at", false, { ordering: "created_at" }],
+  ] as const)(
+    "sends %s with groupByStatus=%s as %o",
+    (field, groupByStatus, expected) => {
+      expect(
+        buildSignalReportListSortParams(field, "asc", { groupByStatus }),
+      ).toEqual(expected);
+    },
+  );
+});
+
 describe("buildArchiveListOrdering", () => {
   it.each([
     ["updated_at", "desc", "-updated_at"],
@@ -167,6 +191,36 @@ describe("sortInboxReports", () => {
         (report) => report.id,
       ),
     ).toEqual(["newest", "middle", "older"]);
+  });
+
+  it("interleaves buckets by the server's recommended merge key", () => {
+    const reports = [
+      makeReport({ id: "pr-second", inbox_merge_key: 1 }),
+      makeReport({ id: "unkeyed", inbox_merge_key: null }),
+      makeReport({
+        id: "decision-tie-older",
+        inbox_merge_key: 2,
+        updated_at: "2025-01-01T00:00:00Z",
+      }),
+      makeReport({ id: "decision-first", inbox_merge_key: 0 }),
+      makeReport({
+        id: "decision-tie-newer",
+        inbox_merge_key: 2,
+        updated_at: "2025-02-01T00:00:00Z",
+      }),
+    ];
+
+    expect(
+      sortInboxReports(reports, "recommended", "asc").map(
+        (report) => report.id,
+      ),
+    ).toEqual([
+      "decision-first",
+      "pr-second",
+      "decision-tie-newer",
+      "decision-tie-older",
+      "unkeyed",
+    ]);
   });
 });
 

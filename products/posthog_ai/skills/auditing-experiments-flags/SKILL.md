@@ -1,5 +1,7 @@
 ---
 name: auditing-experiments-flags
+metadata:
+  audience: customer
 description: 'Audit PostHog experiments and feature flags for configuration issues, staleness, and best-practice violations. Read when the user asks to audit, health-check, or review experiments or feature flags, check flag hygiene, or verify experiment setup.'
 ---
 
@@ -35,7 +37,7 @@ When the user asks for a comprehensive audit of both experiments and flags:
 1. Fetch all experiments via `experiment-list` and all flags via `feature-flag-get-all`.
 2. Run all experiment checks and all flag checks.
 3. Apply [recurring patterns](./references/synthesis-patterns.md) to identify patterns across multiple findings.
-4. If there are more than 5 entities with findings, output as a notebook artifact via `notebooks-create` for easier navigation. Otherwise report inline.
+4. If there are more than 5 entities with findings, write them to a notebook for easier navigation. Otherwise report inline. Create the notebook from the project's own notebook tools. Run `search notebooks?-` to load them and read the titles.
 
 ## Output format
 

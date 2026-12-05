@@ -1,10 +1,10 @@
 ---
 name: review-hog-perspective-performance-reliability
+disable-model-invocation: true
 description: >
-  The Performance & Reliability review perspective for PostHog Review. Verifies that changed code will
-  perform and hold up in production: resource efficiency, error handling and recovery, scalability,
-  and operational readiness. Reports performance and reliability issues only.
+  Checks resource use, error recovery, and scaling. Reports performance and reliability issues only.
 metadata:
+  audience: internal
   owner_team: review_hog
   perspective: performance_reliability
 ---

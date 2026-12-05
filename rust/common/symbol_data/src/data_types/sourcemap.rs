@@ -4,7 +4,6 @@ use crate::{
     utils::assert_at_least_as_long_as,
 };
 
-// NOTE: see posthog/api/error_tracking.py
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceAndMap {
     pub minified_source: String,
@@ -38,13 +37,13 @@ impl SymbolData for SourceAndMap {
         })
     }
 
-    fn into_bytes(self) -> Vec<u8> {
+    fn into_bytes(self) -> Result<Vec<u8>, crate::error::Error> {
         let mut data = Vec::with_capacity(self.minified_source.len() + self.sourcemap.len() + 16);
         data.extend_from_slice(&self.minified_source.len().to_le_bytes());
         data.extend_from_slice(self.minified_source.as_bytes());
         data.extend_from_slice(&self.sourcemap.len().to_le_bytes());
         data.extend_from_slice(self.sourcemap.as_bytes());
-        data
+        Ok(data)
     }
 
     fn data_type() -> crate::symbol_data::SymbolDataType {

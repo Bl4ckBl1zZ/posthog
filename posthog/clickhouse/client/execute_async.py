@@ -1,26 +1,28 @@
 import uuid
 import datetime
-from typing import TYPE_CHECKING, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 import orjson as json
 import structlog
 import posthoganalytics
+from clickhouse_driver.errors import Error as ClickHouseDriverError
 from prometheus_client import Histogram
 from pydantic import BaseModel
 from rest_framework.exceptions import APIException, NotFound
 
-from posthog.schema import ClickhouseQueryProgress, QueryStatus
+from posthog.schema import ClickhouseQueryProgress, QueryScanSummary, QueryStatus
 
 from posthog.hogql.constants import LimitContext
 from posthog.hogql.errors import ExposedHogQLError
 
 from posthog import celery, redis
+from posthog.api_queries_budget import get_request_query_cost, reset_request_query_cost
 from posthog.clickhouse.client.async_task_chain import add_task_to_on_commit
 from posthog.clickhouse.client.limit import ConcurrencyLimitExceeded
 from posthog.clickhouse.query_tagging import get_query_tags, tag_queries
 from posthog.constants import AvailableFeature
 from posthog.direct_query_cancellation import build_direct_query_cancellation_token, request_direct_query_cancellation
-from posthog.errors import ExposedCHQueryError
+from posthog.errors import ExposedCHQueryError, InternalCHQueryError, error_code_from_type, unwrap_exposed_hogql_error
 from posthog.exceptions import ClickHouseAtCapacity
 from posthog.exceptions_capture import capture_exception
 from posthog.renderers import SafeJSONRenderer
@@ -205,6 +207,36 @@ def _shared_link_user_for(sharing_configuration_id: int, team: "Team") -> Option
     return cast("User", SharedLinkUser(sharing_configuration))
 
 
+def _query_scan_from_error(err: Exception) -> Optional[QueryScanSummary]:
+    """The scan summary the query runner put on a killed run, if this failure carries one."""
+    summary = getattr(err, "query_scan", None)
+    if summary is None:
+        return None
+    try:
+        return QueryScanSummary.model_validate(summary)
+    except Exception:
+        return None
+
+
+def _report_async_query_error(
+    err: Exception, query_json: dict, team_id: int, query_id: str, is_user_safe_error: bool
+) -> None:
+    from posthog.ph_client import has_filtered_sql_query
+
+    filtered_sql = has_filtered_sql_query(query_json)
+    logger.exception(
+        "Error processing query async",
+        team_id=team_id,
+        query_id=query_id,
+        error_type=type(err).__name__,
+        exc_info=not filtered_sql,
+    )
+    if not is_user_safe_error and not filtered_sql:
+        # User-safe errors (e.g. a malformed HogQL query) are already returned to the user as a 400,
+        # so don't report them to error tracking — only genuine server-side failures belong there.
+        capture_exception(err)
+
+
 def execute_process_query(
     team_id: int,
     user_id: Optional[int],
@@ -214,6 +246,7 @@ def execute_process_query(
     is_query_service: bool = False,
     analytics_props: Optional["AnalyticsProps"] = None,
     sharing_configuration_id: Optional[int] = None,
+    staff_rights_withheld: bool = False,
 ):
     tag_queries(client_query_id=query_id, team_id=team_id, user_id=user_id)
     manager = QueryStatusManager(query_id, team_id)
@@ -227,7 +260,9 @@ def execute_process_query(
 
     user: Optional[User] = None
     if user_id:
-        user = User.objects.only("email", "is_staff").get(pk=user_id)
+        user = User.objects.only("email", "is_staff", "distinct_id").get(pk=user_id)
+        if staff_rights_withheld:
+            user.withhold_staff_rights()
         is_staff_user = user.is_staff
     elif sharing_configuration_id:
         # A shared-link viewer has no user row, so the identity has to be rebuilt from the share it
@@ -235,6 +270,9 @@ def execute_process_query(
         # ("You don't have access to table `X`.") and fingerprints the cache differently than the
         # request that enqueued it.
         user = _shared_link_user_for(sharing_configuration_id, team)
+    # A share revoked after this run was queued: don't run it as anyone else, so no result is stored
+    # under the share's id with a different principal's labels.
+    share_revoked = not user_id and bool(sharing_configuration_id) and user is None
 
     query_status = manager.get_query_status()
 
@@ -253,6 +291,12 @@ def execute_process_query(
     query_status.error = True  # Assume error in case nothing below ends up working
     query_status.complete = True
 
+    if share_revoked:
+        query_status.error_message = "This share link is no longer available."
+        query_status.end_time = datetime.datetime.now(datetime.UTC)
+        manager.store_query_status(query_status)
+        return
+
     trigger = "chained" if "chained" in (query_status.labels or []) else ""
     if trigger == "chained":
         tag_queries(trigger="chaining")
@@ -261,17 +305,20 @@ def execute_process_query(
         wait_duration = (query_status.pickup_time - query_status.start_time) / datetime.timedelta(seconds=1)
         QUERY_WAIT_TIME.labels(team=team_id, mode=trigger).observe(wait_duration)
 
+    reset_request_query_cost()
     try:
         results = process_query_dict(
             team=team,
             query_json=query_json,
             limit_context=limit_context,
             execution_mode=ExecutionMode.CALCULATE_BLOCKING_ALWAYS,
+            query_id=query_id,
             insight_id=query_status.insight_id,
             dashboard_id=query_status.dashboard_id,
             user=user,
             is_query_service=is_query_service,
             analytics_props=analytics_props,
+            query_status=query_status,
         )
         if isinstance(results, BaseModel):
             results = results.model_dump(by_alias=True)
@@ -299,7 +346,19 @@ def execute_process_query(
         is_user_safe_error = isinstance(
             err, APIException | ExposedHogQLError | ExposedCHQueryError | UserAccessControlError
         )
-        if is_user_safe_error or is_staff_user:
+        if isinstance(err, InternalCHQueryError) or not is_user_safe_error:
+            query_status.error_code = error_code_from_type(err)
+        elif isinstance(err, ExposedHogQLError):
+            cause = unwrap_exposed_hogql_error(err)
+            query_status.error_code = (
+                cause.code_name if isinstance(cause, ExposedHogQLError) else error_code_from_type(cause)
+            )
+        # A stopped run's scan rides on the status so a dead tile can show the advice, with the cache key
+        # for polling. Only for a real user: a shared link must not see the project's data volume.
+        if user_id:
+            query_status.cache_key = getattr(err, "cache_key", None)
+            query_status.query_scan = _query_scan_from_error(err)
+        if is_user_safe_error or (is_staff_user and not isinstance(err, ClickHouseDriverError)):
             # We can only expose the error message if it's a known safe error OR if the user is PostHog staff
             query_status.error_message = str(err)
             if isinstance(err, APIException):
@@ -308,14 +367,16 @@ def execute_process_query(
                 codes = err.get_codes()
                 if isinstance(codes, str):
                     query_status.error_code = codes
-        logger.exception("Error processing query async", team_id=team_id, query_id=query_id, exc_info=True)
-        if not is_user_safe_error:
-            # User-safe errors (e.g. a malformed HogQL query) are already returned to the user as a 400,
-            # so don't report them to error tracking — only genuine server-side failures belong there.
-            capture_exception(err)
+        _report_async_query_error(err, query_json, team_id, query_id, is_user_safe_error)
         # Do not raise here, the task itself did its job and we cannot recover
     finally:
         query_status.end_time = datetime.datetime.now(datetime.UTC)
+        cost = get_request_query_cost()
+        if cost is not None:
+            query_status.bytes_read = cost.bytes_read
+            query_status.budget_remaining_bytes = (
+                int(cost.remaining_bytes) if cost.remaining_bytes is not None else None
+            )
         manager.store_query_status(query_status)
         cache_key = None
         try:
@@ -325,6 +386,10 @@ def execute_process_query(
                     manager.unregister_cache_key_mapping(cache_key)
         except Exception as e:
             capture_exception(e, {"cache_key": cache_key})
+
+
+def _can_join(query_status: QueryStatus, join_requires_label: str | None) -> bool:
+    return join_requires_label is None or join_requires_label in (query_status.labels or [])
 
 
 def enqueue_process_query_task(
@@ -345,6 +410,10 @@ def enqueue_process_query_task(
     is_posthog_ai: bool = False,
     analytics_props: Optional["AnalyticsProps"] = None,
     sharing_configuration_id: Optional[int] = None,
+    staff_rights_withheld: bool = False,
+    # Set for a principal that may only read back runs carrying this label (a share link). Such a
+    # caller joins only an in-flight run that carries it, and its own run isn't offered to others.
+    join_requires_label: str | None = None,
 ) -> QueryStatus:
     if not query_id:
         query_id = uuid.uuid4().hex
@@ -361,7 +430,7 @@ def enqueue_process_query_task(
             # old result and start nothing, blocking the refresh until that record expires.
             # Throttling a query that keeps failing is the query runner's job, not this one's.
             in_flight = manager.get_query_status()
-            if not in_flight.complete:
+            if not in_flight.complete and _can_join(in_flight, join_requires_label):
                 return in_flight
         except QueryNotFoundError:
             pass
@@ -371,7 +440,10 @@ def enqueue_process_query_task(
             existing_query_id = manager.get_running_query_by_cache_key(cache_key)
             if existing_query_id:
                 query_status = get_query_status(team.id, existing_query_id)
-                if not query_status.complete:
+                if not query_status.complete and not _can_join(query_status, join_requires_label):
+                    # Someone else's run this caller can't read back: leave it be and start its own.
+                    pass
+                elif not query_status.complete:
                     # Only deduplicate against a query that is still in progress
                     posthoganalytics.capture(
                         "query duplicate found",
@@ -383,8 +455,9 @@ def enqueue_process_query_task(
                         },
                     )
                     return query_status
-                # The previous task finished (or failed) — clean up the stale mapping and enqueue a new one
-                manager.unregister_cache_key_mapping(cache_key)
+                else:
+                    # The previous task finished (or failed) — clean up the stale mapping and enqueue a new one
+                    manager.unregister_cache_key_mapping(cache_key)
     except QueryNotFoundError:
         # The status for the mapped query_id expired before we could check it — clean up and re-enqueue
         if cache_key:
@@ -401,10 +474,10 @@ def enqueue_process_query_task(
         dashboard_id=dashboard_id,
         labels=labels,
     )
-    query_tags = get_query_tags().model_dump()
+    query_tags = get_query_tags().model_dump(exclude_unset=True)
     manager.store_query_status(query_status)
 
-    if cache_key:
+    if cache_key and join_requires_label is None:
         try:
             manager.register_cache_key_mapping(cache_key)
         except Exception as e:
@@ -417,8 +490,12 @@ def enqueue_process_query_task(
     limit_context = LimitContext.POSTHOG_AI if is_posthog_ai else LimitContext.QUERY_ASYNC
     # Attached only when set: during a rolling deploy a worker still on the old task signature
     # rejects unknown kwargs, so an always-present kwarg would fail every async query, not just
-    # shared-link ones.
-    shared_kwargs = {"sharing_configuration_id": sharing_configuration_id} if sharing_configuration_id else {}
+    # the ones that need it.
+    optional_kwargs: dict[str, Any] = {}
+    if sharing_configuration_id:
+        optional_kwargs["sharing_configuration_id"] = sharing_configuration_id
+    if staff_rights_withheld:
+        optional_kwargs["staff_rights_withheld"] = True
     task_signature = process_query_task.si(
         team.id,
         user_id,
@@ -428,7 +505,7 @@ def enqueue_process_query_task(
         is_query_service,
         limit_context,
         analytics_props=analytics_props,
-        **shared_kwargs,
+        **optional_kwargs,
     )
 
     if _test_only_bypass_celery:

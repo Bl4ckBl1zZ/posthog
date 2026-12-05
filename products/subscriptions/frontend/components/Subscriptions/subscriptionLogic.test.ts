@@ -4,7 +4,8 @@ import { router } from 'kea-router'
 import { expectLogic } from 'kea-test-utils'
 import posthog from 'posthog-js'
 
-import { ApiError } from 'lib/api'
+import api, { ApiError } from 'lib/api'
+import * as takeOwnership from 'lib/components/openTakeOwnershipDialog'
 import { integrationsLogic } from 'lib/integrations/integrationsLogic'
 import { getRecentSlackChannelIds } from 'lib/integrations/slackChannel'
 import { lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
@@ -31,6 +32,13 @@ const Insight1 = '1' as InsightShortId
 
 const TEAMS_WEBHOOK_URL =
     'https://prod-12.westeurope.logic.azure.com/workflows/00000000/triggers/manual/paths/invoke?api-version=2016-06-01&sig=not-a-real-signature'
+const TEAMS_WEBHOOK_URLS = [
+    TEAMS_WEBHOOK_URL,
+    'https://tenant.webhook.office.com/webhookb2/id/IncomingWebhook/id/id',
+    'https://region.powerautomate.com/workflows/id',
+    'https://tenant.environment.api.powerplatform.com:443/powerautomate/automations/direct/cluster/workflows/id',
+    'https://tenant.environment.api.powerplatform.com:443/powerautomate/automations/direct/workflows/id',
+]
 
 export const fixtureSubscriptionResponse = (id: number, args: Partial<SubscriptionType> = {}): SubscriptionType =>
     ({
@@ -92,6 +100,55 @@ describe('subscriptionLogic', () => {
 
     afterEach(() => {
         window.localStorage.clear()
+    })
+
+    it('previews a selected dashboard insight with the saved image size', async () => {
+        let capturedBody: Record<string, any> | undefined
+        useMocks({
+            post: {
+                '/api/projects/:team/exports': async ({ request }) => {
+                    capturedBody = (await request.json()) as Record<string, any>
+                    return [201, { id: 123, has_content: false, exception: 'Preview unavailable' }]
+                },
+            },
+        })
+        await expectLogic(newLogic).toFinishListeners()
+        newLogic.actions.setSubscriptionValues({
+            dashboard: 7,
+            dashboard_export_insights: [11, 12],
+            delivery_config: { image_size: { width: 1200, height: 630 } },
+        })
+        newLogic.actions.generatePreview()
+        await expectLogic(newLogic).toFinishListeners()
+        expect(capturedBody).toMatchObject({
+            dashboard: 7,
+            insight: 11,
+            export_context: { image_size: { width: 1200, height: 630 } },
+        })
+    })
+
+    it('saves the edits disabled before offering to take ownership when the owner left', async () => {
+        const updateSpy = jest
+            .spyOn(api.subscriptions, 'update')
+            .mockRejectedValueOnce(new ApiError('refused', 400, undefined, { code: 'owner_left_organization' }))
+            .mockResolvedValueOnce(fixtureSubscriptionResponse(1, { enabled: false }))
+        const dialogSpy = jest.spyOn(takeOwnership, 'openTakeOwnershipDialog').mockResolvedValue(false)
+        existingLogic.actions.loadSubscription()
+        await expectLogic(existingLogic).toFinishListeners()
+
+        existingLogic.actions.setSubscriptionValues({ enabled: true, target_value: 'kept@example.com' })
+        existingLogic.actions.submitSubscription()
+        await expectLogic(existingLogic).toFinishAllListeners()
+
+        // The refused save is retried with the subscription still disabled, so the takeover's delivery
+        // goes to the saved recipients.
+        expect(updateSpy).toHaveBeenCalledTimes(2)
+        expect(updateSpy.mock.calls[1][1]).toMatchObject({ enabled: false, target_value: 'kept@example.com' })
+        expect(dialogSpy).toHaveBeenCalledWith(expect.objectContaining({ resourceId: 1, cause: 'left' }))
+        expect(dialogSpy.mock.invocationCallOrder[0]).toBeGreaterThan(updateSpy.mock.invocationCallOrder[1])
+        expect(lemonToast.error).not.toHaveBeenCalled()
+        updateSpy.mockRestore()
+        dialogSpy.mockRestore()
     })
 
     it('loads existing subscription', async () => {
@@ -241,6 +298,22 @@ describe('subscriptionLogic', () => {
             bysetpos: 1,
             byweekday: ['monday'],
         })
+
+        // The day picker is hidden above a one-day interval, so an empty selection there is an
+        // error no visible control can clear.
+        newLogic.actions.setSubscriptionValue('interval', 7)
+        newLogic.actions.setSubscriptionValue('frequency', 'daily')
+        await expectLogic(newLogic).toFinishListeners()
+        expect(newLogic.values.subscription.byweekday).toEqual([
+            'monday',
+            'tuesday',
+            'wednesday',
+            'thursday',
+            'friday',
+            'saturday',
+            'sunday',
+        ])
+        expect(newLogic.values.subscriptionValidationErrors.frequency).toBeNull()
     })
 
     it('records successful wizard-created subscriptions separately from the editor', async () => {
@@ -260,13 +333,14 @@ describe('subscriptionLogic', () => {
             title: 'Weekly report: Feature flag evaluations',
             target_type: 'email',
             target_value: 'ben@posthog.com',
+            summary_enabled: true,
         })
         wizardLogic.actions.submitSubscription()
         await expectLogic(wizardLogic).toFinishListeners().toDispatchActions(['submitSubscriptionSuccess'])
 
         expect(posthog.capture).toHaveBeenCalledWith(
             'subscription created',
-            expect.objectContaining({ creation_source: 'wizard' })
+            expect.objectContaining({ creation_source: 'wizard', summary_enabled: true })
         )
         wizardLogic.unmount()
     })
@@ -661,11 +735,24 @@ describe('subscriptionLogic', () => {
         confirmSpy.mockRestore()
     })
 
-    it('does not toast when kea-forms reports client validation failure', async () => {
-        await expectLogic(newLogic, () => {
-            newLogic.actions.submitSubscriptionFailure(new Error('Validation Failed'), {})
-        }).toFinishListeners()
-        expect(lemonToast.error).not.toHaveBeenCalled()
+    // A schedule error has no field that renders it, so without this the button looks dead.
+    it('names the section to check when client validation blocks the save', async () => {
+        router.actions.push('/insights/123/subscriptions/new')
+        await expectLogic(newLogic).toFinishListeners()
+
+        newLogic.actions.setSubscriptionValues({
+            title: 'Weekly report',
+            target_value: 'ben@posthog.com',
+            byweekday: [],
+        })
+        newLogic.actions.submitSubscription()
+        await expectLogic(newLogic).toFinishListeners()
+
+        expect(lemonToast.error).toHaveBeenCalledWith('Check Recurrence before saving.')
+        expect(posthog.capture).toHaveBeenCalledWith(
+            'subscription save blocked',
+            expect.objectContaining({ fields: ['frequency'] })
+        )
     })
 
     it('toasts and maps ApiError attr to manual errors on save failure', async () => {
@@ -681,6 +768,11 @@ describe('subscriptionLogic', () => {
         expect(newLogic.values.subscriptionManualErrors).toEqual({
             dashboard_export_insights: 'Select at least one insight',
         })
+
+        // Untouchable otherwise: no field renders this error, so it would block every later submit.
+        newLogic.actions.setSubscriptionValue('title', 'Renamed after the failure')
+        await expectLogic(newLogic).toFinishListeners()
+        expect(newLogic.values.subscriptionManualErrors).toEqual({})
     })
 
     it.each<[string, Partial<SubscriptionType>, string[]]>([
@@ -779,13 +871,36 @@ describe('subscriptionLogic', () => {
     })
 
     it.each<[string, string, string | undefined]>([
-        ['accepts a webhook URL', TEAMS_WEBHOOK_URL, undefined],
+        ...TEAMS_WEBHOOK_URLS.map((url): [string, string, string | undefined] => [
+            'accepts a Teams webhook URL',
+            url,
+            undefined,
+        ]),
         ['accepts a webhook URL pasted with stray whitespace', `  ${TEAMS_WEBHOOK_URL}\n`, undefined],
-        ['rejects a channel name', 'reports', 'The webhook URL must start with https://'],
+        [
+            'rejects a channel name',
+            'reports',
+            'Paste the full URL generated by Teams. It usually starts with https://...logic.azure.com/...',
+        ],
         [
             'rejects a plain-HTTP URL',
             'http://prod-12.westeurope.logic.azure.com/workflows/1',
-            'The webhook URL must start with https://',
+            'Paste the full URL generated by Teams. It usually starts with https://...logic.azure.com/...',
+        ],
+        [
+            'rejects a URL without a domain',
+            'https://adada',
+            'Paste the full URL generated by Teams. It usually starts with https://...logic.azure.com/...',
+        ],
+        [
+            'rejects a non-Teams URL',
+            'https://google.ca',
+            'Paste the full URL generated by Teams. It usually starts with https://...logic.azure.com/...',
+        ],
+        [
+            'rejects an incomplete Azure Logic Apps URL',
+            'https://us-west-2.logic.azure.com/adada',
+            'Paste the full URL generated by Teams. It usually starts with https://...logic.azure.com/...',
         ],
         ['rejects an empty value', '', 'A webhook URL is required'],
         ['rejects a whitespace-only value', '   ', 'A webhook URL is required'],
@@ -825,7 +940,7 @@ describe('subscriptionLogic', () => {
         // Without target_type on the create event, Teams adoption is invisible in analytics.
         expect(posthog.capture).toHaveBeenCalledWith(
             'subscription created',
-            expect.objectContaining({ target_type: 'teams', subscription_id: 44 })
+            expect.objectContaining({ target_type: 'teams', subscription_id: 44, summary_enabled: false })
         )
     })
 
@@ -856,6 +971,60 @@ describe('subscriptionLogic', () => {
         await expectLogic(existingLogic).toFinishListeners().toDispatchActions(['submitSubscriptionSuccess'])
 
         expect(capturedBody?.target_value).toBeUndefined()
+    })
+
+    // Every read carries an empty `contexts`, and echoing it back made the API reject the rename.
+    it('does not send the read-only contexts when renaming an existing subscription', async () => {
+        let capturedBody: Partial<SubscriptionType> | undefined
+        useMocks({
+            get: {
+                '/api/environments/:team/subscriptions/1': {
+                    ...fixtureSubscriptionResponse(1),
+                    contexts: [],
+                },
+            },
+            patch: {
+                '/api/environments/:team/subscriptions/1': async ({ request }) => {
+                    capturedBody = (await request.json()) as Partial<SubscriptionType>
+                    return [200, fixtureSubscriptionResponse(1)]
+                },
+            },
+        })
+        existingLogic.actions.loadSubscription()
+        await expectLogic(existingLogic).toFinishListeners()
+
+        existingLogic.actions.setSubscriptionValue('title', 'Renamed')
+        existingLogic.actions.submitSubscription()
+        await expectLogic(existingLogic).toFinishListeners().toDispatchActions(['submitSubscriptionSuccess'])
+
+        expect(capturedBody).not.toHaveProperty('contexts')
+        expect(capturedBody?.title).toBe('Renamed')
+    })
+
+    it('keeps pending edits dirty when a default integration arrives late', async () => {
+        useMocks({
+            get: {
+                '/api/environments/:team/subscriptions/1': fixtureSubscriptionResponse(1, {
+                    target_type: 'slack',
+                    target_value: 'C123|#general',
+                    integration_id: null,
+                }),
+            },
+        })
+        existingLogic.actions.loadSubscription()
+        await expectLogic(existingLogic).toFinishListeners()
+
+        existingLogic.actions.setSubscriptionValue('title', 'Renamed while connections load')
+        expect(existingLogic.values.subscriptionChanged).toBe(true)
+
+        existingLogic.actions.applyDefaultIntegration(7)
+        await expectLogic(existingLogic).toFinishListeners()
+
+        expect(existingLogic.values.subscription).toMatchObject({
+            title: 'Renamed while connections load',
+            integration_id: 7,
+        })
+        expect(existingLogic.values.subscriptionChanged).toBe(true)
     })
 
     it('asks for a URL again once the Teams webhook is being replaced', async () => {
@@ -902,6 +1071,32 @@ describe('subscriptionLogic', () => {
         newLogic.actions.submitSubscription()
         await expectLogic(newLogic).toFinishListeners().toDispatchActions(['submitSubscriptionSuccess'])
         expect(capturedBody?.prompt).toBeUndefined()
+    })
+
+    it('drops stale AI display options when saving a non-AI subscription', async () => {
+        // Same switch-back path as the stale prompt: the AI display options stay in form state,
+        // and the backend rejects them on a non-AI sub, so the save would dead-end.
+        let capturedBody: Partial<SubscriptionType> | undefined
+        useMocks({
+            post: {
+                '/api/environments/:team/subscriptions': async ({ request }) => {
+                    capturedBody = (await request.json()) as Partial<SubscriptionType>
+                    return [200, { id: 44, ...capturedBody } as SubscriptionType]
+                },
+            },
+        })
+        router.actions.push('/subscriptions/new')
+        await expectLogic(newLogic).toFinishListeners()
+        newLogic.actions.setSubscriptionValues({
+            resource_type: 'insight',
+            delivery_config: { include_images: false, include_feedback: true },
+            title: 'Insight test',
+            target_type: 'email',
+            target_value: 'ben@posthog.com',
+        })
+        newLogic.actions.submitSubscription()
+        await expectLogic(newLogic).toFinishListeners().toDispatchActions(['submitSubscriptionSuccess'])
+        expect(capturedBody?.delivery_config).toEqual({})
     })
 
     it.each([

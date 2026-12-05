@@ -10,28 +10,66 @@ import { apiMutator } from '../../../../frontend/src/lib/api-orval-mutator'
  */
 import type {
     NotebookApi,
+    NotebookAppComputeRequestApi,
+    NotebookAppComputeResultApi,
+    NotebookAppDraftComputeRequestApi,
+    NotebookAppDraftQueryRequestApi,
+    NotebookAppLayoutApi,
+    NotebookAppReleaseApi,
+    NotebookAppReleaseReviewApi,
+    NotebookAppViewerQueryApi,
+    NotebookAppViewerRequestApi,
     NotebookCollabPresenceApi,
     NotebookCollabSaveApi,
     NotebookComputeOptionsResponseApi,
+    NotebookKernelCompleteRequestApi,
+    NotebookKernelCompleteResponseApi,
     NotebookKernelConfigApi,
     NotebookKernelConfigResponseApi,
+    NotebookKernelInspectRequestApi,
+    NotebookKernelInspectResponseApi,
     NotebookKernelStatusResponseApi,
     NotebookMarkdownSaveApi,
+    NotebookRunInterruptResponseApi,
+    NotebookRunStartRequestApi,
+    NotebookRunStartResponseApi,
+    NotebookRunStatusResponseApi,
     NotebookSQLV2InterruptResponseApi,
+    NotebookSQLV2PageResponseApi,
     NotebookSQLV2RunRequestApi,
     NotebookSQLV2RunResponseApi,
     NotebookSQLV2RunStatusResponseApi,
     NotebookSQLV2StateResponseApi,
     NotebooksListParams,
+    NotebooksSqlV2RunsPageRetrieveParams,
+    NotebooksSqlV2RunsRetrieveParams,
     NotebooksWidgetFrameParams,
+    NotebooksWidgetSnapshotFrameParams,
     NotebooksWidgetSourceParams,
     NotebooksWidgetVersionsParams,
     PaginatedNotebookMinimalListApi,
     PatchedNotebookApi,
+    ReusableWidgetAttachRequestApi,
+    ReusableWidgetDemoDataRequestApi,
+    ReusableWidgetDetailApi,
+    ReusableWidgetForkRequestApi,
+    ReusableWidgetPageApi,
+    ReusableWidgetPublishRequestApi,
+    ReusableWidgetRestoreRequestApi,
+    ReusableWidgetReviewRequestApi,
+    ReusableWidgetVersionPageApi,
+    ReusableWidgetsDemoFrameParams,
+    ReusableWidgetsListParams,
+    ReusableWidgetsSourceParams,
+    ReusableWidgetsVersionsParams,
     WidgetCancelRequestApi,
     WidgetFrameApi,
     WidgetGenerateRequestApi,
+    WidgetPinRequestApi,
     WidgetRevertRequestApi,
+    WidgetSnapshotApi,
+    WidgetSnapshotPublishApi,
+    WidgetSnapshotRequestApi,
     WidgetSourceApi,
     WidgetStatusApi,
     WidgetVersionPageApi,
@@ -53,6 +91,247 @@ type NonReadonly<T> = [T] extends [UnionToIntersection<T>]
           [P in keyof Writable<T>]: T[P] extends object ? NonReadonly<NonNullable<T[P]>> : T[P]
       }
     : DistributeReadOnlyOverUnions<T>
+
+export const getReusableWidgetsListUrl = (projectId: string, params?: ReusableWidgetsListParams) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/notebook_widgets/?${stringifiedParams}`
+        : `/api/projects/${projectId}/notebook_widgets/`
+}
+
+export const reusableWidgetsList = async (
+    projectId: string,
+    params?: ReusableWidgetsListParams,
+    options?: RequestInit
+): Promise<ReusableWidgetPageApi> => {
+    return apiMutator<ReusableWidgetPageApi>(getReusableWidgetsListUrl(projectId, params), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getReusableWidgetsRetrieveUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/notebook_widgets/${id}/`
+}
+
+export const reusableWidgetsRetrieve = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<ReusableWidgetDetailApi> => {
+    return apiMutator<ReusableWidgetDetailApi>(getReusableWidgetsRetrieveUrl(projectId, id), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getReusableWidgetsUpdateDemoDataUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/notebook_widgets/${id}/demo-data/`
+}
+
+export const reusableWidgetsUpdateDemoData = async (
+    projectId: string,
+    id: string,
+    reusableWidgetDemoDataRequestApi: ReusableWidgetDemoDataRequestApi,
+    options?: RequestInit
+): Promise<WidgetFrameApi> => {
+    return apiMutator<WidgetFrameApi>(getReusableWidgetsUpdateDemoDataUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(reusableWidgetDemoDataRequestApi),
+    })
+}
+
+export const getReusableWidgetsDiscardVersionUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/notebook_widgets/${id}/discard-version/`
+}
+
+export const reusableWidgetsDiscardVersion = async (
+    projectId: string,
+    id: string,
+    reusableWidgetReviewRequestApi: ReusableWidgetReviewRequestApi,
+    options?: RequestInit
+): Promise<ReusableWidgetDetailApi> => {
+    return apiMutator<ReusableWidgetDetailApi>(getReusableWidgetsDiscardVersionUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(reusableWidgetReviewRequestApi),
+    })
+}
+
+export const getReusableWidgetsDemoFrameUrl = (
+    projectId: string,
+    id: string,
+    frameName: string,
+    params?: ReusableWidgetsDemoFrameParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/notebook_widgets/${id}/frames/${frameName}/?${stringifiedParams}`
+        : `/api/projects/${projectId}/notebook_widgets/${id}/frames/${frameName}/`
+}
+
+export const reusableWidgetsDemoFrame = async (
+    projectId: string,
+    id: string,
+    frameName: string,
+    params?: ReusableWidgetsDemoFrameParams,
+    options?: RequestInit
+): Promise<WidgetFrameApi> => {
+    return apiMutator<WidgetFrameApi>(getReusableWidgetsDemoFrameUrl(projectId, id, frameName, params), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getReusableWidgetsGenerateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/notebook_widgets/${id}/generate/`
+}
+
+export const reusableWidgetsGenerate = async (
+    projectId: string,
+    id: string,
+    widgetGenerateRequestApi: WidgetGenerateRequestApi,
+    options?: RequestInit
+): Promise<WidgetStatusApi> => {
+    return apiMutator<WidgetStatusApi>(getReusableWidgetsGenerateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(widgetGenerateRequestApi),
+    })
+}
+
+export const getReusableWidgetsRestoreUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/notebook_widgets/${id}/restore/`
+}
+
+export const reusableWidgetsRestore = async (
+    projectId: string,
+    id: string,
+    reusableWidgetRestoreRequestApi: ReusableWidgetRestoreRequestApi,
+    options?: RequestInit
+): Promise<ReusableWidgetDetailApi> => {
+    return apiMutator<ReusableWidgetDetailApi>(getReusableWidgetsRestoreUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(reusableWidgetRestoreRequestApi),
+    })
+}
+
+export const getReusableWidgetsSaveVersionUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/notebook_widgets/${id}/save-version/`
+}
+
+export const reusableWidgetsSaveVersion = async (
+    projectId: string,
+    id: string,
+    reusableWidgetReviewRequestApi: ReusableWidgetReviewRequestApi,
+    options?: RequestInit
+): Promise<ReusableWidgetDetailApi> => {
+    return apiMutator<ReusableWidgetDetailApi>(getReusableWidgetsSaveVersionUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(reusableWidgetReviewRequestApi),
+    })
+}
+
+export const getReusableWidgetsSourceUrl = (projectId: string, id: string, params?: ReusableWidgetsSourceParams) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/notebook_widgets/${id}/source/?${stringifiedParams}`
+        : `/api/projects/${projectId}/notebook_widgets/${id}/source/`
+}
+
+export const reusableWidgetsSource = async (
+    projectId: string,
+    id: string,
+    params?: ReusableWidgetsSourceParams,
+    options?: RequestInit
+): Promise<WidgetSourceApi> => {
+    return apiMutator<WidgetSourceApi>(getReusableWidgetsSourceUrl(projectId, id, params), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getReusableWidgetsStatusUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/notebook_widgets/${id}/status/`
+}
+
+export const reusableWidgetsStatus = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<WidgetStatusApi> => {
+    return apiMutator<WidgetStatusApi>(getReusableWidgetsStatusUrl(projectId, id), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getReusableWidgetsVersionsUrl = (
+    projectId: string,
+    id: string,
+    params?: ReusableWidgetsVersionsParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/notebook_widgets/${id}/versions/?${stringifiedParams}`
+        : `/api/projects/${projectId}/notebook_widgets/${id}/versions/`
+}
+
+export const reusableWidgetsVersions = async (
+    projectId: string,
+    id: string,
+    params?: ReusableWidgetsVersionsParams,
+    options?: RequestInit
+): Promise<ReusableWidgetVersionPageApi> => {
+    return apiMutator<ReusableWidgetVersionPageApi>(getReusableWidgetsVersionsUrl(projectId, id, params), {
+        ...options,
+        method: 'GET',
+    })
+}
 
 export const getNotebooksListUrl = (projectId: string, params?: NotebooksListParams) => {
     const normalizedParams = new URLSearchParams()
@@ -196,6 +475,129 @@ export const notebooksActivityRetrieve = async (
     })
 }
 
+export const getNotebooksAppComputeCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/app_compute/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksAppComputeCreate = async (
+    projectId: string,
+    shortId: string,
+    notebookAppComputeRequestApi: NotebookAppComputeRequestApi,
+    options?: RequestInit
+): Promise<NotebookAppComputeResultApi> => {
+    return apiMutator<NotebookAppComputeResultApi>(getNotebooksAppComputeCreateUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(notebookAppComputeRequestApi),
+    })
+}
+
+export const getNotebooksAppDraftComputeCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/app_draft_compute/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksAppDraftComputeCreate = async (
+    projectId: string,
+    shortId: string,
+    notebookAppDraftComputeRequestApi: NotebookAppDraftComputeRequestApi,
+    options?: RequestInit
+): Promise<NotebookAppComputeResultApi> => {
+    return apiMutator<NotebookAppComputeResultApi>(getNotebooksAppDraftComputeCreateUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(notebookAppDraftComputeRequestApi),
+    })
+}
+
+export const getNotebooksAppDraftQueriesCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/app_draft_queries/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksAppDraftQueriesCreate = async (
+    projectId: string,
+    shortId: string,
+    notebookAppDraftQueryRequestApi: NotebookAppDraftQueryRequestApi,
+    options?: RequestInit
+): Promise<NotebookAppViewerQueryApi[]> => {
+    return apiMutator<NotebookAppViewerQueryApi[]>(getNotebooksAppDraftQueriesCreateUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(notebookAppDraftQueryRequestApi),
+    })
+}
+
+export const getNotebooksAppPreviewCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/app_preview/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksAppPreviewCreate = async (
+    projectId: string,
+    shortId: string,
+    notebookAppLayoutApi: NotebookAppLayoutApi,
+    options?: RequestInit
+): Promise<NotebookAppReleaseReviewApi> => {
+    return apiMutator<NotebookAppReleaseReviewApi>(getNotebooksAppPreviewCreateUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(notebookAppLayoutApi),
+    })
+}
+
+export const getNotebooksAppQueriesCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/app_queries/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksAppQueriesCreate = async (
+    projectId: string,
+    shortId: string,
+    notebookAppViewerRequestApi: NotebookAppViewerRequestApi,
+    options?: RequestInit
+): Promise<NotebookAppViewerQueryApi[]> => {
+    return apiMutator<NotebookAppViewerQueryApi[]>(getNotebooksAppQueriesCreateUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(notebookAppViewerRequestApi),
+    })
+}
+
+export const getNotebooksAppReleaseRetrieveUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/app_release/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksAppReleaseRetrieve = async (
+    projectId: string,
+    shortId: string,
+    options?: RequestInit
+): Promise<NotebookAppReleaseApi> => {
+    return apiMutator<NotebookAppReleaseApi>(getNotebooksAppReleaseRetrieveUrl(projectId, shortId), {
+        ...options,
+        method: 'GET',
+    })
+}
+
 export const getNotebooksCollabMarkdownSaveCreateUrl = (projectId: string, shortId: string) => {
     return `/api/projects/${projectId}/notebooks/${shortId}/collab/markdown_save/`
 }
@@ -277,24 +679,24 @@ export const notebooksCollabStreamRetrieve = async (
     })
 }
 
-export const getNotebooksHogqlExecuteCreateUrl = (projectId: string, shortId: string) => {
-    return `/api/projects/${projectId}/notebooks/${shortId}/hogql/execute/`
+export const getNotebooksKernelCompleteCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/kernel/complete/`
 }
 
 /**
- * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ * Completions for the cursor position in a Python cell, from the notebook's running kernel. Returns no matches when no kernel is running or the kernel is busy, and never starts one.
  */
-export const notebooksHogqlExecuteCreate = async (
+export const notebooksKernelCompleteCreate = async (
     projectId: string,
     shortId: string,
-    notebookApi?: NonReadonly<NotebookApi>,
+    notebookKernelCompleteRequestApi: NotebookKernelCompleteRequestApi,
     options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getNotebooksHogqlExecuteCreateUrl(projectId, shortId), {
+): Promise<NotebookKernelCompleteResponseApi> => {
+    return apiMutator<NotebookKernelCompleteResponseApi>(getNotebooksKernelCompleteCreateUrl(projectId, shortId), {
         ...options,
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(notebookApi),
+        body: JSON.stringify(notebookKernelCompleteRequestApi),
     })
 }
 
@@ -319,24 +721,6 @@ export const notebooksKernelConfigCreate = async (
     })
 }
 
-export const getNotebooksKernelDataframeRetrieveUrl = (projectId: string, shortId: string) => {
-    return `/api/projects/${projectId}/notebooks/${shortId}/kernel/dataframe/`
-}
-
-/**
- * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
- */
-export const notebooksKernelDataframeRetrieve = async (
-    projectId: string,
-    shortId: string,
-    options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getNotebooksKernelDataframeRetrieveUrl(projectId, shortId), {
-        ...options,
-        method: 'GET',
-    })
-}
-
 export const getNotebooksKernelExecuteCreateUrl = (projectId: string, shortId: string) => {
     return `/api/projects/${projectId}/notebooks/${shortId}/kernel/execute/`
 }
@@ -358,24 +742,24 @@ export const notebooksKernelExecuteCreate = async (
     })
 }
 
-export const getNotebooksKernelExecuteStreamCreateUrl = (projectId: string, shortId: string) => {
-    return `/api/projects/${projectId}/notebooks/${shortId}/kernel/execute/stream/`
+export const getNotebooksKernelInspectCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/kernel/inspect/`
 }
 
 /**
- * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ * The signature and docstring of the name at the cursor in a Python cell, from the notebook's running kernel. Returns found=false when no kernel is running or the kernel is busy.
  */
-export const notebooksKernelExecuteStreamCreate = async (
+export const notebooksKernelInspectCreate = async (
     projectId: string,
     shortId: string,
-    notebookApi?: NonReadonly<NotebookApi>,
+    notebookKernelInspectRequestApi: NotebookKernelInspectRequestApi,
     options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getNotebooksKernelExecuteStreamCreateUrl(projectId, shortId), {
+): Promise<NotebookKernelInspectResponseApi> => {
+    return apiMutator<NotebookKernelInspectResponseApi>(getNotebooksKernelInspectCreateUrl(projectId, shortId), {
         ...options,
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(notebookApi),
+        body: JSON.stringify(notebookKernelInspectRequestApi),
     })
 }
 
@@ -460,12 +844,71 @@ export const notebooksKernelStopCreate = async (
     })
 }
 
+export const getNotebooksRunsCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/runs/`
+}
+
+/**
+ * Run every SQL and Python cell of a markdown notebook, in document order, stopping at the first cell that does not finish. Returns as soon as the run starts; poll the run status endpoint until the status is terminal.
+ */
+export const notebooksRunsCreate = async (
+    projectId: string,
+    shortId: string,
+    notebookRunStartRequestApi?: NotebookRunStartRequestApi,
+    options?: RequestInit
+): Promise<NotebookRunStartResponseApi> => {
+    return apiMutator<NotebookRunStartResponseApi>(getNotebooksRunsCreateUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(notebookRunStartRequestApi),
+    })
+}
+
+export const getNotebooksRunsRetrieveUrl = (projectId: string, shortId: string, runId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/runs/${runId}/`
+}
+
+/**
+ * Read a whole-notebook run: its state, which cell it is on, and one line per planned cell. Carries no result rows — fetch a cell's result from the cell run result endpoint.
+ */
+export const notebooksRunsRetrieve = async (
+    projectId: string,
+    shortId: string,
+    runId: string,
+    options?: RequestInit
+): Promise<NotebookRunStatusResponseApi> => {
+    return apiMutator<NotebookRunStatusResponseApi>(getNotebooksRunsRetrieveUrl(projectId, shortId, runId), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getNotebooksRunsInterruptCreateUrl = (projectId: string, shortId: string, runId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/runs/${runId}/interrupt/`
+}
+
+/**
+ * Stop a whole-notebook run and the cell it is on. Idempotent: stopping a run that already finished returns its outcome unchanged.
+ */
+export const notebooksRunsInterruptCreate = async (
+    projectId: string,
+    shortId: string,
+    runId: string,
+    options?: RequestInit
+): Promise<NotebookRunInterruptResponseApi> => {
+    return apiMutator<NotebookRunInterruptResponseApi>(getNotebooksRunsInterruptCreateUrl(projectId, shortId, runId), {
+        ...options,
+        method: 'POST',
+    })
+}
+
 export const getNotebooksSqlV2RunCreateUrl = (projectId: string, shortId: string) => {
     return `/api/projects/${projectId}/notebooks/${shortId}/sql_v2/run/`
 }
 
 /**
- * Dispatch an asynchronous run of a notebook SQL or Python cell. Returns a run_id immediately; poll the run result endpoint until the status is terminal. One run at a time per notebook. Flag-gated (revamped-py-notebooks).
+ * Dispatch an asynchronous run of a notebook SQL or Python cell. Returns a run_id immediately; poll the run result endpoint until the status is terminal. One run at a time per notebook. HogQL runs without a connection or kernel are always available.
  */
 export const notebooksSqlV2RunCreate = async (
     projectId: string,
@@ -481,23 +924,44 @@ export const notebooksSqlV2RunCreate = async (
     })
 }
 
-export const getNotebooksSqlV2RunsRetrieveUrl = (projectId: string, shortId: string, runId: string) => {
-    return `/api/projects/${projectId}/notebooks/${shortId}/sql_v2/runs/${runId}/`
+export const getNotebooksSqlV2RunsRetrieveUrl = (
+    projectId: string,
+    shortId: string,
+    runId: string,
+    params?: NotebooksSqlV2RunsRetrieveParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/notebooks/${shortId}/sql_v2/runs/${runId}/?${stringifiedParams}`
+        : `/api/projects/${projectId}/notebooks/${shortId}/sql_v2/runs/${runId}/`
 }
 
 /**
- * Read a run's durable state: its status, and — once done or interrupted — the result envelope (columns, first rows, stdout/stderr, media, error). Poll until terminal. Flag-gated (revamped-py-notebooks).
+ * Read a run's durable state: its status, and — once done or interrupted — the result envelope (columns, first rows, stdout/stderr, media, error). Poll until terminal. Requires notebook and query read access, including after a notebook feature flag is disabled.
  */
 export const notebooksSqlV2RunsRetrieve = async (
     projectId: string,
     shortId: string,
     runId: string,
+    params?: NotebooksSqlV2RunsRetrieveParams,
     options?: RequestInit
 ): Promise<NotebookSQLV2RunStatusResponseApi> => {
-    return apiMutator<NotebookSQLV2RunStatusResponseApi>(getNotebooksSqlV2RunsRetrieveUrl(projectId, shortId, runId), {
-        ...options,
-        method: 'GET',
-    })
+    return apiMutator<NotebookSQLV2RunStatusResponseApi>(
+        getNotebooksSqlV2RunsRetrieveUrl(projectId, shortId, runId, params),
+        {
+            ...options,
+            method: 'GET',
+        }
+    )
 }
 
 export const getNotebooksSqlV2RunsInterruptCreateUrl = (projectId: string, shortId: string, runId: string) => {
@@ -505,7 +969,7 @@ export const getNotebooksSqlV2RunsInterruptCreateUrl = (projectId: string, short
 }
 
 /**
- * Stop a running cell. Idempotent: interrupting an already-finished run returns its outcome unchanged. Flag-gated (revamped-py-notebooks).
+ * Stop a running cell. Idempotent: interrupting an already-finished run returns its outcome unchanged.
  */
 export const notebooksSqlV2RunsInterruptCreate = async (
     projectId: string,
@@ -522,12 +986,53 @@ export const notebooksSqlV2RunsInterruptCreate = async (
     )
 }
 
+export const getNotebooksSqlV2RunsPageRetrieveUrl = (
+    projectId: string,
+    shortId: string,
+    runId: string,
+    params?: NotebooksSqlV2RunsPageRetrieveParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/notebooks/${shortId}/sql_v2/runs/${runId}/page/?${stringifiedParams}`
+        : `/api/projects/${projectId}/notebooks/${shortId}/sql_v2/runs/${runId}/page/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ * @summary Read a page of a notebook run's stored result frame
+ */
+export const notebooksSqlV2RunsPageRetrieve = async (
+    projectId: string,
+    shortId: string,
+    runId: string,
+    params?: NotebooksSqlV2RunsPageRetrieveParams,
+    options?: RequestInit
+): Promise<NotebookSQLV2PageResponseApi> => {
+    return apiMutator<NotebookSQLV2PageResponseApi>(
+        getNotebooksSqlV2RunsPageRetrieveUrl(projectId, shortId, runId, params),
+        {
+            ...options,
+            method: 'GET',
+        }
+    )
+}
+
 export const getNotebooksSqlV2StateRetrieveUrl = (projectId: string, shortId: string) => {
     return `/api/projects/${projectId}/notebooks/${shortId}/sql_v2/state/`
 }
 
 /**
- * The full notebook view for agents: title, document source (markdown, or raw content for legacy rich-text notebooks), every cell with its dependency edges and derived run status (including staleness), and the kernel's runtime state and compute config. Flag-gated (revamped-py-notebooks).
+ * The full notebook view for agents: title, document source (markdown, or raw content for legacy rich-text notebooks), the notebook's declared variables, every cell with its dependency edges and derived run status (including staleness), and the kernel's runtime state and compute config.
  */
 export const notebooksSqlV2StateRetrieve = async (
     projectId: string,
@@ -537,6 +1042,131 @@ export const notebooksSqlV2StateRetrieve = async (
     return apiMutator<NotebookSQLV2StateResponseApi>(getNotebooksSqlV2StateRetrieveUrl(projectId, shortId), {
         ...options,
         method: 'GET',
+    })
+}
+
+export const getNotebooksWidgetSnapshotCreateUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/widget_snapshots/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetSnapshotCreate = async (
+    projectId: string,
+    shortId: string,
+    widgetSnapshotRequestApi: WidgetSnapshotRequestApi,
+    options?: RequestInit
+): Promise<WidgetSnapshotApi> => {
+    return apiMutator<WidgetSnapshotApi>(getNotebooksWidgetSnapshotCreateUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(widgetSnapshotRequestApi),
+    })
+}
+
+export const getNotebooksWidgetSnapshotRetrieveUrl = (projectId: string, shortId: string, snapshotId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/widget_snapshots/${snapshotId}/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetSnapshotRetrieve = async (
+    projectId: string,
+    shortId: string,
+    snapshotId: string,
+    options?: RequestInit
+): Promise<WidgetSnapshotApi> => {
+    return apiMutator<WidgetSnapshotApi>(getNotebooksWidgetSnapshotRetrieveUrl(projectId, shortId, snapshotId), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getNotebooksWidgetSnapshotFrameUrl = (
+    projectId: string,
+    shortId: string,
+    snapshotId: string,
+    frameName: string,
+    params?: NotebooksWidgetSnapshotFrameParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/notebooks/${shortId}/widget_snapshots/${snapshotId}/frames/${frameName}/?${stringifiedParams}`
+        : `/api/projects/${projectId}/notebooks/${shortId}/widget_snapshots/${snapshotId}/frames/${frameName}/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetSnapshotFrame = async (
+    projectId: string,
+    shortId: string,
+    snapshotId: string,
+    frameName: string,
+    params?: NotebooksWidgetSnapshotFrameParams,
+    options?: RequestInit
+): Promise<WidgetFrameApi> => {
+    return apiMutator<WidgetFrameApi>(
+        getNotebooksWidgetSnapshotFrameUrl(projectId, shortId, snapshotId, frameName, params),
+        {
+            ...options,
+            method: 'GET',
+        }
+    )
+}
+
+export const getNotebooksWidgetSnapshotPublishUrl = (projectId: string, shortId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/widget_snapshots/publish/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetSnapshotPublish = async (
+    projectId: string,
+    shortId: string,
+    widgetSnapshotPublishApi: WidgetSnapshotPublishApi,
+    options?: RequestInit
+): Promise<WidgetSnapshotApi> => {
+    return apiMutator<WidgetSnapshotApi>(getNotebooksWidgetSnapshotPublishUrl(projectId, shortId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(widgetSnapshotPublishApi),
+    })
+}
+
+export const getNotebooksWidgetAttachUrl = (projectId: string, shortId: string, nodeId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/widgets/${nodeId}/attach/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetAttach = async (
+    projectId: string,
+    shortId: string,
+    nodeId: string,
+    reusableWidgetAttachRequestApi: ReusableWidgetAttachRequestApi,
+    options?: RequestInit
+): Promise<WidgetStatusApi> => {
+    return apiMutator<WidgetStatusApi>(getNotebooksWidgetAttachUrl(projectId, shortId, nodeId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(reusableWidgetAttachRequestApi),
     })
 }
 
@@ -559,6 +1189,28 @@ export const notebooksWidgetCancel = async (
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
         body: JSON.stringify(widgetCancelRequestApi),
+    })
+}
+
+export const getNotebooksWidgetForkUrl = (projectId: string, shortId: string, nodeId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/widgets/${nodeId}/fork/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetFork = async (
+    projectId: string,
+    shortId: string,
+    nodeId: string,
+    reusableWidgetForkRequestApi?: ReusableWidgetForkRequestApi,
+    options?: RequestInit
+): Promise<WidgetStatusApi> => {
+    return apiMutator<WidgetStatusApi>(getNotebooksWidgetForkUrl(projectId, shortId, nodeId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(reusableWidgetForkRequestApi),
     })
 }
 
@@ -620,6 +1272,50 @@ export const notebooksWidgetGenerate = async (
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
         body: JSON.stringify(widgetGenerateRequestApi),
+    })
+}
+
+export const getNotebooksWidgetPinUrl = (projectId: string, shortId: string, nodeId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/widgets/${nodeId}/pin/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetPin = async (
+    projectId: string,
+    shortId: string,
+    nodeId: string,
+    widgetPinRequestApi: WidgetPinRequestApi,
+    options?: RequestInit
+): Promise<WidgetStatusApi> => {
+    return apiMutator<WidgetStatusApi>(getNotebooksWidgetPinUrl(projectId, shortId, nodeId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(widgetPinRequestApi),
+    })
+}
+
+export const getNotebooksWidgetPublishUrl = (projectId: string, shortId: string, nodeId: string) => {
+    return `/api/projects/${projectId}/notebooks/${shortId}/widgets/${nodeId}/publish/`
+}
+
+/**
+ * The API for interacting with Notebooks. This feature is in early access and the API can have breaking changes without announcement.
+ */
+export const notebooksWidgetPublish = async (
+    projectId: string,
+    shortId: string,
+    nodeId: string,
+    reusableWidgetPublishRequestApi: ReusableWidgetPublishRequestApi,
+    options?: RequestInit
+): Promise<ReusableWidgetDetailApi> => {
+    return apiMutator<ReusableWidgetDetailApi>(getNotebooksWidgetPublishUrl(projectId, shortId, nodeId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(reusableWidgetPublishRequestApi),
     })
 }
 

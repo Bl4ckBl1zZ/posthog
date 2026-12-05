@@ -10,7 +10,7 @@ from posthog.hogql import ast
 from posthog.hogql.constants import HogQLQuerySettings
 from posthog.hogql.parser import parse_expr, parse_select
 
-from posthog.hogql_queries.utils.breakdowns import NOT_IN_COHORT_ID
+from posthog.hogql_queries.utils.breakdowns import ALL_USERS_COHORT_ID, NOT_IN_COHORT_ID
 from posthog.hogql_queries.utils.query_date_range import QueryDateRange
 from posthog.hogql_queries.utils.sampling import correct_result_for_sampling
 from posthog.hogql_queries.utils.timestamp_utils import format_label_date, get_earliest_timestamp_unfiltered
@@ -220,11 +220,12 @@ class FunnelTrendsUDF(FunnelUDFMixin, FunnelBase):
 
         fill_query = self._get_fill_query()
 
-        limit = 1_000
+        interval_count = len(self._date_range().all_values())
+        limit = max(1_000, interval_count)
         if self.context.breakdown:
             breakdown_limit = self.get_breakdown_limit()
             if breakdown_limit:
-                limit = breakdown_limit * len(self._date_range().all_values())
+                limit = breakdown_limit * interval_count
 
             not_in_cohort_union = ""
             extra_placeholders: dict[str, ast.Expr] = {}
@@ -387,7 +388,10 @@ class FunnelTrendsUDF(FunnelUDFMixin, FunnelBase):
 
             if breakdown_clause:
                 breakdown_value = period_row[-1]
-                if breakdown_value in (None, [None], 0):
+                is_all_users_cohort = (
+                    self.context.breakdownType == BreakdownType.COHORT and breakdown_value == ALL_USERS_COHORT_ID
+                )
+                if not is_all_users_cohort and breakdown_value in (None, [None], 0):
                     serialized_result.update({"breakdown_value": ["None"]})
                 elif isinstance(breakdown_value, str) or (
                     isinstance(breakdown_value, list) and all(isinstance(item, str) for item in breakdown_value)
@@ -435,13 +439,24 @@ class FunnelTrendsUDF(FunnelUDFMixin, FunnelBase):
         data = []
         days = []
         labels = []
+        reached_from_step_count = []
+        reached_to_step_count = []
         for row in summary:
             timestamp: datetime = row["timestamp"]
             data.append(row["conversion_rate"])
             hour_min_sec = " %H:%M:%S" if interval.value == "hour" else ""
             days.append(timestamp.strftime(f"%Y-%m-%d{hour_min_sec}"))
             labels.append(format_label_date(timestamp, self._date_range(), self.context.team.week_start_day))
-        return {"count": count, "data": data, "days": days, "labels": labels}
+            reached_from_step_count.append(row["reached_from_step_count"])
+            reached_to_step_count.append(row["reached_to_step_count"])
+        return {
+            "count": count,
+            "data": data,
+            "days": days,
+            "labels": labels,
+            "reached_from_step_count": reached_from_step_count,
+            "reached_to_step_count": reached_to_step_count,
+        }
 
     def _date_range(self):
         return QueryDateRange(
@@ -449,6 +464,7 @@ class FunnelTrendsUDF(FunnelUDFMixin, FunnelBase):
             team=self.context.team,
             interval=self.context.query.interval,
             now=self.context.now,
+            earliest_timestamp_fallback=self.context.earliest_timestamp_fallback,
         )
 
     # The fill query returns all the start_interval dates in the response

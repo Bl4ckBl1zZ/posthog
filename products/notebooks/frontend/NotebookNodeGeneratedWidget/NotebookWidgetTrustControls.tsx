@@ -3,15 +3,16 @@ import { LemonButton, LemonTag, type LemonTagType } from '@posthog/lemon-ui'
 import type { WidgetSecurityReviewApi } from 'products/notebooks/frontend/generated/api.schemas'
 
 export type NotebookWidgetTrustControlsProps = {
+    inputNames?: string[]
     buildHash: string | null
     isEditable: boolean
     securityReview: WidgetSecurityReviewApi | null
-    variant: 'gate' | 'toolbar'
+    variant: 'gate' | 'toolbar' | 'menu'
     onRun: () => void
     onViewSource: () => void
 }
 
-const SEVERITY_LABELS: Record<WidgetSecurityReviewApi['severity'], string> = {
+export const SEVERITY_LABELS: Record<WidgetSecurityReviewApi['severity'], string> = {
     none: 'No potential issues flagged',
     low: 'Low',
     medium: 'Medium',
@@ -31,6 +32,7 @@ function severityTagType(severity: WidgetSecurityReviewApi['severity']): LemonTa
 
 export function NotebookWidgetTrustControls({
     buildHash,
+    inputNames,
     isEditable,
     securityReview,
     variant,
@@ -45,6 +47,15 @@ export function NotebookWidgetTrustControls({
     ) : (
         <LemonTag type="muted">Automated review unavailable</LemonTag>
     )
+
+    if (variant === 'menu') {
+        return (
+            <div className="flex flex-col items-start gap-2">
+                {reviewTag}
+                {shortBuildHash ? <span className="font-mono text-xs text-muted">Build {shortBuildHash}</span> : null}
+            </div>
+        )
+    }
 
     if (variant === 'toolbar') {
         return (
@@ -84,6 +95,9 @@ export function NotebookWidgetTrustControls({
                           ? 'The automated review flagged no potential issues, but automated reviews can miss issues. View the source before running this generated widget.'
                           : 'This version was generated before automated reviews were available. View its source before deciding whether to run it.'}
                 </div>
+                {inputNames?.length ? (
+                    <div>This widget can read and change these notebook variables: {inputNames.join(', ')}.</div>
+                ) : null}
                 {hasFindings ? (
                     <ul className="m-0 flex list-disc flex-col gap-2 pl-5 text-left">
                         {securityReview.findings.map((finding, index) => (

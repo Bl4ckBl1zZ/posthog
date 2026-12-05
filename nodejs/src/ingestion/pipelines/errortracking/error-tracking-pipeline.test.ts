@@ -6,6 +6,7 @@ import { KafkaProducerWrapper } from '~/common/kafka/producer'
 import { TophogOutput } from '~/common/outputs'
 import { IngestionOutputs } from '~/common/outputs/ingestion-outputs'
 import { SingleIngestionOutput } from '~/common/outputs/single-ingestion-output'
+import { COOKIELESS_SENTINEL_VALUE } from '~/common/persons/person-utils'
 import { PersonReadRepository } from '~/common/persons/repositories/person-repository'
 import { UsageRecordBatch } from '~/common/usage-ingestion/usage-record-batch'
 import { EventIngestionRestrictionManager, RestrictionType } from '~/common/utils/event-ingestion-restrictions'
@@ -13,22 +14,38 @@ import { parseJSON } from '~/common/utils/json-parse'
 import { PromiseScheduler } from '~/common/utils/promise-scheduler'
 import { TeamManager } from '~/common/utils/team-manager'
 import { UUIDT } from '~/common/utils/utils'
-import { COOKIELESS_SENTINEL_VALUE, CookielessManager } from '~/ingestion/common/cookieless/cookieless-manager'
+import { CookielessManager } from '~/ingestion/common/cookieless/cookieless-manager'
+import { EventFilterManager } from '~/ingestion/common/event-filters'
+import { cond } from '~/ingestion/common/event-filters/test-helpers'
 import { OverflowRedirectService } from '~/ingestion/common/overflow-redirect/overflow-redirect-service'
 import { TopHogRegistry } from '~/ingestion/framework/extensions/tophog'
+import { createOkContext } from '~/ingestion/framework/helpers'
 import { ok } from '~/ingestion/framework/results'
 import { TopHog } from '~/ingestion/framework/tophog'
 import { createTestTeam } from '~/tests/helpers/team'
 import { InternalPerson } from '~/types'
 
 import { CymbalClient } from './cymbal/client'
+import { CymbalResult } from './cymbal/client'
 import { CymbalResponse } from './cymbal/types'
-import { ErrorTrackingHogTransformer } from './error-tracking-consumer'
 import {
+    ErrorTrackingHogTransformer,
+    ErrorTrackingPipeline,
     ErrorTrackingPipelineConfig,
     createErrorTrackingPipeline,
-    runErrorTrackingPipeline,
 } from './error-tracking-pipeline'
+
+/** Drives a batch through the pipeline the way the common consumer's batch handler does. */
+async function runErrorTrackingPipeline(pipeline: ErrorTrackingPipeline, messages: Message[]): Promise<void> {
+    const batch = messages.map((message) => createOkContext({ message }, { message }))
+    const feedResult = await pipeline.feed(batch, {})
+    if (!feedResult.ok) {
+        throw new Error(`Pipeline rejected batch: ${feedResult.reason}`)
+    }
+    while ((await pipeline.next()) !== null) {
+        // Drain all results
+    }
+}
 
 // Skip retry sleeps so tests run instantly
 jest.mock('~/common/utils/utils', () => ({
@@ -52,8 +69,14 @@ describe('ErrorTrackingPipeline', () => {
     let mockPersonRepository: jest.Mocked<PersonReadRepository>
     let mockHogTransformer: jest.Mocked<ErrorTrackingHogTransformer>
     let mockCymbalClient: jest.Mocked<CymbalClient>
+
+    const toOutcomes = (responses: (CymbalResponse | null)[]): CymbalResult[] =>
+        responses.map((response) =>
+            response ? { result: 'ok', value: response } : { result: 'drop', reason: 'suppressed' }
+        )
     let mockGroupTypeManager: jest.Mocked<ReadOnlyGroupTypeManager>
     let mockEventIngestionRestrictionManager: jest.Mocked<EventIngestionRestrictionManager>
+    let mockEventFilterManager: jest.Mocked<EventFilterManager>
     let mockCookielessManager: jest.Mocked<CookielessManager>
     let promiseScheduler: PromiseScheduler
     let pipelineConfig: ErrorTrackingPipelineConfig
@@ -73,8 +96,6 @@ describe('ErrorTrackingPipeline', () => {
         created_at: DateTime.utc(2024, 1, 1),
         version: 1,
         last_seen_at: null,
-        properties_last_updated_at: {},
-        properties_last_operation: null,
         ...overrides,
     })
 
@@ -143,7 +164,7 @@ describe('ErrorTrackingPipeline', () => {
             partition: 0,
             offset: 0,
             size: 0,
-            key: Buffer.from(distinctId),
+            key: Buffer.from(`${token}:${distinctId}`),
         } as Message
     }
 
@@ -177,26 +198,25 @@ describe('ErrorTrackingPipeline', () => {
         return getProducedMessagesForTopic('error_tracking_overflow')
     }
 
-    /**
-     * Helper to get ingestion warnings that were queued.
-     * Ingestion warnings are sent via queueMessages to the ingestion_warnings topic.
-     */
-    const getIngestionWarnings = (): any[] => {
+    const getQueuedMessages = (topicFragment: string): any[] => {
         return mockKafkaProducer.queueMessages.mock.calls
             .filter((call) => {
                 const arg = call[0]
-                // queueMessages can receive a single TopicMessage or an array
                 const topicMessages = Array.isArray(arg) ? arg : [arg]
-                return topicMessages.some((tm: any) => tm.topic?.includes('ingestion_warnings'))
+                return topicMessages.some((tm: any) => tm.topic?.includes(topicFragment))
             })
             .flatMap((call) => {
                 const arg = call[0]
                 const topicMessages = Array.isArray(arg) ? arg : [arg]
                 return topicMessages
-                    .filter((tm: any) => tm.topic?.includes('ingestion_warnings'))
+                    .filter((tm: any) => tm.topic?.includes(topicFragment))
                     .flatMap((tm: any) => tm.messages.map((m: { value: string }) => parseJSON(m.value)))
             })
     }
+
+    const getIngestionWarnings = (): any[] => getQueuedMessages('ingestion_warnings')
+
+    const getAppMetrics = (): any[] => getQueuedMessages('app_metrics')
 
     /**
      * Creates a Cymbal response that includes enriched properties.
@@ -228,6 +248,7 @@ describe('ErrorTrackingPipeline', () => {
 
         mockTeamManager = {
             getTeamByToken: jest.fn().mockResolvedValue(team),
+            getTeamsByTokens: jest.fn().mockResolvedValue({}),
             getTeam: jest.fn().mockResolvedValue(team),
         } as unknown as jest.Mocked<TeamManager>
 
@@ -238,6 +259,7 @@ describe('ErrorTrackingPipeline', () => {
             fetchDistinctIdsForPersons: jest.fn().mockResolvedValue({}),
             createPerson: jest.fn(),
             updatePerson: jest.fn(),
+            handleOversizedPersonProperties: jest.fn(),
             updatePersonAssertVersion: jest.fn(),
             updatePersonsBatch: jest.fn(),
             deletePerson: jest.fn(),
@@ -249,12 +271,11 @@ describe('ErrorTrackingPipeline', () => {
 
         // HogTransformer mock that passes through events unchanged by default
         mockHogTransformer = {
-            start: jest.fn().mockResolvedValue(undefined),
-            stop: jest.fn().mockResolvedValue(undefined),
             transformEventAndProduceMessages: jest
                 .fn()
                 .mockImplementation((event) => Promise.resolve({ event, invocationResults: [] })),
             processInvocationResults: jest.fn().mockResolvedValue(undefined),
+            prefetchHogFunctionsForTeams: jest.fn().mockResolvedValue(undefined),
         }
 
         mockCymbalClient = {
@@ -272,6 +293,11 @@ describe('ErrorTrackingPipeline', () => {
             getAppliedRestrictions: jest.fn().mockReturnValue(new Set()),
             forceRefresh: jest.fn(),
         } as unknown as jest.Mocked<EventIngestionRestrictionManager>
+
+        mockEventFilterManager = {
+            getFilter: jest.fn().mockReturnValue(null),
+            dropsAllEvents: jest.fn().mockReturnValue(false),
+        } as unknown as jest.Mocked<EventFilterManager>
 
         // Passthrough: non-cookieless events round-trip unchanged. The apply step
         // extracts `.value.event` from each result and reuses the original input
@@ -312,14 +338,18 @@ describe('ErrorTrackingPipeline', () => {
             }),
             promiseScheduler,
             teamManager: mockTeamManager,
+            teamsPrefetchEnabled: true,
+            hogFunctionsPrefetchEnabled: true,
             personRepository: mockPersonRepository,
             hogTransformer: mockHogTransformer,
             cymbalClient: mockCymbalClient,
             groupTypeManager: mockGroupTypeManager,
             cookielessManager: mockCookielessManager,
             eventIngestionRestrictionManager: mockEventIngestionRestrictionManager,
+            eventFilterManager: mockEventFilterManager,
             overflowMode: 'disabled',
             preservePartitionLocality: false,
+            cymbalRetrySoftDeadlineMs: 0,
             topHog: mockTopHog,
             createEventUsageBatch: () => new UsageRecordBatch(null, { unit: 'events', isTeamEnabled: () => false }),
         }
@@ -343,7 +373,7 @@ describe('ErrorTrackingPipeline', () => {
             const cymbalResponse = createCymbalResponseWithEnrichedProperties({
                 $exception_list: [{ type: 'Error', value: 'Test error' }],
             })
-            mockCymbalClient.processExceptions.mockResolvedValue([cymbalResponse])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([cymbalResponse]))
 
             // Hog transformations run AFTER Cymbal and add GeoIP properties
             mockHogTransformer.transformEventAndProduceMessages.mockImplementation((event) =>
@@ -368,8 +398,9 @@ describe('ErrorTrackingPipeline', () => {
             const pipeline = createErrorTrackingPipeline(pipelineConfig)
             await runErrorTrackingPipeline(pipeline, [message])
 
-            // Verify Hog transformations were run
+            // Verify Hog transformations were run and their invocation results drained once per batch
             expect(mockHogTransformer.transformEventAndProduceMessages).toHaveBeenCalledTimes(1)
+            expect(mockHogTransformer.processInvocationResults).toHaveBeenCalledTimes(1)
 
             // Verify event was emitted to Kafka
             const producedEvents = getProducedEvents()
@@ -409,7 +440,7 @@ describe('ErrorTrackingPipeline', () => {
                     properties: { $exception_fingerprint: 'fp-2', $exception_issue_id: 'issue-2' },
                 }),
             ]
-            mockCymbalClient.processExceptions.mockResolvedValue(cymbalResponses)
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes(cymbalResponses))
 
             const messages = [
                 createKafkaMessage({ distinctId: 'user-1', eventUuid: uuid1 }),
@@ -439,7 +470,7 @@ describe('ErrorTrackingPipeline', () => {
             const cymbalResponse = createCymbalResponseWithEnrichedProperties({
                 $exception_list: [{ type: 'Error', value: 'Test error' }],
             })
-            mockCymbalClient.processExceptions.mockResolvedValue([cymbalResponse])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([cymbalResponse]))
 
             const message = createKafkaMessage({})
             const pipeline = createErrorTrackingPipeline(pipelineConfig)
@@ -466,7 +497,7 @@ describe('ErrorTrackingPipeline', () => {
                 $group_0: 'acme-corp',
                 $group_1: 'project-123',
             })
-            mockCymbalClient.processExceptions.mockResolvedValue([cymbalResponse])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([cymbalResponse]))
 
             const message = createKafkaMessage({
                 properties: {
@@ -495,7 +526,7 @@ describe('ErrorTrackingPipeline', () => {
             mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
 
             // Cymbal returns null for suppressed events
-            mockCymbalClient.processExceptions.mockResolvedValue([null])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([null]))
 
             const message = createKafkaMessage({})
 
@@ -579,6 +610,30 @@ describe('ErrorTrackingPipeline', () => {
             expect(getOverflowMessages()).toHaveLength(0)
         })
 
+        it('drops events matching a live event filter before Cymbal and records the drop', async () => {
+            mockEventFilterManager.getFilter.mockReturnValue({
+                id: 'filter-1',
+                team_id: team.id,
+                mode: 'live',
+                filter_tree: cond('distinct_id', 'exact', 'user-123'),
+            })
+
+            const pipeline = createErrorTrackingPipeline(pipelineConfig)
+            await runErrorTrackingPipeline(pipeline, [createKafkaMessage({})])
+
+            expect(mockCymbalClient.processExceptions).not.toHaveBeenCalled()
+            expect(getProducedEvents()).toHaveLength(0)
+            expect(getAppMetrics()).toEqual([
+                expect.objectContaining({
+                    team_id: team.id,
+                    app_source: 'event_filter',
+                    app_source_id: 'filter-1',
+                    metric_name: 'dropped',
+                    count: 1,
+                }),
+            ])
+        })
+
         it('redirects events to overflow when FORCE_OVERFLOW restriction is set', async () => {
             mockEventIngestionRestrictionManager.getAppliedRestrictions.mockReturnValue(
                 new Set([RestrictionType.FORCE_OVERFLOW])
@@ -615,7 +670,7 @@ describe('ErrorTrackingPipeline', () => {
                 new Set([RestrictionType.FORCE_OVERFLOW])
             )
             mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const message = createKafkaMessage({})
 
@@ -632,7 +687,7 @@ describe('ErrorTrackingPipeline', () => {
 
         it('propagates database errors from person lookup', async () => {
             mockPersonRepository.fetchPersonsByDistinctIds.mockRejectedValue(new Error('Database error'))
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const message = createKafkaMessage({})
 
@@ -658,12 +713,11 @@ describe('ErrorTrackingPipeline', () => {
 
             const pipeline = createErrorTrackingPipeline(pipelineConfig)
 
-            // Cymbal errors are retried 10 times (pipeline default), then propagate
-            // so Kafka doesn't commit and retries the batch
+            // Cymbal errors propagate once the retries are exhausted, so Kafka
+            // doesn't commit and retries the batch
             await expect(runErrorTrackingPipeline(pipeline, [message])).rejects.toThrow('Cymbal unavailable')
 
-            // Cymbal was called 3 times (initial + 2 retries) before giving up
-            expect(mockCymbalClient.processExceptions).toHaveBeenCalledTimes(3)
+            expect(mockCymbalClient.processExceptions).toHaveBeenCalledTimes(5)
             expect(mockHogTransformer.transformEventAndProduceMessages).not.toHaveBeenCalled()
         })
 
@@ -677,7 +731,7 @@ describe('ErrorTrackingPipeline', () => {
             mockCymbalClient.processExceptions
                 .mockRejectedValueOnce(retriableError)
                 .mockRejectedValueOnce(retriableError)
-                .mockResolvedValueOnce([createCymbalResponse()])
+                .mockResolvedValueOnce(toOutcomes([createCymbalResponse()]))
 
             const message = createKafkaMessage({})
 
@@ -692,37 +746,14 @@ describe('ErrorTrackingPipeline', () => {
             expect(getProducedEvents()).toHaveLength(1)
         })
 
-        it('sends events to DLQ on non-retriable Cymbal errors', async () => {
+        it('sends all batch events to DLQ when Cymbal rejects the request', async () => {
             mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
 
-            // Non-retriable error (e.g., 400 Bad Request from Cymbal)
-            const nonRetriableError = new Error('Bad request - invalid event format')
-            ;(nonRetriableError as any).isRetriable = false
-            mockCymbalClient.processExceptions.mockRejectedValue(nonRetriableError)
-
-            const message = createKafkaMessage({})
-
-            const pipeline = createErrorTrackingPipeline(pipelineConfig)
-            await runErrorTrackingPipeline(pipeline, [message])
-
-            // Non-retriable errors should not be retried
-            expect(mockCymbalClient.processExceptions).toHaveBeenCalledTimes(1)
-            // Processing should not continue past Cymbal
-            expect(mockHogTransformer.transformEventAndProduceMessages).not.toHaveBeenCalled()
-            // Event should not be produced to output topic
-            expect(getProducedEvents()).toHaveLength(0)
-            // Event should be sent to DLQ
-            const dlqMessages = getDLQMessages()
-            expect(dlqMessages).toHaveLength(1)
-        })
-
-        it('sends all batch events to DLQ on non-retriable Cymbal error', async () => {
-            mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
-
-            // Non-retriable error affects the entire batch
-            const nonRetriableError = new Error('Bad request - invalid batch')
-            ;(nonRetriableError as any).isRetriable = false
-            mockCymbalClient.processExceptions.mockRejectedValue(nonRetriableError)
+            const rejected = {
+                result: 'fail' as const,
+                error: { code: 'invalid_request', message: 'Cymbal returned 400' },
+            }
+            mockCymbalClient.processExceptions.mockResolvedValue([rejected, rejected, rejected])
 
             const messages = [
                 createKafkaMessage({ distinctId: 'user-1' }),
@@ -744,7 +775,7 @@ describe('ErrorTrackingPipeline', () => {
 
         it('runs Hog transformations on events', async () => {
             mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const message = createKafkaMessage({})
 
@@ -760,7 +791,7 @@ describe('ErrorTrackingPipeline', () => {
 
         it('preserves GeoIP properties added by Hog transformations', async () => {
             mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             // Mock the transformer to add GeoIP properties (simulating the GeoIP transformation)
             mockHogTransformer.transformEventAndProduceMessages.mockImplementation((event) =>
@@ -807,7 +838,7 @@ describe('ErrorTrackingPipeline', () => {
                 custom_property: 'should-be-preserved',
                 $browser: 'Chrome',
             })
-            mockCymbalClient.processExceptions.mockResolvedValue([cymbalResponse])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([cymbalResponse]))
 
             const message = createKafkaMessage({
                 properties: {
@@ -829,7 +860,7 @@ describe('ErrorTrackingPipeline', () => {
             expect(props.$browser).toBe('Chrome')
         })
 
-        it('emits ingestion warning when Cymbal returns $cymbal_errors', async () => {
+        it('emits the ingestion warning Cymbal reports for an event', async () => {
             mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
 
             const eventUuid = new UUIDT().toString()
@@ -847,7 +878,19 @@ describe('ErrorTrackingPipeline', () => {
                     ],
                 },
             })
-            mockCymbalClient.processExceptions.mockResolvedValue([cymbalResponse])
+            mockCymbalClient.processExceptions.mockResolvedValue([
+                {
+                    result: 'ok',
+                    value: cymbalResponse,
+                    warnings: [
+                        {
+                            type: 'error_tracking_exception_processing_errors',
+                            details: { eventUuid, errors: cymbalResponse.properties.$cymbal_errors },
+                            key: eventUuid,
+                        },
+                    ],
+                },
+            ])
 
             const message = createKafkaMessage({ eventUuid })
 
@@ -884,7 +927,7 @@ describe('ErrorTrackingPipeline', () => {
                     // No $cymbal_errors
                 },
             })
-            mockCymbalClient.processExceptions.mockResolvedValue([cymbalResponse])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([cymbalResponse]))
 
             const message = createKafkaMessage({})
 
@@ -907,7 +950,7 @@ describe('ErrorTrackingPipeline', () => {
             // Test with person found - should be 'full' mode
             const person = createTestPerson()
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const pipeline1 = createErrorTrackingPipeline(pipelineConfig)
             await runErrorTrackingPipeline(pipeline1, [createKafkaMessage({})])
@@ -924,7 +967,7 @@ describe('ErrorTrackingPipeline', () => {
 
             // Test without person found - still uses 'full' mode because processPerson=true
             mockPersonRepository.fetchPerson.mockResolvedValue(undefined)
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const pipeline2 = createErrorTrackingPipeline(pipelineConfig)
             await runErrorTrackingPipeline(pipeline2, [createKafkaMessage({ distinctId: 'no-person' })])
@@ -951,7 +994,9 @@ describe('ErrorTrackingPipeline', () => {
         it('invokes the cookieless manager once per batch', async () => {
             const person = createTestPerson()
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse(), createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(
+                toOutcomes([createCymbalResponse(), createCymbalResponse()])
+            )
 
             const messages = [createKafkaMessage({ distinctId: 'a' }), createKafkaMessage({ distinctId: 'b' })]
             const pipeline = createErrorTrackingPipeline(pipelineConfig)
@@ -966,7 +1011,7 @@ describe('ErrorTrackingPipeline', () => {
         it('uses the rewritten distinct_id from the cookieless manager downstream', async () => {
             const person = createTestPerson({ distinct_id: 'hashed-distinct-id' })
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             mockCookielessManager.doBatch.mockImplementationOnce((events: any[]) =>
                 Promise.resolve(
@@ -988,50 +1033,10 @@ describe('ErrorTrackingPipeline', () => {
             expect(producedEvents[0].distinct_id).toBe('hashed-distinct-id')
         })
 
-        it('passes cookieless events through skip-cookieless rate limit even when service flags the sentinel', async () => {
-            // The skip-cookieless step keys on headers.distinct_id. For cookieless events
-            // the header is the sentinel, and the step explicitly passes them through —
-            // they are handled by the only-cookieless step post-rewrite. This test proves
-            // the sentinel-keyed flag does not redirect.
-            const person = createTestPerson({ distinct_id: 'hashed-distinct-id' })
-            mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
-
-            mockCookielessManager.doBatch.mockImplementationOnce((events: any[]) =>
-                Promise.resolve(
-                    events.map((e) => ok({ ...e, event: { ...e.event, distinct_id: 'hashed-distinct-id' } }))
-                )
-            )
-
+        it('redirects cookieless events to overflow when their message key is flagged', async () => {
+            // The rate limit step keys on the Kafka message key, so a flagged
+            // cookieless event goes to overflow before Cymbal runs.
             const flagging = createMockOverflowRedirectService(new Set([`test-token-123:${COOKIELESS_SENTINEL_VALUE}`]))
-            const configWithOverflow: ErrorTrackingPipelineConfig = {
-                ...pipelineConfig,
-                overflowMode: 'redirect',
-                overflowRedirectService: flagging,
-            }
-
-            const message = createKafkaMessage({ distinctId: COOKIELESS_SENTINEL_VALUE })
-            const pipeline = createErrorTrackingPipeline(configWithOverflow)
-            await runErrorTrackingPipeline(pipeline, [message])
-
-            expect(getOverflowMessages()).toHaveLength(0)
-            expect(mockCymbalClient.processExceptions).toHaveBeenCalledTimes(1)
-            const producedEvents = getProducedEvents()
-            expect(producedEvents).toHaveLength(1)
-            expect(producedEvents[0].distinct_id).toBe('hashed-distinct-id')
-        })
-
-        it('redirects cookieless events to overflow via only-cookieless rate limit on the hashed distinct_id', async () => {
-            // The only-cookieless step keys on event.distinct_id (the value after the
-            // cookieless step rewrites it). This test proves a flag on the hashed key
-            // sends the cookieless event to overflow rather than Cymbal.
-            mockCookielessManager.doBatch.mockImplementationOnce((events: any[]) =>
-                Promise.resolve(
-                    events.map((e) => ok({ ...e, event: { ...e.event, distinct_id: 'hashed-distinct-id' } }))
-                )
-            )
-
-            const flagging = createMockOverflowRedirectService(new Set(['test-token-123:hashed-distinct-id']))
             const configWithOverflow: ErrorTrackingPipelineConfig = {
                 ...pipelineConfig,
                 overflowMode: 'redirect',
@@ -1074,7 +1079,7 @@ describe('ErrorTrackingPipeline', () => {
         it('records messages_by_token metric for parsed messages', async () => {
             const person = createTestPerson()
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const configWithTopHog: ErrorTrackingPipelineConfig = {
                 ...pipelineConfig,
@@ -1099,7 +1104,7 @@ describe('ErrorTrackingPipeline', () => {
         it('records emitted_events metric when events are emitted', async () => {
             const person = createTestPerson()
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const configWithTopHog: ErrorTrackingPipelineConfig = {
                 ...pipelineConfig,
@@ -1124,7 +1129,7 @@ describe('ErrorTrackingPipeline', () => {
         it('records emitted_events_per_distinct_id metric with distinct_id', async () => {
             const person = createTestPerson()
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const configWithTopHog: ErrorTrackingPipelineConfig = {
                 ...pipelineConfig,
@@ -1150,7 +1155,7 @@ describe('ErrorTrackingPipeline', () => {
         it('includes pipeline and lane labels in TopHog output', async () => {
             const person = createTestPerson()
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
-            mockCymbalClient.processExceptions.mockResolvedValue([createCymbalResponse()])
+            mockCymbalClient.processExceptions.mockResolvedValue(toOutcomes([createCymbalResponse()]))
 
             const configWithTopHog: ErrorTrackingPipelineConfig = {
                 ...pipelineConfig,
@@ -1176,7 +1181,7 @@ describe('ErrorTrackingPipeline', () => {
             const person = createTestPerson()
             mockPersonRepository.fetchPersonsByDistinctIds.mockResolvedValue([person])
             mockCymbalClient.processExceptions.mockImplementation((events) =>
-                Promise.resolve(events.map(() => createCymbalResponse()))
+                Promise.resolve(toOutcomes(events.map(() => createCymbalResponse())))
             )
 
             const configWithTopHog: ErrorTrackingPipelineConfig = {

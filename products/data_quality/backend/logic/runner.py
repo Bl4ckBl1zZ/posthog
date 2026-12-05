@@ -10,36 +10,49 @@ check must not take down the rest of its suite.
 import time
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from enum import Enum, auto
+from typing import Any
 
 from django.db import transaction
 
-from posthog.hogql.context import HogQLContext
-from posthog.hogql.query import execute_hogql_query
+from opentelemetry import trace
 
-if TYPE_CHECKING:
-    from posthog.hogql.database.database import Database
+from posthog.schema import HogQLQueryResponse
+
+from posthog.hogql.context import HogQLContext
+from posthog.hogql.database.database import Database
+from posthog.hogql.modifiers import create_default_modifiers_for_team
+from posthog.hogql.query import execute_hogql_query, names_a_missing_column
 
 from posthog.clickhouse.query_tagging import Feature, Product, tags_context
+from posthog.exceptions_capture import capture_exception
 from posthog.models.scoping import team_scope
 from posthog.models.team import Team
 from posthog.models.user import User
 
-from ..facade.enums import CheckRunStatus, CheckSeverity, SubjectStatus, SuiteRunTrigger
+from ..facade.enums import CheckRunStatus, SubjectStatus, SubjectType, SuiteRunTrigger
 from ..models import DataQualityCheck, DataQualitySuiteRun
 from .compiler import compile_check, related_subject_ref
-from .contracts import CompiledCheck, Evaluation
-from .notifications import notify_check_started_failing
+from .contracts import CompiledCheck, Evaluation, SubjectRef
 from .run_records import record_check_run
-from .staged_audit import StagedSubjectOverride, build_staged_database
+from .staged_audit import StagedSubjectOverride, build_staged_database, replayable_failing_rows_query
 from .subject_access import check_type_reads_beyond_subject, pin_referenced_subjects
 from .subjects import resolve_subject
+from .types.common import within_bounds
 
 QUERY_TYPE = "data_quality_check"
 
 FAILING_STATUSES = (CheckRunStatus.FAILED, CheckRunStatus.ERRORED)
 
 STAGED_FILES_UNREADABLE = "The staged files could not be read, so this data was not audited."
+
+MAX_CACHED_DATABASES = 4
+
+tracer = trace.get_tracer(__name__)
+
+
+class _ReferenceState(Enum):
+    NOT_SUPPLIED = auto()
 
 
 @dataclass(frozen=True)
@@ -51,15 +64,17 @@ class CheckOutcome:
     observed_value: float | None = None
     compiled_query: str = ""
     error: str = ""
-    became_failing: bool = False
+    referenced_subjects: list[dict[str, str]] | None | _ReferenceState = _ReferenceState.NOT_SUPPLIED
+    audited_staged_refresh: bool = False
 
 
+@tracer.start_as_current_span("data_quality.run_check")
 def run_check(
     check: DataQualityCheck,
     suite_run: DataQualitySuiteRun,
     team: Team,
     staged: StagedSubjectOverride | None = None,
-    staged_database_cache: "dict[Any, Database | None] | None" = None,
+    database_cache: "dict[Any, Database | None] | None" = None,
 ) -> CheckOutcome:
     """Compile, execute, and persist one check. Updates the check's denormalized status.
 
@@ -68,27 +83,24 @@ def run_check(
     ``staged`` redirects the subject's table at unpublished files for write-audit-publish runs (see
     logic/staged_audit); the cache is shared across a batch so each ACL posture builds one database.
     """
+    span = trace.get_current_span()
+    span.set_attribute("data_quality.check_type", check.check_type)
+    span.set_attribute("data_quality.subject_type", check.subject_type)
     started_at = datetime.now(UTC)
     monotonic_start = time.monotonic()
 
     try:
-        outcome = _execute(check, suite_run, team, staged, staged_database_cache)
+        outcome = _execute(check, suite_run, team, staged, database_cache)
     except Exception as err:
         outcome = CheckOutcome(status=CheckRunStatus.ERRORED, error=str(err))
+    outcome = replace(outcome, audited_staged_refresh=staged is not None)
 
     duration_ms = int((time.monotonic() - monotonic_start) * 1000)
+    finished_at = datetime.now(UTC)
     with team_scope(team.id):
-        _record_run(check, suite_run, outcome, started_at, duration_ms)
-        became_failing = (
-            outcome.status is CheckRunStatus.FAILED
-            and check.severity == CheckSeverity.ERROR
-            and _claim_failing_transition(check)
-        )
-        _update_check(check, outcome)
-
-    if became_failing:
-        notify_check_started_failing(check, outcome.failed_row_count)
-    return replace(outcome, became_failing=became_failing)
+        _record_run(check, suite_run, outcome, started_at, finished_at, duration_ms)
+        _update_check(check, outcome, finished_at)
+    return outcome
 
 
 def record_unrunnable_check(
@@ -96,30 +108,15 @@ def record_unrunnable_check(
     suite_run: DataQualitySuiteRun,
     team: Team,
     reason: str,
+    audited_staged_refresh: bool = False,
 ) -> CheckOutcome:
     """A check with no run row reads, in the health state and the API, exactly like one that passed."""
-    outcome = CheckOutcome(status=CheckRunStatus.ERRORED, error=reason)
+    outcome = CheckOutcome(status=CheckRunStatus.ERRORED, error=reason, audited_staged_refresh=audited_staged_refresh)
+    finished_at = datetime.now(UTC)
     with team_scope(team.id):
-        _record_run(check, suite_run, outcome, datetime.now(UTC), duration_ms=0)
-        _update_check(check, outcome)
+        _record_run(check, suite_run, outcome, finished_at, finished_at, duration_ms=0)
+        _update_check(check, outcome, finished_at)
     return outcome
-
-
-def _claim_failing_transition(check: DataQualityCheck) -> bool:
-    """Whether this run is the one that moved the check into failing.
-
-    Runs of the same check can overlap -- a manual run alongside the scheduled one -- and comparing
-    against a status read in Python lets both of them see the same passing value and notify. The
-    conditional update lets exactly one flip the row, so the pass-to-fail edge notifies once. Must
-    run before ``_update_check`` writes the new status, or there is nothing left to claim.
-    """
-    return (
-        DataQualityCheck.objects.for_team(check.team_id)
-        .filter(id=check.id)
-        .exclude(last_status=CheckRunStatus.FAILED)
-        .update(last_status=CheckRunStatus.FAILED)
-        == 1
-    )
 
 
 @dataclass(frozen=True)
@@ -147,8 +144,10 @@ def _authorize(check: DataQualityCheck, suite_run: DataQualitySuiteRun) -> _Auth
       authorize against, returning ``None`` errors the run rather than bypassing the ACL.
     """
     if suite_run.trigger == SuiteRunTrigger.MANUAL:
+        if suite_run.created_by is None and _needs_a_principal(check):
+            return None
         return _Authorization(run_as=suite_run.created_by, bypass=suite_run.created_by is None)
-    if not check_type_reads_beyond_subject(check.check_type):
+    if not _needs_a_principal(check):
         return _Authorization(run_as=None, bypass=True)
     principal = check.definition_author or check.created_by
     if principal is None:
@@ -156,26 +155,55 @@ def _authorize(check: DataQualityCheck, suite_run: DataQualitySuiteRun) -> _Auth
     return _Authorization(run_as=principal, bypass=False)
 
 
-def _staged_database(
+def _needs_a_principal(check: DataQualityCheck) -> bool:
+    """Whether the run must execute as a user rather than under the service bypass."""
+    return check_type_reads_beyond_subject(check.check_type) or check.subject_type == SubjectType.POSTHOG_TABLE
+
+
+def _database(
     team: Team,
-    staged: StagedSubjectOverride,
+    staged: StagedSubjectOverride | None,
     authorization: _Authorization,
     cache: "dict[Any, Database | None] | None",
 ) -> "Database | None":
-    """The staged-override database for this run's ACL posture, built once per posture per batch."""
-    key = authorization.run_as.id if authorization.run_as is not None else "__bypass__"
+    """The database for this run's ACL posture, built once per posture per batch."""
+    key = _cache_key(authorization)
     if cache is not None and key in cache:
+        cache[key] = cache.pop(key)
         return cache[key]
-    database = build_staged_database(
-        team,
-        staged.saved_query_id,
-        staged.queryable_folder,
-        user=authorization.run_as,
-        bypass_warehouse_access_control=authorization.bypass,
-    )
+    database = _build_database(team, staged, authorization)
     if cache is not None:
+        if len(cache) >= MAX_CACHED_DATABASES:
+            cache.pop(next(iter(cache)))
         cache[key] = database
     return database
+
+
+def _cache_key(authorization: _Authorization) -> Any:
+    return authorization.run_as.id if authorization.run_as is not None else "__bypass__"
+
+
+def _is_cached(authorization: _Authorization, cache: "dict[Any, Database | None] | None") -> bool:
+    return cache is not None and _cache_key(authorization) in cache
+
+
+def _build_database(
+    team: Team, staged: StagedSubjectOverride | None, authorization: _Authorization
+) -> "Database | None":
+    if staged is not None:
+        return build_staged_database(
+            team,
+            staged.saved_query_id,
+            staged.queryable_folder,
+            user=authorization.run_as,
+            bypass_warehouse_access_control=authorization.bypass,
+        )
+    return Database.create_for(
+        team=team,
+        user=authorization.run_as,
+        modifiers=create_default_modifiers_for_team(team),
+        bypass_warehouse_access_control=authorization.bypass,
+    )
 
 
 def staged_subject_is_reachable(
@@ -188,7 +216,7 @@ def staged_subject_is_reachable(
     Independent of which user a check executes as, so a batch settles it once. Shares the runner's
     cache, so the database built here is the one the service-bypass runs reuse.
     """
-    return _staged_database(team, staged, _Authorization(run_as=None, bypass=True), cache) is not None
+    return _database(team, staged, _Authorization(run_as=None, bypass=True), cache) is not None
 
 
 def _execute(
@@ -196,7 +224,7 @@ def _execute(
     suite_run: DataQualitySuiteRun,
     team: Team,
     staged: StagedSubjectOverride | None = None,
-    staged_database_cache: "dict[Any, Database | None] | None" = None,
+    database_cache: "dict[Any, Database | None] | None" = None,
 ) -> CheckOutcome:
     # A hard-deleted subject nulls the FK; there is no id left to resolve.
     if check.subject_uuid is None:
@@ -215,7 +243,7 @@ def _execute(
     if authorization is None:
         return CheckOutcome(
             status=CheckRunStatus.ERRORED,
-            error="An automated check that reads another subject needs an author to authorize its warehouse access.",
+            error="A check that reads another subject needs an initiator or author to authorize its warehouse access.",
         )
 
     related = related_subject_ref(check.check_type, check.config)
@@ -226,12 +254,69 @@ def _execute(
         config=check.config,
         related_subject=resolve_subject(team.id, *related) if related else None,
     )
-    database = _staged_database(team, staged, authorization, staged_database_cache) if staged is not None else None
-    if staged is not None and database is None:
+    if staged is not None and subject.subject_type == SubjectType.METRIC:
+        return CheckOutcome(status=CheckRunStatus.ERRORED, error="Metric checks cannot audit staged data.")
+    if staged is not None:
+        compiled = _replayable_against_sources(compiled, team, staged)
+    referenced_subjects = pin_referenced_subjects(team.id, check.check_type, check.config, subject=subject)
+    try:
+        outcome = _execute_compiled(check, subject, compiled, team, authorization, staged, database_cache)
+    except Exception as err:
+        outcome = CheckOutcome(
+            status=CheckRunStatus.ERRORED,
+            error=str(err),
+            compiled_query=compiled.printed_failing_rows_query,
+        )
+    return replace(outcome, referenced_subjects=referenced_subjects)
+
+
+def _replayable_against_sources(compiled: CompiledCheck, team: Team, staged: StagedSubjectOverride) -> CompiledCheck:
+    try:
+        replayable = replayable_failing_rows_query(team.pk, staged.saved_query_id, compiled.failing_rows)
+    except Exception as err:
+        capture_exception(err)
+        replayable = None
+    return replace(compiled, printed_failing_rows_query=replayable or "")
+
+
+def _execute_compiled(
+    check: DataQualityCheck,
+    subject: SubjectRef,
+    compiled: CompiledCheck,
+    team: Team,
+    authorization: _Authorization,
+    staged: StagedSubjectOverride | None,
+    database_cache: "dict[Any, Database | None] | None",
+) -> CheckOutcome:
+    reused = _is_cached(authorization, database_cache)
+    database = _database(team, staged, authorization, database_cache)
+    if database is None:
         # Falling back to the unmodified database would read the live view and rule on data the
         # publish would not write, so a staged run that cannot repoint errors instead.
         return CheckOutcome(status=CheckRunStatus.ERRORED, error=STAGED_FILES_UNREADABLE)
 
+    try:
+        response = _query(check, subject, compiled, team, authorization, staged, database)
+    except Exception as err:
+        if not reused or database_cache is None or not names_a_missing_column(err):
+            raise
+        database_cache.pop(_cache_key(authorization), None)
+        fresh = _database(team, staged, authorization, database_cache)
+        if fresh is None:
+            raise
+        response = _query(check, subject, compiled, team, authorization, staged, fresh)
+    return _interpret(compiled, check.config, response.results, response.columns or [])
+
+
+def _query(
+    check: DataQualityCheck,
+    subject: SubjectRef,
+    compiled: CompiledCheck,
+    team: Team,
+    authorization: _Authorization,
+    staged: StagedSubjectOverride | None,
+    database: Database,
+) -> HogQLQueryResponse:
     with tags_context(
         product=Product.DATA_QUALITY,
         feature=Feature.DATA_QUALITY_CHECK,
@@ -244,27 +329,31 @@ def _execute(
         # service-level bypass is only used where there is no actor and the query is constrained to
         # the check's declared subject, so it can't reach a warehouse object the definition doesn't
         # already name.
-        if database is not None:
-            response = execute_hogql_query(
+        modifiers = create_default_modifiers_for_team(team)
+        context = HogQLContext(
+            team_id=team.pk,
+            user=authorization.run_as,
+            database=database,
+            modifiers=modifiers,
+            bypass_warehouse_access_control=authorization.bypass,
+        )
+        if staged is not None:
+            return execute_hogql_query(
                 query=compiled.query,
                 team=team,
                 query_type=QUERY_TYPE,
-                context=HogQLContext(
-                    team_id=team.pk,
-                    user=authorization.run_as,
-                    database=database,
-                    bypass_warehouse_access_control=authorization.bypass,
-                ),
+                modifiers=modifiers,
+                context=context,
             )
-        else:
-            response = execute_hogql_query(
-                query=compiled.query,
-                team=team,
-                query_type=QUERY_TYPE,
-                user=authorization.run_as,
-                bypass_warehouse_access_control=authorization.bypass,
-            )
-    return _interpret(compiled, check.config, response.results, response.columns or [])
+        return execute_hogql_query(
+            query=compiled.query,
+            team=team,
+            query_type=QUERY_TYPE,
+            user=authorization.run_as,
+            modifiers=modifiers,
+            bypass_warehouse_access_control=authorization.bypass,
+            context=context,
+        )
 
 
 def _interpret(
@@ -284,7 +373,11 @@ def _interpret(
     observed = _as_float(row.get("observed_value"))
 
     if compiled.evaluation is Evaluation.BOUNDS:
-        status = CheckRunStatus.PASSED if _within_bounds(observed, config) else CheckRunStatus.FAILED
+        status = (
+            CheckRunStatus.PASSED
+            if within_bounds(observed, config.get("min"), config.get("max"))
+            else CheckRunStatus.FAILED
+        )
         failed_row_count = None
     else:
         failed_row_count = int(row.get("failure_count") or 0)
@@ -296,15 +389,6 @@ def _interpret(
         observed_value=observed,
         compiled_query=compiled.printed_failing_rows_query,
     )
-
-
-def _within_bounds(observed: float | None, config: dict[str, Any]) -> bool:
-    if observed is None:
-        return False
-    minimum, maximum = config.get("min"), config.get("max")
-    if minimum is not None and observed < minimum:
-        return False
-    return not (maximum is not None and observed > maximum)
 
 
 def _as_float(value: Any) -> float | None:
@@ -319,6 +403,7 @@ def _record_run(
     suite_run: DataQualitySuiteRun,
     outcome: CheckOutcome,
     started_at: datetime,
+    finished_at: datetime,
     duration_ms: int,
 ) -> None:
     if check.subject_uuid is None:
@@ -335,25 +420,35 @@ def _record_run(
         column_name=check.column_name,
         check_config=check.config,
         check_severity=check.severity,
-        referenced_subjects=pin_referenced_subjects(check.team_id, check.check_type, check.config),
+        referenced_subjects=(
+            outcome.referenced_subjects
+            if outcome.referenced_subjects is not _ReferenceState.NOT_SUPPLIED
+            else pin_referenced_subjects(
+                check.team_id,
+                check.check_type,
+                check.config,
+                subject=resolve_subject(check.team_id, check.subject_type, check.subject_uuid),
+            )
+        ),
         status=outcome.status,
         failed_row_count=outcome.failed_row_count,
         observed_value=outcome.observed_value,
         compiled_query=outcome.compiled_query,
+        audited_staged_refresh=outcome.audited_staged_refresh,
         error=outcome.error,
         duration_ms=duration_ms,
         started_at=started_at,
-        finished_at=datetime.now(UTC),
+        finished_at=finished_at,
     )
 
 
-def _update_check(check: DataQualityCheck, outcome: CheckOutcome) -> None:
-    ran_at = datetime.now(UTC)
+def _update_check(check: DataQualityCheck, outcome: CheckOutcome, finished_at: datetime) -> None:
+    """Stamps the check with the instant its run row carries, so failing_since matches the opening run's finished_at."""
     check.last_status = outcome.status
-    check.last_run_at = ran_at
+    check.last_run_at = finished_at
     updated = ["last_status", "last_run_at", "subject_name", "subject_status", "updated_at"]
     if outcome.status is CheckRunStatus.PASSED:
-        check.last_succeeded_at = ran_at
+        check.last_succeeded_at = finished_at
         # Written only by the run that earned it. A failing run holds whatever this row said when its
         # batch loaded it, so listing the column unconditionally would let it overwrite a success a
         # concurrent run committed in between.
@@ -372,7 +467,7 @@ def _update_check(check: DataQualityCheck, outcome: CheckOutcome) -> None:
     with transaction.atomic():
         check.save(update_fields=updated)
         if outcome.status in FAILING_STATUSES:
-            _claim_failing_streak(check, ran_at)
+            _claim_failing_streak(check, finished_at)
 
 
 def _claim_failing_streak(check: DataQualityCheck, failed_at: datetime) -> None:

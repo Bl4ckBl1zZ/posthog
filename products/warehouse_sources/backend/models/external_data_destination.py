@@ -27,12 +27,20 @@ class ExternalDataDestination(TeamScopedRootMixin, UpdatedMetaFields, DeletedMet
         DATABRICKS = "Databricks", "Databricks"
         AZURE_BLOB = "AzureBlob", "Azure Blob"
         S3 = "S3", "S3"
+        # No batch exports counterpart: only warehouse syncs write to MotherDuck.
+        MOTHERDUCK = "MotherDuck", "MotherDuck"
+
+    class Status(models.TextChoices):
+        HEALTHY = "healthy", "Healthy"
+        FAILING = "failing", "Failing"
+        # PostHog turned off every link to this destination after repeated configuration errors.
+        PAUSED = "paused", "Paused"
 
     # `db_constraint=False`: a real FK constraint to the hot `posthog_team` table would
     # take a lock on it while being created. Team scoping is enforced at the app level
     # via `TeamScopedRootMixin`. See products/README.md "Adding or moving backend models
     # and migrations".
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False, related_name="+")
     type = models.CharField(max_length=64, choices=Type)
     name = models.CharField(max_length=400)
     config = models.JSONField(
@@ -45,15 +53,34 @@ class ExternalDataDestination(TeamScopedRootMixin, UpdatedMetaFields, DeletedMet
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
+        related_name="+",
         help_text="Credentials for this destination. Null for the PostHog warehouse.",
     )
     # `db_constraint=False`: `posthog_user` is a hot table, same reasoning as `team`.
     created_by = models.ForeignKey(
-        "posthog.User", on_delete=models.SET_NULL, null=True, blank=True, db_constraint=False
+        "posthog.User", on_delete=models.SET_NULL, null=True, blank=True, db_constraint=False, related_name="+"
     )
     created_at = models.DateTimeField(auto_now_add=True)
+    status = models.CharField(
+        max_length=32,
+        choices=Status,
+        default=Status.HEALTHY,
+        db_default=Status.HEALTHY,
+        help_text="Whether the last delivery to this destination worked, failed, or PostHog paused it.",
+    )
+    latest_error = models.TextField(
+        null=True,
+        blank=True,
+        help_text="The last delivery error, in words safe to show the user. Never holds credentials.",
+    )
+    latest_error_at = models.DateTimeField(null=True, blank=True, help_text="When the last delivery error occurred.")
+    consecutive_configuration_failures = models.IntegerField(
+        default=0,
+        db_default=0,
+        help_text="Configuration errors since the last successful delivery. At the threshold, PostHog pauses the destination.",
+    )
 
-    __repr__ = sane_repr("id", "team_id", "type", "name")
+    __repr__ = sane_repr("id", "team_id", "type", "name", "status")
 
     class Meta:
         db_table = "posthog_externaldatadestination"
@@ -77,7 +104,7 @@ class ExternalDataDestination(TeamScopedRootMixin, UpdatedMetaFields, DeletedMet
 class ExternalDataSourceDestination(TeamScopedRootMixin, UpdatedMetaFields, UUIDTModel):
     """Source-level default destination set, inherited by every schema that does not override it."""
 
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False, related_name="+")
     source = models.ForeignKey(
         "warehouse_sources.ExternalDataSource", on_delete=models.CASCADE, related_name="destination_links"
     )
@@ -104,7 +131,7 @@ class ExternalDataSchemaDestination(TeamScopedRootMixin, UpdatedMetaFields, UUID
     mirroring how `ExternalDataSchema.api_version` overrides the source pin.
     """
 
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False, related_name="+")
     schema = models.ForeignKey(
         "warehouse_sources.ExternalDataSchema", on_delete=models.CASCADE, related_name="destination_links"
     )

@@ -8,13 +8,13 @@
  * - Model parameter extraction (for generation/embedding/evaluation events)
  */
 import { logger } from '~/common/utils/logger'
-import { AI_EVENT_TYPES, COSTED_AI_EVENT_TYPES } from '~/ingestion/common/ai-event-types'
+import { COSTED_AI_EVENT_TYPES, isAiEventName } from '~/ingestion/common/ai-event-types'
 import { PluginEvent } from '~/plugin-scaffold'
 
 import { convertRawEvent } from './convert-raw-event'
 import { EventWithProperties, extractCoreModelParams, processCost } from './costs'
 import { processAiErrorNormalization } from './errors'
-import { processAiToolCallExtraction } from './tools'
+import { processAiToolCallExtraction, processAiToolUsageExtraction } from './tools'
 
 export type { EventWithProperties } from './costs'
 
@@ -31,6 +31,7 @@ const isEventWithProperties = (event: PluginEvent): event is EventWithProperties
  * 3. Calculate costs (generation/embedding events only)
  * 4. Extract model parameters (generation/embedding events only)
  * 5. Extract tool calls (generation events only)
+ * 6. Extract tool results and unknown tools (generation events only)
  */
 export const processAiEvent = (event: PluginEvent): PluginEvent | EventWithProperties => {
     // Map OTel attribute names to PostHog property names before any other processing.
@@ -42,7 +43,7 @@ export const processAiEvent = (event: PluginEvent): PluginEvent | EventWithPrope
     }
 
     // Normalize trace properties for all AI events.
-    const normalized: EventWithProperties = AI_EVENT_TYPES.has(event.event) ? normalizeTraceProperties(event) : event
+    const normalized: EventWithProperties = isAiEventName(event.event) ? normalizeTraceProperties(event) : event
 
     // Normalize error messages for all AI events with errors.
     const withErrorNormalization = processAiErrorNormalization(normalized)
@@ -55,7 +56,7 @@ export const processAiEvent = (event: PluginEvent): PluginEvent | EventWithPrope
 
     const withModelParams = extractCoreModelParams(eventWithCosts)
 
-    return processAiToolCallExtraction(withModelParams)
+    return processAiToolUsageExtraction(processAiToolCallExtraction(withModelParams))
 }
 
 /**

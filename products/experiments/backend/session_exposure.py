@@ -1,11 +1,13 @@
 """How a session-scoped experiment surface reads exposure.
 
-The session buckets and the watch shelf both answer questions about "the sessions this experiment
-exposed someone in", and both have to mean the same thing by it: which event carries the exposure,
-which property carries the variant, and what to do when that event was only ever captured where
-there is no session to record. Resolved once here, because two surfaces disagreeing on the
-population would show up as one of them silently answering over a wider set of sessions than it
-names.
+The session buckets and the recordings list's in-session narrowing both answer questions about
+"the sessions this experiment exposed someone in", and both have to mean the same thing by it:
+which event carries the exposure, which property carries the variant, and what to do when that
+event was only ever captured where there is no session to record. Resolved once here, because two
+surfaces disagreeing on the population would show up as one of them silently answering over a
+wider set of sessions than it names. The watch shelf reads the person-scoped exposed population
+through ``replay_linkage`` instead, so it is not a reader of this seam beyond
+:func:`never_session_linked_events`.
 """
 
 from dataclasses import dataclass
@@ -16,9 +18,9 @@ from django.db.models.functions import Coalesce
 
 from posthog.hogql import ast
 
-from posthog.models import EventProperty
 from posthog.models.team.team import Team
 
+from products.event_definitions.backend.models import EventProperty
 from products.experiments.backend.hogql_queries.exposure_query_logic import (
     DEFAULT_EXPOSURE_EVENT,
     EXPERIMENT_EXPOSURE_EVENT,
@@ -27,6 +29,11 @@ from products.experiments.backend.hogql_queries.exposure_query_logic import (
     resolve_default_exposure_event,
 )
 from products.experiments.backend.models.experiment import Experiment
+
+# How long a session can run, so a window anchored on one of the session's own events still covers
+# the rest of it. The bucket scan anchors on the last exposure, so it has to reach this far forward
+# or the metric events that follow that exposure read as absence.
+MAX_SESSION_DURATION_HOURS = 24
 
 
 def never_session_linked_events(team: Team, event_names: frozenset[str]) -> frozenset[str]:
@@ -60,9 +67,8 @@ class SessionExposure:
     # resolving conditions on that renamed key would match no session. Carried so `condition` and
     # the stamped fallback agree with the population query, which strips it the same way.
     flag_key: str
-    # What this experiment's default exposure resolves to under the $experiment_exposure rollout.
-    # Carried rather than re-resolved so every clause in one response agrees on the event, even if
-    # the flag flips mid-request.
+    # What this experiment's default exposure resolves to (`resolve_default_exposure_event`).
+    # Carried rather than re-resolved so every clause in one response reads the same event.
     default_exposure_event: str
     # None when the criteria name an action: an action can match several events, so there is no
     # single name to look up or to prune a query on.
@@ -131,7 +137,7 @@ def resolve_session_exposure(team: Team, experiment: Experiment, *, event_names:
     # `<key>:deleted:<id>`, but historical events still carry the original key, so conditions and the
     # stamped fallback must resolve against it, the same key the population query uses.
     flag_key = experiment.feature_flag.key_without_tombstone()
-    default_exposure_event = resolve_default_exposure_event(team, experiment.start_date)
+    default_exposure_event = resolve_default_exposure_event(experiment.start_date)
     exposure_event, variant_property = get_exposure_event_and_property(
         flag_key, experiment.exposure_criteria, default_exposure_event=default_exposure_event
     )

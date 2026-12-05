@@ -5,20 +5,19 @@ import { useCallback, useMemo } from 'react'
 import { DEFAULT_Y_AXIS_ID, TimeSeriesLineChart } from '@posthog/quill-charts'
 import type { PointClickData, TooltipContext } from '@posthog/quill-charts'
 
+import { makeChartErrorHandler } from 'lib/charts/chartErrorHandler'
+import { chartStyleCurve } from 'lib/charts/chartStyleAdapter'
 import { useChartTheme, useChartConfig, useDateRangeZoom } from 'lib/charts/hooks'
 import { AnnotationsLayer } from 'lib/components/AnnotationsOverlay/AnnotationsLayer'
 import { dayjs } from 'lib/dayjs'
+import { formatAggregationAxisValue } from 'lib/insights/aggregationAxisFormat'
 import { ciRanges } from 'lib/statistics'
 import { percentage } from 'lib/utils/numbers'
 import { isMultiSeriesFormula } from 'lib/utils/strings'
-import { formatAggregationAxisValue } from 'scenes/insights/aggregationAxisFormat'
 import { InsightEmptyState } from 'scenes/insights/EmptyStates'
 import { insightLogic } from 'scenes/insights/insightLogic'
-import type { SeriesDatum } from 'scenes/insights/InsightTooltip/insightTooltipUtils'
 import { teamLogic } from 'scenes/teamLogic'
 import { openPersonsModal } from 'scenes/trends/persons-modal/PersonsModal'
-import { trendsDataLogic } from 'scenes/trends/trendsDataLogic'
-import type { IndexedTrendResult } from 'scenes/trends/types'
 import { urls } from 'scenes/urls'
 
 import { cohortsModel } from '~/models/cohortsModel'
@@ -28,14 +27,21 @@ import { InsightVizNode } from '~/queries/schema/schema-general'
 import { QueryContext } from '~/queries/types'
 import { ChartDisplayType, type IntervalType } from '~/types'
 
-import { chartStyleCurve } from '../../shared/chartStyleAdapter'
+import { RequestedAnomalyScoreOverlay } from 'products/product_analytics/frontend/insights/anomalies/RequestedAnomalyScoreOverlay'
+import { RetentionDeletionOverlay } from 'products/product_analytics/frontend/insights/dataRetention/RetentionDeletionOverlay'
+import type { SeriesDatum } from 'products/product_analytics/frontend/insights/shared/InsightTooltip/insightTooltipUtils'
+import { trendsDataLogic } from 'products/product_analytics/frontend/insights/trends/trendsDataLogic'
+import type { IndexedTrendResult } from 'products/product_analytics/frontend/insights/trends/types'
+
 import { hasTrendsChartData } from '../../shared/hasTrendsChartData'
 import { InsightSeriesTooltip } from '../../shared/InsightSeriesTooltip'
+import { getSeriesIdentification } from '../../shared/seriesIdentification'
 import { INSIGHT_TOOLTIP_CONFIG } from '../../shared/tooltipConfig'
-import { makeChartErrorHandler } from '../shared/chartErrorHandler'
 import { getTrendsSeriesDisplayLabel } from '../shared/getTrendsSeriesDisplayLabel'
-import { handleTrendsChartClick } from '../shared/handleTrendsChartClick'
+import { canHandleTrendsChartClick, handleTrendsChartClick } from '../shared/handleTrendsChartClick'
+import { withHighlightedSeries } from '../shared/highlightedSeries'
 import { TrendsAlertOverlays } from '../shared/TrendsAlertOverlays'
+import { TrendsAxisSettings } from '../shared/TrendsAxisSettings'
 import { buildTrendsSeriesMeta, resolveGroupTypeLabel, type TrendsSeriesMeta } from '../shared/trendsSeriesMeta'
 import { useInsightsLegendConfig } from '../shared/useInsightsLegendConfig'
 import { buildTrendsLineTimeSeriesConfig, buildTrendsSeries } from './trendsChartTransforms'
@@ -94,6 +100,7 @@ export function TrendsLineChart({
         goalLines,
         getTrendsColor,
         getTrendsHidden,
+        getTrendsYAxisPosition,
         currentPeriodResult,
         breakdownFilter,
         insightData,
@@ -102,7 +109,9 @@ export function TrendsLineChart({
         isStickiness,
         labelGroupType,
         hasPersonsModal,
+        actionNames,
         querySource,
+        compareFilter,
         incompletenessOffsetFromEnd,
         showMovingAverage,
         movingAverageIntervals,
@@ -110,20 +119,43 @@ export function TrendsLineChart({
         showValuesOnSeries,
         showConfidenceIntervals,
         confidenceLevel,
+        isSingleSeriesDefinition,
     } = useValues(trendsDataLogic(insightProps))
     const { timezone, weekStartDay, baseCurrency } = useValues(teamLogic)
     const { aggregationLabel } = useValues(groupsModel)
     const { allCohorts } = useValues(cohortsModel)
     const { formatPropertyValueForDisplay } = useValues(propertyDefinitionsModel)
 
+    const buildMeta = useCallback(
+        (r: IndexedTrendResult): TrendsSeriesMeta => buildTrendsSeriesMeta(r, querySource, actionNames),
+        [querySource, actionNames]
+    )
+
+    const seriesIdentification = useMemo(
+        () => getSeriesIdentification((indexedResults ?? []).map(buildMeta)),
+        [indexedResults, buildMeta]
+    )
+
     const getLabel = useCallback(
         (r: IndexedTrendResult): string =>
             getTrendsSeriesDisplayLabel(r, {
+                querySource,
+                actionNames,
                 breakdownFilter,
                 cohorts: allCohorts?.results,
                 formatPropertyValueForDisplay,
+                isSingleSeriesDefinition,
+                seriesIdentification,
             }),
-        [breakdownFilter, allCohorts?.results, formatPropertyValueForDisplay]
+        [
+            querySource,
+            actionNames,
+            breakdownFilter,
+            allCohorts?.results,
+            formatPropertyValueForDisplay,
+            isSingleSeriesDefinition,
+            seriesIdentification,
+        ]
     )
 
     const isPercentStackView = !!showPercentStackView && !!supportsPercentStackView
@@ -157,7 +189,7 @@ export function TrendsLineChart({
         [trendsFilter, isPercentStackView, baseCurrency]
     )
 
-    const canHandleClick = !!context?.onDataPointClick || !!hasPersonsModal
+    const canHandleClick = canHandleTrendsChartClick({ context, hasPersonsModal, querySource })
     // The persons modal is intentionally unavailable for multi-series formulas (there's no
     // single series of actors behind a computed ratio). On dashboard/card tiles a click
     // instead opens the underlying insight, since there's nowhere else for the click to go.
@@ -208,6 +240,17 @@ export function TrendsLineChart({
             }
         },
         [canHandleClick, canNavigateToInsight, clickDeps, navigateToInsight]
+    )
+
+    // Set even when only navigation is possible, so the dashboard menu does not replay the right
+    // click as a left click, which would open the insight.
+    const onPointContextMenu = useCallback(
+        (clickData: PointClickData) => {
+            if (canHandleClick) {
+                handleTrendsChartClick(clickData.series.key, clickData.dataIndex, clickDeps)
+            }
+        },
+        [canHandleClick, clickDeps]
     )
 
     const onDateRangeZoom = useDateRangeZoom(currentPeriodResult?.days, context?.onDateRangeZoom)
@@ -262,28 +305,44 @@ export function TrendsLineChart({
         ]
     )
 
+    const isSeriesHighlighted = context?.isSeriesHighlighted
+    const getColor = useMemo(
+        () => withHighlightedSeries(getTrendsColor, indexedResults ?? [], isSeriesHighlighted),
+        [getTrendsColor, indexedResults, isSeriesHighlighted]
+    )
+
+    const yAxisPositions = useMemo(
+        () =>
+            !isPercentStackView && display !== ChartDisplayType.ActionsAreaGraph
+                ? indexedResults?.map(getTrendsYAxisPosition)
+                : undefined,
+        [isPercentStackView, display, indexedResults, getTrendsYAxisPosition]
+    )
     const series = useMemo(
         () =>
             buildTrendsSeries<IndexedTrendResult, TrendsSeriesMeta>(indexedResults ?? [], {
                 isArea: display === ChartDisplayType.ActionsAreaGraph,
                 showMultipleYAxes: showMultipleYAxes ?? undefined,
+                yAxisPositions,
                 incompletenessOffsetFromEnd,
                 isStickiness,
-                getColor: getTrendsColor,
+                getColor,
                 // Hidden series are listed (dimmed) and excluded via config.legend.hiddenKeys instead
                 // of being dropped here, so the legend can restore them.
                 getHidden: undefined,
                 getLabel,
-                buildMeta: buildTrendsSeriesMeta,
+                buildMeta,
             }),
         [
             indexedResults,
             display,
             showMultipleYAxes,
+            yAxisPositions,
             incompletenessOffsetFromEnd,
             isStickiness,
-            getTrendsColor,
+            getColor,
             getLabel,
+            buildMeta,
         ]
     )
 
@@ -293,6 +352,7 @@ export function TrendsLineChart({
         [series]
     )
 
+    const hideAxes = context?.hideAxes
     const config = useChartConfig(
         () =>
             buildTrendsLineTimeSeriesConfig<IndexedTrendResult>({
@@ -305,8 +365,10 @@ export function TrendsLineChart({
                 interval,
                 timezone,
                 allDays,
+                hideAxes,
                 xAxisLabel: trendsFilter?.xAxisLabel,
                 yAxisLabel: trendsFilter?.yAxisLabel,
+                yAxisPositions,
                 yAxisStartAtZero: trendsFilter?.yAxisStartAtZero,
                 yAxisMin: trendsFilter?.yAxisMin,
                 yAxisMax: trendsFilter?.yAxisMax,
@@ -333,9 +395,11 @@ export function TrendsLineChart({
             isPercentStackView,
             isStickiness,
             yAxisScaleType,
+            yAxisPositions,
             interval,
             timezone,
             allDays,
+            hideAxes,
             goalLines,
             incompletenessOffsetFromEnd,
             getTrendsHidden,
@@ -372,11 +436,25 @@ export function TrendsLineChart({
             config={config}
             tooltip={renderTooltip}
             onPointClick={canHandlePointInteraction ? onPointClick : undefined}
+            onPointContextMenu={
+                context?.dashboardResultMenu && canHandlePointInteraction ? onPointContextMenu : undefined
+            }
             onDateRangeZoom={onDateRangeZoom}
             className="LineGraph"
             dataAttr="trend-line-graph"
             onError={handleChartError}
         >
+            {!embedded &&
+                !inSharedMode &&
+                !context?.hideAxes &&
+                querySource?.kind === 'TrendsQuery' &&
+                !isPercentStackView &&
+                display !== ChartDisplayType.ActionsAreaGraph && <TrendsAxisSettings insightProps={insightProps} />}
+            <RetentionDeletionOverlay
+                isStickiness={isStickiness}
+                querySource={querySource}
+                compareFilter={compareFilter}
+            />
             {insight.id ? (
                 <TrendsAlertOverlays
                     insightId={insight.id}
@@ -387,7 +465,25 @@ export function TrendsLineChart({
                     isHidden={getTrendsHidden}
                 />
             ) : null}
-            {showAnnotations && <AnnotationsLayer insightNumericId={insight.id || 'new'} dates={annotationsDates} />}
+            {insight.id ? (
+                <RequestedAnomalyScoreOverlay
+                    insightId={insight.id}
+                    insightProps={insightProps}
+                    dateFrom={insightData?.resolved_date_range?.date_from}
+                    dateTo={insightData?.resolved_date_range?.date_to}
+                    indexedResults={indexedResults}
+                    getYAxisId={getYAxisId}
+                    isHidden={getTrendsHidden}
+                />
+            ) : null}
+            {showAnnotations && (
+                <AnnotationsLayer
+                    insightNumericId={insight.id || 'new'}
+                    dates={annotationsDates}
+                    annotationsStyle={trendsFilter?.annotationsStyle}
+                />
+            )}
+            {context?.chartOverlay}
         </TimeSeriesLineChart>
     )
 }

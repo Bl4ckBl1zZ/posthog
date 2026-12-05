@@ -12,30 +12,40 @@ from types import SimpleNamespace
 
 import pytest
 
+import click
 from click.testing import CliRunner
 from hogli_commands.doctor import (
     _GIT_HOUSEKEEPING_PGREP_PATTERN,
     FLOX_LOG_MAX_AGE_DAYS,
     FLOX_LOG_MAX_TOTAL_BYTES,
+    CleanupEstimate,
+    DevProcess,
+    GitHealth,
     _binary_arches,
     _check_git_health,
+    _cleanup_docker,
+    _cleanup_git,
     _collect_import_targets,
+    _collect_rust_target_dirs,
     _config_procs,
     _confirm_stack_teardown,
     _container_mounts,
     _copy_volume,
+    _docker_reclaimable,
+    _estimate_nix_store,
+    _estimate_sccache,
     _find_service_container,
     _find_volume_mount,
     _format_kv_block,
     _generated_config_path,
-    _get_process_cwds,
-    _git_common_dir,
     _git_health,
     _git_housekeeping_running,
     _git_main_worktree,
     _git_maintenance_registered,
     _is_excluded,
+    _nix_chunk_size,
     _normalize_arch,
+    _parse_docker_size,
     _phrocs_info,
     _phrocs_runtime_pairs,
     _phrocs_socket_path,
@@ -44,13 +54,18 @@ from hogli_commands.doctor import (
     _run_ok,
     _sanitize_compose_name,
     _scan_port_holders,
+    _scan_posthog_processes,
     _scan_unheld_via_lsof,
     _select_flox_logs_to_remove,
+    _sweepable_cargo_targets,
     _tail,
+    doctor_disk,
     doctor_git,
     doctor_migrate_volumes,
     doctor_ports,
+    doctor_zombies,
 )
+from hogli_commands.processes import process_cwds
 
 _QUARTER_BUDGET = FLOX_LOG_MAX_TOTAL_BYTES // 4
 _TWO_FIFTHS_BUDGET = int(FLOX_LOG_MAX_TOTAL_BYTES * 0.4)
@@ -124,6 +139,9 @@ def test_select_flox_logs_to_remove(
         pytest.param("grep -r pattern .", id="grep"),
         pytest.param("/usr/bin/lsof -p 123", id="lsof"),
         pytest.param("watchman watch-project /some/path", id="watchman"),
+        pytest.param(
+            "/Users/x/code/github/posthog/.flox/cache/venv/bin/python -P -m hogli watch", id="hogli-watch-background"
+        ),
     ],
 )
 def test_is_excluded_matches_excluded_executables(args: str) -> None:
@@ -245,25 +263,25 @@ def test_probe_command_imports(commands: dict[str, dict], expected_failure: tupl
     assert expected_failure[1] in error
 
 
-def test_get_process_cwds_skips_lsof_for_empty_input(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_process_cwds_skips_lsof_for_empty_input(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail(*_args: object, **_kwargs: object) -> SimpleNamespace:
         raise AssertionError("lsof must not run for an empty pid list")
 
-    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fail)
-    assert _get_process_cwds([]) == {}
+    monkeypatch.setattr("hogli_commands.processes.subprocess.run", fail)
+    assert process_cwds([]) == {}
 
 
-def test_get_process_cwds_parses_and_batches(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_process_cwds_parses_and_batches(monkeypatch: pytest.MonkeyPatch) -> None:
     captured: dict[str, object] = {}
 
     def fake_run(cmd: list[str], **_kwargs: object) -> SimpleNamespace:
         captured["cmd"] = cmd
         return SimpleNamespace(returncode=1, stdout="p100\nn/repo/a\np200\nn/repo/b\n", stderr="")
 
-    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fake_run)
+    monkeypatch.setattr("hogli_commands.processes.subprocess.run", fake_run)
 
     # Non-zero rc (a pid vanished) must not discard the records that did resolve.
-    assert _get_process_cwds([100, 200]) == {100: "/repo/a", 200: "/repo/b"}
+    assert process_cwds([100, 200]) == {100: "/repo/a", 200: "/repo/b"}
     # One batched, ANDed lsof call covering every pid — not one call per pid.
     cmd = captured["cmd"]
     assert isinstance(cmd, list)
@@ -547,6 +565,130 @@ def test_confirm_stack_teardown_accepts_yes(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr("hogli_commands.doctor.select.select", lambda *a, **_k: (a[0], [], []))
     monkeypatch.setattr("hogli_commands.doctor.sys.stdin.readline", lambda: "y\n")
     assert _confirm_stack_teardown("some-stack", timeout=0.01) is True
+
+
+@pytest.mark.parametrize(
+    ("command", "args", "expected_flag"),
+    [
+        pytest.param(doctor_disk, ["--area", "flox-logs"], "--dry-run", id="disk"),
+        pytest.param(doctor_zombies, [], "--yes", id="zombies"),
+    ],
+)
+def test_cleanup_without_terminal_or_flags_names_the_flag(
+    monkeypatch: pytest.MonkeyPatch, command: click.Command, args: list[str], expected_flag: str
+) -> None:
+    orphan = DevProcess(
+        pid=4321,
+        ppid=1,
+        name="python",
+        cmdline="python manage.py runserver",
+        cpu_percent=0.0,
+        memory_rss_kb=1024,
+        start_time="10:00",
+        is_orphan=True,
+        category="django",
+    )
+    monkeypatch.setattr("hogli_commands.doctor._scan_posthog_processes", lambda _root: [orphan])
+    monkeypatch.setattr("hogli_commands.doctor._kill_processes", lambda _p: pytest.fail("killed without consent"))
+
+    # CliRunner's stdin is never a terminal, like an agent's shell.
+    result = CliRunner().invoke(command, args)
+
+    assert result.exit_code == 2, result.output
+    assert expected_flag in result.output
+
+
+@pytest.mark.parametrize(
+    ("ps_rows", "cwds", "expected_orphans"),
+    [
+        pytest.param(
+            [
+                (900, 1, "{repo}/tools/phrocs/dist/phrocs --detach --config mprocs.yaml"),
+                (901, 900, "/bin/bash -c ./bin/start-frontend"),
+                (902, 901, "node frontend/node_modules/vite/bin/vite.js"),
+            ],
+            {901: "{repo}", 902: "{repo}"},
+            set(),
+            id="live-detached-phrocs-stack",
+        ),
+        pytest.param(
+            [
+                (910, 1, "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+                (911, 910, "claude"),
+                (912, 911, "node /opt/npx/chrome-devtools-mcp"),
+            ],
+            {910: "/", 912: "{repo}"},
+            set(),
+            id="agent-mcp-under-unlisted-terminal",
+        ),
+        pytest.param(
+            [
+                (920, 1, "/bin/bash -c ./bin/start-backend"),
+                (921, 920, "python manage.py runserver"),
+            ],
+            {920: "{repo}", 921: "{repo}"},
+            {921},
+            id="dev-process-whose-manager-died",
+        ),
+        pytest.param(
+            [
+                (930, 1, "/Applications/Ghostty.app/Contents/MacOS/ghostty"),
+                (931, 930, "node frontend/node_modules/vite/bin/vite.js"),
+            ],
+            {930: "{repo}", 931: "{repo}"},
+            set(),
+            id="app-started-from-repo-shell",
+        ),
+        pytest.param(
+            [
+                (950, 1, "-bash"),
+                (951, 950, "python manage.py runserver"),
+            ],
+            {950: "{repo}", 951: "{repo}"},
+            set(),
+            id="login-shell-adopted-by-container-init",
+        ),
+        pytest.param(
+            [
+                (960, 1, "/bin/bash ./bin/start-backend"),
+                (961, 960, "python -m granian posthog.asgi:application"),
+            ],
+            {960: "{repo}", 961: "{repo}"},
+            {961},
+            id="repo-script-whose-manager-died",
+        ),
+        pytest.param(
+            [(940, 1, "python {repo}/manage.py runserver")],
+            {940: "/Users/dev"},
+            {940},
+            id="repo-path-process-launched-from-home",
+        ),
+    ],
+)
+def test_scan_marks_only_abandoned_dev_processes_as_orphans(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    ps_rows: list[tuple[int, int, str]],
+    cwds: dict[int, str],
+    expected_orphans: set[int],
+) -> None:
+    repo = str(tmp_path)
+    ps_stdout = "\n".join(
+        f"{pid} {ppid} 0.0 1024 Tue Dec 1 09:00:00 2026 {args.format(repo=repo)}" for pid, ppid, args in ps_rows
+    )
+    monkeypatch.setattr("hogli_commands.doctor._get_own_process_tree", set)
+    monkeypatch.setattr(
+        "hogli_commands.doctor.subprocess.run", lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=ps_stdout)
+    )
+    monkeypatch.setattr(
+        "hogli_commands.doctor.process_cwds",
+        lambda pids: {pid: cwds[pid].format(repo=repo) for pid in pids if pid in cwds},
+    )
+
+    processes = _scan_posthog_processes(tmp_path)
+
+    assert processes
+    assert {p.pid for p in processes if p.is_orphan} == expected_orphans
 
 
 def test_doctor_ports_silent_when_nothing_foreign(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1214,29 +1356,6 @@ def test_git_health_reports_exact_count_below_the_cap(tmp_path: Path) -> None:
     assert health.packs_capped is False
 
 
-def test_git_common_dir_resolves_a_worktree_to_the_shared_object_store(tmp_path: Path) -> None:
-    # Packs, the commit-graph and the maintenance lock live in the shared .git, not
-    # in the worktree's private directory. A wrong result makes every check pass on
-    # a broken repo.
-    common = tmp_path / "main" / ".git"
-    (common / "worktrees" / "feature").mkdir(parents=True)
-    worktree = tmp_path / "feature"
-    worktree.mkdir()
-    (worktree / ".git").write_text(f"gitdir: {common / 'worktrees' / 'feature'}\n")
-
-    assert _git_common_dir(worktree) == common
-
-
-def test_git_common_dir_handles_a_plain_checkout_and_a_non_repo(tmp_path: Path) -> None:
-    plain = tmp_path / "plain"
-    (plain / ".git").mkdir(parents=True)
-    assert _git_common_dir(plain) == plain / ".git"
-
-    not_a_repo = tmp_path / "nope"
-    not_a_repo.mkdir()
-    assert _git_common_dir(not_a_repo) is None
-
-
 def test_git_maintenance_registered_matches_the_main_worktree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # A fresh clone has no registration, so none of git's scheduled tasks run.
     # Without this the check warns but never repairs the cause.
@@ -1299,7 +1418,10 @@ def test_doctor_git_spawns_the_repack_detached_instead_of_blocking(
     )
     ran: list[list[str]] = []
     spawned: list[list[str]] = []
-    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", lambda cmd, **kw: ran.append(cmd))
+    monkeypatch.setattr(
+        "hogli_commands.doctor.subprocess.run",
+        lambda cmd, **kw: ran.append(cmd) or SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
     monkeypatch.setattr(
         "hogli_commands.doctor.subprocess.Popen",
         lambda cmd, **kw: spawned.append(cmd) or SimpleNamespace(pid=1),
@@ -1355,26 +1477,6 @@ def test_housekeeping_scan_reports_a_pgrep_error_instead_of_assuming_idle(
     )
 
     assert _git_housekeeping_running(Path("/home/x/posthog"), Path("/home/x/posthog/.git")) is True
-
-
-def test_git_common_dir_resolves_a_relative_worktree_pointer(tmp_path: Path) -> None:
-    # Git writes this pointer relative to the worktree in some layouts. Resolving it
-    # against the process working directory finds the wrong object store, or none.
-    common = tmp_path / "main" / ".git"
-    (common / "worktrees" / "feature").mkdir(parents=True)
-    worktree = tmp_path / "feature"
-    worktree.mkdir()
-    (worktree / ".git").write_text("gitdir: ../main/.git/worktrees/feature\n")
-
-    assert _git_common_dir(worktree) == common.resolve()
-
-
-def test_git_common_dir_rejects_a_dangling_worktree_pointer(tmp_path: Path) -> None:
-    worktree = tmp_path / "feature"
-    worktree.mkdir()
-    (worktree / ".git").write_text(f"gitdir: {tmp_path / 'gone' / '.git' / 'worktrees' / 'feature'}\n")
-
-    assert _git_common_dir(worktree) is None
 
 
 def test_doctor_git_fix_writes_the_commit_graph_below_the_pack_threshold(
@@ -1440,6 +1542,172 @@ def test_doctor_git_fix_reports_a_failed_step_instead_of_success(
 
     assert result.exit_code == 1
     assert "Done." not in result.output
+
+
+def _git(cwd: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _commit_is_readable(repo: Path, oid: str) -> bool:
+    # Without GIT_NO_LAZY_FETCH, git fetches a missing commit back during the check.
+    result = subprocess.run(
+        ["git", "cat-file", "-e", oid], cwd=repo, env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, check=False
+    )
+    return result.returncode == 0
+
+
+def _push_commit(seed: Path, name: str) -> str:
+    (seed / name).write_text(name)
+    _git(seed, "add", name)
+    _git(seed, "commit", "-qm", name)
+    _git(seed, "push", "-q", "origin", "HEAD:main")
+    return _git(seed, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def isolated_git_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    global_config = tmp_path / "gitconfig"
+    global_config.write_text("[user]\n\tname = test\n\temail = test@example.com\n")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(global_config))
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+
+
+@pytest.fixture
+def git_origin(tmp_path: Path, isolated_git_config: None) -> tuple[Path, Path]:
+    remote = tmp_path / "origin.git"
+    _git(tmp_path, "init", "-q", "--bare", "-b", "main", str(remote))
+    _git(remote, "config", "uploadpack.allowFilter", "true")
+    _git(remote, "config", "uploadpack.allowAnySHA1InWant", "true")
+    seed = tmp_path / "seed"
+    _git(tmp_path, "init", "-q", "-b", "main", str(seed))
+    _git(seed, "remote", "add", "origin", remote.as_uri())
+    return remote, seed
+
+
+def _clone_with_commits_behind_a_promisor_commit(tmp_path: Path, remote: Path, seed: Path) -> tuple[Path, list[str]]:
+    older = [_push_commit(seed, name) for name in ("a", "b", "c")]
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", "--filter=blob:none", remote.as_uri(), str(clone))
+    pack_dir = clone / ".git" / "objects" / "pack"
+    packs_before_child = list(pack_dir.glob("*.pack"))
+    _push_commit(seed, "d")
+    _git(clone, "fetch", "-q", "origin")
+    # incremental-repack moves older fetched objects into a pack without a .promisor
+    # file and leaves the newest fetch as a promisor pack. Removing the marker from
+    # the older packs gives the same state.
+    for pack in packs_before_child:
+        pack.with_suffix(".promisor").unlink(missing_ok=True)
+    _git(clone, "multi-pack-index", "write")
+    # Only the promisor commit at origin/main reaches the older commits now.
+    _git(clone, "checkout", "-q", "--detach", "origin/main")
+    _git(clone, "branch", "-q", "-D", "main")
+    _git(clone, "reflog", "expire", "--expire=now", "--all")
+    return clone, older
+
+
+def _mock_git_health(monkeypatch: pytest.MonkeyPatch, clone: Path, *, packs_high: bool, has_promisor: bool) -> None:
+    monkeypatch.setattr("hogli_commands.doctor.REPO_ROOT", clone)
+    monkeypatch.setattr("hogli_commands.doctor._git_housekeeping_running", lambda *a: False)
+    monkeypatch.setattr("hogli_commands.doctor._git_maintenance_registered", lambda _: True)
+    monkeypatch.setattr(
+        "hogli_commands.doctor._git_health",
+        lambda common, pack_cap: GitHealth(
+            pack_count=pack_cap + 1 if packs_high else 0,
+            packs_capped=False,
+            has_promisor=has_promisor,
+            stale_lock=None,
+            missing_commit_graph=False,
+        ),
+    )
+
+
+def test_doctor_git_fix_keeps_fetched_commits_that_lost_promisor_status(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, git_origin: tuple[Path, Path]
+) -> None:
+    # `repack -a -d` deleted these commits, and `git fetch` then failed with
+    # "Could not read <sha>".
+    remote, seed = git_origin
+    clone, older = _clone_with_commits_behind_a_promisor_commit(tmp_path, remote, seed)
+    _mock_git_health(monkeypatch, clone, packs_high=True, has_promisor=True)
+    # --fix fetches missing commits back. An unreachable origin stops that, so the
+    # result shows what the repack alone did.
+    _git(clone, "remote", "set-url", "origin", str(tmp_path / "unreachable.git"))
+
+    result = CliRunner().invoke(doctor_git, ["--fix"])
+
+    _git(clone, "remote", "set-url", "origin", remote.as_uri())
+    assert result.exit_code == 0, result.output
+    assert [oid for oid in older if not _commit_is_readable(clone, oid)] == []
+    _push_commit(seed, "e")
+    _git(clone, "fetch", "-q", "origin")
+
+
+def test_cleanup_git_does_not_run_gc_on_a_partial_clone(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # On git 2.50, `git gc` deletes fetched commits that lost promisor status when their
+    # pack is older than two weeks. Git's behavior needs a real repo and an old pack, so
+    # the doctor:git test above covers the repack itself.
+    ran: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        ran.append(cmd)
+        stdout = "remote.origin.promisor true\n" if "--get-regexp" in cmd else ""
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fake_run)
+
+    _cleanup_git(CleanupEstimate(total_size=0.0), tmp_path)
+
+    assert not any("gc" in cmd for cmd in ran)
+    assert any("--keep-unreachable" in cmd for cmd in ran)
+
+
+@pytest.mark.parametrize(
+    "clone_args",
+    [[], ["--filter=blob:none", "--origin", "upstream"]],
+    ids=["full-clone", "blobless-clone-with-renamed-remote"],
+)
+def test_doctor_git_fix_fetches_commits_that_the_commit_graph_still_lists(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, git_origin: tuple[Path, Path], clone_args: list[str]
+) -> None:
+    # The stale graph hid the deleted commit from the missing-commit walk, and the
+    # per-commit lazy fetch that followed does not exist in a full clone.
+    remote, seed = git_origin
+    lost = _push_commit(seed, "a")
+    _push_commit(seed, "b")
+    clone = tmp_path / "clone"
+    _git(tmp_path, "clone", "-q", *clone_args, remote.as_uri(), str(clone))
+    _git(clone, "commit-graph", "write", "--reachable")
+    # Unpack every object into a loose file, so that one commit can be deleted.
+    pack_dir = clone / ".git" / "objects" / "pack"
+    for pack in list(pack_dir.glob("*.pack")):
+        objects = pack.read_bytes()
+        for path in pack_dir.glob(f"{pack.stem}.*"):
+            path.unlink()
+        subprocess.run(["git", "unpack-objects", "-q"], cwd=clone, input=objects, check=True)
+    (clone / ".git" / "objects" / lost[:2] / lost[2:]).unlink()
+    _mock_git_health(monkeypatch, clone, packs_high=False, has_promisor=False)
+
+    result = CliRunner().invoke(doctor_git, ["--fix"])
+
+    assert result.exit_code == 0, result.output
+    assert _commit_is_readable(clone, lost)
+
+
+def test_doctor_git_turns_off_incremental_repack_on_a_partial_clone(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, isolated_git_config: None
+) -> None:
+    # incremental-repack moves fetched commits out of promisor packs, and a later gc or
+    # repack can then delete them. The capped pack scan can miss every .promisor file,
+    # so the promisor remote in the config must decide, whatever the remote's name.
+    repo = tmp_path / "repo"
+    _git(tmp_path, "init", "-q", str(repo))
+    _git(repo, "config", "remote.upstream.promisor", "true")
+    _mock_git_health(monkeypatch, repo, packs_high=False, has_promisor=False)
+
+    result = CliRunner().invoke(doctor_git, [])
+
+    assert result.exit_code == 0, result.output
+    assert _git(repo, "config", "--type=bool", "maintenance.incremental-repack.enabled") == "false"
 
 
 @pytest.mark.parametrize(
@@ -1666,3 +1934,202 @@ def test_housekeeping_scan_claims_git_dir_given_as_an_option_value(
     monkeypatch.setattr("hogli_commands.doctor._common_dir_of", lambda cwd: Path("/somewhere/else/.git"))
 
     assert _git_housekeeping_running(Path("/home/x/posthog"), Path("/home/x/posthog/.git")) is True
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        ("0B", 0.0),
+        ("512B", 512.0),
+        ("26.5GB (78%)", 26.5 * 10**9),
+        ("1.05TB", 1.05 * 10**12),
+        ("9.7kB", 9700.0),
+        ("N/A", 0.0),
+        ("", 0.0),
+    ],
+)
+def test_parse_docker_size(value: str, expected: float) -> None:
+    assert _parse_docker_size(value) == pytest.approx(expected)
+
+
+def test_docker_reclaimable_counts_only_the_requested_types() -> None:
+    rows = [
+        {"Type": "Images", "Size": "33.9GB", "Reclaimable": "26.5GB (78%)"},
+        {"Type": "Containers", "Size": "1.2GB", "Reclaimable": "1.2GB (100%)"},
+        {"Type": "Local Volumes", "Size": "40GB", "Reclaimable": "40GB (100%)"},
+        {"Type": "Build Cache", "Size": "3GB", "Reclaimable": "3GB"},
+    ]
+
+    assert _docker_reclaimable(rows, ("Images", "Containers", "Build Cache")) == pytest.approx(30.7 * 10**9)
+    assert _docker_reclaimable(rows, ("Local Volumes",)) == pytest.approx(40 * 10**9)
+
+
+def test_cleanup_docker_leaves_volumes_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(cmd: Sequence[str], **kwargs: object) -> SimpleNamespace:
+        commands.append(list(cmd))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fake_run)
+
+    _cleanup_docker(CleanupEstimate(total_size=0.0), Path("/repo"))
+
+    prunes = [cmd for cmd in commands if "prune" in cmd]
+    assert prunes == [["docker", "system", "prune", "-a", "-f"]]
+
+
+def test_nix_chunk_size_resumes_past_an_invalid_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    # nix-store answers in argument order, then aborts on the first path that went
+    # invalid, so a batch holding one stale entry must not lose the sizes around it.
+    sizes = {"/nix/store/a": 100, "/nix/store/b": 200, "/nix/store/d": 400}
+
+    def fake_run(cmd: Sequence[str], **kwargs: object) -> SimpleNamespace:
+        answered = []
+        for path in cmd[3:]:
+            if path not in sizes:
+                return SimpleNamespace(
+                    returncode=1,
+                    stdout="".join(f"{size}\n" for size in answered),
+                    stderr=f"error: path '{path}' is not valid",
+                )
+            answered.append(sizes[path])
+        return SimpleNamespace(returncode=0, stdout="".join(f"{size}\n" for size in answered), stderr="")
+
+    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fake_run)
+
+    paths = ["/nix/store/a", "/nix/store/b", "/nix/store/c", "/nix/store/d"]
+    size = _nix_chunk_size(paths)
+    assert size.total == pytest.approx(700.0)
+    assert size.complete is True
+
+
+def test_nix_chunk_size_gives_up_on_a_failure_that_is_not_an_invalid_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Retrying a locked database once per path would spawn thousands of doomed
+    # processes and still answer nothing, so the batch has to end at the first one.
+    calls = 0
+
+    def fake_run(cmd: Sequence[str], **kwargs: object) -> SimpleNamespace:
+        nonlocal calls
+        calls += 1
+        return SimpleNamespace(returncode=1, stdout="", stderr="error: unable to lock the database")
+
+    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fake_run)
+
+    size = _nix_chunk_size([f"/nix/store/{index}" for index in range(50)])
+    assert size.total == 0.0
+    assert size.complete is False
+    assert calls == 1
+
+
+@pytest.mark.parametrize("failure", ["timeout", "returncode"])
+def test_estimate_nix_store_reports_a_failed_scan_rather_than_an_empty_store(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    # A probe that times out behind the store lock used to answer like a clean store,
+    # so the command told people there was nothing to reclaim.
+    def fake_run(cmd: Sequence[str], **kwargs: object) -> SimpleNamespace:
+        if failure == "timeout":
+            raise subprocess.TimeoutExpired(list(cmd), 1)
+        return SimpleNamespace(returncode=1, stdout="", stderr="error: unable to lock the database")
+
+    monkeypatch.setattr("hogli_commands.doctor.shutil.which", lambda _: "/usr/bin/nix-store")
+    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fake_run)
+
+    estimate = _estimate_nix_store(Path("/repo"))
+
+    assert estimate.available is False
+    assert any("Could not read the Nix store" in detail for detail in estimate.details)
+
+
+def test_estimate_nix_store_says_when_it_could_not_size_every_dead_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Listing the dead paths can succeed while sizing them times out, and the partial
+    # total must not read as the whole of what the collection frees.
+    def fake_run(cmd: Sequence[str], **kwargs: object) -> SimpleNamespace:
+        if "--print-dead" in cmd:
+            return SimpleNamespace(returncode=0, stdout="/nix/store/a\n/nix/store/b\n", stderr="")
+        raise subprocess.TimeoutExpired(list(cmd), 1)
+
+    monkeypatch.setattr("hogli_commands.doctor.shutil.which", lambda _: "/usr/bin/nix-store")
+    monkeypatch.setattr("hogli_commands.doctor.subprocess.run", fake_run)
+
+    estimate = _estimate_nix_store(Path("/repo"))
+
+    assert estimate.available is True
+    assert any("2 unreachable store path(s), at least" in detail for detail in estimate.details)
+    assert any("could not be measured" in detail for detail in estimate.details)
+
+
+@pytest.mark.parametrize("target", ["home", "home_parent", "root", "repo_root"])
+def test_estimate_sccache_refuses_a_cache_dir_that_holds_more_than_a_cache(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, target: str
+) -> None:
+    # SCCACHE_DIR is the only directory this command rmtree's that an environment
+    # variable names outright, so a value one level too high would erase real work.
+    home = tmp_path / "home"
+    repo = tmp_path / "repo"
+    (home / "documents").mkdir(parents=True)
+    (repo / "posthog").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr("hogli_commands.doctor.REPO_ROOT", repo)
+
+    paths = {"home": home, "home_parent": tmp_path, "root": Path(tmp_path.anchor), "repo_root": repo}
+    monkeypatch.setenv("SCCACHE_DIR", str(paths[target]))
+
+    estimate = _estimate_sccache(repo)
+
+    assert estimate.items == []
+    assert estimate.available is False
+
+
+def test_estimate_sccache_accepts_a_directory_of_its_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    cache = home / ".cache" / "sccache"
+    cache.mkdir(parents=True)
+    (cache / "entry").write_bytes(b"x" * 2048)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    monkeypatch.setattr("hogli_commands.doctor.REPO_ROOT", tmp_path / "repo")
+    monkeypatch.setenv("SCCACHE_DIR", str(cache))
+
+    estimate = _estimate_sccache(tmp_path / "repo")
+
+    assert [item.path for item in estimate.items] == [cache]
+    assert estimate.total_size == 2048
+
+
+@pytest.mark.parametrize("ignored", [True, False], ids=["ignored_by_its_checkout", "not_ignored"])
+def test_cargo_units_area_sweeps_a_target_inside_a_checkout_only_when_git_ignores_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ignored: bool
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    subprocess.run(["git", "init", "-q"], cwd=checkout, check=True)
+    if ignored:
+        (checkout / ".gitignore").write_text(".build-cache/\n")
+    target = checkout / ".build-cache"
+    (target / "debug" / ".fingerprint").mkdir(parents=True)
+    (target / "CACHEDIR.TAG").write_text("Signature: 8a477f597d28d172789f06886806bc55\n")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
+
+    assert _sweepable_cargo_targets(tmp_path / "elsewhere") == ([target.resolve()] if ignored else [])
+
+
+def test_collect_rust_target_dirs_includes_the_shared_cargo_target_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    # A CARGO_TARGET_DIR outside the checkout holds the Rust artifacts, so a repo-only scan reports them as empty.
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    shared_target = tmp_path / "cargo-target"
+    (shared_target / "debug").mkdir(parents=True)
+    (shared_target / "debug" / "artifact.rlib").write_bytes(b"x" * 4096)
+
+    monkeypatch.setenv("CARGO_TARGET_DIR", str(shared_target))
+
+    items = _collect_rust_target_dirs(repo)
+
+    assert [item.path for item in items] == [shared_target]
+    assert items[0].size == 4096

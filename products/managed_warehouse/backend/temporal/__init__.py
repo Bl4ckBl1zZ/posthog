@@ -1,3 +1,5 @@
+from typing import TYPE_CHECKING
+
 from products.managed_warehouse.backend.temporal.compaction_workflow import (
     DucklakeCompactionWorkflow,
     run_ducklake_compaction,
@@ -25,6 +27,10 @@ from products.managed_warehouse.backend.temporal.ducklake_register_data_imports_
     ducklake_register_data_imports_gate_activity,
     prepare_ducklake_data_imports_registration_activity,
 )
+from products.managed_warehouse.backend.temporal.model_alias_workflow import (
+    ReconcileModelAliasesWorkflow,
+    reconcile_trino_model_aliases_activity,
+)
 from products.managed_warehouse.backend.temporal.source_job_state import record_managed_warehouse_source_job_activity
 from products.managed_warehouse.backend.temporal.view_translation_workflow import (
     ManagedWarehouseViewTranslationWorkflow,
@@ -34,14 +40,19 @@ from products.managed_warehouse.backend.temporal.view_translation_workflow impor
     prepare_managed_warehouse_view_translation_activity,
 )
 
+if TYPE_CHECKING:
+    from posthog.temporal.common.registration import ActivityDefinition
+
 WORKFLOWS = [
+    ReconcileModelAliasesWorkflow,
     DucklakeCompactionWorkflow,
     DuckLakeCopyDataImportsWorkflow,
     DuckLakeCopyDataModelingWorkflow,
     DuckLakeRegisterDataImportsWorkflow,
     ManagedWarehouseViewTranslationWorkflow,
 ]
-ACTIVITIES = [
+ACTIVITIES: list[ActivityDefinition] = [
+    reconcile_trino_model_aliases_activity,
     cleanup_data_imports_staging_activity,
     cleanup_data_modeling_staging_activity,
     cleanup_ducklake_registration_tables_activity,

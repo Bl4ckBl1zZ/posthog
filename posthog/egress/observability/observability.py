@@ -1,23 +1,22 @@
 """Generic outbound API egress observability — the metrics analog of the egress limiter.
 
-Mirrors the limiter's shape (:mod:`posthog.egress.limiter.outbound`): a domain-agnostic mechanism,
-with each third-party API registered as a *domain* that supplies its own metric set and a parser for
-that API's rate-limit response headers. A consumer records a response against a domain; the registered
-:class:`EgressObservability` does the rest.
+A domain-agnostic mechanism: each third-party API constructs one :class:`EgressObservability` with
+its own metric set and, when the API reports its budget, a parser for its rate-limit response headers.
+The domain's transport records every request through that instance.
 
-Each domain keeps its own metric names (rather than one shared namespace) so existing dashboards stay
-valid and every API can name its metrics idiomatically — the reuse is in the recording mechanism, the
-endpoint-normalisation, and the registry, not in a single metric series.
+A new domain records on the one shared family below (``egress_api_*``) through
+:func:`shared_egress_metrics`, labeled by ``domain``, so it declares no counter or gauge of its own.
+The domains that shipped before the shared family keep their own metric names so existing dashboards
+stay valid.
 """
 
+import hashlib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from urllib.parse import urlparse
 
 import requests
 from prometheus_client import Counter, Gauge
-
-from posthog.dataclasses import frozen
 
 
 @dataclass(frozen=True)
@@ -39,11 +38,36 @@ class RateLimitSnapshot:
 ResponseParser = Callable[[Mapping[str, str] | None, str | None], RateLimitSnapshot]
 
 
+def float_header(headers: Mapping[str, str] | None, name: str) -> float | None:
+    """A numeric header, or ``None`` when it is absent or unparseable. Telemetry must never break the
+    request it records, so a malformed value is dropped rather than raised."""
+    if headers is None:
+        return None
+    value = headers.get(name)
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def scope_fingerprint(*parts: str) -> str:
+    """A metric scope built from values that must not reach a label in plain form, such as a token.
+    The scope reaches Prometheus, and from there dashboards and alerts."""
+    return hashlib.sha256("|".join(parts).encode()).hexdigest()[:16]
+
+
 @dataclass(frozen=True)
 class EgressMetrics:
     """The Prometheus instruments one domain records on. The recorder fills labels positionally,
     so a domain's metrics must declare them in this order: the counter as
-    ``(<scope>, method, endpoint, status_code, source)`` and each gauge as ``(<scope>, resource)``.
+    ``(<scope>, method, endpoint, status_code, source)`` and each gauge as ``(<scope>, resource)``,
+    with the same ``<scope>`` name. Construction raises ``ValueError`` on any other order. The shared
+    family sets ``domain`` and puts a ``domain`` label first on every instrument.
+
+    The gauges are optional. A domain whose API reports no rate-limit headers declares none, because
+    a gauge that nothing can set only adds an empty series to every dashboard query.
 
     ``<scope>`` is the rate-limit budget owner in the *domain's own* id space — for GitHub the App
     ``installation_id`` (what GitHub actually meters), never a PostHog DB row id. Keeping the identity in
@@ -57,9 +81,72 @@ class EgressMetrics:
     value per source after that source goes quiet, misreporting remaining budget."""
 
     request_counter: Counter
-    remaining_gauge: Gauge
-    limit_gauge: Gauge
-    reset_gauge: Gauge
+    remaining_gauge: Gauge | None = None
+    limit_gauge: Gauge | None = None
+    reset_gauge: Gauge | None = None
+    domain: str | None = None
+
+    def __post_init__(self) -> None:
+        # A wrong order mislabels every series without an error, so it is refused at import.
+        leading_names = ("domain",) if self.domain is not None else ()
+        counter_labels = tuple(self.request_counter._labelnames)
+        own_labels = counter_labels[len(leading_names) :]
+        if (
+            counter_labels[: len(leading_names)] != leading_names
+            or len(own_labels) != 5
+            or own_labels[1:] != ("method", "endpoint", "status_code", "source")
+        ):
+            raise ValueError(
+                f"request_counter labels must be {leading_names} + (<scope>, method, endpoint, status_code, source), got {counter_labels}"
+            )
+        gauge_labels = (*leading_names, own_labels[0], "resource")
+        for gauge in (self.remaining_gauge, self.limit_gauge, self.reset_gauge):
+            if gauge is not None and tuple(gauge._labelnames) != gauge_labels:
+                raise ValueError(
+                    f"gauge labels must be {gauge_labels} to match the counter, got {tuple(gauge._labelnames)}"
+                )
+
+    def leading_labels(self) -> tuple[str, ...]:
+        """The label values the recorder puts before ``<scope>``: the domain name on the shared family."""
+        return (self.domain,) if self.domain is not None else ()
+
+
+# The gauges keep the most recent value across worker processes, because the last response any worker
+# saw is the freshest view of a budget that all workers share.
+egress_api_requests = Counter(
+    "egress_api_requests",
+    "Outbound third-party API requests made through an egress domain.",
+    labelnames=["domain", "scope", "method", "endpoint", "status_code", "source"],
+)
+egress_api_rate_limit_remaining = Gauge(
+    "egress_api_rate_limit_remaining",
+    "Most recently observed remaining count of a third-party API rate limit, from its response headers.",
+    labelnames=["domain", "scope", "resource"],
+    multiprocess_mode="mostrecent",
+)
+egress_api_rate_limit_limit = Gauge(
+    "egress_api_rate_limit_limit",
+    "Most recently observed size of a third-party API rate limit, from its response headers.",
+    labelnames=["domain", "scope", "resource"],
+    multiprocess_mode="mostrecent",
+)
+egress_api_rate_limit_reset_timestamp_seconds = Gauge(
+    "egress_api_rate_limit_reset_timestamp_seconds",
+    "Most recently observed reset time of a third-party API rate limit as a Unix timestamp, from its response headers.",
+    labelnames=["domain", "scope", "resource"],
+    multiprocess_mode="mostrecent",
+)
+
+
+def shared_egress_metrics(domain: str) -> EgressMetrics:
+    """The shared metric family, bound to one declared domain's name."""
+    return EgressMetrics(
+        request_counter=egress_api_requests,
+        remaining_gauge=egress_api_rate_limit_remaining,
+        limit_gauge=egress_api_rate_limit_limit,
+        reset_gauge=egress_api_rate_limit_reset_timestamp_seconds,
+        domain=domain,
+    )
 
 
 def default_normalize_endpoint(url: str | None) -> str:
@@ -73,39 +160,9 @@ def default_normalize_endpoint(url: str | None) -> str:
     return "/" + "/".join("{id}" if seg.isdigit() else seg for seg in path.split("/"))
 
 
-@frozen
-class ResponsePrimitives:
-    """What :meth:`EgressObservability.record_response` needs, independent of the HTTP client that
-    produced it. ``request_method`` and ``request_url`` come from the request, not the response."""
-
-    status_code: int
-    headers: Mapping[str, str] | None
-    request_method: str | None
-    request_url: str | None
-
-
-def unpack_requests_response(response: requests.Response) -> ResponsePrimitives:
-    """Pull the primitives :meth:`EgressObservability.record_response` needs off a ``requests.Response``:
-    status code, headers, and the prepared request's method/url. A response's ``.request`` (and its
-    method/url) may be absent or non-string — a response built without a prepared request, or a test
-    mock whose attributes are themselves Mocks — so this coerces to str-or-None/Mapping-or-None rather
-    than raising: telemetry is best-effort, and a urlparse(Mock) blowing up here must not fail the
-    actual outbound call."""
-    headers = response.headers if isinstance(response.headers, Mapping) else None
-    request = getattr(response, "request", None)
-    req_method = getattr(request, "method", None)
-    req_url = getattr(request, "url", None)
-    return ResponsePrimitives(
-        status_code=response.status_code,
-        headers=headers,
-        request_method=req_method if isinstance(req_method, str) else None,
-        request_url=req_url if isinstance(req_url, str) else None,
-    )
-
-
 class EgressObservability:
-    """One third-party API's egress telemetry: a metric set, a response parser, and an endpoint
-    normaliser. Construct one per domain and register it; consumers record through it.
+    """One third-party API's egress telemetry: a metric set, an optional response parser, and an
+    endpoint normaliser. Construct one per domain; the domain's transport records through it.
 
     ``scope`` is the rate-limit budget owner in the domain's own id space (e.g. a GitHub App installation
     id, which several PostHog integrations can share) — not a PostHog DB row id. The counter is always
@@ -115,12 +172,10 @@ class EgressObservability:
 
     def __init__(
         self,
-        domain: str,
         metrics: EgressMetrics,
-        parser: ResponseParser,
+        parser: ResponseParser | None = None,
         endpoint_normalizer: Callable[[str | None], str] = default_normalize_endpoint,
     ) -> None:
-        self.domain = domain
         self._metrics = metrics
         self._parser = parser
         self._normalize_endpoint = endpoint_normalizer
@@ -140,24 +195,59 @@ class EgressObservability:
         """``status_code``/``headers`` are the response's own; ``request_method``/``request_url`` are
         the request's, used only as a fallback when the caller doesn't pass a curated ``method``/
         ``endpoint``. Callers unpack their transport's response type into these primitives (see
-        :func:`unpack_requests_response` for the ``requests`` case) so this method stays
+        :meth:`record_requests_response` for the ``requests`` case) so this method stays
         transport-agnostic — sync (``requests``) and async (``aiohttp``) domains share it alike."""
         method_label = (method or request_method or "GET").upper()
         endpoint_label = endpoint if endpoint is not None else self._normalize_endpoint(request_url)
-        self._metrics.request_counter.labels(scope or "", method_label, endpoint_label, str(status_code), source).inc()
+        self._metrics.request_counter.labels(
+            *self._metrics.leading_labels(), scope or "", method_label, endpoint_label, str(status_code), source
+        ).inc()
 
-        if scope is None:
+        if not scope or self._parser is None:
             return
 
         # Gauges are keyed by (scope, resource) only — the shared budget owner, no source. Every
         # source sharing one budget updates one series; a per-source gauge would strand stale values.
         snapshot = self._parser(headers, request_url)
-        if snapshot.remaining is not None:
-            self._metrics.remaining_gauge.labels(scope, snapshot.resource).set(snapshot.remaining)
-        if snapshot.limit is not None:
-            self._metrics.limit_gauge.labels(scope, snapshot.resource).set(snapshot.limit)
-        if snapshot.reset_at is not None:
-            self._metrics.reset_gauge.labels(scope, snapshot.resource).set(snapshot.reset_at)
+        for gauge, value in (
+            (self._metrics.remaining_gauge, snapshot.remaining),
+            (self._metrics.limit_gauge, snapshot.limit),
+            (self._metrics.reset_gauge, snapshot.reset_at),
+        ):
+            if gauge is not None and value is not None:
+                gauge.labels(*self._metrics.leading_labels(), scope, snapshot.resource).set(value)
+
+    def normalize_endpoint(self, url: str | None) -> str:
+        return self._normalize_endpoint(url)
+
+    def record_requests_response(
+        self,
+        response: requests.Response,
+        *,
+        source: str,
+        scope: str | None = None,
+        method: str | None = None,
+        endpoint: str | None = None,
+    ) -> None:
+        """:meth:`record_response` for a ``requests.Response``, the shape every sync domain holds.
+
+        A response's ``.request`` (and its method/url) may be absent or non-string — a response built
+        without a prepared request, or a test mock whose attributes are themselves Mocks — so this
+        coerces them to str-or-None rather than raising: telemetry is best-effort, and a
+        urlparse(Mock) blowing up here must not fail the actual outbound call."""
+        request = getattr(response, "request", None)
+        request_method = getattr(request, "method", None)
+        request_url = getattr(request, "url", None)
+        self.record_response(
+            response.status_code,
+            response.headers if isinstance(response.headers, Mapping) else None,
+            source=source,
+            scope=scope,
+            method=method,
+            endpoint=endpoint,
+            request_method=request_method if isinstance(request_method, str) else None,
+            request_url=request_url if isinstance(request_url, str) else None,
+        )
 
     def record_exception(
         self,
@@ -173,7 +263,9 @@ class EgressObservability:
         so a caller that only holds a URL doesn't need the domain's normaliser."""
         endpoint_label = endpoint if endpoint is not None else self._normalize_endpoint(url)
         # Uppercase to match record_response, so a method never splits into two series by case.
-        self._metrics.request_counter.labels(scope or "", method.upper(), endpoint_label, "exception", source).inc()
+        self._metrics.request_counter.labels(
+            *self._metrics.leading_labels(), scope or "", method.upper(), endpoint_label, "exception", source
+        ).inc()
 
 
 # Limiter admission decisions, domain-labeled like everything else here. Counter (not gauge) so the
@@ -185,51 +277,11 @@ outbound_rate_limit_decisions = Counter(
     "Outbound egress rate limiter admission decisions. Recorded per attempt, so a shed call that retries "
     "(e.g. warehouse _fetch_page under tenacity) inflates granted=false by the retry count — alert on the "
     "grant/deny ratio or rate, not raw denied totals.",
-    labelnames=["domain", "source", "priority", "granted"],
+    labelnames=["domain", "scope", "source", "priority", "granted"],
 )
 
 
-def record_outbound_decision(*, domain: str, source: str, priority: str, granted: bool) -> None:
+def record_outbound_decision(*, domain: str, scope: str, source: str, priority: str, granted: bool) -> None:
     """Record one limiter decision. ``priority`` is the lane string (e.g. ``"batch"``); the caller
     derives ``domain`` from the limiter key's first segment so this stays limiter-library-agnostic."""
-    outbound_rate_limit_decisions.labels(domain, source, priority, "true" if granted else "false").inc()
-
-
-_REGISTRY: dict[str, EgressObservability] = {}
-
-
-def register_egress_observability(observability: EgressObservability) -> None:
-    _REGISTRY[observability.domain] = observability
-
-
-def resolve_egress_observability(domain: str) -> EgressObservability:
-    obs = _REGISTRY.get(domain)
-    if obs is None:
-        raise ValueError(
-            f"No egress observability registered for domain '{domain}'; "
-            "register one with register_egress_observability() before recording against it"
-        )
-    return obs
-
-
-def record_outbound_api_response(
-    response: requests.Response,
-    *,
-    domain: str,
-    source: str,
-    scope: str | None = None,
-    method: str | None = None,
-    endpoint: str | None = None,
-) -> None:
-    """Domain-keyed convenience for generic callers that hold only a domain string."""
-    primitives = unpack_requests_response(response)
-    resolve_egress_observability(domain).record_response(
-        primitives.status_code,
-        primitives.headers,
-        source=source,
-        scope=scope,
-        method=method,
-        endpoint=endpoint,
-        request_method=primitives.request_method,
-        request_url=primitives.request_url,
-    )
+    outbound_rate_limit_decisions.labels(domain, scope, source, priority, "true" if granted else "false").inc()

@@ -14,6 +14,7 @@ class SchemaPropertyType(models.TextChoices):
     Numeric = "Numeric", "Numeric"
     Boolean = "Boolean", "Boolean"
     Object = "Object", "Object"
+    Array = "Array", "Array"
 
 
 class SchemaPropertyGroup(UUIDTModel):
@@ -25,10 +26,9 @@ class SchemaPropertyGroup(UUIDTModel):
     team = models.ForeignKey(
         "posthog.Team",
         on_delete=models.CASCADE,
-        related_name="schema_property_groups",
-        related_query_name="schema_property_group",
+        related_name="+",
     )
-    project = models.ForeignKey("posthog.Project", on_delete=models.CASCADE, null=True)
+    project = models.ForeignKey("posthog.Project", on_delete=models.CASCADE, null=True, related_name="+")
     name = models.CharField(max_length=400)
     description = models.TextField(blank=True)
     created_at = models.DateTimeField(default=timezone.now)
@@ -38,7 +38,7 @@ class SchemaPropertyGroup(UUIDTModel):
         on_delete=models.SET_NULL,
         null=True,
         blank=True,
-        related_name="created_schema_property_groups",
+        related_name="+",
     )
 
     class Meta:

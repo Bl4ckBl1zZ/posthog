@@ -5,11 +5,12 @@ from unittest.mock import Mock, patch
 
 from parameterized import parameterized
 
-from posthog.schema import HogQLQuery
+from posthog.schema import HogQLQuery, HogQLQueryModifiers, PersonsOnEventsMode
 
 from posthog.hogql import ast
 from posthog.hogql.context import HogQLContext
 from posthog.hogql.database.database import Database
+from posthog.hogql.database.models import SavedQuery
 from posthog.hogql.database.schema.system import SystemTables
 from posthog.hogql.errors import QueryError, TableAccessDeniedError
 from posthog.hogql.printer import prepare_ast_for_printing, print_prepared_ast
@@ -445,27 +446,102 @@ class TestRestParityForObjectGrants(BaseTest):
         database = Database.create_for(team=self.team, user=self.user)
         assert "system.message_categories" in database._denied_tables
 
+    @parameterized.expand([("data_modeling_views", "id"), ("data_modeling_jobs", "saved_query_id")])
+    def test_denied_view_is_filtered_from_its_metadata_tables(self, table: str, column: str) -> None:
+        view_id = "018f0000-0000-0000-0000-000000000002"
+        self._ac(
+            resource="warehouse_view", resource_id=view_id, access_level="none", organization_member=self.membership
+        )
+
+        sql, context = self._compile(f"SELECT status FROM system.{table}")
+
+        placeholders = self._id_list_placeholders(context)
+        assert list(placeholders.values()) == [[view_id]]
+        deny_key = next(iter(placeholders))
+        assert f"notIn(toString(system__{table}.{column}), %({deny_key})s)" in sql
+
+    def _own_views(self, *names: str) -> list:
+        from products.data_modeling.backend.facade.models import DataWarehouseSavedQuery
+
+        return [
+            DataWarehouseSavedQuery.objects.create(
+                team=self.team, name=name, query={"kind": "HogQLQuery", "query": "SELECT 1"}, created_by=self.user
+            )
+            for name in names
+        ]
+
+    def _view_rules(self, access_level: str, view_ids: list[str]) -> None:
+        for view_id in view_ids:
+            self._ac(
+                resource="warehouse_view",
+                resource_id=view_id,
+                access_level=access_level,
+                organization_member=self.membership,
+            )
+
+    def test_view_creator_drops_out_of_the_jobs_deny_list(self) -> None:
+        own_view, _own_unruled_view = self._own_views("own_view", "own_unruled_view")
+        other_view_id = "018f0000-0000-0000-0000-000000000003"
+        self._view_rules("none", [str(own_view.id), other_view_id])
+
+        sql, context = self._compile("SELECT status FROM system.data_modeling_jobs")
+
+        assert list(self._id_list_placeholders(context).values()) == [[other_view_id]]
+        assert "notIn(toString(system__data_modeling_jobs.saved_query_id)" in sql
+
+    def test_view_creator_denied_only_their_own_view_gets_no_jobs_guard(self) -> None:
+        (own_view,) = self._own_views("own_view")
+        self._view_rules("none", [str(own_view.id)])
+
+        sql, context = self._compile("SELECT status FROM system.data_modeling_jobs")
+
+        assert self._id_list_placeholders(context) == {}
+        assert "warehouse_view" not in context.access_control_restricted_resources
+
+    def test_view_creator_without_resource_access_keeps_the_jobs_of_their_views(self) -> None:
+        own_view, own_unruled_view = self._own_views("own_view", "own_unruled_view")
+        other_view_id = "018f0000-0000-0000-0000-000000000003"
+        self._ac(resource="warehouse_objects", access_level="none")
+        self._view_rules("viewer", [str(own_view.id), other_view_id])
+
+        sql, context = self._compile("SELECT status FROM system.data_modeling_jobs")
+
+        keys = {tuple(v): k for k, v in self._id_list_placeholders(context).items()}
+        grant_key = keys[tuple(sorted([str(own_view.id), other_view_id]))]
+        owned_key = keys[(str(own_unruled_view.id),)]
+        column = "toString(system__data_modeling_jobs.saved_query_id)"
+        assert f"or(in({column}, %({grant_key})s), in({column}, %({owned_key})s))" in sql
+
     @parameterized.expand(
         [
-            ("resource_denied", "none", "in(toString(system__dashboards.id)"),
-            ("resource_granted", "editor", "notIn(toString(system__dashboards.id)"),
+            (f"{name}_{table}", resource_level, scope, parent, table, operator)
+            for name, resource_level, operator in (
+                ("resource_denied", "none", "in"),
+                ("resource_granted", "editor", "notIn"),
+            )
+            for scope, parent, table in (
+                ("dashboard", "dashboards", "dashboards"),
+                ("account", "accounts", "_account_tagged_items"),
+                ("account", "accounts", "_account_resource_notebooks"),
+            )
         ]
     )
-    def test_creator_keeps_their_own_denied_object(self, _name, resource_level, expected_id_guard):
-        # REST exempts the creator from object-level denial on both branches of the filter, so a
-        # dashboard's creator must not lose it to HogQL either.
-        self._ac(resource="dashboard", access_level=resource_level)
+    def test_creator_keeps_their_own_denied_object(
+        self, _name: str, resource_level: str, scope: str, parent: str, table: str, operator: str
+    ) -> None:
+        self._ac(resource="customer_analytics" if scope == "account" else scope, access_level=resource_level)
         self._ac(
-            resource="dashboard",
-            resource_id="dash-mine",
+            resource=scope,
+            resource_id="018f0000-0000-0000-0000-000000000001",
             access_level="none" if resource_level == "editor" else "viewer",
             organization_member=self.membership,
         )
 
-        sql, _context = self._compile("SELECT id FROM system.dashboards")
-        assert expected_id_guard in sql
-        assert f"ifNull(equals(system__dashboards.created_by_id, {self.user.pk}), 0)" in sql
+        sql, context = self._compile(f"SELECT id FROM system.{table}")
+        assert f"{operator}(toString(system__{parent}.id)" in sql
+        assert f"ifNull(equals(system__{parent}.created_by_id, {self.user.pk}), 0)" in sql
         assert sql.count("or(") == 1
+        assert len(self._id_list_placeholders(context)) == 1
 
 
 class TestDeniedTableError(BaseTest):
@@ -550,8 +626,18 @@ class TestAccessControlIntegration(BaseTest):
         assert "id" in sql
         assert "name" in sql
 
-    def test_query_without_user_fails_on_scoped_table(self):
-        """Querying a scoped system table without user should fail with access error."""
+    @parameterized.expand(
+        [
+            ("dashboards",),
+            ("_account_tagged_items",),
+            ("_account_resource_notebooks",),
+            ("_ticket_tagged_items",),
+            ("_ticket_assignments",),
+            ("_ticket_assignee_roles",),
+            ("_replay_scanner_sweep_states",),
+        ]
+    )
+    def test_query_without_user_fails_on_scoped_table(self, table: str) -> None:
         context = HogQLContext(
             team_id=self.team.pk,
             team=self.team,
@@ -560,7 +646,7 @@ class TestAccessControlIntegration(BaseTest):
         )
 
         with self.assertRaises(TableAccessDeniedError):
-            self._compile_select("SELECT id, name FROM system.dashboards", context)
+            self._compile_select(f"SELECT id FROM system.{table}", context)
 
     def test_query_without_user_works_for_unscoped_tables(self):
         """Unscoped system tables should still be queryable without user context."""
@@ -635,7 +721,10 @@ class TestWarehouseTableAccessControl(BaseTest):
     def _membership(self):
         return OrganizationMembership.objects.get(user=self.user, organization=self.organization)
 
-    def test_object_level_deny_filters_schema_and_cache_key(self):
+    @parameterized.expand([("full", None), ("filtered", {"allowed_table", "denied_table"})])
+    def test_object_level_deny_filters_schema_and_cache_key(
+        self, _label: str, schema_table_names: set[str] | None
+    ) -> None:
         self._create_ac(
             resource="warehouse_table",
             resource_id=str(self.denied_table.id),
@@ -643,7 +732,7 @@ class TestWarehouseTableAccessControl(BaseTest):
             member=self._membership(),
         )
 
-        database = Database.create_for(team=self.team, user=self.user)
+        database = Database.create_for(team=self.team, user=self.user, schema_table_names=schema_table_names)
 
         # Schema filtering: the denied table is dropped from the schema, the allowed one stays.
         assert "denied_table" in database._denied_tables
@@ -654,6 +743,11 @@ class TestWarehouseTableAccessControl(BaseTest):
         assert str(self.denied_table.id) in database.user_access_control.blocked_resource_ids_by_scope.get(
             "warehouse_table", set()
         )
+        serialized = database.serialize(
+            HogQLContext(team_id=self.team.pk, database=database), include_only=schema_table_names
+        )
+        assert "allowed_table" in serialized
+        assert "denied_table" not in serialized
 
     def test_source_denial_reaches_its_tables_but_not_self_managed(self):
         # The gate resolves each table through RESOURCE_FALLBACK_MAP, so a rule about a source must
@@ -692,6 +786,82 @@ class TestWarehouseTableAccessControl(BaseTest):
         # allowed_table has no source, so no rule about sources may reach it.
         assert "allowed_table" not in database._denied_tables
 
+    @parameterized.expand([("denied", True), ("no_rule", False)])
+    def test_query_log_warehouse_table_ids_hides_denied_table_ids(self, _label: str, deny: bool):
+        from posthog.hogql.parser import parse_select
+
+        if deny:
+            self._create_ac(
+                resource="warehouse_table",
+                resource_id=str(self.denied_table.id),
+                access_level="none",
+                member=self._membership(),
+            )
+
+        database = Database.create_for(team=self.team, user=self.user)
+        context = HogQLContext(
+            team_id=self.team.pk, team=self.team, user=self.user, database=database, enable_select_queries=True
+        )
+        prepared = prepare_ast_for_printing(
+            parse_select("SELECT warehouse_table_ids FROM query_log"), context=context, dialect="clickhouse"
+        )
+        assert prepared is not None
+        sql = print_prepared_ast(prepared, context=context, dialect="clickhouse")
+
+        printed_values = list(context.values.values())
+        assert (str(self.denied_table.id) in printed_values) is deny
+        assert str(self.allowed_table.id) not in printed_values
+        assert ("arrayFilter" in sql) is deny
+
+    def test_system_tables_listing_hides_denied_tables_and_tables_of_a_denied_source(self):
+        from posthog.hogql.parser import parse_select
+
+        from products.warehouse_sources.backend.facade.models import DataWarehouseTable, ExternalDataSource
+
+        source = ExternalDataSource.objects.create(
+            team=self.team,
+            source_id="src",
+            connection_id="conn",
+            destination_id="dest",
+            source_type="Stripe",
+            prefix="stripe_",
+        )
+        sourced_table = DataWarehouseTable.objects.create(
+            name="stripe_customers",
+            format=DataWarehouseTable.TableFormat.Parquet,
+            team=self.team,
+            credential=self.credential,
+            external_data_source=source,
+            url_pattern="s3://bucket/stripe/*",
+            columns={"id": "String"},
+        )
+        self._create_ac(
+            resource="external_data_source",
+            resource_id=str(source.id),
+            access_level="none",
+            member=self._membership(),
+        )
+        self._create_ac(
+            resource="warehouse_table",
+            resource_id=str(self.denied_table.id),
+            access_level="none",
+            member=self._membership(),
+        )
+
+        context = HogQLContext(team_id=self.team.pk, team=self.team, user=self.user, enable_select_queries=True)
+        prepared = prepare_ast_for_printing(
+            parse_select("SELECT name, columns FROM system.data_warehouse_tables"),
+            context=context,
+            dialect="clickhouse",
+        )
+        assert prepared is not None
+        sql = print_prepared_ast(prepared, context=context, dialect="clickhouse")
+
+        deny_lists = {k: v for k, v in context.values.items() if k.endswith("_sensitive") and isinstance(v, list)}
+        assert list(deny_lists.values()) == [sorted([str(sourced_table.id), str(self.denied_table.id)])]
+        deny_key = next(iter(deny_lists))
+        assert f"notIn(toString(system__data_warehouse_tables.id), %({deny_key})s)" in sql
+
     def test_warehouse_objects_resource_none_denies_all_tables(self):
         self._create_ac(resource="warehouse_objects", access_level="none")
 
@@ -700,6 +870,9 @@ class TestWarehouseTableAccessControl(BaseTest):
         # Both tables become inaccessible because warehouse_table inherits warehouse_objects
         assert "denied_table" in database._denied_tables
         assert "allowed_table" in database._denied_tables
+        assert "system.data_warehouse_tables" in database._denied_tables
+        assert "system.data_modeling_views" in database._denied_tables
+        assert "system.data_modeling_jobs" in database._denied_tables
 
     def test_warehouse_objects_resource_none_plus_specific_member_grant(self):
         # User has no warehouse_objects access, but has explicit viewer on allowed_table.
@@ -785,6 +958,79 @@ class TestWarehouseTableAccessControl(BaseTest):
 
         with self.assertRaises(TableAccessDeniedError):
             database.get_table("denied_table")
+
+    @parameterized.expand(
+        [
+            ("no_rules", None, True),
+            ("source_denied", "external_data_source", False),
+            ("all_tables_denied", "warehouse_objects", False),
+            # A row that kept its synced table answers to that table's rules, not its source's.
+            ("kept_table_denied", "warehouse_table", False),
+        ]
+    )
+    def test_dual_mode_live_only_table_follows_its_source(
+        self, _label: str, denied_resource: str | None, expected_visible: bool
+    ) -> None:
+        from products.warehouse_sources.backend.facade.models import (
+            DataWarehouseTable,
+            ExternalDataSchema,
+            ExternalDataSource,
+        )
+
+        source = ExternalDataSource.objects.create(
+            team=self.team,
+            source_id="src",
+            source_type="Postgres",
+            access_method=ExternalDataSource.AccessMethod.WAREHOUSE,
+            direct_query_enabled=True,
+            prefix="pg",
+            job_inputs={"schema": "public"},
+        )
+        kept_table = (
+            DataWarehouseTable.objects.create(
+                name="pg_invoices",
+                format=DataWarehouseTable.TableFormat.Parquet,
+                team=self.team,
+                credential=self.credential,
+                external_data_source=source,
+                url_pattern="s3://bucket/invoices/*",
+                columns={"id": "String"},
+            )
+            if denied_resource == "warehouse_table"
+            else None
+        )
+        ExternalDataSchema.objects.create(
+            team=self.team,
+            name="public.invoices",
+            source=source,
+            table=kept_table,
+            should_sync=False,
+            live_query_enabled=True,
+            sync_type_config={
+                "schema_metadata": {
+                    "columns": [{"name": "id", "data_type": "integer", "is_nullable": False}],
+                    "source_schema": "public",
+                    "source_table_name": "invoices",
+                }
+            },
+        )
+        if denied_resource == "external_data_source":
+            self._create_ac(
+                resource=denied_resource, resource_id=str(source.id), access_level="none", member=self._membership()
+            )
+        elif kept_table is not None:
+            self._create_ac(
+                resource=denied_resource, resource_id=str(kept_table.id), access_level="none", member=self._membership()
+            )
+        elif denied_resource is not None:
+            self._create_ac(resource=denied_resource, access_level="none")
+
+        database = Database.create_for(team=self.team, user=self.user, connection_id=str(source.id))
+
+        assert database.has_table("public.invoices") is expected_visible
+        if not expected_visible:
+            with self.assertRaises(TableAccessDeniedError):
+                database.get_table("public.invoices")
 
 
 class TestWarehouseTableAccessControlFlagOff(BaseTest):
@@ -920,6 +1166,52 @@ class TestWarehouseAccessControlEndToEnd(BaseTest):
                 user=self.user,
             )
         assert cm.exception.table_name == "denied_warehouse_table"
+
+    def test_schema_serialization_omits_a_join_to_a_denied_warehouse_table(self):
+        from products.access_control.backend.models.access_control import AccessControl
+        from products.data_tools.backend.models.join import DataWarehouseJoin
+
+        DataWarehouseJoin.objects.create(
+            team=self.team,
+            source_table_name="persons",
+            source_table_key="properties.email",
+            joining_table_name="denied_warehouse_table",
+            joining_table_key="id",
+            field_name="denied_join",
+        )
+
+        # events.person is a lazy join only in this mode. Every other mode serializes it as a
+        # field traverser, which has no nested field list.
+        modifiers = HogQLQueryModifiers(personsOnEventsMode=PersonsOnEventsMode.PERSON_ID_OVERRIDE_PROPERTIES_JOINED)
+
+        def serialized_fields() -> tuple[set[str], set[str]]:
+            database = Database.create_for(team=self.team, user=self.user, modifiers=modifiers)
+            context = HogQLContext(
+                team_id=self.team.pk, team=self.team, database=database, user=self.user, modifiers=modifiers
+            )
+            serialized = database.serialize(
+                context, include_only={"persons", "events"}, include_hidden_posthog_tables=True
+            )
+            persons_fields = set(serialized["persons"].fields.keys())
+            person_join_fields = set(serialized["events"].fields["person"].fields or [])
+            return persons_fields, person_join_fields
+
+        persons_fields, person_join_fields = serialized_fields()
+        assert "denied_join" in persons_fields
+        assert "denied_join" in person_join_fields
+
+        AccessControl.objects.create(
+            team=self.team,
+            resource="warehouse_table",
+            resource_id=str(self.denied_table.id),
+            access_level="none",
+            organization_member=self.membership,
+        )
+
+        persons_fields, person_join_fields = serialized_fields()
+        assert "denied_join" not in persons_fields
+        assert "id" in persons_fields
+        assert "denied_join" not in person_join_fields
 
     def test_execute_hogql_query_bypass_warehouse_access_control_skips_denial(self):
         """bypass_warehouse_access_control opt-in should let the query past the access control gate
@@ -1108,6 +1400,33 @@ class TestWarehouseViewAccessControl(BaseTest):
         assert "denied_view" not in database._denied_tables
         assert "system.dashboards" in database._denied_tables
 
+    @parameterized.expand([("denied", True), ("no_rule", False)])
+    def test_query_log_saved_query_ids_hides_denied_view_ids(self, _label: str, deny: bool):
+        from posthog.hogql.parser import parse_select
+
+        if deny:
+            self._create_ac(
+                resource="warehouse_view",
+                resource_id=str(self.denied_view.id),
+                access_level="none",
+                member=self._membership(),
+            )
+
+        database = Database.create_for(team=self.team, user=self.user)
+        context = HogQLContext(
+            team_id=self.team.pk, team=self.team, user=self.user, database=database, enable_select_queries=True
+        )
+        prepared = prepare_ast_for_printing(
+            parse_select("SELECT saved_query_ids FROM query_log"), context=context, dialect="clickhouse"
+        )
+        assert prepared is not None
+        sql = print_prepared_ast(prepared, context=context, dialect="clickhouse")
+
+        printed_values = list(context.values.values())
+        assert (str(self.denied_view.id) in printed_values) is deny
+        assert str(self.allowed_view.id) not in printed_values
+        assert ("arrayFilter" in sql) is deny
+
     def _materialize(self, view):
         """Attach a same-named backing DataWarehouseTable to a saved query, mirroring materialization."""
         from products.warehouse_sources.backend.facade.models import DataWarehouseCredential, DataWarehouseTable
@@ -1125,6 +1444,102 @@ class TestWarehouseViewAccessControl(BaseTest):
         view.is_materialized = True
         view.save(update_fields=["table", "is_materialized"])
         return backing_table
+
+    @parameterized.expand([("view", False), ("materialized", True)])
+    def test_denied_model_is_refused_under_both_names(self, _name: str, materialized: bool):
+        from posthog.hogql.query import execute_hogql_query
+
+        if materialized:
+            self._materialize(self.denied_view)
+        self._create_ac(
+            resource="warehouse_view",
+            resource_id=str(self.denied_view.id),
+            access_level="none",
+            member=self._membership(),
+        )
+
+        database = Database.create_for(team=self.team, user=self.user)
+
+        for name in ("denied_view", "models.denied_view"):
+            with self.assertRaises(TableAccessDeniedError):
+                database.get_table(name)
+            assert database.is_table_access_denied(name)
+        assert database.has_table("models.allowed_view")
+
+        response = execute_hogql_query(
+            "SELECT table_name FROM system.information_schema.tables WHERE table_name LIKE '%_view'",
+            team=self.team,
+            user=self.user,
+        )
+        listed = {row[0] for row in response.results or []}
+        assert "allowed_view" in listed
+        assert not {"denied_view", "models.denied_view", "models.allowed_view"} & listed
+
+    def test_a_denied_stored_models_name_is_not_taken_over_by_a_derived_slot(self):
+        from products.data_modeling.backend.facade.models import DataWarehouseSavedQuery
+
+        stored = DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name="models.arr",
+            query={"kind": "HogQLQuery", "query": "SELECT 1 AS id"},
+            columns={"id": "String"},
+        )
+        DataWarehouseSavedQuery.objects.create(
+            team=self.team,
+            name="arr",
+            query={"kind": "HogQLQuery", "query": "SELECT 2 AS id"},
+            columns={"id": "String"},
+        )
+        self._create_ac(
+            resource="warehouse_view",
+            resource_id=str(stored.id),
+            access_level="none",
+            member=self._membership(),
+        )
+
+        database = Database.create_for(team=self.team, user=self.user)
+
+        with self.assertRaises(TableAccessDeniedError):
+            database.get_table("models.arr")
+        assert database.has_table("arr")
+
+    @parameterized.expand(
+        [
+            ("stored_name_denied", "models.allowed_view", "allowed_view"),
+            ("derived_name_denied", "allowed_view", "models.allowed_view"),
+        ]
+    )
+    def test_a_stored_models_name_keeps_its_own_access(self, _name: str, denied_name: str, allowed_name: str):
+        # A model stored as `models.<x>` and a model stored as `<x>` both claim `models.<x>`. The stored
+        # row owns it, so denying either one must not change what the other name answers.
+        from products.data_modeling.backend.facade.models import DataWarehouseSavedQuery
+
+        views = {
+            view.name: view
+            for view in [
+                self.allowed_view,
+                DataWarehouseSavedQuery.objects.create(
+                    team=self.team,
+                    name="models.allowed_view",
+                    query={"kind": "HogQLQuery", "query": "SELECT 1 AS id"},
+                    columns={"id": "String"},
+                ),
+            ]
+        }
+        self._create_ac(
+            resource="warehouse_view",
+            resource_id=str(views[denied_name].id),
+            access_level="none",
+            member=self._membership(),
+        )
+
+        database = Database.create_for(team=self.team, user=self.user)
+
+        with self.assertRaises(TableAccessDeniedError):
+            database.get_table(denied_name)
+        assert database.is_table_access_denied(denied_name)
+        assert not database.is_table_access_denied(allowed_name)
+        assert cast(SavedQuery, database.get_table(allowed_name)).id == str(views[allowed_name].id)
 
     def test_denied_materialized_view_also_blocks_backing_table(self):
         # A materialized view's backing table shares the view's name. Denying the view must not leave
@@ -1158,3 +1573,145 @@ class TestWarehouseViewAccessControl(BaseTest):
 
         assert "allowed_view" not in database._denied_tables
         assert database.has_table("allowed_view")
+
+
+JOIN_CONDITION_LOGS_SUBQUERY = (
+    "select count() from events e join persons p on e.person_id = p.id "
+    "and p.id in (select toUUIDOrNull(body) from logs)"
+)
+
+
+EVENTS_QUERY_LOGS_SUBQUERY = {
+    "kind": "EventsQuery",
+    "select": ["event", "(SELECT groupArray(body) FROM (SELECT body FROM logs LIMIT 5))"],
+}
+
+
+def _hogql(sql: str) -> dict:
+    return {"kind": "HogQLQuery", "query": sql}
+
+
+class TestProductTableAccessLevels(BaseTest):
+    TABLES_BY_RESOURCE = {
+        "logs": [
+            "logs",
+            "log_attributes",
+            "posthog.logs",
+            "posthog.log_attributes",
+            "posthog.logs_volume_buckets",
+            "posthog.logs_pattern_buckets",
+            "logs_kafka_metrics",
+            "posthog.logs_kafka_metrics",
+        ],
+        "tracing": ["posthog.trace_spans", "posthog.trace_attributes", "posthog.trace_spans_kafka_metrics"],
+        "metrics": [
+            "posthog.metrics",
+            "posthog.metric_samples",
+            "posthog.metric_names",
+            "posthog.metric_series",
+            "posthog.metric_attributes",
+            "posthog.metrics_kafka_metrics",
+        ],
+    }
+
+    def setUp(self):
+        super().setUp()
+        from posthog.constants import AvailableFeature
+
+        self.organization.available_product_features = [
+            {"key": AvailableFeature.ACCESS_CONTROL, "name": AvailableFeature.ACCESS_CONTROL},
+        ]
+        self.organization.save()
+
+    def _set_access(self, resource: str, access_level: str, membership_level: OrganizationMembership.Level) -> None:
+        from products.access_control.backend.models.access_control import AccessControl
+
+        OrganizationMembership.objects.filter(user=self.user, organization=self.organization).update(
+            level=membership_level
+        )
+        AccessControl.objects.create(team=self.team, resource=resource, access_level=access_level)
+
+    @parameterized.expand(
+        [
+            ("logs_none", "logs", "none", OrganizationMembership.Level.MEMBER, True, True),
+            ("tracing_none", "tracing", "none", OrganizationMembership.Level.MEMBER, True, True),
+            ("metrics_none", "metrics", "none", OrganizationMembership.Level.MEMBER, True, True),
+            ("logs_viewer", "logs", "viewer", OrganizationMembership.Level.MEMBER, True, False),
+            ("logs_none_org_admin", "logs", "none", OrganizationMembership.Level.ADMIN, True, False),
+            ("logs_none_without_user", "logs", "none", OrganizationMembership.Level.MEMBER, False, False),
+        ]
+    )
+    def test_product_tables_follow_the_product_access_level(
+        self,
+        _name: str,
+        resource: str,
+        access_level: str,
+        membership_level: OrganizationMembership.Level,
+        with_user: bool,
+        expected_denied: bool,
+    ) -> None:
+        self._set_access(resource, access_level, membership_level)
+
+        database = Database.create_for(team=self.team, user=self.user if with_user else None)
+
+        for table_resource, table_names in self.TABLES_BY_RESOURCE.items():
+            for table_name in table_names:
+                if expected_denied and table_resource == resource:
+                    with self.assertRaises(TableAccessDeniedError):
+                        database.get_table(table_name)
+                else:
+                    database.get_table(table_name)
+
+    def test_sql_query_on_logs_requires_logs_access(self) -> None:
+        from posthog.hogql.query import execute_hogql_query
+
+        self._set_access("logs", "none", OrganizationMembership.Level.MEMBER)
+
+        with self.assertRaises(TableAccessDeniedError) as cm:
+            execute_hogql_query(query="SELECT count() FROM logs", team=self.team, user=self.user)
+        assert cm.exception.table_name == "logs"
+
+    @parameterized.expand(
+        [
+            ("logs_none", "logs", "none", _hogql("select * from logs limit 1"), True),
+            ("logs_viewer", "logs", "viewer", _hogql("select * from logs limit 1"), False),
+            ("tracing_none", "tracing", "none", _hogql("select * from posthog.trace_spans limit 1"), True),
+            ("metrics_none", "metrics", "none", _hogql("select * from posthog.metric_samples limit 1"), True),
+            # The key never depends on which tables the query reads, so no route to a product table escapes it.
+            (
+                "logs_none_cte_named_logs",
+                "logs",
+                "none",
+                _hogql("with logs as (select * from logs) select * from logs"),
+                True,
+            ),
+            ("logs_none_join_condition_subquery", "logs", "none", _hogql(JOIN_CONDITION_LOGS_SUBQUERY), True),
+            ("logs_none_structured_query_subquery", "logs", "none", EVENTS_QUERY_LOGS_SUBQUERY, True),
+            ("logs_none_events_only", "logs", "none", _hogql("select event from events limit 1"), True),
+        ]
+    )
+    def test_product_access_level_is_part_of_the_query_cache_key(
+        self, _label: str, resource: str, access_level: str, query: dict, denied: bool
+    ) -> None:
+        from posthog.hogql_queries.query_runner import get_query_runner
+
+        self._set_access(resource, access_level, OrganizationMembership.Level.MEMBER)
+        runner = get_query_runner(query, self.team, user=self.user)
+        payload = runner.get_cache_payload()
+
+        assert (resource in (payload.get("restricted_product_resources") or [])) is denied
+        # A stored async result names the products its submitter could read, which its reader then needs.
+        assert (f"product-access:{resource}" in (runner.async_query_status_labels(self.user) or [])) is not denied
+
+    def test_a_submitter_with_no_product_access_still_labels_the_result(self) -> None:
+        from posthog.hogql_queries.query_runner import get_query_runner
+
+        for resource in ("logs", "tracing", "metrics"):
+            self._set_access(resource, "none", OrganizationMembership.Level.MEMBER)
+        runner = get_query_runner(_hogql("select event from events limit 1"), self.team, user=self.user)
+        labels = runner.async_query_status_labels(self.user) or []
+
+        assert "product-access:none" in labels
+        assert not any(
+            label in labels for label in ("product-access:logs", "product-access:tracing", "product-access:metrics")
+        )

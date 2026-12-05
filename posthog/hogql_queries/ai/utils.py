@@ -1,11 +1,15 @@
 from abc import ABC
-from collections.abc import Sequence
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
 from datetime import datetime
 from typing import Any, Optional
 
 import orjson
 
 from posthog.schema import PropertyOperator
+
+from posthog.hogql import ast
+from posthog.hogql.visitor import TraversingVisitor
 
 from posthog.caching.utils import ThresholdMode, is_stale
 
@@ -15,16 +19,9 @@ from posthog.caching.utils import ThresholdMode, is_stale
 from posthog.hogql_queries.ai.ai_property_rewriter import AI_PROPERTY_TO_COLUMN
 from posthog.models.team.team import Team
 
-HEAVY_PROPERTY_NAMES: frozenset[str] = frozenset(
-    {
-        "$ai_input",
-        "$ai_output",
-        "$ai_output_choices",
-        "$ai_input_state",
-        "$ai_output_state",
-        "$ai_tools",
-    }
-)
+from products.ai_observability.backend.facade.limits import get_ai_event_limits
+
+HEAVY_PROPERTY_NAMES: frozenset[str] = frozenset(get_ai_event_limits().heavy_properties)
 HEAVY_COLUMN_TO_PROPERTY: dict[str, str] = {
     column_name: property_name
     for property_name, column_name in AI_PROPERTY_TO_COLUMN.items()
@@ -96,6 +93,23 @@ def filled_property_filters(properties: Sequence[Any] | None) -> list[Any]:
     return [prop for prop in (properties or []) if _is_filled_property_filter(prop)]
 
 
+def timestamp_bound_as_hogql(bound: datetime) -> ast.Expr:
+    """A non-null DateTime64(6) constant for `bound`, keeping its microseconds.
+
+    `QueryDateRange.format_date` rounds down to a whole second, which would drop the events inside
+    the final second of an upper bound. Event timestamps carry microseconds, so the bound does too.
+    """
+    return ast.Call(
+        name="assumeNotNull",
+        args=[
+            ast.Call(
+                name="toDateTime64",
+                args=[ast.Constant(value=bound.strftime("%Y-%m-%d %H:%M:%S.%f")), ast.Constant(value=6)],
+            )
+        ],
+    )
+
+
 def parse_ai_property_value(value: Any) -> Any:
     if value is None or value == "":
         return None
@@ -154,6 +168,15 @@ def merge_heavy_properties(
     return props
 
 
+def group_events_by_trace(rows: Iterable[Sequence[Any]]) -> dict[str, list[tuple[Any, ...]]]:
+    """Group event rows whose first column is the trace id, keeping the order of the rows in each trace."""
+    events_by_trace: dict[str, list[tuple[Any, ...]]] = defaultdict(list)
+    for trace_id, *event in rows:
+        events_by_trace[trace_id].append(tuple(event))
+    # Unmerged parts of the events table can return the same event twice.
+    return {trace_id: list(dict.fromkeys(events)) for trace_id, events in events_by_trace.items()}
+
+
 class TaxonomyCacheMixin(ABC):
     team: Team
 
@@ -165,3 +188,19 @@ class TaxonomyCacheMixin(ABC):
 
     def cache_target_age(self, last_refresh: Optional[datetime], lazy: bool = False) -> Optional[datetime]:
         return None
+
+
+class _GlobalInSubqueries(TraversingVisitor):
+    def visit_compare_operation(self, node: ast.CompareOperation) -> None:
+        if node.op == ast.CompareOperationOp.In and isinstance(node.right, ast.SelectQuery):
+            node.op = ast.CompareOperationOp.GlobalIn
+        super().visit_compare_operation(node)
+
+
+def with_global_in_subqueries(
+    query: ast.SelectQuery | ast.SelectSetQuery,
+) -> ast.SelectQuery | ast.SelectSetQuery:
+    """Turn `x IN (SELECT ...)` into GLOBAL IN. A plain IN subquery over the Distributed ai_events
+    table does not narrow the outer read, so the outer read scans the whole table."""
+    _GlobalInSubqueries().visit(query)
+    return query

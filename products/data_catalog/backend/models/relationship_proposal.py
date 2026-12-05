@@ -1,4 +1,3 @@
-from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models
 
 from posthog.models.scoping.root_mixin import TeamScopedRootMixin
@@ -16,9 +15,9 @@ class RelationshipProposal(TeamScopedRootMixin, CreatedMetaFields, UpdatedMetaFi
     unique ``undirected_fingerprint``.
     """
 
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False, related_name="+")
     created_by = models.ForeignKey(
-        "posthog.User", on_delete=models.SET_NULL, null=True, blank=True, db_constraint=False
+        "posthog.User", on_delete=models.SET_NULL, null=True, blank=True, db_constraint=False, related_name="+"
     )
 
     source_table_name = models.CharField(max_length=400, help_text="Name of the table the join starts from.")
@@ -30,19 +29,13 @@ class RelationshipProposal(TeamScopedRootMixin, CreatedMetaFields, UpdatedMetaFi
         default=dict, blank=True, help_text="Extra join configuration (e.g. field mapping)."
     )
 
-    confidence = models.FloatField(
-        null=True,
-        blank=True,
-        validators=[MinValueValidator(0), MaxValueValidator(1)],
-        help_text="Discovery confidence in this join, 0-1.",
-    )
     reasoning = models.TextField(blank=True, help_text="Why this join is proposed.")
     evidence = models.JSONField(default=dict, blank=True, help_text="Sampling evidence: match rates, sample values.")
 
     status = models.CharField(
         max_length=32,
         choices=[(s.value, s.value) for s in RelationshipStatus],
-        default=RelationshipStatus.PROPOSED,
+        default=RelationshipStatus.PROPOSED.value,
         help_text="proposed, accepted (promoted to a real join), or rejected (never re-proposed).",
     )
     reviewed_by = models.ForeignKey(

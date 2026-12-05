@@ -1,3 +1,6 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 from django.db import models, router
@@ -5,6 +8,26 @@ from django.db import models, router
 from posthog.models.activity_logging.utils import activity_storage, get_changed_fields_local
 from posthog.models.scoping.manager import TeamScopedManager
 from posthog.models.signals import model_activity_signal
+
+_owner_logs_tag_changes: ContextVar[bool] = ContextVar("owner_logs_tag_changes", default=False)
+
+
+@contextmanager
+def owner_logs_tag_changes() -> Iterator[None]:
+    """Mark tag writes whose owning object logs the tag change itself.
+
+    Inside this block the TaggedItem handler skips its per-tag copy onto the owner's
+    activity stream, so the owner's single tags diff is not repeated once per tag.
+    """
+    token = _owner_logs_tag_changes.set(True)
+    try:
+        yield
+    finally:
+        _owner_logs_tag_changes.reset(token)
+
+
+def is_owner_logging_tag_changes() -> bool:
+    return _owner_logs_tag_changes.get()
 
 
 def get_was_impersonated():
@@ -102,7 +125,7 @@ class ModelActivityMixin(models.Model):
         for manager in managers:
             # A read by primary key of a row the caller holds needs no team filter, and a fail-closed
             # manager refuses to build a queryset without team context, which a save outside a request
-            # has none of. Same shape as the _get_before_update overrides on Loop and SignalScoutConfig.
+            # has none of. Same shape as the _get_before_update override on SignalScoutConfig.
             queryset = manager.unscoped() if isinstance(manager, TeamScopedManager) else manager.all()
 
             before_update = queryset.using(write_db).filter(pk=self.pk).first()

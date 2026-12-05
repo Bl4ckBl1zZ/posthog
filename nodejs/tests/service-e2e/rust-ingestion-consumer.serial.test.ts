@@ -1,4 +1,3 @@
-import net from 'net'
 import {
     ConsumerGlobalConfig,
     KafkaConsumer,
@@ -11,16 +10,18 @@ import {
 import path from 'path'
 
 import {
+    KAFKA_CLICKHOUSE_HEATMAP_EVENTS,
     KAFKA_EVENTS_JSON,
     KAFKA_EVENTS_PLUGIN_INGESTION,
     KAFKA_EVENTS_PLUGIN_INGESTION_DLQ,
+    KAFKA_INGESTION_WARNINGS,
 } from '~/common/config/kafka-topics'
 import { KafkaProducerWrapper, MessageWithoutTopic } from '~/common/kafka/producer'
 import { parseJSON } from '~/common/utils/json-parse'
 import { UUIDT } from '~/common/utils/utils'
 import { waitForExpect } from '~/tests/helpers/expectations'
 import { TEST_KAFKA_TOPICS, createKafkaTestTopicName, ensureKafkaTopics } from '~/tests/helpers/kafka'
-import { ServiceProcess, getFreePort } from '~/tests/helpers/service-process'
+import { ServiceProcess, getFreePort, getFreeWorkerPort, isPortFree } from '~/tests/helpers/service-process'
 
 import { Clickhouse } from '../helpers/clickhouse'
 import {
@@ -31,6 +32,7 @@ import {
     waitForClickHouseKafkaConsumer,
     waitForKafkaMessages,
 } from '../helpers/ingestion-e2e'
+import { PersonhogTestStack, startPersonhogTestStack } from '../helpers/personhog-stack'
 import { resetTestDatabase } from '../helpers/sql'
 
 jest.setTimeout(300_000)
@@ -70,6 +72,8 @@ interface KafkaOutputEvent {
     team_id: number
 }
 
+type PipelineOutputRow = Record<string, unknown>
+
 type TopicWatermarks = { partition: number; offsets: WatermarkOffsets }[]
 
 // Per-test isolation state. Each test produces to a unique input topic and reads only the
@@ -77,10 +81,12 @@ type TopicWatermarks = { partition: number; offsets: WatermarkOffsets }[]
 // so we never delete the shared topics that ClickHouse's Kafka consumers subscribe to.
 let currentIngestionTopic = KAFKA_EVENTS_PLUGIN_INGESTION
 let outputTopicStartWatermarks = new Map<string, TopicWatermarks>()
+let personhogEnv: Record<string, string> = {}
 
 describe('Rust ingestion consumer with Node ingestion API workers', () => {
     let clickhouse: Clickhouse
     let services: ServiceProcess[] = []
+    let stack: PersonhogTestStack | undefined
 
     beforeAll(() => {
         configureParentTestEnv()
@@ -91,11 +97,19 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
         currentIngestionTopic = createKafkaTestTopicName(KAFKA_EVENTS_PLUGIN_INGESTION)
         await ensureKafkaTopics([...TEST_KAFKA_TOPICS, currentIngestionTopic])
         await resetTestDatabase()
+        // Started after the reset: the stack holds person state the reset would pull from under it.
+        stack = await startPersonhogTestStack({
+            personsDatabaseUrl: testDependencyEnv().PERSONS_DATABASE_URL!,
+            kafkaHosts: testDependencyEnv().KAFKA_HOSTS!,
+        })
+        personhogEnv = stack.config
         await clickhouse.resetTestDatabase()
         await waitForClickHouseKafkaConsumer(clickhouse)
         outputTopicStartWatermarks = await captureTopicStartWatermarks([
             KAFKA_EVENTS_JSON,
             KAFKA_EVENTS_PLUGIN_INGESTION_DLQ,
+            KAFKA_CLICKHOUSE_HEATMAP_EVENTS,
+            KAFKA_INGESTION_WARNINGS,
         ])
     })
 
@@ -104,9 +118,14 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
         // stop() returns when the direct child (pnpm) exits; the node process it spawned
         // can still be draining its gRPC listener. Do not let the next test allocate
         // ports while they are held.
-        await waitForPortsFree(workerPortsInUse.splice(0))
-        services = []
-        outputTopicStartWatermarks = new Map()
+        try {
+            await waitForPortsFree(workerPortsInUse.splice(0))
+        } finally {
+            services = []
+            await stack?.stop()
+            stack = undefined
+            outputTopicStartWatermarks = new Map()
+        }
     })
 
     afterAll(async () => {
@@ -136,11 +155,11 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
                 expectedMinCommits: 2,
             })
             const initialWorker0Routed = getPrometheusSample(metricsAfterInitialBatch, {
-                name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                name: 'ingestion_consumer_batcher_messages_sent_total',
                 labels: { worker: workers[0].url },
             })
             const initialWorker1Routed = getPrometheusSample(metricsAfterInitialBatch, {
-                name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                name: 'ingestion_consumer_batcher_messages_sent_total',
                 labels: { worker: workers[1].url },
             })
             expect(initialWorker0Routed).toBeGreaterThan(0)
@@ -160,6 +179,55 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
             await producer.disconnect()
         }
     })
+
+    test.each([
+        {
+            pipeline: 'heatmaps',
+            eventName: '$$heatmap',
+            properties: {
+                $session_id: 'session-1',
+                $viewport_width: 1024,
+                $viewport_height: 768,
+                $current_url: 'http://localhost:3000/',
+                $heatmap_data: {
+                    'http://localhost:3000/': [{ x: 100, y: 200, target_fixed: false, type: 'click' }],
+                },
+            },
+            outputTopic: KAFKA_CLICKHOUSE_HEATMAP_EVENTS,
+            distinctIdOf: (row: PipelineOutputRow) => String(row.distinct_id),
+        },
+        {
+            pipeline: 'clientwarnings',
+            eventName: '$$client_ingestion_warning',
+            properties: { $$client_ingestion_warning_message: 'something broke' },
+            outputTopic: KAFKA_INGESTION_WARNINGS,
+            distinctIdOf: (row: PipelineOutputRow) =>
+                (parseJSON(String(row.details)) as { distinctId: string }).distinctId,
+        },
+    ])(
+        'Rust consumer ingests $eventName events through Node workers that run the $pipeline pipeline',
+        async ({ pipeline, eventName, properties, outputTopic, distinctIdOf }) => {
+            const workers = await startNodeWorkerSet(services, { INGESTION_PIPELINE: pipeline })
+            const producer = await KafkaProducerWrapper.create(undefined)
+            const team = { ...DEFAULT_TEAM, id: TEST_TEAM_ID, api_token: TEST_TEAM_TOKEN }
+            const events = createDistinctIds(4).map((distinctId) =>
+                new EventBuilder(team, distinctId).withEvent(eventName).withProperties(properties).build()
+            )
+
+            try {
+                await produceEvents(producer, events)
+                const { groupId } = await startRustConsumerForWorkers(services, workers)
+
+                const rows = (await readTopicMessages(outputTopic, events.length)).map((message) =>
+                    parseKafkaOutput<PipelineOutputRow>(message)
+                )
+                expect(rows.map(distinctIdOf).sort()).toEqual(events.map((event) => event.distinct_id).sort())
+                await expectCommittedOffsetsAtTopicEnd(groupId, currentIngestionTopic, events.length)
+            } finally {
+                await producer.disconnect()
+            }
+        }
+    )
 
     test('Rust consumer commits a mixed batch after Node DLQs an invalid event', async () => {
         const workers = await startNodeWorkerSet(services)
@@ -217,11 +285,11 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
 
             const metricsAfterHealthyBatch = await fetchMetrics(rustConsumer, rustMetricsPort)
             const worker0RoutedAfterHealthyBatch = getPrometheusSample(metricsAfterHealthyBatch, {
-                name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                name: 'ingestion_consumer_batcher_messages_sent_total',
                 labels: { worker: workers[0].url },
             })
             const worker1RoutedAfterHealthyBatch = getPrometheusSample(metricsAfterHealthyBatch, {
-                name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                name: 'ingestion_consumer_batcher_messages_sent_total',
                 labels: { worker: workers[1].url },
             })
             expect(worker0RoutedAfterHealthyBatch).toBeGreaterThan(0)
@@ -246,13 +314,13 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
                 const metrics = await fetchMetrics(rustConsumer, rustMetricsPort)
                 expect(
                     getPrometheusSample(metrics, {
-                        name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                        name: 'ingestion_consumer_batcher_messages_sent_total',
                         labels: { worker: workers[0].url },
                     })
                 ).toBe(worker0RoutedAfterHealthyBatch)
                 expect(
                     getPrometheusSample(metrics, {
-                        name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                        name: 'ingestion_consumer_batcher_messages_sent_total',
                         labels: { worker: workers[1].url },
                     })
                 ).toBeGreaterThanOrEqual(worker1RoutedAfterHealthyBatch + failoverEvents.length)
@@ -266,7 +334,7 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
 
             const metricsBeforeRecovery = await fetchMetrics(rustConsumer, rustMetricsPort)
             const worker0RoutedBeforeRecovery = getPrometheusSample(metricsBeforeRecovery, {
-                name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                name: 'ingestion_consumer_batcher_messages_sent_total',
                 labels: { worker: workers[0].url },
             })
 
@@ -290,7 +358,7 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
                 const metrics = await fetchMetrics(rustConsumer, rustMetricsPort)
                 expect(
                     getPrometheusSample(metrics, {
-                        name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                        name: 'ingestion_consumer_batcher_messages_sent_total',
                         labels: { worker: workers[0].url },
                     })
                 ).toBeGreaterThan(worker0RoutedBeforeRecovery)
@@ -314,7 +382,7 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
 
     test('Rust consumer holds the batch then exits when all Node ingestion API workers stay down', async () => {
         // During a full worker outage the consumer must hold the batch (nothing
-        // dropped, nothing committed) and retry for the configured deferred-flush
+        // dropped, nothing committed) and retry for the configured stall
         // timeout, then exit non-zero so the pod restarts and Kafka redelivers.
         // A short timeout keeps the bounded-exit contract observable quickly.
         const { workers, rustConsumer, rustMetricsPort } = await startRustNodeStack(services, {
@@ -343,7 +411,7 @@ describe('Rust ingestion consumer with Node ingestion API workers', () => {
 
             const exit = await rustConsumer.waitForExit(60_000)
             expect(exit.exitCode).not.toBe(0)
-            expect(exit.output).toContain('deferred messages made no progress within the flush timeout')
+            expect(exit.output).toContain('pending work made no progress within the stall timeout')
             await waitForTopicMessageCount(KAFKA_EVENTS_JSON, 0)
         } finally {
             await producer.disconnect()
@@ -363,16 +431,19 @@ function configureParentTestEnv(): void {
     process.env.REDIS_URL = 'redis://127.0.0.1'
 }
 
-async function startNodeIngestionApiWorkers(count: number): Promise<NodeWorker[]> {
+async function startNodeIngestionApiWorkers(count: number, extraEnv: Record<string, string>): Promise<NodeWorker[]> {
     const workers: NodeWorker[] = []
     for (let i = 0; i < count; i++) {
-        workers.push(await startNodeIngestionApiWorker(`node-worker-${i + 1}`))
+        workers.push(await startNodeIngestionApiWorker(`node-worker-${i + 1}`, undefined, extraEnv))
     }
     return workers
 }
 
-async function startNodeWorkerSet(services: ServiceProcess[]): Promise<NodeWorker[]> {
-    const workers = await startNodeIngestionApiWorkers(NODE_WORKER_COUNT)
+async function startNodeWorkerSet(
+    services: ServiceProcess[],
+    extraEnv: Record<string, string> = {}
+): Promise<NodeWorker[]> {
+    const workers = await startNodeIngestionApiWorkers(NODE_WORKER_COUNT, extraEnv)
     services.push(...workers.map((worker) => worker.service))
     return workers
 }
@@ -410,14 +481,18 @@ async function startRustNodeStack(
 // released before the next test allocates.
 const workerPortsInUse: number[] = []
 
-async function startNodeIngestionApiWorker(name: string, port?: number): Promise<NodeWorker> {
+async function startNodeIngestionApiWorker(
+    name: string,
+    port?: number,
+    extraEnv: Record<string, string> = {}
+): Promise<NodeWorker> {
     // A free-port check is a snapshot: another socket can take the port before the
     // worker binds it. Unpinned starts retry with a fresh pair; pinned restarts wait
     // for the previous holder to let go (see restartNodeIngestionApiWorker).
     for (let attempt = 1; ; attempt++) {
-        const workerPort = port ?? (await getFreeWorkerPort())
+        const workerPort = port ?? (await getFreeWorkerPort(GRPC_PORT_OFFSET))
         try {
-            return await spawnNodeIngestionApiWorker(name, workerPort)
+            return await spawnNodeIngestionApiWorker(name, workerPort, extraEnv)
         } catch (error) {
             const addressInUse = error instanceof Error && error.message.includes('EADDRINUSE')
             if (port !== undefined || !addressInUse || attempt >= 3) {
@@ -427,13 +502,18 @@ async function startNodeIngestionApiWorker(name: string, port?: number): Promise
     }
 }
 
-async function spawnNodeIngestionApiWorker(name: string, workerPort: number): Promise<NodeWorker> {
+async function spawnNodeIngestionApiWorker(
+    name: string,
+    workerPort: number,
+    extraEnv: Record<string, string>
+): Promise<NodeWorker> {
     const service = new ServiceProcess(name, 'pnpm', ['exec', 'tsx', 'src/index.ts'], {
         cwd: NODEJS_ROOT,
         env: {
             ...serviceProcessEnv(),
             ...testDependencyEnv(),
             ...testTopicEnv(),
+            ...personhogEnv,
             NODE_ENV: 'dev',
             PLUGIN_SERVER_MODE: 'ingestion-api',
             HTTP_SERVER_PORT: workerPort.toString(),
@@ -444,6 +524,7 @@ async function spawnNodeIngestionApiWorker(name: string, workerPort: number): Pr
             INGESTION_WORKER_CONCURRENT_BATCHES: '1',
             PROPERTY_DEFS_WRITE_DISABLED: 'true',
             PROPERTY_DEFS_CONSUMER_ENABLED_TEAMS: '',
+            ...extraEnv,
         },
     })
 
@@ -453,25 +534,6 @@ async function spawnNodeIngestionApiWorker(name: string, workerPort: number): Pr
     // belongs to whatever foreign socket caused the collision.
     workerPortsInUse.push(workerPort, workerPort + GRPC_PORT_OFFSET)
     return { service, url }
-}
-
-// A worker needs two adjacent free ports: HTTP, and HTTP + GRPC_PORT_OFFSET for the stream.
-async function getFreeWorkerPort(): Promise<number> {
-    for (let attempt = 0; attempt < 20; attempt++) {
-        const port = await getFreePort()
-        if (await isPortFree(port + GRPC_PORT_OFFSET)) {
-            return port
-        }
-    }
-    throw new Error('could not find adjacent free ports for a worker')
-}
-
-function isPortFree(port: number): Promise<boolean> {
-    return new Promise((resolve) => {
-        const server = net.createServer()
-        server.once('error', () => resolve(false))
-        server.listen(port, '127.0.0.1', () => server.close(() => resolve(true)))
-    })
 }
 
 // Poll until every port can be bound. A stopped worker's node process releases its
@@ -521,8 +583,14 @@ function startRustIngestionConsumer(
             KAFKA_CONSUMER_AUTO_OFFSET_RESET: 'earliest',
             CONSUMER_BATCH_SIZE: RUST_BATCH_SIZE.toString(),
             CONSUMER_BATCH_TIMEOUT_MS: '1000',
-            CONSUMER_MAX_BACKGROUND_TASKS: '1',
+            CONSUMER_PARTITION_BUDGET_EVENTS: '10000',
+            CONSUMER_PARTITION_BUDGET_BYTES: '268435456',
+            CONSUMER_IN_FLIGHT_EVENTS: '100000',
+            CONSUMER_IN_FLIGHT_BYTES: '1073741824',
             INGESTION_WORKER_CONCURRENT_BATCHES: '1',
+            // A request packs every ready key up to the target, so a poll would
+            // go to one worker whole; a small target spreads it over both.
+            INGESTION_PACK_TARGET_EVENTS: '4',
             WORKER_ADDRESSES: workers.join(','),
             INGESTION_WORKER_GRPC_PORT_OFFSET: GRPC_PORT_OFFSET.toString(),
             WORKER_PROBE_INTERVAL_MS: '250',
@@ -579,10 +647,7 @@ function testTopicEnv(): NodeJS.ProcessEnv {
         INGESTION_OUTPUT_INGESTION_WARNINGS_TOPIC: 'clickhouse_ingestion_warnings_test',
         INGESTION_OUTPUT_DLQ_TOPIC: 'events_plugin_ingestion_dlq_test',
         INGESTION_OUTPUT_OVERFLOW_TOPIC: 'events_plugin_ingestion_overflow_test',
-        INGESTION_OUTPUT_ASYNC_TOPIC: 'events_plugin_ingestion_async_test',
         INGESTION_OUTPUT_GROUPS_TOPIC: 'clickhouse_groups_test',
-        INGESTION_OUTPUT_PERSONS_TOPIC: 'clickhouse_person_test',
-        INGESTION_OUTPUT_PERSON_DISTINCT_IDS_TOPIC: 'clickhouse_person_distinct_id_test',
         INGESTION_OUTPUT_APP_METRICS_TOPIC: 'clickhouse_app_metrics2_test',
         INGESTION_OUTPUT_LOG_ENTRIES_TOPIC: 'log_entries_test',
         INGESTION_OUTPUT_TOPHOG_TOPIC: 'clickhouse_tophog_test',
@@ -921,7 +986,7 @@ function sumCommittedOffsets(
 }
 
 function expectKafkaOutputEvents(messages: Message[], expectedEvents: TestEvent[]): void {
-    const outputEvents = messages.map(parseKafkaOutputEvent)
+    const outputEvents = messages.map((message) => parseKafkaOutput<KafkaOutputEvent>(message))
     expect(outputEvents.map((event) => event.uuid).sort()).toEqual(expectedEvents.map((event) => event.uuid).sort())
 
     for (const distinctId of new Set(expectedEvents.map((event) => event.distinct_id))) {
@@ -949,12 +1014,12 @@ function expectDlqMessage(message: Message, expected: { topic: string; event: st
     expect(dlqHeaders.dlq_reason).toBeTruthy()
 }
 
-function parseKafkaOutputEvent(message: Message): KafkaOutputEvent {
+function parseKafkaOutput<T>(message: Message): T {
     if (!message.value) {
         throw new Error(`Kafka output message at ${message.topic}:${message.partition}:${message.offset} had no value`)
     }
 
-    return parseJSON(message.value.toString()) as KafkaOutputEvent
+    return parseJSON(message.value.toString()) as T
 }
 
 async function waitForRoutedMetrics(
@@ -978,7 +1043,7 @@ async function waitForRoutedMetrics(
             (sum, worker) =>
                 sum +
                 getPrometheusSample(lastMetrics, {
-                    name: 'ingestion_consumer_dispatcher_messages_routed_total',
+                    name: 'ingestion_consumer_batcher_messages_sent_total',
                     labels: { worker },
                 }),
             0
@@ -986,9 +1051,7 @@ async function waitForRoutedMetrics(
 
         expect(totalRouted).toBeGreaterThanOrEqual(expectedMessages)
         for (const worker of expectedWorkers) {
-            expect(lastMetrics).toContain(
-                `ingestion_consumer_dispatcher_sub_batches_assigned_total{worker="${worker}"}`
-            )
+            expect(lastMetrics).toContain(`ingestion_consumer_batcher_requests_sent_total{worker="${worker}"}`)
         }
         expect(getOffsetCommitCount(lastMetrics)).toBeGreaterThanOrEqual(expectedMinCommits)
     }, 30_000)

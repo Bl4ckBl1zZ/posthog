@@ -16,6 +16,7 @@ from posthog.permissions import PostHogFeatureFlagPermission
 from products.engineering_analytics.backend.facade.contracts import (
     ENGINEERING_ANALYTICS_FEATURE_FLAG,
     GitHubSourceNotConnectedError,
+    NotFoundError,
     QuarantineWriteError,
     WorkflowHealthRunScope,
 )
@@ -29,7 +30,7 @@ _DATE_FROM = OpenApiParameter(
     type=OpenApiTypes.STR,
     location=OpenApiParameter.QUERY,
     required=False,
-    description="Window start: relative ('-30d', '-8w') or ISO8601. Defaults to -30d.",
+    description="Window start: relative ('-30d', '-8w') or ISO8601. Defaults to -30d. Any other value returns 400.",
 )
 
 # Workflow health defaults to a tighter window than the PR list (a CI-health "now" view), so it
@@ -39,7 +40,7 @@ _WORKFLOW_DATE_FROM = OpenApiParameter(
     type=OpenApiTypes.STR,
     location=OpenApiParameter.QUERY,
     required=False,
-    description="Window start: relative ('-24h', '-7d') or ISO8601. Defaults to -24h.",
+    description="Window start: relative ('-24h', '-7d') or ISO8601. Defaults to -24h. Any other value returns 400.",
 )
 
 _DATE_TO = OpenApiParameter(
@@ -47,7 +48,7 @@ _DATE_TO = OpenApiParameter(
     type=OpenApiTypes.STR,
     location=OpenApiParameter.QUERY,
     required=False,
-    description="Window end: relative or ISO8601. Defaults to now.",
+    description="Window end: relative or ISO8601. Defaults to now. Any other value returns 400.",
 )
 
 _BRANCH = OpenApiParameter(
@@ -65,9 +66,18 @@ _RUN_SCOPE = OpenApiParameter(
     location=OpenApiParameter.QUERY,
     required=False,
     enum=[scope.value for scope in WorkflowHealthRunScope],
-    description="Run scope for workflow health: 'all' (default) includes every run; 'pull_request' includes runs "
-    "attributed to pull requests, excluding default-branch (master/main) runs. Fork PRs carry no PR attribution "
-    "(a GitHub limitation), so 'pull_request' covers same-repo PRs only. Any other value is a 400.",
+    description="Which group of runs to report on: 'all' (default) is every run; 'default_branch' is runs on "
+    "master or main; 'pull_request' is runs on PR branches, excluding default-branch and merge-queue runs; "
+    "'merge_queue' is the gate runs the merge queue fired before a merge landed. Fork PRs carry no PR "
+    "attribution (a GitHub limitation), so they appear only under 'all'. Any other value is a 400.",
+)
+
+_WORKFLOW_NAME = OpenApiParameter(
+    name="workflow_name",
+    type=OpenApiTypes.STR,
+    location=OpenApiParameter.QUERY,
+    required=False,
+    description="Optional exact workflow name to scope results to, e.g. 'Backend CI'. Omit to rank every workflow.",
 )
 
 _SOURCE_ID = OpenApiParameter(
@@ -76,7 +86,7 @@ _SOURCE_ID = OpenApiParameter(
     location=OpenApiParameter.QUERY,
     required=False,
     description="Connected GitHub data warehouse source to read from. Defaults to the oldest connected GitHub "
-    "source when the team has more than one.",
+    "source that the `sources` list reports as synced, when the team has more than one.",
 )
 
 _REPO = OpenApiParameter(
@@ -151,6 +161,15 @@ def _bool_param(request: Request, name: str, *, default: bool) -> bool:
     raise ValueError(f"{name} must be true or false")
 
 
+_ERROR_STATUS: dict[type[Exception], int] = {
+    # No GitHub warehouse source connected: every read action degrades the same way.
+    GitHubSourceNotConnectedError: status.HTTP_400_BAD_REQUEST,
+    # A quarantine write that can't proceed: App not installed, malformed file, GitHub failure.
+    QuarantineWriteError: status.HTTP_400_BAD_REQUEST,
+    NotFoundError: status.HTTP_404_NOT_FOUND,
+}
+
+
 class EngineeringAnalyticsViewSetBase(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
     """Shared config and error degradation for every engineering_analytics action mixin."""
 
@@ -160,11 +179,7 @@ class EngineeringAnalyticsViewSetBase(TeamAndOrgViewSetMixin, viewsets.GenericVi
     posthog_feature_flag = ENGINEERING_ANALYTICS_FEATURE_FLAG
 
     def handle_exception(self, exc: Exception) -> Response:
-        # No GitHub warehouse source connected: every read action degrades the same way.
-        if isinstance(exc, GitHubSourceNotConnectedError):
-            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        # A quarantine write that can't proceed (App not installed, malformed file, GitHub
-        # failure): the message is user-safe and explains what to fix.
-        if isinstance(exc, QuarantineWriteError):
-            return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        for error, status_code in _ERROR_STATUS.items():
+            if isinstance(exc, error):
+                return Response({"detail": str(exc)}, status=status_code)
         return super().handle_exception(exc)

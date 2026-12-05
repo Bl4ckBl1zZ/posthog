@@ -56,11 +56,11 @@ CANONICAL_DISPLAY_TYPE_BY_NAME: dict[str, DisplayType] = {
 
 
 class CustomPropertyDefinition(TeamScopedRootMixin, UUIDModel, CreatedMetaFields, UpdatedMetaFields):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
 
     target_type = models.CharField(
         choices=[(t.value, t.value) for t in TargetType],
-        default=TargetType.ACCOUNT,
+        default=TargetType.ACCOUNT.value,
         max_length=20,
         help_text="What entity this property is attached to: an account (default), a person, or a group.",
     )
@@ -72,9 +72,14 @@ class CustomPropertyDefinition(TeamScopedRootMixin, UUIDModel, CreatedMetaFields
         help_text="For group targets only: the group type index (0-4). Null for account/person targets.",
     )
     name = models.CharField(max_length=400)
+    key = models.CharField(
+        max_length=400,
+        null=True,
+        help_text="Snake-cased name, set once on create. SQL queries reference the property by it, so renames keep it.",
+    )
     description = models.TextField(null=True)
     display_type = models.CharField(
-        choices=[(t.value, t.value) for t in DisplayType], default=DisplayType.TEXT, max_length=20
+        choices=[(t.value, t.value) for t in DisplayType], default=DisplayType.TEXT.value, max_length=20
     )
     is_big_number = models.BooleanField(
         default=False, help_text="Whether the property is a big number and should be abbreviated. E.g.: 10,000 -> 10K"
@@ -91,6 +96,11 @@ class CustomPropertyDefinition(TeamScopedRootMixin, UUIDModel, CreatedMetaFields
             models.UniqueConstraint(
                 fields=["team", "name"],
                 name="unique_custom_property_per_team",
+            ),
+            models.UniqueConstraint(
+                fields=["team", "key"],
+                condition=models.Q(key__isnull=False),
+                name="unique_custom_property_key_per_team",
             ),
             models.CheckConstraint(
                 condition=models.Q(is_big_number=False) | models.Q(display_type__in=NUMERIC_DISPLAY_TYPES),

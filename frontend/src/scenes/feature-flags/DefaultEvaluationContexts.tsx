@@ -3,17 +3,17 @@ import { useActions, useValues } from 'kea'
 import { IconBolt, IconPlus, IconPlusSmall, IconX } from '@posthog/icons'
 
 import { RestrictionScope, useRestrictedArea } from 'lib/components/RestrictedArea'
-import { FEATURE_FLAGS, TeamMembershipLevel } from 'lib/constants'
+import { TeamMembershipLevel } from 'lib/constants'
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { LemonButton } from 'lib/lemon-ui/LemonButton'
 import { LemonInput } from 'lib/lemon-ui/LemonInput'
 import { LemonSwitch } from 'lib/lemon-ui/LemonSwitch'
 import { LemonTag } from 'lib/lemon-ui/LemonTag'
-import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 
 import { defaultEvaluationContextsLogic } from './defaultEvaluationContextsLogic'
+import { QuillDefaultEvaluationContexts } from './QuillDefaultEvaluationContexts'
 
-export function DefaultEvaluationContexts(): JSX.Element | null {
-    const { featureFlags } = useValues(featureFlagLogic)
+export function DefaultEvaluationContexts(): JSX.Element {
     const { contexts, isEnabled, canAddMoreContexts, newContextInput, defaultEvaluationContextsLoading, isAdding } =
         useValues(defaultEvaluationContextsLogic)
     const { addContext, removeContext, toggleEnabled, setNewContextInput, setIsAdding } =
@@ -22,10 +22,7 @@ export function DefaultEvaluationContexts(): JSX.Element | null {
         scope: RestrictionScope.Project,
         minimumAccessLevel: TeamMembershipLevel.Admin,
     })
-
-    if (!featureFlags[FEATURE_FLAGS.DEFAULT_EVALUATION_ENVIRONMENTS]) {
-        return null
-    }
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     const handleAddContext = (): void => {
         const trimmed = newContextInput.trim().toLowerCase()
@@ -41,6 +38,38 @@ export function DefaultEvaluationContexts(): JSX.Element | null {
             setIsAdding(false)
             setNewContextInput('')
         }
+    }
+
+    const handleCancelAdding = (): void => {
+        setIsAdding(false)
+        setNewContextInput('')
+    }
+
+    const handleRemoveContext = (name: string): void => {
+        if (!restrictedReason) {
+            removeContext(name)
+        }
+    }
+
+    if (todayRailNav) {
+        return (
+            <QuillDefaultEvaluationContexts
+                contexts={contexts}
+                isEnabled={isEnabled}
+                canAddMoreContexts={canAddMoreContexts}
+                newContextInput={newContextInput}
+                loading={defaultEvaluationContextsLoading}
+                isAdding={isAdding}
+                restrictedReason={restrictedReason}
+                onToggleEnabled={toggleEnabled}
+                onNewContextInputChange={setNewContextInput}
+                onKeyDown={handleKeyDown}
+                onAdd={handleAddContext}
+                onStartAdding={() => setIsAdding(true)}
+                onCancelAdding={handleCancelAdding}
+                onRemove={handleRemoveContext}
+            />
+        )
     }
 
     return (
@@ -65,11 +94,7 @@ export function DefaultEvaluationContexts(): JSX.Element | null {
                                 icon={<IconBolt />}
                                 closable
                                 disabledReason={restrictedReason}
-                                onClose={() => {
-                                    if (!restrictedReason) {
-                                        removeContext(ctx.name)
-                                    }
-                                }}
+                                onClose={() => handleRemoveContext(ctx.name)}
                             >
                                 {ctx.name}
                             </LemonTag>
@@ -97,10 +122,7 @@ export function DefaultEvaluationContexts(): JSX.Element | null {
                                 />
                                 <LemonButton
                                     size="small"
-                                    onClick={() => {
-                                        setIsAdding(false)
-                                        setNewContextInput('')
-                                    }}
+                                    onClick={handleCancelAdding}
                                     icon={<IconX />}
                                     disabledReason={restrictedReason}
                                 />

@@ -16,6 +16,7 @@ export interface PrepareTaskInputOptions {
   repositories?: string[];
   githubIntegrationId?: number;
   githubUserIntegrationId?: string;
+  repositoryIntegrationId?: number;
   workspaceMode: WorkspaceMode;
   branch?: string | null;
   allowRemoteBranchCheckout?: boolean;
@@ -24,6 +25,8 @@ export interface PrepareTaskInputOptions {
   adapter?: Adapter;
   codexModelAccess?: ModelAccess;
   claudeModelAccess?: ModelAccess;
+  claudeCloudModelAccess?: ModelAccess;
+  codexCloudModelAccess?: ModelAccess;
   runtime?: AgentRuntime;
   model?: string;
   reasoningLevel?: string;
@@ -67,6 +70,9 @@ export function prepareTaskInput(
     repositories: isCloud ? options.repositories : undefined,
     githubIntegrationId: options.githubIntegrationId,
     githubUserIntegrationId: options.githubUserIntegrationId,
+    repositoryIntegrationId: isCloud
+      ? options.repositoryIntegrationId
+      : undefined,
     workspaceMode: options.workspaceMode,
     branch: options.branch,
     allowRemoteBranchCheckout: options.allowRemoteBranchCheckout,
@@ -75,6 +81,8 @@ export function prepareTaskInput(
     adapter: options.adapter,
     codexModelAccess: options.codexModelAccess,
     claudeModelAccess: options.claudeModelAccess,
+    claudeCloudModelAccess: options.claudeCloudModelAccess,
+    codexCloudModelAccess: options.codexCloudModelAccess,
     runtime,
     model: options.model,
     reasoningLevel: options.reasoningLevel,

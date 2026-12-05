@@ -4,10 +4,11 @@ import api from 'lib/api'
 import { insightDataLogic } from 'scenes/insights/insightDataLogic'
 import { createEmptyInsight, insightLogic } from 'scenes/insights/insightLogic'
 import { insightVizDataLogic } from 'scenes/insights/insightVizDataLogic'
+import { insightsApi } from 'scenes/insights/utils/api'
 
-import { NodeKind } from '~/queries/schema/schema-general'
+import { Node, NodeKind } from '~/queries/schema/schema-general'
 import { initKeaTests } from '~/test/init'
-import { ChartDisplayType, HogFunctionType, InsightLogicProps, InsightShortId } from '~/types'
+import { ChartDisplayType, InsightLogicProps, InsightModel, InsightShortId } from '~/types'
 
 import type { AlertType } from '../types'
 import {
@@ -42,19 +43,31 @@ const METRICS_QUERY = {
     clauses: [{ name: 'a', metricName: 'queue.depth', aggregation: 'avg' }],
 }
 
+const funnelWithViz = (funnelVizType?: string): Node & { source: Record<string, any> } => ({
+    ...FUNNEL_QUERY,
+    source: { ...FUNNEL_QUERY.source, funnelsFilter: { funnelVizType } },
+})
+
+const SQL_QUERY = {
+    kind: NodeKind.DataVisualizationNode,
+    source: { kind: NodeKind.HogQLQuery, query: 'SELECT count() FROM events' },
+}
+
+const RETENTION_QUERY = {
+    kind: NodeKind.InsightVizNode,
+    source: { kind: NodeKind.RetentionQuery, retentionFilter: {} },
+}
+
 describe('insightAlertsLogic', () => {
     let listSpy: jest.SpyInstance
-    let hogFunctionsListSpy: jest.SpyInstance
 
     beforeEach(() => {
         initKeaTests()
         listSpy = jest.spyOn(api.alerts, 'list').mockResolvedValue({ results: [], count: 0 })
-        hogFunctionsListSpy = jest.spyOn(api.hogFunctions, 'list').mockResolvedValue({ results: [], count: 0 })
     })
 
     afterEach(() => {
         listSpy.mockRestore()
-        hogFunctionsListSpy.mockRestore()
     })
 
     function mountInsightStack(insightLogicProps: InsightLogicProps): void {
@@ -86,7 +99,31 @@ describe('insightAlertsLogic', () => {
 
         await expectLogic(alertsLogic).toFinishAllListeners().toMatchValues({ alerts: inlineAlerts })
         expect(listSpy).not.toHaveBeenCalled()
-        expect(hogFunctionsListSpy).not.toHaveBeenCalled()
+    })
+
+    it('reloads alerts after the insight saves', async () => {
+        const updateSpy = jest
+            .spyOn(insightsApi, 'update')
+            .mockResolvedValue({ ...createEmptyInsight(Insight42), id: 42 } as InsightModel)
+        const insightLogicProps: InsightLogicProps = {
+            dashboardItemId: Insight42,
+            dashboardId: 1,
+            cachedInsight: {
+                ...createEmptyInsight(Insight42),
+                id: 42,
+                query: API_QUERY,
+                alerts: [{ id: 'alert-a', name: 'Inline' }] as AlertType[],
+            },
+        }
+        mountInsightStack(insightLogicProps)
+        const alertsLogic = insightAlertsLogic({ insightId: 42, insightLogicProps, deferInitialAlertsLoad: true })
+        alertsLogic.mount()
+
+        insightLogic(insightLogicProps).actions.saveInsight()
+
+        await expectLogic(alertsLogic).toDispatchActions(['loadAlerts', 'loadAlertsSuccess'])
+        expect(listSpy).toHaveBeenCalled()
+        updateSpy.mockRestore()
     })
 
     it('does not fetch on a deferred mount when the cached insight has no alerts field', async () => {
@@ -160,6 +197,20 @@ describe('insightAlertsLogic', () => {
 
         await expectLogic(alertsLogic).toFinishAllListeners()
         expect(listSpy).toHaveBeenCalledWith(42)
+    })
+
+    it('does not list project alerts for an unsaved insight', async () => {
+        const insightLogicProps: InsightLogicProps = { dashboardItemId: 'new' }
+        mountInsightStack(insightLogicProps)
+
+        const alertsLogic = insightAlertsLogic({
+            insightId: undefined as unknown as number,
+            insightLogicProps,
+        })
+        alertsLogic.mount()
+
+        await expectLogic(alertsLogic).toFinishAllListeners().toMatchValues({ alerts: [] })
+        expect(listSpy).not.toHaveBeenCalled()
     })
 
     it('uses loadAlertsSuccess from insight.alerts on mount when not deferred and does not call the API for an empty array', async () => {
@@ -247,52 +298,33 @@ describe('insightAlertsLogic', () => {
         })
     })
 
-    it('loads destination counts for all alerts in one request', async () => {
-        const insightLogicProps: InsightLogicProps = {
-            dashboardItemId: Insight42,
-            dashboardId: 1,
-            cachedInsight: { ...createEmptyInsight(Insight42), id: 42, query: API_QUERY, alerts: [] },
+    it.each([
+        { name: 'metrics', query: METRICS_QUERY, expectedWarning: false },
+        { name: 'flow funnel', query: funnelWithViz('flow'), expectedWarning: false },
+        { name: 'SQL', query: SQL_QUERY, expectedWarning: false },
+        { name: 'retention', query: RETENTION_QUERY, expectedWarning: true },
+    ])(
+        'a $name query on an insight with alerts sets the deletion warning to $expectedWarning',
+        async ({ query, expectedWarning }) => {
+            const insightLogicProps: InsightLogicProps = {
+                dashboardItemId: Insight42,
+                cachedInsight: {
+                    ...createEmptyInsight(Insight42),
+                    id: 42,
+                    query,
+                    alerts: [{ id: 'alert-a' }] as AlertType[],
+                },
+            }
+            mountInsightStack(insightLogicProps)
+            const alertsLogic = insightAlertsLogic({ insightId: 42, insightLogicProps, deferInitialAlertsLoad: true })
+            alertsLogic.mount()
+
+            await expectLogic(alertsLogic, () => {
+                insightVizDataLogic(insightLogicProps).actions.setQuery(query)
+            }).toDispatchActions(['setShouldShowAlertDeletionWarning'])
+            expect(alertsLogic.values.shouldShowAlertDeletionWarning).toBe(expectedWarning)
         }
-        mountInsightStack(insightLogicProps)
-        hogFunctionsListSpy.mockResolvedValue({
-            count: 3,
-            results: [
-                { filters: { properties: [{ key: 'alert_id', value: 'alert-a' }] } },
-                { filters: { properties: [{ key: 'alert_id', value: 'alert-a' }] } },
-                { filters: { properties: [{ key: 'alert_id', value: 'alert-b' }] } },
-            ] as HogFunctionType[],
-        })
-        const alertsLogic = insightAlertsLogic({ insightId: 42, insightLogicProps, deferInitialAlertsLoad: true })
-        alertsLogic.mount()
-        const alerts = [{ id: 'alert-a' }, { id: 'alert-b' }] as AlertType[]
-
-        await expectLogic(alertsLogic, () => alertsLogic.actions.loadAlertsSuccess(alerts))
-            .toFinishAllListeners()
-            .toMatchValues({ alertDestinationCounts: { 'alert-a': 2, 'alert-b': 1 } })
-
-        expect(hogFunctionsListSpy).toHaveBeenCalledTimes(1)
-    })
-
-    it('refreshes destination counts after an alert is saved', async () => {
-        const insightLogicProps: InsightLogicProps = {
-            dashboardItemId: Insight42,
-            dashboardId: 1,
-            cachedInsight: { ...createEmptyInsight(Insight42), id: 42, query: API_QUERY, alerts: [] },
-        }
-        mountInsightStack(insightLogicProps)
-        hogFunctionsListSpy.mockResolvedValue({
-            count: 1,
-            results: [{ filters: { properties: [{ key: 'alert_id', value: 'alert-a' }] } }] as HogFunctionType[],
-        })
-        const alertsLogic = insightAlertsLogic({ insightId: 42, insightLogicProps, deferInitialAlertsLoad: true })
-        alertsLogic.mount()
-
-        await expectLogic(alertsLogic, () => alertsLogic.actions.upsertAlert({ id: 'alert-a' } as AlertType))
-            .toFinishAllListeners()
-            .toMatchValues({ alertDestinationCounts: { 'alert-a': 1 } })
-
-        expect(hogFunctionsListSpy).toHaveBeenCalledTimes(1)
-    })
+    )
 })
 
 describe('areAlertsSupportedForInsight', () => {
@@ -331,63 +363,55 @@ describe('areAlertsSupportedForInsight', () => {
         expect(areAlertsSupportedForInsight(FUNNEL_QUERY)).toBe(true)
     })
 
-    it('supports bare metrics query nodes only when metricsAlertsEnabled', () => {
-        expect(areAlertsSupportedForInsight(METRICS_QUERY, { metricsAlertsEnabled: true })).toBe(true)
-        expect(areAlertsSupportedForInsight(METRICS_QUERY)).toBe(false)
+    it('supports bare metrics query nodes', () => {
+        expect(areAlertsSupportedForInsight(METRICS_QUERY)).toBe(true)
+    })
+
+    it('does not offer anomaly alerts for metrics query nodes', () => {
+        expect(areAnomalyAlertsSupportedForInsight(METRICS_QUERY)).toBe(false)
     })
 
     it('supports steps and trends funnels but not time-to-convert or flow', () => {
-        const withViz = (funnelVizType?: string): Record<string, any> => ({
-            ...FUNNEL_QUERY,
-            source: { ...FUNNEL_QUERY.source, funnelsFilter: { funnelVizType } },
-        })
-        expect(areAlertsSupportedForInsight(withViz('steps'))).toBe(true)
-        expect(areAlertsSupportedForInsight(withViz('trends'))).toBe(true)
-        expect(areAlertsSupportedForInsight(withViz('time_to_convert'))).toBe(false)
-        expect(areAlertsSupportedForInsight(withViz('flow'))).toBe(false)
+        expect(areAlertsSupportedForInsight(funnelWithViz('steps'))).toBe(true)
+        expect(areAlertsSupportedForInsight(funnelWithViz('trends'))).toBe(true)
+        expect(areAlertsSupportedForInsight(funnelWithViz('time_to_convert'))).toBe(false)
+        expect(areAlertsSupportedForInsight(funnelWithViz('flow'))).toBe(false)
     })
 
-    it.each<[string, ChartDisplayType | undefined, boolean]>([
-        ['line graph', ChartDisplayType.ActionsLineGraph, true],
-        ['default display', undefined, true],
-        ['bold number', ChartDisplayType.BoldNumber, false],
-        ['bar value', ChartDisplayType.ActionsBarValue, false],
-    ])('reports anomaly support for %s trends', (_name, display, expected) => {
-        const query = {
-            ...API_QUERY,
-            source: {
-                ...API_QUERY.source,
-                trendsFilter: display ? { display } : null,
-            },
-        }
+    const trendsWithDisplay = (display?: ChartDisplayType): Record<string, any> => ({
+        ...API_QUERY,
+        source: { ...API_QUERY.source, trendsFilter: display ? { display } : null },
+    })
+
+    it.each<[string, Record<string, any>, boolean]>([
+        ['line graph trends', trendsWithDisplay(ChartDisplayType.ActionsLineGraph), true],
+        ['default display trends', trendsWithDisplay(), true],
+        ['bold number trends', trendsWithDisplay(ChartDisplayType.BoldNumber), false],
+        ['bar value trends', trendsWithDisplay(ChartDisplayType.ActionsBarValue), false],
+        ['SQL', SQL_QUERY, true],
+        ['funnel', FUNNEL_QUERY, false],
+        ['metrics', METRICS_QUERY, false],
+    ])('reports anomaly support for %s', (_name, query, expected) => {
         expect(areAnomalyAlertsSupportedForInsight(query)).toBe(expected)
     })
 })
 
 describe('alertsUnsupportedReason', () => {
-    it.each([
-        ['metrics gated off', {}, ['trends', 'SQL', 'funnel'], ['metrics']],
-        ['metrics enabled', { metricsAlertsEnabled: true }, ['trends', 'SQL', 'funnel', 'metrics'], []],
-    ])('always lists trends/SQL/funnel and gates only metrics: %s', (_name, options, included, excluded) => {
-        const reason = alertsUnsupportedReason(options)
-        expect(included.every((type) => reason.includes(type))).toBe(true)
-        expect(excluded.every((type) => !reason.includes(type))).toBe(true)
+    it('lists every alertable insight type', () => {
+        const reason = alertsUnsupportedReason()
+        expect(['trends', 'SQL', 'funnel', 'metrics'].every((type) => reason.includes(type))).toBe(true)
     })
 
     // A time-to-convert/flow funnel is itself a funnel, so the generic "funnel insights are supported"
     // copy reads as a contradiction; the reason should name the real cause instead.
     it('gives a funnel-viz-specific reason for time-to-convert / flow funnels', () => {
-        const funnelWithViz = (funnelVizType: string): Record<string, any> => ({
-            ...FUNNEL_QUERY,
-            source: { ...FUNNEL_QUERY.source, funnelsFilter: { funnelVizType } },
-        })
         for (const viz of ['time_to_convert', 'flow']) {
-            const reason = alertsUnsupportedReason({}, funnelWithViz(viz))
+            const reason = alertsUnsupportedReason(funnelWithViz(viz))
             expect(reason).toContain('conversion rate')
             expect(reason).toContain('steps or trends')
             expect(reason).not.toContain('only available for')
         }
         // No query → backward-compatible generic copy.
-        expect(alertsUnsupportedReason({})).toContain('only available for')
+        expect(alertsUnsupportedReason()).toContain('only available for')
     })
 })

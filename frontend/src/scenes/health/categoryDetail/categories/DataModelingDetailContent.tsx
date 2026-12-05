@@ -1,10 +1,12 @@
 import { IconCheck, IconEllipsis, IconRefresh, IconServer } from '@posthog/icons'
 import { LemonBanner, LemonButton, LemonMenu, LemonTag, Link } from '@posthog/lemon-ui'
 
+import { openInAppSupport } from 'lib/components/Support/openInAppSupport'
 import { TZLabel } from 'lib/components/TZLabel'
 
 import { HealthIssueActions } from '../../components/HealthIssueActions'
 import { HealthIssueSnoozedTag } from '../../components/HealthIssueSnoozedTag'
+import { HealthShowMoreFooter } from '../../components/HealthShowMoreFooter'
 import { severityToTagType } from '../../healthUtils'
 import type { HealthIssue } from '../../types'
 import { getErrorLabelForMaterializedView } from '../../utils/materializedViewErrors'
@@ -20,6 +22,9 @@ export default function DataModelingDetailContent({
     onRefresh,
     showDismissed,
     onSetShowDismissed,
+    onLoadMore,
+    isLoadingMore,
+    remainingCount,
 }: CategoryDetailContentProps): JSX.Element {
     return (
         <div className="flex flex-col gap-4 max-w-3xl">
@@ -80,13 +85,22 @@ export default function DataModelingDetailContent({
                             />
                         ))}
                     </div>
+                    {onLoadMore && (
+                        <HealthShowMoreFooter
+                            shown={issues.length}
+                            total={statusSummary.count}
+                            remaining={remainingCount ?? 0}
+                            loading={!!isLoadingMore}
+                            onShowMore={onLoadMore}
+                        />
+                    )}
                 </>
             )}
 
             <div className="flex items-center gap-3 text-xs text-muted">
                 <Link to="https://posthog.com/docs/data-warehouse">Documentation</Link>
                 <span>&middot;</span>
-                <Link to="https://posthog.com/support">Contact support</Link>
+                <Link onClick={() => openInAppSupport('data-modeling-detail')}>Contact support</Link>
             </div>
         </div>
     )

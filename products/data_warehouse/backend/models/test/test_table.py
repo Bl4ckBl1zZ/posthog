@@ -1,3 +1,5 @@
+from collections.abc import Callable
+
 import pytest
 from posthog.test.base import BaseTest
 from unittest.mock import patch
@@ -5,6 +7,8 @@ from unittest.mock import patch
 from clickhouse_driver.errors import ServerException
 from parameterized import parameterized
 
+from posthog.hogql.context import HogQLContext
+from posthog.hogql.database.database import _preload_active_external_data_schemas
 from posthog.hogql.database.direct_clickhouse_table import DirectClickHouseTable
 from posthog.hogql.database.direct_mysql_table import DirectMySQLTable
 from posthog.hogql.database.direct_postgres_table import DirectPostgresTable
@@ -16,7 +20,9 @@ from posthog.hogql.database.models import (
     StructDatabaseField,
 )
 from posthog.hogql.database.s3_table import DataWarehouseTable as HogQLDataWarehouseTable
-from posthog.hogql.errors import QueryError
+from posthog.hogql.errors import ExposedHogQLError, QueryError
+
+from posthog.models import Organization, Team
 
 from products.data_warehouse.backend.direct_mysql import DIRECT_MYSQL_SCHEMA_OPTION, DIRECT_MYSQL_TABLE_OPTION
 from products.data_warehouse.backend.direct_postgres import (
@@ -129,6 +135,7 @@ class TestTable(BaseTest):
             columns={"id": {"clickhouse": "String", "hogql": "StringDatabaseField"}},
         )
 
+        _preload_active_external_data_schemas([table])
         definition = table.hogql_definition()
 
         assert isinstance(definition, DirectPostgresTable)
@@ -239,6 +246,7 @@ class TestTable(BaseTest):
             columns={"id": {"clickhouse": "String", "hogql": "StringDatabaseField"}},
         )
 
+        _preload_active_external_data_schemas([table])
         definition = table.hogql_definition()
 
         assert isinstance(definition, DirectMySQLTable)
@@ -300,6 +308,7 @@ class TestTable(BaseTest):
             columns={"id": {"clickhouse": "String", "hogql": "StringDatabaseField"}},
         )
 
+        _preload_active_external_data_schemas([table])
         definition = table.hogql_definition()
 
         assert isinstance(definition, DirectSnowflakeTable)
@@ -403,6 +412,44 @@ class TestTable(BaseTest):
             columns = table.get_columns()
             assert columns == {"id": {"clickhouse": "Int64", "hogql": "IntegerDatabaseField", "valid": True}}
 
+    @parameterized.expand(
+        [
+            ("get_columns", lambda table: table.get_columns()),
+            ("get_count", lambda table: table.get_count()),
+            ("get_max_value_for_column", lambda table: table.get_max_value_for_column("id")),
+            ("get_function_call", lambda table: table.get_function_call()),
+            (
+                "hogql_definition",
+                lambda table: table.hogql_definition().to_printed_clickhouse(HogQLContext(team_id=table.team_id)),
+            ),
+        ]
+    )
+    def test_a_credential_of_another_team_is_never_used(
+        self, _name: str, read: Callable[[DataWarehouseTable], object]
+    ) -> None:
+        other_team = Team.objects.create(organization=Organization.objects.create(name="other_org"))
+        credential = DataWarehouseCredential.objects.create(
+            access_key="other_key", access_secret="other_secret", team=other_team
+        )
+        created = DataWarehouseTable.objects.create(
+            name="test_table",
+            url_pattern="https://bucket.s3.amazonaws.com/data/*.parquet",
+            credential=credential,
+            format="Parquet",
+            team=self.team,
+            columns={"id": {"clickhouse": "Int64", "hogql": "IntegerDatabaseField", "valid": True}},
+        )
+        table = DataWarehouseTable.objects.get(pk=created.pk)
+
+        with patch("products.warehouse_sources.backend.models.table.sync_execute") as sync_execute:
+            try:
+                result = read(table)
+            except ExposedHogQLError:
+                result = None
+
+        assert result is None
+        sync_execute.assert_not_called()
+
     def test_get_columns_with_nullable(self):
         credential = DataWarehouseCredential.objects.create(access_key="key", access_secret="secret", team=self.team)
         table = DataWarehouseTable.objects.create(
@@ -499,6 +546,31 @@ class TestTable(BaseTest):
                     "valid": True,
                 }
             }
+
+    @parameterized.expand(
+        [
+            # A JSON file's object keys vary per row, so the described key list is only a sample.
+            ("json", DataWarehouseTable.TableFormat.JSON, "JSON", "StringJSONDatabaseField"),
+            # A Parquet file declares its struct fields, so the Tuple is accurate.
+            ("parquet", DataWarehouseTable.TableFormat.Parquet, None, "StringJSONDatabaseField"),
+        ]
+    )
+    def test_get_columns_stores_a_json_object_as_the_json_type(
+        self, _name: str, table_format: str, expected_clickhouse: str | None, expected_hogql: str
+    ):
+        described = "Tuple(inputContentType Nullable(String), inputTokenCount Nullable(Int64))"
+        credential = DataWarehouseCredential.objects.create(access_key="key", access_secret="secret", team=self.team)
+        table = DataWarehouseTable.objects.create(
+            name="test_table", url_pattern="", credential=credential, format=table_format, team=self.team
+        )
+
+        with patch("products.warehouse_sources.backend.models.table.sync_execute") as sync_execute_results:
+            sync_execute_results.return_value = [["input", described]]
+            columns = table.get_columns()
+
+        assert columns == {
+            "input": {"clickhouse": expected_clickhouse or described, "hogql": expected_hogql, "valid": True}
+        }
 
     def test_get_columns_with_hyphened_names(self):
         credential = DataWarehouseCredential.objects.create(access_key="key", access_secret="secret", team=self.team)
@@ -603,6 +675,47 @@ class TestTable(BaseTest):
                 IntegerDatabaseField(name="offset", nullable=False),
             ],
         )
+
+    @parameterized.expand(
+        [
+            ("history_table", {"history_table": True}, {"id", "_ph_deleted", "valid_from", "valid_to"}),
+            (
+                "consolidated_table_whose_source_has_validity_columns",
+                {},
+                {
+                    "id",
+                    "_ph_deleted",
+                    "valid_from",
+                    "valid_to",
+                    "_ph_cdc_op",
+                    "_ph_cdc_seq",
+                    "_ph_cdc_timestamp",
+                    "_ph_deleted_at",
+                },
+            ),
+        ]
+    )
+    def test_history_table_hides_capture_bookkeeping_columns(
+        self, _name: str, options: dict, expected_visible: set[str]
+    ):
+        capture_columns = ["_ph_cdc_op", "_ph_cdc_seq", "_ph_cdc_timestamp", "_ph_deleted", "_ph_deleted_at"]
+        table = DataWarehouseTable.objects.create(
+            name="orders",
+            url_pattern="https://bucket.s3.amazonaws.com/orders",
+            format=DataWarehouseTable.TableFormat.DeltaS3Wrapper,
+            team=self.team,
+            options=options,
+            columns={
+                name: {"clickhouse": "String", "hogql": "StringDatabaseField"}
+                for name in ["id", *capture_columns, "valid_from", "valid_to"]
+            },
+        )
+
+        fields = table.hogql_definition().fields
+        assert {name for name, field in fields.items() if not field.hidden} == expected_visible
+        assert {column["name"] for column in table.get_user_facing_columns()} == expected_visible
+        # A hidden column must still resolve, so a query saved before it was hidden keeps running.
+        assert set(capture_columns) <= set(fields)
 
     def test_hogql_definition_new_style(self):
         credential = DataWarehouseCredential.objects.create(access_key="test", access_secret="test", team=self.team)
@@ -872,8 +985,118 @@ class TestTable(BaseTest):
             "products.warehouse_sources.backend.models.table.sync_execute",
             side_effect=ServerException("Expected end of line", code=code),
         ):
-            with pytest.raises(Exception, match="CSV parsing failed"):
+            with pytest.raises(Exception, match="didn't parse with either quote setting"):
                 table._validate_csv_double_quotes_setting()
+
+    @parameterized.expand(
+        [
+            (True, "Literal quotes"),
+            (False, "RFC 4180 double quotes"),
+        ]
+    )
+    def test_validate_csv_double_quotes_names_the_setting_that_parses(self, selected, expected_label):
+        from clickhouse_driver.errors import ServerException
+
+        credential = DataWarehouseCredential.objects.create(access_key="key", access_secret="secret", team=self.team)
+        table = DataWarehouseTable.objects.create(
+            name="test_csv",
+            url_pattern="https://example.com/test.csv",
+            credential=credential,
+            format=DataWarehouseTable.TableFormat.CSVWithNames,
+            options={"csv_allow_double_quotes": selected},
+            team=self.team,
+        )
+
+        with patch(
+            "products.warehouse_sources.backend.models.table.sync_execute",
+            side_effect=[ServerException("Expected end of line", code=117), None],
+        ):
+            with pytest.raises(Exception, match=f"Set CSV quote handling to '{expected_label}'"):
+                table._validate_csv_double_quotes_setting()
+
+    @parameterized.expand(
+        [
+            (
+                "Cannot extract table structure from CSV format file, because there are no files with "
+                "provided path in S3 or all files are empty",
+                "No files match your Files URL pattern",
+            ),
+            ("Cannot extract table structure: the file is empty", "contains no data"),
+        ]
+    )
+    def test_validate_csv_double_quotes_does_not_blame_quoting_for_missing_data(self, message, expected):
+        from clickhouse_driver.errors import ServerException
+
+        credential = DataWarehouseCredential.objects.create(access_key="key", access_secret="secret", team=self.team)
+        table = DataWarehouseTable.objects.create(
+            name="test_csv",
+            url_pattern="https://example.com/test.csv",
+            credential=credential,
+            format=DataWarehouseTable.TableFormat.CSVWithNames,
+            options={"csv_allow_double_quotes": True},
+            team=self.team,
+        )
+
+        with patch(
+            "products.warehouse_sources.backend.models.table.sync_execute",
+            side_effect=ServerException(message, code=636),
+        ):
+            with pytest.raises(Exception, match=expected):
+                table._validate_csv_double_quotes_setting()
+
+    @parameterized.expand(
+        [
+            ("rfc_4180_parses", [None], True),
+            ("literal_quotes_parses", ["parse_error", None], False),
+            ("neither_parses", ["parse_error", "parse_error"], None),
+        ]
+    )
+    def test_detect_csv_double_quotes_setting(self, _name, outcomes, expected):
+        from clickhouse_driver.errors import ServerException
+
+        credential = DataWarehouseCredential.objects.create(access_key="key", access_secret="secret", team=self.team)
+        table = DataWarehouseTable.objects.create(
+            name="test_csv",
+            url_pattern="https://example.com/test.csv",
+            credential=credential,
+            format=DataWarehouseTable.TableFormat.CSVWithNames,
+            team=self.team,
+        )
+        side_effect = [
+            ServerException("Expected end of line", code=117) if outcome == "parse_error" else outcome
+            for outcome in outcomes
+        ]
+
+        with patch("products.warehouse_sources.backend.models.table.sync_execute", side_effect=side_effect):
+            assert table.detect_csv_double_quotes_setting() is expected
+
+    def test_validate_csv_double_quotes_hides_the_raw_error_for_a_non_parse_failure(self):
+        from clickhouse_driver.errors import ServerException
+
+        credential = DataWarehouseCredential.objects.create(access_key="key", access_secret="secret", team=self.team)
+        table = DataWarehouseTable.objects.create(
+            name="test_csv",
+            url_pattern="https://example.com/test.csv",
+            credential=credential,
+            format=DataWarehouseTable.TableFormat.CSVWithNames,
+            options={"csv_allow_double_quotes": True},
+            team=self.team,
+        )
+
+        with patch(
+            "products.warehouse_sources.backend.models.table.sync_execute",
+            side_effect=ServerException(
+                "S3 error occurred. (DB::Exception: Failed to get object info: No response body.. "
+                "HTTP response code: 403: while reading 'exports/test.csv')",
+                code=499,
+            ),
+        ):
+            with pytest.raises(Exception) as exc_info:
+                table._validate_csv_double_quotes_setting()
+
+        assert not isinstance(exc_info.value, ServerException)
+        assert "s3:GetObject" in str(exc_info.value)
+        assert "exports/test.csv" not in str(exc_info.value)
 
     @parameterized.expand(
         [
@@ -948,7 +1171,7 @@ class TestTable(BaseTest):
         assert definition.top_level_settings is not None
         assert definition.top_level_settings.format_csv_allow_double_quotes is True
 
-    def test_hogql_definition_sets_false_for_csv_with_none(self):
+    def test_hogql_definition_sends_no_quote_setting_for_csv_with_none(self):
         credential = DataWarehouseCredential.objects.create(access_key="test", access_secret="test", team=self.team)
         with patch("products.warehouse_sources.backend.models.table.sync_execute", return_value=[]):
             table = DataWarehouseTable.objects.create(
@@ -959,13 +1182,26 @@ class TestTable(BaseTest):
                 columns={"id": {"clickhouse": "String", "hogql": "StringDatabaseField"}},
                 credential=credential,
             )
-        # Simulate detection having returned None (both failed)
         table.options.pop("csv_allow_double_quotes", None)
         table.save_base(raw=True)
 
         definition = table.hogql_definition()
-        assert definition.top_level_settings is not None
-        assert definition.top_level_settings.format_csv_allow_double_quotes is False
+        assert definition.top_level_settings is None
+
+    def test_hogql_definition_reads_a_json_column_as_the_json_type(self):
+        credential = DataWarehouseCredential.objects.create(access_key="test", access_secret="test", team=self.team)
+        table = DataWarehouseTable.objects.create(
+            name="runs",
+            url_pattern="https://example.com/runs/*.json",
+            format=DataWarehouseTable.TableFormat.JSON,
+            team=self.team,
+            columns={"usage": {"clickhouse": "JSON", "hogql": "StringJSONDatabaseField"}},
+            credential=credential,
+        )
+
+        definition = table.hogql_definition()
+        assert isinstance(definition, HogQLDataWarehouseTable)
+        assert definition.structure == "`usage` JSON"
 
     def test_hogql_definition_no_raw_settings_for_parquet(self):
         credential = DataWarehouseCredential.objects.create(access_key="test", access_secret="test", team=self.team)
@@ -987,12 +1223,32 @@ class TestTable(BaseTest):
         result = remove_named_tuples("Array(Tuple(`1` String, `2` String, `3` Nullable(String)))")
         assert result == "Array(Tuple( String,  String,  Nullable(String)))"
 
-    def test_hogql_definition_tuple_with_backtick_positional_names(self):
+    @parameterized.expand(
+        [
+            # A parquet reader given element names matches the nested fields by name, so a renamed
+            # nested field comes back as an empty array. Positional matching still returns the data.
+            (
+                "parquet_stays_positional",
+                DataWarehouseTable.TableFormat.Parquet,
+                "`id` String, `deal_details` Array(Tuple( String,  String,  Nullable(String)))",
+            ),
+            # JSONEachRow has no positional reading of a nested object: without the names ClickHouse
+            # expects an array and every read of the table raises code 27.
+            (
+                "json_keeps_names",
+                DataWarehouseTable.TableFormat.JSON,
+                "`id` String, `deal_details` Array(Tuple(`1` String, `2` String, `3` Nullable(String)))",
+            ),
+        ]
+    )
+    def test_hogql_definition_tuple_element_names_follow_the_format(
+        self, _name: str, table_format: str, expected_structure: str
+    ):
         credential = DataWarehouseCredential.objects.create(access_key="test", access_secret="test", team=self.team)
         table = DataWarehouseTable.objects.create(
             name="test_table",
             url_pattern="https://example.com",
-            format=DataWarehouseTable.TableFormat.Parquet,
+            format=table_format,
             team=self.team,
             columns={
                 "id": "String",
@@ -1006,7 +1262,7 @@ class TestTable(BaseTest):
         )
         definition = table.hogql_definition()
         assert isinstance(definition, HogQLDataWarehouseTable)
-        assert definition.structure == "`id` String, `deal_details` Array(Tuple( String,  String,  Nullable(String)))"
+        assert definition.structure == expected_structure
 
     def assert_raises_with_invalid_hog_column_type(self, column_type):
         credential = DataWarehouseCredential.objects.create(access_key="test", access_secret="test", team=self.team)
@@ -1054,7 +1310,13 @@ class TestTable(BaseTest):
                 "empty_csv",
                 "Cannot extract table structure from CSV format file, because there are no files with provided path in S3 or all files are empty",
                 499,
-                "The provided file doesn't exist in the bucket",
+                "No files match your Files URL pattern",
+            ),
+            (
+                "empty_csv_with_names",
+                "Cannot extract table structure from CSVWithNames format file, because there are no files with provided path in S3 or all files are empty",
+                499,
+                "No files match your Files URL pattern",
             ),
             (
                 "corrupted_parquet_thrift",

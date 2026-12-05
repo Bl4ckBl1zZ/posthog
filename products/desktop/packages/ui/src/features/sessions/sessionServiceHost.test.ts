@@ -32,12 +32,12 @@ const mockTrpcWorkspace = vi.hoisted(() => ({
 }));
 
 const mockTrpcLogs = vi.hoisted(() => ({
-  fetchS3Logs: { query: vi.fn() },
   readLocalLogs: { query: vi.fn() },
   writeLocalLogs: { mutate: vi.fn() },
 }));
 
 const mockTrpcCloudTask = vi.hoisted(() => ({
+  designateClaudeSubscription: { mutate: vi.fn() },
   sendCommand: { mutate: vi.fn() },
   watch: { mutate: vi.fn().mockResolvedValue(undefined) },
   retry: { mutate: vi.fn().mockResolvedValue(undefined) },
@@ -121,6 +121,7 @@ vi.mock("@posthog/ui/features/sessions/sessionStore", () => ({
 
 const mockAuthenticatedClient = vi.hoisted(() => ({
   createTaskRun: vi.fn(),
+  heartbeatTaskRun: vi.fn(),
   appendTaskRunLog: vi.fn(),
   getTaskRun: vi.fn(),
   getTask: vi.fn(),
@@ -134,6 +135,7 @@ const mockAuthenticatedClient = vi.hoisted(() => ({
   startGithubUserIntegrationConnect: vi.fn(),
   getTaskRunSessionLogsResult: vi.fn(),
   getTaskRunSessionLogsPage: vi.fn(),
+  getTaskRunLog: vi.fn(),
 }));
 
 type MockAuthenticatedClient = typeof mockAuthenticatedClient;
@@ -337,6 +339,9 @@ vi.mock("@posthog/di/container", () => ({
         workspace: mockTrpcWorkspace,
         logs: mockTrpcLogs,
         cloudTask: mockTrpcCloudTask,
+        claudeSubscriptionToken: {
+          has: { query: vi.fn().mockResolvedValue(true) },
+        },
         fs: mockTrpcFs,
         skills: mockTrpcSkills,
       };
@@ -1304,7 +1309,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        undefined,
         "full-access",
         "codex",
       );
@@ -1391,7 +1395,6 @@ describe("SessionService", () => {
         "https://api.example.com",
         123,
         undefined,
-        undefined,
         "auto",
         "codex",
       );
@@ -1454,7 +1457,6 @@ describe("SessionService", () => {
         "https://api.example.com",
         123,
         undefined,
-        undefined,
         "auto",
         "codex",
         "gpt-5.5",
@@ -1505,7 +1507,6 @@ describe("SessionService", () => {
         "run-runtime-123",
         "https://api.example.com",
         7,
-        undefined,
         undefined,
         "auto",
         "codex",
@@ -1667,7 +1668,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -1809,7 +1809,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         onStatusChange,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -1883,7 +1882,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -1955,7 +1953,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2024,7 +2021,12 @@ describe("SessionService", () => {
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
       const chainEntries = Array.from({ length: 12000 }, (_, i) => ({
         timestamp: `2024-01-01T00:00:${String(i % 60).padStart(2, "0")}Z`,
-        notification: { method: `entry-${i}` },
+        notification: {
+          jsonrpc: "2.0",
+          ...(i === 2
+            ? { id: 1, method: "session/prompt", params: {} }
+            : { method: `entry-${i}` }),
+        },
       }));
       mockAuthenticatedClient.getTaskRunSessionLogsPage.mockImplementation(
         async (
@@ -2041,6 +2043,14 @@ describe("SessionService", () => {
           };
         },
       );
+      mockConvertStoredEntriesToEvents.mockImplementation(
+        (entries: unknown[]) =>
+          entries.map((entry, index) => ({
+            type: "acp_message" as const,
+            ts: index,
+            message: (entry as (typeof chainEntries)[number]).notification,
+          })),
+      );
 
       service.watchCloudTask(
         "task-123",
@@ -2048,7 +2058,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         "do the thing",
         "claude",
         undefined,
@@ -2067,7 +2076,11 @@ describe("SessionService", () => {
           }),
         );
       });
-      expect(mockTrpcLogs.fetchS3Logs.query).not.toHaveBeenCalled();
+      expect(mockSessionStoreSetters.updateSession).toHaveBeenCalledWith(
+        "run-123",
+        { firstPromptForRunId: "run-123" },
+      );
+      expect(mockAuthenticatedClient.getTaskRunLog).not.toHaveBeenCalled();
       // The run's prompt sits behind the window, not missing; a pinned
       // placeholder would double it once older pages load.
       expect(
@@ -2128,7 +2141,11 @@ describe("SessionService", () => {
       expect(mockConvertStoredEntriesToEvents).toHaveBeenCalledWith(
         windowEntries,
         undefined,
-        { taskRunId: "run-123", startEntryIndex: 4998 },
+        {
+          taskRunId: "run-123",
+          startEntryIndex: 4998,
+          firstPositionedEntryIndex: 0,
+        },
       );
       expect(mockSessionStoreSetters.updateSession).toHaveBeenCalledWith(
         "run-123",
@@ -2137,7 +2154,7 @@ describe("SessionService", () => {
           processedLineCount: 5000,
         }),
       );
-      expect(mockTrpcLogs.fetchS3Logs.query).not.toHaveBeenCalled();
+      expect(mockAuthenticatedClient.getTaskRunLog).not.toHaveBeenCalled();
     });
 
     it("keeps paged-in older history when a windowed snapshot overlaps the transcript", () => {
@@ -2235,7 +2252,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2298,7 +2314,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2352,7 +2367,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2456,7 +2470,7 @@ describe("SessionService", () => {
       );
     });
 
-    it("falls back to the run log URL when terminal chain hydration is empty", async () => {
+    it("falls back to the run log when terminal chain hydration is empty", async () => {
       const service = getSessionService();
       const session = createMockSession({
         taskId: "task-123",
@@ -2470,7 +2484,7 @@ describe("SessionService", () => {
         "run-123": session,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue(
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue(
         JSON.stringify({
           type: "notification",
           timestamp: "2024-01-01T00:00:00Z",
@@ -2500,7 +2514,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2510,9 +2523,10 @@ describe("SessionService", () => {
       );
 
       await vi.waitFor(() => {
-        expect(mockTrpcLogs.fetchS3Logs.query).toHaveBeenCalledWith({
-          logUrl: "https://example.com/logs/run-123",
-        });
+        expect(mockAuthenticatedClient.getTaskRunLog).toHaveBeenCalledWith(
+          "task-123",
+          "run-123",
+        );
       });
       await vi.waitFor(() => {
         expect(mockSessionStoreSetters.updateSession).toHaveBeenCalledWith(
@@ -2545,7 +2559,7 @@ describe("SessionService", () => {
         "run-123": session,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
 
       service.watchCloudTask(
         "task-123",
@@ -2553,7 +2567,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2614,7 +2627,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2639,7 +2651,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2677,7 +2688,7 @@ describe("SessionService", () => {
         "run-123": session,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
       const entry = (text: string) => ({
         timestamp: "2026-07-15T10:00:00+00:00",
         notification: {
@@ -2718,7 +2729,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://example.com/logs/run-123",
         undefined,
         "claude",
         undefined,
@@ -2882,7 +2892,7 @@ describe("SessionService", () => {
         return hydratedSession;
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue(
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue(
         JSON.stringify({
           type: "notification",
           timestamp: "2024-01-01T00:00:00Z",
@@ -2904,7 +2914,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -2913,7 +2922,6 @@ describe("SessionService", () => {
           expect.objectContaining({
             events: [],
             isCloud: true,
-            logUrl: "https://logs.example.com/run-123",
             processedLineCount: 1,
           }),
         );
@@ -2933,7 +2941,7 @@ describe("SessionService", () => {
         hydratedSession,
       );
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
 
       const inFlightPrompt = {
@@ -2947,6 +2955,7 @@ describe("SessionService", () => {
         },
       };
       mockConvertStoredEntriesToEvents.mockReturnValueOnce([inFlightPrompt]);
+      mockHasSessionPromptEventForTaskRun.mockReturnValueOnce(true);
 
       service.watchCloudTask(
         "task-123",
@@ -2954,7 +2963,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -2964,6 +2972,7 @@ describe("SessionService", () => {
             isPromptPending: true,
             promptStartedAt: inFlightPrompt.ts,
             currentPromptId: 42,
+            firstPromptForRunId: "run-123",
           }),
         );
       });
@@ -2985,7 +2994,7 @@ describe("SessionService", () => {
         "run-123": { ...hydratedSession, currentPromptId: 42 },
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
 
       const promptRequest = {
@@ -3018,7 +3027,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -3053,7 +3061,7 @@ describe("SessionService", () => {
         "run-123": session,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
       mockConvertStoredEntriesToEvents.mockReturnValueOnce([
         {
@@ -3100,7 +3108,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -3196,7 +3203,7 @@ describe("SessionService", () => {
       });
       mockSessionStoreSetters.dequeueMessages.mockReturnValue([queuedMessage]);
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
       mockTrpcCloudTask.sendCommand.mutate.mockResolvedValue({
         success: true,
@@ -3220,7 +3227,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -3273,7 +3279,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -3352,7 +3357,7 @@ describe("SessionService", () => {
         "run-123": sessionWithQueue,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
 
       service.watchCloudTask(
         "task-123",
@@ -3360,7 +3365,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -3428,7 +3432,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -3476,7 +3479,7 @@ describe("SessionService", () => {
       });
       mockSessionStoreSetters.dequeueMessages.mockReturnValue([queuedMessage]);
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
       mockTrpcCloudTask.sendCommand.mutate.mockRejectedValue(
         new Error("transient backend failure"),
@@ -3499,7 +3502,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -3545,7 +3547,7 @@ describe("SessionService", () => {
         .mockReturnValue(connectedSession);
       mockSessionStoreSetters.dequeueMessages.mockReturnValue([queuedMessage]);
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
       mockTrpcCloudTask.sendCommand.mutate.mockResolvedValue({
         success: true,
@@ -3569,7 +3571,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -3627,7 +3628,7 @@ describe("SessionService", () => {
       );
       mockSessionStoreSetters.dequeueMessages.mockReturnValue([queuedMessage]);
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
       mockTrpcCloudTask.sendCommand.mutate.mockResolvedValue({
         success: true,
@@ -3640,7 +3641,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -3738,7 +3738,7 @@ describe("SessionService", () => {
       );
       mockSessionStoreSetters.dequeueMessages.mockReturnValue([queuedMessage]);
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
       mockTrpcCloudTask.sendCommand.mutate.mockResolvedValue({
         success: true,
@@ -3751,7 +3751,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -3834,7 +3833,7 @@ describe("SessionService", () => {
       );
       mockSessionStoreSetters.dequeueMessages.mockReturnValue([queuedMessage]);
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
       mockTrpcCloudTask.sendCommand.mutate
         .mockRejectedValueOnce(new Error("transient backend failure"))
@@ -3849,7 +3848,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -3937,7 +3935,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -4013,7 +4010,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -4095,7 +4091,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -4154,7 +4149,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -4215,7 +4209,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       const subscribeOptions = mockTrpcCloudTask.onUpdate.subscribe.mock
@@ -4258,7 +4251,7 @@ describe("SessionService", () => {
         "run-123": { ...hydratedSession, currentPromptId: 42 },
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
 
       const promptRequest = {
@@ -4294,7 +4287,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -4316,7 +4308,6 @@ describe("SessionService", () => {
         taskId: "task-123",
         status: "connected",
         isCloud: true,
-        logUrl: "https://logs.example.com/run-123",
         processedLineCount: 5,
         events: [
           {
@@ -4379,7 +4370,6 @@ describe("SessionService", () => {
           expect.objectContaining({
             events: existingSession.events,
             isCloud: true,
-            logUrl: "https://logs.example.com/run-123",
             processedLineCount: 14,
             transcriptWindowStart: 0,
           }),
@@ -4395,7 +4385,6 @@ describe("SessionService", () => {
         taskId: "task-123",
         status: "connected",
         isCloud: true,
-        logUrl: "https://logs.example.com/run-123",
         processedLineCount: 5,
         events: [
           {
@@ -4423,7 +4412,7 @@ describe("SessionService", () => {
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue(
         Array.from({ length: 5 }, () => storedLine).join("\n"),
       );
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue(
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue(
         Array.from({ length: 14 }, () => storedLine).join("\n"),
       );
 
@@ -4456,9 +4445,10 @@ describe("SessionService", () => {
       });
 
       await vi.waitFor(() => {
-        expect(mockTrpcLogs.fetchS3Logs.query).toHaveBeenCalledWith({
-          logUrl: "https://logs.example.com/run-123",
-        });
+        expect(mockAuthenticatedClient.getTaskRunLog).toHaveBeenCalledWith(
+          "task-123",
+          "run-123",
+        );
         expect(mockSessionStoreSetters.updateSession).toHaveBeenCalledWith(
           "run-123",
           expect.objectContaining({
@@ -4476,7 +4466,6 @@ describe("SessionService", () => {
         taskId: "task-123",
         status: "connected",
         isCloud: true,
-        logUrl: "https://logs.example.com/run-123",
         processedLineCount: 5,
         events: [
           {
@@ -4512,7 +4501,7 @@ describe("SessionService", () => {
             }),
         )
         .mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
       mockConvertStoredEntriesToEvents.mockImplementation((entries) =>
         entries.map((entry, index) => ({
           type: "acp_message",
@@ -4588,7 +4577,6 @@ describe("SessionService", () => {
         taskId: "task-123",
         status: "connected",
         isCloud: true,
-        logUrl: "https://logs.example.com/run-123",
         processedLineCount: 5,
         events: [],
       });
@@ -4599,7 +4587,7 @@ describe("SessionService", () => {
         "run-123": existingSession,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue(logContent);
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue(logContent);
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue(logContent);
       service.watchCloudTask(
         "task-123",
         "run-123",
@@ -4663,7 +4651,9 @@ describe("SessionService", () => {
           newEntries: [newEntry],
         });
         await vi.waitFor(() => {
-          expect(mockTrpcLogs.fetchS3Logs.query).toHaveBeenCalledTimes(pass);
+          expect(mockAuthenticatedClient.getTaskRunLog).toHaveBeenCalledTimes(
+            pass,
+          );
         });
         expect(mockSessionStoreSetters.updateSession).not.toHaveBeenCalledWith(
           "run-123",
@@ -4703,7 +4693,7 @@ describe("SessionService", () => {
         "run-123": hydratedSession,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
 
       const runStartedEvent = {
@@ -4727,7 +4717,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -4760,7 +4749,7 @@ describe("SessionService", () => {
         "run-123": hydratedSession,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
 
       const runStartedEvent = {
@@ -4786,7 +4775,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       await vi.waitFor(() => {
@@ -4817,7 +4805,7 @@ describe("SessionService", () => {
         "run-123": connectedSession,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("{}");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("{}");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
 
       const runStartedEvent = {
@@ -4841,7 +4829,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
       );
 
       // Wait long enough for the hydration callback to run; assert the
@@ -4868,7 +4855,7 @@ describe("SessionService", () => {
       });
       // Empty history — fetchSessionLogs returns no entries.
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
       mockTrpcLogs.writeLocalLogs.mutate.mockResolvedValue(undefined);
 
       service.watchCloudTask(
@@ -4877,7 +4864,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
         undefined,
         "claude",
         undefined,
@@ -4912,7 +4898,7 @@ describe("SessionService", () => {
         "run-123": freshSession,
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue(
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue(
         JSON.stringify({
           jsonrpc: "2.0",
           method: "_posthog/run_started",
@@ -4949,7 +4935,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
         undefined,
         "claude",
         undefined,
@@ -5062,7 +5047,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
         undefined,
         "claude",
         undefined,
@@ -5113,7 +5097,7 @@ describe("SessionService", () => {
       });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
       // Non-empty history: a prior session/prompt exists.
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue(
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue(
         JSON.stringify({
           type: "request",
           timestamp: "2024-01-01T00:00:00Z",
@@ -5145,7 +5129,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-123",
         undefined,
         "claude",
         undefined,
@@ -5250,7 +5233,7 @@ describe("SessionService", () => {
         mockTrpcLogs.readLocalLogs.query.mockResolvedValue(
           JSON.stringify(leafEntries[0]),
         );
-        mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+        mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
         mockConvertStoredEntriesToEvents.mockReturnValueOnce([
           priorPrompt,
           resumePrompt,
@@ -5264,7 +5247,6 @@ describe("SessionService", () => {
           "https://api.anthropic.com",
           123,
           undefined,
-          "https://logs.example.com/run-456",
           undefined,
           "claude",
           undefined,
@@ -5445,7 +5427,7 @@ describe("SessionService", () => {
           truncatedHeadCount: 0,
         });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
       mockConvertStoredEntriesToEvents.mockReturnValueOnce([
         ancestorPrompt,
         persistedAncestorMessage,
@@ -5459,7 +5441,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-456",
         undefined,
         "claude",
         undefined,
@@ -5553,7 +5534,7 @@ describe("SessionService", () => {
           truncatedHeadCount: 0,
         });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
       mockConvertStoredEntriesToEvents.mockReturnValueOnce([
         ancestorPrompt,
         ancestorCompletion,
@@ -5566,7 +5547,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-456",
         undefined,
         "claude",
         undefined,
@@ -5683,7 +5663,7 @@ describe("SessionService", () => {
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue(
         JSON.stringify(leafEntry),
       );
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
       mockConvertStoredEntriesToEvents
         .mockReturnValueOnce([ancestorEvent, leafEvent])
         .mockReturnValueOnce([liveEvent]);
@@ -5694,7 +5674,6 @@ describe("SessionService", () => {
         "https://api.anthropic.com",
         123,
         undefined,
-        "https://logs.example.com/run-456",
         undefined,
         "claude",
         undefined,
@@ -5903,7 +5882,7 @@ describe("SessionService", () => {
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue(
         JSON.stringify(cEntry),
       );
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
       mockConvertStoredEntriesToEvents
         .mockReturnValueOnce([aEvent, bEvent, cEvent])
         .mockReturnValueOnce([liveCEvent]);
@@ -6058,7 +6037,6 @@ describe("SessionService", () => {
           "https://api.anthropic.com",
           123,
           undefined,
-          "https://logs.example.com/run-456",
           undefined,
           "claude",
           undefined,
@@ -6133,7 +6111,7 @@ describe("SessionService", () => {
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue(
         JSON.stringify(leafEntry),
       );
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
 
       watch();
       await vi.waitFor(() => {
@@ -6338,7 +6316,6 @@ describe("SessionService", () => {
         7,
         undefined,
         undefined,
-        undefined,
         "claude",
         "claude-sonnet-4-6",
       );
@@ -6435,7 +6412,6 @@ describe("SessionService", () => {
         "https://api.example.com",
         7,
         undefined,
-        undefined,
         "plan",
         "claude",
         "moonshotai/kimi-k3",
@@ -6521,7 +6497,7 @@ describe("SessionService", () => {
             { value: "low", name: "Low" },
             { value: "medium", name: "Medium" },
             { value: "high", name: "High" },
-            { value: "xhigh", name: "Extra High" },
+            { value: "xhigh", name: "Extra high" },
           ],
         },
       ]);
@@ -6531,7 +6507,6 @@ describe("SessionService", () => {
         "run-max-123",
         "https://api.example.com",
         7,
-        undefined,
         undefined,
         "auto",
         "codex",
@@ -6621,7 +6596,6 @@ describe("SessionService", () => {
         "https://api.example.com",
         7,
         undefined,
-        undefined,
         "auto",
         "codex",
         "gpt-5.6-sol",
@@ -6701,7 +6675,6 @@ describe("SessionService", () => {
         "run-grouped-123",
         "https://api.example.com",
         7,
-        undefined,
         undefined,
         "auto",
         "codex",
@@ -6791,7 +6764,6 @@ describe("SessionService", () => {
         "run-stable-123",
         "https://api.example.com",
         7,
-        undefined,
         undefined,
         "auto",
         "codex",
@@ -7057,15 +7029,111 @@ describe("SessionService", () => {
       );
     });
 
-    it("throws when session is connecting", async () => {
+    it("queues message when session is connecting", async () => {
+      vi.useFakeTimers();
       const service = getSessionService();
-      mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
-        createMockSession({ status: "connecting" }),
-      );
+      try {
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
+          createMockSession({ status: "connecting" }),
+        );
+        const prompt: ContentBlock[] = [{ type: "text", text: "Hello" }];
 
-      await expect(service.sendPrompt("task-123", "Hello")).rejects.toThrow(
-        "Session is still connecting",
-      );
+        const result = await service.sendPrompt("task-123", prompt);
+
+        expect(result.stopReason).toBe("queued");
+        expect(mockSessionStoreSetters.enqueueMessage).toHaveBeenCalledWith(
+          "task-123",
+          "text",
+          prompt,
+        );
+      } finally {
+        service.reset();
+        vi.useRealTimers();
+      }
+    });
+
+    it("shows one connecting notice after 20 seconds for each session", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date("2026-09-13T00:00:00Z"));
+        const service = getSessionService();
+        const session = createMockSession({
+          status: "connecting",
+          startedAt: Date.now(),
+        });
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(session);
+
+        await expect(service.sendPrompt("task-123", "Hello")).resolves.toEqual({
+          stopReason: "queued",
+        });
+        await expect(service.sendPrompt("task-123", "Hello")).resolves.toEqual({
+          stopReason: "queued",
+        });
+
+        expect(mockToast.error).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(mockToast.error).toHaveBeenCalledOnce();
+
+        session.startedAt = Date.now();
+        await expect(service.sendPrompt("task-123", "Hello")).resolves.toEqual({
+          stopReason: "queued",
+        });
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(mockToast.error).toHaveBeenCalledTimes(2);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it("keeps a queued prompt without showing a notice when the session connects", async () => {
+      vi.useFakeTimers();
+      const service = getSessionService();
+      try {
+        vi.setSystemTime(new Date("2026-09-13T00:00:00Z"));
+        const session = createMockSession({
+          status: "connecting",
+          startedAt: Date.now(),
+        });
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(session);
+
+        await expect(service.sendPrompt("task-123", "Hello")).resolves.toEqual({
+          stopReason: "queued",
+        });
+        session.status = "connected";
+
+        await vi.advanceTimersByTimeAsync(20_000);
+
+        expect(mockToast.error).not.toHaveBeenCalled();
+        expect(mockSessionStoreSetters.enqueueMessage).toHaveBeenCalledWith(
+          "task-123",
+          "Hello",
+          "Hello",
+        );
+      } finally {
+        service.reset();
+        vi.useRealTimers();
+      }
+    });
+
+    it("cancels a pending connecting notice when the service resets", async () => {
+      vi.useFakeTimers();
+      try {
+        vi.setSystemTime(new Date("2026-09-13T00:00:00Z"));
+        const service = getSessionService();
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
+          createMockSession({ status: "connecting", startedAt: Date.now() }),
+        );
+
+        await expect(service.sendPrompt("task-123", "Hello")).resolves.toEqual({
+          stopReason: "queued",
+        });
+        service.reset();
+        await vi.advanceTimersByTimeAsync(20_000);
+
+        expect(mockToast.error).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+      }
     });
 
     it("queues message when prompt is already pending", async () => {
@@ -7667,294 +7735,345 @@ describe("SessionService", () => {
       );
     });
 
-    it("resumes when the active workflow has already ended", async () => {
-      const service = getSessionService();
-      mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
-        createMockSession({
-          isCloud: true,
-          cloudStatus: "in_progress",
-          status: "connected",
-          cloudBranch: "feature/cloud-run",
-        }),
-      );
-      mockTrpcCloudTask.sendCommand.mutate.mockResolvedValue({
-        success: false,
-        status: 409,
-        error: "Task run workflow has ended",
-      });
-      mockAuthenticatedClient.getTaskRun.mockResolvedValue({
-        id: "run-123",
-        task: "task-123",
-        team: 123,
-        branch: "feature/cloud-run",
-        runtime_adapter: "claude",
-        model: "claude-sonnet-4-20250514",
-        reasoning_effort: null,
-        environment: "cloud",
-        status: "completed",
-        log_url: "https://example.com/logs/run-123",
-        error_message: null,
-        output: {},
-        state: {},
-        created_at: "2026-04-14T00:00:00Z",
-        updated_at: "2026-04-14T00:00:00Z",
-        completed_at: "2026-04-14T00:05:00Z",
-      });
-      mockAuthenticatedClient.getTask.mockResolvedValue(createMockTask());
-      mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
-        createMockTask({
-          latest_run: {
-            id: "run-456",
-            task: "task-123",
-            team: 123,
-            branch: "feature/cloud-run",
-            runtime_adapter: "claude",
-            model: "claude-sonnet-4-20250514",
-            reasoning_effort: null,
-            environment: "cloud",
-            status: "queued",
-            log_url: "https://example.com/logs/run-456",
-            error_message: null,
-            output: {},
-            state: {},
-            created_at: "2026-04-14T00:06:00Z",
-            updated_at: "2026-04-14T00:06:00Z",
-            completed_at: null,
-          },
-        }),
-      );
-
-      const result = await service.sendPrompt("task-123", "Continue");
-
-      expect(result.stopReason).toBe("queued");
-      expect(mockAuthenticatedClient.runTaskInCloud).toHaveBeenCalledWith(
-        "task-123",
-        "feature/cloud-run",
-        expect.objectContaining({
-          resumeFromRunId: "run-123",
-          pendingUserMessage: "Continue",
-        }),
-      );
-      expect(
-        mockSessionStoreSetters.clearTailOptimisticItems,
-      ).toHaveBeenCalledWith("run-123");
-    });
-
-    it("preserves codex runtime selection when resuming a terminal cloud run", async () => {
-      const service = getSessionService();
-      mockSettingsState.spokenNotifications = true;
-      mockFeatureFlags.isEnabled.mockReturnValue(true);
-      mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
-        createMockSession({
-          isCloud: true,
-          cloudStatus: "completed",
-          cloudBranch: "feature/codex-run",
-          adapter: "codex",
-          configOptions: [
-            {
-              id: "model",
-              name: "Model",
-              type: "select",
-              category: "model",
-              currentValue: "gpt-5.4",
-              options: [],
+    it.each(["posthog-gateway", "own-subscription"])(
+      "resumes when the active workflow has already ended using %s",
+      async (claudeModelAccess) => {
+        mockFeatureFlags.isEnabled.mockReturnValue(true);
+        const service = getSessionService();
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
+          createMockSession({
+            isCloud: true,
+            cloudStatus: "in_progress",
+            status: "connected",
+            cloudBranch: "feature/cloud-run",
+          }),
+        );
+        mockTrpcCloudTask.sendCommand.mutate.mockResolvedValue({
+          success: false,
+          status: 409,
+          error: "Task run workflow has ended",
+        });
+        mockAuthenticatedClient.getTaskRun.mockResolvedValue({
+          id: "run-123",
+          task: "task-123",
+          team: 123,
+          branch: "feature/cloud-run",
+          runtime_adapter: "claude",
+          model: "claude-sonnet-4-20250514",
+          reasoning_effort: null,
+          environment: "cloud",
+          status: "completed",
+          log_url: "https://example.com/logs/run-123",
+          error_message: null,
+          output: {},
+          state: { claude_model_access: claudeModelAccess },
+          created_at: "2026-04-14T00:00:00Z",
+          updated_at: "2026-04-14T00:00:00Z",
+          completed_at: "2026-04-14T00:05:00Z",
+        });
+        mockAuthenticatedClient.getTask.mockResolvedValue(createMockTask());
+        mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
+          createMockTask({
+            latest_run: {
+              id: "run-456",
+              task: "task-123",
+              team: 123,
+              branch: "feature/cloud-run",
+              runtime_adapter: "claude",
+              model: "claude-sonnet-4-20250514",
+              reasoning_effort: null,
+              environment: "cloud",
+              status: "queued",
+              log_url: "https://example.com/logs/run-456",
+              error_message: null,
+              output: {},
+              state: {},
+              created_at: "2026-04-14T00:06:00Z",
+              updated_at: "2026-04-14T00:06:00Z",
+              completed_at: null,
             },
+          }),
+        );
+
+        const result = await service.sendPrompt("task-123", "Continue");
+
+        expect(result.stopReason).toBe("queued");
+        if (claudeModelAccess === "own-subscription") {
+          expect(
+            mockTrpcCloudTask.designateClaudeSubscription.mutate,
+          ).toHaveBeenCalledWith({
+            taskId: "task-123",
+            runId: "run-456",
+          });
+          expect(
+            mockTrpcCloudTask.designateClaudeSubscription.mutate.mock
+              .invocationCallOrder[0],
+          ).toBeLessThan(
+            mockTrpcCloudTask.watch.mutate.mock.invocationCallOrder[
+              mockTrpcCloudTask.watch.mutate.mock.calls.findIndex(
+                ([input]) => input.runId === "run-456",
+              )
+            ],
+          );
+        } else {
+          expect(
+            mockTrpcCloudTask.designateClaudeSubscription.mutate,
+          ).not.toHaveBeenCalled();
+        }
+        expect(mockAuthenticatedClient.runTaskInCloud).toHaveBeenCalledWith(
+          "task-123",
+          "feature/cloud-run",
+          expect.objectContaining({
+            resumeFromRunId: "run-123",
+            pendingUserMessage: "Continue",
+          }),
+        );
+        expect(
+          mockSessionStoreSetters.clearTailOptimisticItems,
+        ).toHaveBeenCalledWith("run-123");
+      },
+    );
+
+    it.each(["claude", "codex"] as const)(
+      "resumes a completed %s run with the selected Codex model",
+      async (previousAdapter) => {
+        const service = getSessionService();
+        mockSettingsState.spokenNotifications = true;
+        mockFeatureFlags.isEnabled.mockReturnValue(true);
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
+          createMockSession({
+            isCloud: true,
+            cloudStatus: "completed",
+            cloudBranch: "feature/codex-run",
+            adapter: previousAdapter,
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                type: "select",
+                category: "model",
+                currentValue: "gpt-5.4",
+                options: [{ value: "gpt-5.4", name: "GPT-5.4" }],
+              },
+              {
+                id: "effort",
+                name: "Effort",
+                type: "select",
+                category: "thought_level",
+                currentValue: "high",
+                options: [],
+              },
+            ],
+          }),
+        );
+        mockGetConfigOptionByCategory.mockImplementation(
+          (
+            configOptions: Array<{ category?: string }> | undefined,
+            category?: string,
+          ) => configOptions?.find((opt) => opt.category === category),
+        );
+        mockAuthenticatedClient.getTaskRun.mockResolvedValue({
+          id: "run-123",
+          task: "task-123",
+          team: 123,
+          branch: "feature/codex-run",
+          runtime_adapter: previousAdapter,
+          model: previousAdapter === "claude" ? "claude-sonnet-4-6" : "gpt-5.4",
+          reasoning_effort: "high",
+          environment: "cloud",
+          status: "completed",
+          log_url: "https://example.com/logs/run-123",
+          error_message: null,
+          output: {},
+          state: {},
+          created_at: "2026-04-14T00:00:00Z",
+          updated_at: "2026-04-14T00:00:00Z",
+          completed_at: "2026-04-14T00:05:00Z",
+        });
+        mockAuthenticatedClient.getTask.mockResolvedValue(createMockTask());
+        mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
+          createMockTask({
+            latest_run: {
+              id: "run-456",
+              task: "task-123",
+              team: 123,
+              branch: "feature/codex-run",
+              runtime_adapter: "codex",
+              model: "gpt-5.4",
+              reasoning_effort: "high",
+              environment: "cloud",
+              status: "queued",
+              log_url: "https://example.com/logs/run-456",
+              error_message: null,
+              output: {},
+              state: {},
+              created_at: "2026-04-14T00:06:00Z",
+              updated_at: "2026-04-14T00:06:00Z",
+              completed_at: null,
+            },
+          }),
+        );
+
+        const result = await service.sendPrompt(
+          "task-123",
+          "Continue with Codex",
+        );
+
+        expect(result.stopReason).toBe("queued");
+        expect(mockSessionStoreSetters.setTaskStarting).toHaveBeenCalledWith(
+          "task-123",
+        );
+        expect(mockAuthenticatedClient.runTaskInCloud).toHaveBeenCalledWith(
+          "task-123",
+          "feature/codex-run",
+          expect.objectContaining({
+            adapter: "codex",
+            model: "gpt-5.4",
+            reasoningLevel: "high",
+            resumeFromRunId: "run-123",
+          }),
+        );
+      },
+    );
+
+    it.each([false, true])(
+      "checks the token before uploading resume attachments (missing: %s)",
+      async (tokenMissing) => {
+        const service = getSessionService();
+        mockFeatureFlags.isEnabled.mockReturnValue(true);
+        if (tokenMissing)
+          vi.spyOn(service, "resolveCloudModelAccess").mockRejectedValueOnce(
+            new Error("Save a Claude token first."),
+          );
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
+          createMockSession({
+            isCloud: true,
+            cloudStatus: "completed",
+            cloudBranch: "feature/cloud-run",
+          }),
+        );
+        mockAuthenticatedClient.getTaskRun.mockResolvedValue({
+          id: "run-123",
+          task: "task-123",
+          team: 123,
+          branch: "feature/cloud-run",
+          runtime_adapter: "claude",
+          model: "claude-sonnet-4-20250514",
+          reasoning_effort: null,
+          environment: "cloud",
+          status: "completed",
+          log_url: "https://example.com/logs/run-123",
+          error_message: null,
+          output: {},
+          state: { claude_model_access: "own-subscription" },
+          created_at: "2026-04-14T00:00:00Z",
+          updated_at: "2026-04-14T00:00:00Z",
+          completed_at: "2026-04-14T00:05:00Z",
+        });
+        mockAuthenticatedClient.getTask.mockResolvedValue(createMockTask());
+        mockTrpcFs.readFileAsBase64.query.mockResolvedValue("aGVsbG8=");
+        mockAuthenticatedClient.prepareTaskStagedArtifactUploads.mockResolvedValue(
+          [
             {
-              id: "effort",
-              name: "Effort",
-              type: "select",
-              category: "thought_level",
-              currentValue: "high",
-              options: [],
+              id: "artifact-1",
+              name: "test.txt",
+              type: "user_attachment",
+              source: "posthog_code",
+              size: 5,
+              content_type: "text/plain",
+              storage_path: "tasks/artifacts/test.txt",
+              expires_in: 3600,
+              presigned_post: {
+                url: "https://uploads.example.com",
+                fields: { key: "tasks/artifacts/test.txt" },
+              },
             },
           ],
-        }),
-      );
-      mockGetConfigOptionByCategory.mockImplementation(
-        (
-          configOptions: Array<{ category?: string }> | undefined,
-          category?: string,
-        ) => configOptions?.find((opt) => opt.category === category),
-      );
-      mockAuthenticatedClient.getTaskRun.mockResolvedValue({
-        id: "run-123",
-        task: "task-123",
-        team: 123,
-        branch: "feature/codex-run",
-        runtime_adapter: "codex",
-        model: "gpt-5.4",
-        reasoning_effort: "high",
-        environment: "cloud",
-        status: "completed",
-        log_url: "https://example.com/logs/run-123",
-        error_message: null,
-        output: {},
-        state: {},
-        created_at: "2026-04-14T00:00:00Z",
-        updated_at: "2026-04-14T00:00:00Z",
-        completed_at: "2026-04-14T00:05:00Z",
-      });
-      mockAuthenticatedClient.getTask.mockResolvedValue(createMockTask());
-      mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
-        createMockTask({
-          latest_run: {
-            id: "run-456",
-            task: "task-123",
-            team: 123,
-            branch: "feature/codex-run",
-            runtime_adapter: "codex",
-            model: "gpt-5.4",
-            reasoning_effort: "high",
-            environment: "cloud",
-            status: "queued",
-            log_url: "https://example.com/logs/run-456",
-            error_message: null,
-            output: {},
-            state: {},
-            created_at: "2026-04-14T00:06:00Z",
-            updated_at: "2026-04-14T00:06:00Z",
-            completed_at: null,
-          },
-        }),
-      );
-
-      const result = await service.sendPrompt(
-        "task-123",
-        "Continue with Codex",
-      );
-
-      expect(result.stopReason).toBe("queued");
-      expect(mockSessionStoreSetters.setTaskStarting).toHaveBeenCalledWith(
-        "task-123",
-      );
-      expect(mockAuthenticatedClient.runTaskInCloud).toHaveBeenCalledWith(
-        "task-123",
-        "feature/codex-run",
-        expect.objectContaining({
-          adapter: "codex",
-          model: "gpt-5.4",
-          reasoningLevel: "high",
-          resumeFromRunId: "run-123",
-        }),
-      );
-    });
-
-    it("shows an optimistic user bubble when resuming a terminal cloud run", async () => {
-      const service = getSessionService();
-      mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
-        createMockSession({
-          isCloud: true,
-          cloudStatus: "completed",
-          cloudBranch: "feature/cloud-run",
-        }),
-      );
-      mockAuthenticatedClient.getTaskRun.mockResolvedValue({
-        id: "run-123",
-        task: "task-123",
-        team: 123,
-        branch: "feature/cloud-run",
-        runtime_adapter: "claude",
-        model: "claude-sonnet-4-20250514",
-        reasoning_effort: null,
-        environment: "cloud",
-        status: "completed",
-        log_url: "https://example.com/logs/run-123",
-        error_message: null,
-        output: {},
-        state: {},
-        created_at: "2026-04-14T00:00:00Z",
-        updated_at: "2026-04-14T00:00:00Z",
-        completed_at: "2026-04-14T00:05:00Z",
-      });
-      mockAuthenticatedClient.getTask.mockResolvedValue(createMockTask());
-      mockTrpcFs.readFileAsBase64.query.mockResolvedValue("aGVsbG8=");
-      mockAuthenticatedClient.prepareTaskStagedArtifactUploads.mockResolvedValue(
-        [
-          {
-            id: "artifact-1",
-            name: "test.txt",
-            type: "user_attachment",
-            source: "posthog_code",
-            size: 5,
-            content_type: "text/plain",
-            storage_path: "tasks/artifacts/test.txt",
-            expires_in: 3600,
-            presigned_post: {
-              url: "https://uploads.example.com",
-              fields: { key: "tasks/artifacts/test.txt" },
+        );
+        mockAuthenticatedClient.finalizeTaskStagedArtifactUploads.mockResolvedValue(
+          [
+            {
+              id: "artifact-1",
+              name: "test.txt",
+              type: "user_attachment",
+              source: "posthog_code",
+              size: 5,
+              content_type: "text/plain",
+              storage_path: "tasks/artifacts/test.txt",
+              uploaded_at: "2026-04-16T00:00:00Z",
             },
-          },
-        ],
-      );
-      mockAuthenticatedClient.finalizeTaskStagedArtifactUploads.mockResolvedValue(
-        [
+          ],
+        );
+        mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
+          createMockTask({
+            latest_run: {
+              id: "run-456",
+              task: "task-123",
+              team: 123,
+              branch: "feature/cloud-run",
+              runtime_adapter: "claude",
+              model: "claude-sonnet-4-20250514",
+              reasoning_effort: null,
+              environment: "cloud",
+              status: "queued",
+              log_url: "https://example.com/logs/run-456",
+              error_message: null,
+              output: {},
+              state: {},
+              created_at: "2026-04-14T00:06:00Z",
+              updated_at: "2026-04-14T00:06:00Z",
+              completed_at: null,
+            },
+          }),
+        );
+        vi.stubGlobal(
+          "fetch",
+          vi.fn().mockResolvedValue({ ok: true } as Response),
+        );
+
+        const prompt: ContentBlock[] = [
+          { type: "text", text: "what is this about?" },
           {
-            id: "artifact-1",
+            type: "resource_link",
+            uri: "file:///tmp/test.txt",
             name: "test.txt",
-            type: "user_attachment",
-            source: "posthog_code",
-            size: 5,
-            content_type: "text/plain",
-            storage_path: "tasks/artifacts/test.txt",
-            uploaded_at: "2026-04-16T00:00:00Z",
+            mimeType: "text/plain",
           },
-        ],
-      );
-      mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
-        createMockTask({
-          latest_run: {
-            id: "run-456",
-            task: "task-123",
-            team: 123,
-            branch: "feature/cloud-run",
-            runtime_adapter: "claude",
-            model: "claude-sonnet-4-20250514",
-            reasoning_effort: null,
-            environment: "cloud",
-            status: "queued",
-            log_url: "https://example.com/logs/run-456",
-            error_message: null,
-            output: {},
-            state: {},
-            created_at: "2026-04-14T00:06:00Z",
-            updated_at: "2026-04-14T00:06:00Z",
-            completed_at: null,
-          },
-        }),
-      );
-      vi.stubGlobal(
-        "fetch",
-        vi.fn().mockResolvedValue({ ok: true } as Response),
-      );
+        ];
 
-      const prompt: ContentBlock[] = [
-        { type: "text", text: "what is this about?" },
-        {
-          type: "resource_link",
-          uri: "file:///tmp/test.txt",
-          name: "test.txt",
-          mimeType: "text/plain",
-        },
-      ];
+        if (tokenMissing) {
+          await expect(service.sendPrompt("task-123", prompt)).rejects.toThrow(
+            "Save a Claude token first.",
+          );
+          expect(
+            mockAuthenticatedClient.prepareTaskStagedArtifactUploads,
+          ).not.toHaveBeenCalled();
+          expect(
+            mockAuthenticatedClient.finalizeTaskStagedArtifactUploads,
+          ).not.toHaveBeenCalled();
+          return;
+        }
+        const result = await service.sendPrompt("task-123", prompt);
 
-      const result = await service.sendPrompt("task-123", prompt);
-
-      expect(result.stopReason).toBe("queued");
-      expect(mockSessionStoreSetters.appendOptimisticItem).toHaveBeenCalledWith(
-        "run-123",
-        expect.objectContaining({
-          type: "user_message",
-          content: "what is this about?\n\nAttached files: test.txt",
-          pinToTop: false,
-        }),
-      );
-      expect(mockSessionStoreSetters.setSession).toHaveBeenCalledWith(
-        expect.objectContaining({
-          taskRunId: "run-456",
-          isPromptPending: true,
-        }),
-      );
-    });
+        expect(result.stopReason).toBe("queued");
+        expect(
+          mockSessionStoreSetters.appendOptimisticItem,
+        ).toHaveBeenCalledWith(
+          "run-123",
+          expect.objectContaining({
+            type: "user_message",
+            content: "what is this about?\n\nAttached files: test.txt",
+            pinToTop: false,
+          }),
+        );
+        expect(mockSessionStoreSetters.setSession).toHaveBeenCalledWith(
+          expect.objectContaining({
+            taskRunId: "run-456",
+            isPromptPending: true,
+          }),
+        );
+      },
+    );
 
     const mockPreBootFailedSession = (overrides: Partial<AgentSession> = {}) =>
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
@@ -7975,6 +8094,161 @@ describe("SessionService", () => {
       await expect(service.sendPrompt("task-123", "retry?")).rejects.toThrow(
         "Sandbox could not be provisioned",
       );
+      expect(mockAuthenticatedClient.runTaskInCloud).not.toHaveBeenCalled();
+    });
+
+    it("restarts a GitHub-blocked run after the connection is available", async () => {
+      const service = getSessionService();
+      mockPreBootFailedSession({
+        cloudErrorMessage: "GitHub is not connected for this project",
+        cloudBranch: "main",
+      });
+      mockAuthenticatedClient.getTaskRun.mockResolvedValue({
+        id: "run-123",
+        task: "task-123",
+        team: 123,
+        branch: "main",
+        environment: "cloud",
+        status: "failed",
+        log_url: null,
+        error_message: "GitHub is not connected for this project",
+        output: {},
+        state: {},
+        created_at: "2026-04-14T00:00:00Z",
+        updated_at: "2026-04-14T00:00:00Z",
+        completed_at: "2026-04-14T00:05:00Z",
+      });
+      mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
+        createMockTask({
+          latest_run: {
+            id: "run-456",
+            task: "task-123",
+            team: 123,
+            branch: "main",
+            environment: "cloud",
+            status: "queued",
+            log_url: "https://example.com/logs/run-456",
+            error_message: null,
+            output: {},
+            state: {},
+            created_at: "2026-04-14T00:06:00Z",
+            updated_at: "2026-04-14T00:06:00Z",
+            completed_at: null,
+          },
+        }),
+      );
+
+      await service.retryGithubRequiredCloudRun(
+        "task-123",
+        "Investigate the report",
+      );
+
+      expect(mockAuthenticatedClient.runTaskInCloud).toHaveBeenCalledWith(
+        "task-123",
+        "main",
+        expect.objectContaining({
+          resumeFromRunId: "run-123",
+          pendingUserMessage: "Investigate the report",
+        }),
+      );
+    });
+
+    it("restarts a GitHub-blocked run reopened without a cached error", async () => {
+      const service = getSessionService();
+      mockPreBootFailedSession({
+        cloudErrorMessage: undefined,
+        cloudBranch: "main",
+      });
+      mockAuthenticatedClient.getTaskRun.mockResolvedValue({
+        id: "run-123",
+        task: "task-123",
+        team: 123,
+        branch: "main",
+        environment: "cloud",
+        status: "failed",
+        log_url: null,
+        error_message: "GitHub is not connected for this project",
+        output: {},
+        state: {},
+        created_at: "2026-04-14T00:00:00Z",
+        updated_at: "2026-04-14T00:00:00Z",
+        completed_at: "2026-04-14T00:05:00Z",
+      });
+      const stored: Record<string, AgentSession> = {};
+      mockSessionStoreSetters.updateSession.mockImplementation(
+        (id: string, patch: Partial<AgentSession>) => {
+          stored[id] = { ...(stored[id] ?? createMockSession()), ...patch };
+        },
+      );
+      mockSessionStoreSetters.getSessions.mockImplementation(() => stored);
+      mockAuthenticatedClient.runTaskInCloud.mockResolvedValue(
+        createMockTask({
+          latest_run: {
+            id: "run-456",
+            task: "task-123",
+            team: 123,
+            branch: "main",
+            environment: "cloud",
+            status: "queued",
+            log_url: "https://example.com/logs/run-456",
+            error_message: null,
+            output: {},
+            state: {},
+            created_at: "2026-04-14T00:06:00Z",
+            updated_at: "2026-04-14T00:06:00Z",
+            completed_at: null,
+          },
+        }),
+      );
+
+      await service.retryGithubRequiredCloudRun(
+        "task-123",
+        "Investigate the report",
+      );
+
+      expect(mockAuthenticatedClient.getTaskRun).toHaveBeenCalledWith(
+        "task-123",
+        "run-123",
+      );
+      expect(mockAuthenticatedClient.runTaskInCloud).toHaveBeenCalledWith(
+        "task-123",
+        "main",
+        expect.objectContaining({
+          resumeFromRunId: "run-123",
+          pendingUserMessage: "Investigate the report",
+        }),
+      );
+    });
+
+    it("refuses to restart a failed run blocked by something else", async () => {
+      const service = getSessionService();
+      mockPreBootFailedSession({ cloudErrorMessage: undefined });
+      mockAuthenticatedClient.getTaskRun.mockResolvedValue({
+        id: "run-123",
+        task: "task-123",
+        team: 123,
+        branch: null,
+        environment: "cloud",
+        status: "failed",
+        log_url: null,
+        error_message: "The sandbox ran out of memory",
+        output: {},
+        state: {},
+        created_at: "2026-04-14T00:00:00Z",
+        updated_at: "2026-04-14T00:00:00Z",
+        completed_at: "2026-04-14T00:05:00Z",
+      });
+      const stored: Record<string, AgentSession> = {};
+      mockSessionStoreSetters.updateSession.mockImplementation(
+        (id: string, patch: Partial<AgentSession>) => {
+          stored[id] = { ...(stored[id] ?? createMockSession()), ...patch };
+        },
+      );
+      mockSessionStoreSetters.getSessions.mockImplementation(() => stored);
+
+      await expect(
+        service.retryGithubRequiredCloudRun("task-123", "Investigate"),
+      ).rejects.toThrow("This task is not waiting for a GitHub connection");
       expect(mockAuthenticatedClient.runTaskInCloud).not.toHaveBeenCalled();
     });
 
@@ -8159,9 +8433,7 @@ describe("SessionService", () => {
 
     it("attempts automatic recovery on fatal error", async () => {
       const service = getSessionService();
-      const mockSession = createMockSession({
-        logUrl: "https://logs.example.com/run-123",
-      });
+      const mockSession = createMockSession({});
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
       mockSessionStoreSetters.getSessions.mockReturnValue({
         "run-123": { ...mockSession, isPromptPending: false },
@@ -9168,7 +9440,6 @@ describe("SessionService", () => {
       "https://api.example.com",
       123,
       undefined,
-      "https://logs.example.com/run-123",
       undefined,
       "claude",
     );
@@ -9541,6 +9812,161 @@ describe("SessionService", () => {
   });
 
   describe("setSessionConfigOption", () => {
+    it.each(["completed", "failed", "cancelled"] as const)(
+      "saves the next model without contacting a %s sandbox",
+      async (cloudStatus) => {
+        const service = getSessionService();
+        let session = createMockSession({
+          isCloud: true,
+          cloudStatus,
+          adapter: "claude",
+          configOptions: [
+            {
+              id: "model",
+              name: "Model",
+              type: "select",
+              category: "model",
+              currentValue: "claude-sonnet-4-6",
+              options: [{ value: "gpt-5.6-sol", name: "GPT-5.6 Sol" }],
+            },
+            {
+              id: "effort",
+              name: "Effort",
+              type: "select",
+              category: "thought_level",
+              currentValue: "high",
+              options: [{ value: "high", name: "High" }],
+            },
+          ],
+        });
+        mockSessionStoreSetters.getSessionByTaskId.mockImplementation(
+          () => session,
+        );
+        mockSessionStoreSetters.updateSession.mockImplementation(
+          (_runId, updates) => {
+            session = { ...session, ...updates };
+          },
+        );
+        expect(
+          await service.setSessionConfigOption(
+            "task-123",
+            "model",
+            "gpt-5.6-sol",
+          ),
+        ).toBe(true);
+        expect(session.configOptions).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              category: "model",
+              currentValue: "gpt-5.6-sol",
+            }),
+            expect.objectContaining({
+              id: "reasoning_effort",
+              currentValue: "high",
+            }),
+          ]),
+        );
+        expect(
+          mockSessionConfigStore.setPersistedConfigOptions,
+        ).toHaveBeenLastCalledWith("run-123", session.configOptions);
+        expect(mockTrpcCloudTask.sendCommand.mutate).not.toHaveBeenCalled();
+        expect(mockTrpcAgent.setConfigOption.mutate).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      { isPromptPending: true },
+      { claudeModelAccess: "own-subscription" as const },
+    ])(
+      "rejects a model change while resuming or using Anthropic billing (%j)",
+      async (overrides) => {
+        const service = getSessionService();
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(
+          createMockSession({
+            isCloud: true,
+            cloudStatus: "completed",
+            adapter: "claude",
+            ...overrides,
+            configOptions: [
+              {
+                id: "model",
+                name: "Model",
+                type: "select",
+                category: "model",
+                currentValue: "claude-sonnet-4-6",
+                options: [{ value: "gpt-5.6-sol", name: "GPT-5.6 Sol" }],
+              },
+            ],
+          }),
+        );
+        expect(
+          await service.setSessionConfigOption(
+            "task-123",
+            "model",
+            "gpt-5.6-sol",
+          ),
+        ).toBe(false);
+        expect(mockSessionStoreSetters.updateSession).not.toHaveBeenCalled();
+      },
+    );
+
+    it("loads models from all runtimes for a completed cloud session", async () => {
+      const service = getSessionService();
+      let session = createMockSession({
+        isCloud: true,
+        cloudStatus: "completed",
+        adapter: "claude",
+      });
+      mockSessionStoreSetters.getSessionByTaskId.mockImplementation(
+        () => session,
+      );
+      mockSessionStoreSetters.getSessions.mockImplementation(() => ({
+        "run-123": session,
+      }));
+      mockSessionStoreSetters.updateSession.mockImplementation(
+        (_runId, updates) => {
+          session = { ...session, ...updates };
+        },
+      );
+      mockTrpcAgent.getPreviewConfigOptions.query.mockResolvedValue([
+        {
+          id: "model",
+          name: "Model",
+          type: "select",
+          category: "model",
+          currentValue: "claude-sonnet-4-6",
+          options: [
+            {
+              group: "anthropic",
+              name: "Anthropic",
+              options: [
+                { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+              ],
+            },
+            {
+              group: "openai",
+              name: "OpenAI",
+              options: [{ value: "gpt-5.6-sol", name: "GPT-5.6 Sol" }],
+            },
+          ],
+        },
+      ]);
+      await service.prepareCloudResume("task-123");
+      expect(mockTrpcAgent.getPreviewConfigOptions.query).toHaveBeenCalledWith(
+        expect.objectContaining({ adapter: "claude", allHarnessModels: true }),
+      );
+      expect(session.configOptions).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            category: "model",
+            options: expect.arrayContaining([
+              expect.objectContaining({ group: "openai" }),
+            ]),
+          }),
+        ]),
+      );
+    });
+
     it("does nothing if no session exists", async () => {
       const service = getSessionService();
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(undefined);
@@ -9895,7 +10321,6 @@ describe("SessionService", () => {
       const service = getSessionService();
       const mockSession = createMockSession({
         status: "error",
-        logUrl: "https://logs.example.com/run-123",
       });
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
       mockTrpcAgent.reconnect.mutate.mockResolvedValue({
@@ -9926,6 +10351,7 @@ describe("SessionService", () => {
 
     it("does not restore persisted options unsupported by the resumed session", async () => {
       const service = getSessionService();
+      mockTrpcAgent.setConfigOption.mutate.mockResolvedValue(undefined);
       const modelOption: SessionConfigOption = {
         id: "model",
         name: "Model",
@@ -9944,7 +10370,6 @@ describe("SessionService", () => {
       };
       const mockSession = createMockSession({
         status: "error",
-        logUrl: "https://logs.example.com/run-123",
       });
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
       mockSessionConfigStore.getPersistedConfigOptions.mockReturnValue([
@@ -9997,7 +10422,6 @@ describe("SessionService", () => {
       };
       const mockSession = createMockSession({
         status: "error",
-        logUrl: "https://logs.example.com/run-123",
       });
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
       mockSessionConfigStore.getPersistedConfigOptions.mockReturnValue([
@@ -10032,7 +10456,6 @@ describe("SessionService", () => {
       };
       const mockSession = createMockSession({
         status: "error",
-        logUrl: "https://logs.example.com/run-123",
       });
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
       mockSessionConfigStore.getPersistedConfigOptions.mockReturnValue([
@@ -10072,7 +10495,6 @@ describe("SessionService", () => {
       ];
       const mockSession = createMockSession({
         status: "error",
-        logUrl: "https://logs.example.com/run-123",
         events: previousEvents as AgentSession["events"],
       });
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
@@ -10091,10 +10513,10 @@ describe("SessionService", () => {
         unsubscribe: vi.fn(),
       });
       mockTrpcWorkspace.verify.query.mockResolvedValue({ exists: true });
-      // Both the local cache and S3 reads come back empty (e.g. unreadable
+      // Both the local cache and run log reads come back empty (e.g. unreadable
       // log after an agent crash) — the repaint must not blank the transcript.
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
 
       await service.clearSessionError("task-123", "/repo");
 
@@ -10107,7 +10529,6 @@ describe("SessionService", () => {
       const queued = [{ id: "q-1", content: "old", queuedAt: 1 }];
       const mockSession = createMockSession({
         status: "error",
-        logUrl: "https://logs.example.com/run-123",
         messageQueue: queued,
         editingQueuedId: "q-1",
       });
@@ -10122,7 +10543,7 @@ describe("SessionService", () => {
       });
       mockTrpcWorkspace.verify.query.mockResolvedValue({ exists: true });
       mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
-      mockTrpcLogs.fetchS3Logs.query.mockResolvedValue("");
+      mockAuthenticatedClient.getTaskRunLog.mockResolvedValue("");
 
       await service.clearSessionError("task-123", "/repo");
 
@@ -10131,6 +10552,94 @@ describe("SessionService", () => {
       const stored = mockSessionStoreSetters.setSession.mock.calls.at(-1)?.[0];
       expect(stored.messageQueue).toBe(queued);
       expect(stored.editingQueuedId).toBe("q-1");
+    });
+
+    it("keeps a connecting notice timer when reconnect replaces the session", async () => {
+      vi.useFakeTimers();
+      const service = getSessionService();
+      try {
+        vi.setSystemTime(new Date("2026-09-13T00:00:00Z"));
+        const startedAt = Date.now();
+        const originalSession = createMockSession({
+          status: "connecting",
+          startedAt,
+        });
+        let currentSession = originalSession;
+        mockSessionStoreSetters.getSessionByTaskId.mockImplementation(
+          () => currentSession,
+        );
+        mockSessionStoreSetters.getSessions.mockImplementation(() => ({
+          "run-123": currentSession,
+        }));
+        mockSessionStoreSetters.setSession.mockImplementation(
+          (session: AgentSession) => {
+            currentSession = session;
+          },
+        );
+        mockSessionStoreSetters.updateSession.mockImplementation(
+          (_taskRunId, updates) => {
+            currentSession = { ...currentSession, ...updates };
+          },
+        );
+        const queuedMessage = {
+          id: "q-1",
+          content: "Hello",
+          rawPrompt: "Hello",
+          queuedAt: 1,
+        };
+        mockSessionStoreSetters.enqueueMessage.mockImplementation(() => {
+          originalSession.messageQueue.push(queuedMessage);
+        });
+        mockSessionStoreSetters.dequeueMessages.mockReturnValue([
+          queuedMessage,
+        ]);
+        mockTrpcWorkspace.verify.query.mockResolvedValue({ exists: true });
+        mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
+        mockTrpcAgent.prompt.mutate.mockResolvedValue({
+          stopReason: "end_turn",
+        });
+
+        await expect(service.sendPrompt("task-123", "Hello")).resolves.toEqual({
+          stopReason: "queued",
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+
+        let resolveReconnect: (value: {
+          sessionId: string;
+          channel: string;
+          configOptions: never[];
+        }) => void = () => {};
+        const reconnectResult = new Promise<{
+          sessionId: string;
+          channel: string;
+          configOptions: never[];
+        }>((resolve) => {
+          resolveReconnect = resolve;
+        });
+        mockTrpcAgent.reconnect.mutate.mockReturnValue(reconnectResult);
+
+        const reconnectPromise = service.clearSessionError("task-123", "/repo");
+        await vi.advanceTimersByTimeAsync(19_000);
+
+        expect(mockToast.error).toHaveBeenCalledOnce();
+        expect(currentSession.startedAt).toBe(startedAt);
+
+        resolveReconnect({
+          sessionId: "run-123",
+          channel: "agent-event:run-123",
+          configOptions: [],
+        });
+        await reconnectPromise;
+        await vi.advanceTimersByTimeAsync(1);
+
+        expect(mockTrpcAgent.prompt.mutate).toHaveBeenCalledWith({
+          sessionId: "run-123",
+          prompt: [{ type: "text", text: "Hello" }],
+        });
+      } finally {
+        service.reset();
+        vi.useRealTimers();
+      }
     });
 
     it("creates fresh session when initialPrompt is set (prompt never delivered)", async () => {
@@ -10174,23 +10683,62 @@ describe("SessionService", () => {
       expect(mockTrpcAgent.start.mutate).toHaveBeenCalled();
     });
 
-    it("handles missing session gracefully", async () => {
+    it("rejects a retry when no session remains", async () => {
       const service = getSessionService();
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(undefined);
 
       await expect(
         service.clearSessionError("task-123", "/repo"),
-      ).resolves.not.toThrow();
+      ).rejects.toThrow("Failed to reconnect to session");
     });
   });
 
   describe("automatic local recovery", () => {
+    it.each([
+      { name: "before the session connects", missingFirst: true, beats: 0 },
+      { name: "after the session connects", missingFirst: false, beats: 1 },
+    ])(
+      "sends no further heartbeat once the workspace is found missing $name",
+      async ({ missingFirst, beats }) => {
+        vi.useFakeTimers();
+        const service = getSessionService();
+        const mockSession = createMockSession({ status: "connected" });
+        mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
+        mockSessionStoreSetters.getSessions.mockReturnValue({
+          "run-123": mockSession,
+        });
+        let reportWorkspace!: (result: { exists: boolean }) => void;
+        mockTrpcWorkspace.verify.query.mockReturnValue(
+          new Promise<{ exists: boolean }>((resolve) => {
+            reportWorkspace = resolve;
+          }),
+        );
+        mockTrpcLogs.readLocalLogs.query.mockResolvedValue("");
+        mockTrpcAgent.reconnect.mutate.mockResolvedValue({
+          sessionId: "run-123",
+          channel: "agent-event:run-123",
+          configOptions: [],
+        });
+        const beatsBefore =
+          mockAuthenticatedClient.heartbeatTaskRun.mock.calls.length;
+
+        if (missingFirst) reportWorkspace({ exists: false });
+        await service.clearSessionError("task-123", "/repo");
+        if (!missingFirst) reportWorkspace({ exists: false });
+        await vi.advanceTimersByTimeAsync(900_000);
+
+        expect(mockAuthenticatedClient.heartbeatTaskRun).toHaveBeenCalledTimes(
+          beatsBefore + beats,
+        );
+        vi.useRealTimers();
+      },
+    );
+
     it("reconnects automatically after a subscription error", async () => {
       vi.useFakeTimers();
       const service = getSessionService();
       const mockSession = createMockSession({
         status: "connected",
-        logUrl: "https://logs.example.com/run-123",
       });
 
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
@@ -10212,7 +10760,7 @@ describe("SessionService", () => {
       expect(onError).toBeDefined();
 
       onError?.(new Error("connection dropped"));
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(30_000);
 
       expect(mockTrpcAgent.reconnect.mutate).toHaveBeenCalledTimes(2);
       expect(mockSessionStoreSetters.updateSession).toHaveBeenCalledWith(
@@ -10231,7 +10779,6 @@ describe("SessionService", () => {
       const service = getSessionService();
       const mockSession = createMockSession({
         status: "connected",
-        logUrl: "https://logs.example.com/run-123",
       });
 
       mockSessionStoreSetters.getSessionByTaskId.mockReturnValue(mockSession);
@@ -10255,7 +10802,7 @@ describe("SessionService", () => {
       expect(onError).toBeDefined();
 
       onError?.(new Error("connection dropped"));
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(30_000);
 
       expect(mockTrpcAgent.reconnect.mutate).toHaveBeenCalledTimes(4);
       expect(mockSessionStoreSetters.setSession).toHaveBeenCalledWith(
@@ -10264,6 +10811,12 @@ describe("SessionService", () => {
           errorTitle: "Connection lost",
           errorMessage: expect.any(String),
         }),
+      );
+      const beatsAtFailure =
+        mockAuthenticatedClient.heartbeatTaskRun.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(900_000);
+      expect(mockAuthenticatedClient.heartbeatTaskRun).toHaveBeenCalledTimes(
+        beatsAtFailure,
       );
 
       vi.useRealTimers();

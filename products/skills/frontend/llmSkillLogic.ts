@@ -28,6 +28,7 @@ import {
     llmSkillsNameArchiveCreate,
     llmSkillsNameFilesRetrieve,
     llmSkillsNamePartialUpdate,
+    llmSkillsNameRenameCreate,
     llmSkillsResolveNameRetrieve,
 } from 'products/skills/frontend/generated/api'
 import type {
@@ -57,6 +58,8 @@ export interface SkillLogicProps {
     skillName: string | 'new'
     mode?: SkillMode
     selectedVersion?: number | null
+    /** The team the skill lives on, when it is not the current one. Read paths only. */
+    teamId?: number
 }
 
 export interface SkillFormFileValues {
@@ -149,9 +152,10 @@ function areSkillFilesEqual(a: SkillFormFileValues[], b: SkillFormFileValues[]):
 
 async function fetchResolvedSkill(
     skillName: string,
-    params?: { version?: number; offset?: number; before_version?: number; limit?: number }
+    params?: { version?: number; offset?: number; before_version?: number; limit?: number },
+    teamId?: number
 ): Promise<ResolvedLLMSkill> {
-    const response = await llmSkillsResolveNameRetrieve(String(ApiConfig.getCurrentTeamId()), skillName, {
+    const response = await llmSkillsResolveNameRetrieve(String(teamId ?? ApiConfig.getCurrentTeamId()), skillName, {
         ...params,
         limit: params?.limit ?? SKILL_VERSIONS_LIMIT,
     })
@@ -228,6 +232,7 @@ export interface llmSkillLogicValues {
     ownerDraftChanged: boolean
     ownersEditing: boolean
     publishConflict: PublishConflict | null
+    renamingSkill: boolean
     savingOwners: boolean
     selectedVersion: number | null
     shouldDisplaySkeleton: boolean
@@ -315,6 +320,9 @@ export interface llmSkillLogicActions {
     openPublishReview: () => {
         value: true
     }
+    renameSkill: (newName: string) => {
+        newName: string
+    }
     requestPublish: () => {
         value: true
     }
@@ -341,6 +349,9 @@ export interface llmSkillLogicActions {
     }
     setPublishConflict: (publishConflict: PublishConflict | null) => {
         publishConflict: PublishConflict | null
+    }
+    setRenamingSkill: (renaming: boolean) => {
+        renaming: boolean
     }
     setSavingOwners: (saving: boolean) => {
         saving: boolean
@@ -455,11 +466,16 @@ export type llmSkillLogicType = MakeLogicType<
 export const llmSkillLogic = kea<llmSkillLogicType>([
     path(['scenes', 'skills', 'llmSkillLogic']),
     props({ skillName: 'new' } as SkillLogicProps),
-    key(({ skillName, selectedVersion }) => `skill-${skillName}:${selectedVersion ?? 'latest'}`),
+    key(
+        ({ skillName, selectedVersion, teamId }) =>
+            `skill-${teamId !== undefined ? `${teamId}:` : ''}${skillName}:${selectedVersion ?? 'latest'}`
+    ),
     actions({
         addUploadedFiles: (files: SkillFileUpload[]) => ({ files }),
         setSkill: (skill: ResolvedLLMSkill | SkillFormValues) => ({ skill }),
         deleteSkill: true,
+        renameSkill: (newName: string) => ({ newName }),
+        setRenamingSkill: (renaming: boolean) => ({ renaming }),
         loadMoreVersions: true,
         setVersionsLoading: (versionsLoading: boolean) => ({ versionsLoading }),
         setMode: (mode: SkillMode) => ({ mode }),
@@ -615,20 +631,31 @@ export const llmSkillLogic = kea<llmSkillLogicType>([
                 setSavingOwners: (_, { saving }) => saving,
             },
         ],
+        renamingSkill: [
+            false,
+            {
+                renameSkill: () => true,
+                setRenamingSkill: (_, { renaming }) => renaming,
+            },
+        ],
     })),
 
     loaders(({ props }) => ({
         skill: {
             __default: null as ResolvedLLMSkill | SkillFormValues | null,
             loadSkill: async () =>
-                fetchResolvedSkill(props.skillName, {
-                    version: props.selectedVersion ?? undefined,
-                }),
+                fetchResolvedSkill(
+                    props.skillName,
+                    {
+                        version: props.selectedVersion ?? undefined,
+                    },
+                    props.teamId
+                ),
         },
         compareSkill: {
             __default: null as LLMSkillApi | null,
             loadCompareSkill: async (version: number) => {
-                const resolved = await fetchResolvedSkill(props.skillName, { version, limit: 1 })
+                const resolved = await fetchResolvedSkill(props.skillName, { version, limit: 1 }, props.teamId)
                 return resolved as LLMSkillApi
             },
         },
@@ -1031,6 +1058,28 @@ export const llmSkillLogic = kea<llmSkillLogicType>([
             }
         },
 
+        renameSkill: async ({ newName }) => {
+            const currentSkill = values.skill
+            if (props.skillName === 'new' || !isSkill(currentSkill) || newName === currentSkill.name) {
+                actions.setRenamingSkill(false)
+                return
+            }
+            try {
+                await llmSkillsNameRenameCreate(String(ApiConfig.getCurrentTeamId()), currentSkill.name, {
+                    new_name: newName,
+                })
+                lemonToast.success(`Skill renamed to "${newName}".`)
+                llmSkillsLogic.findMounted()?.actions.loadSkills(false)
+                // The name is the route key, so the open page has to follow the skill to its new URL.
+                router.actions.replace(urls.skill(newName))
+            } catch (error) {
+                console.error('Failed to rename skill', error)
+                lemonToast.error(getApiErrorDetail(error) || "Couldn't rename the skill. Try again.")
+            } finally {
+                actions.setRenamingSkill(false)
+            }
+        },
+
         loadMoreVersions: async () => {
             if (props.skillName === 'new' || !isSkill(values.skill)) {
                 actions.setVersionsLoading(false)
@@ -1044,10 +1093,14 @@ export const llmSkillLogic = kea<llmSkillLogicType>([
                     return
                 }
 
-                const response = await fetchResolvedSkill(props.skillName, {
-                    version: values.skill.version,
-                    before_version: oldestLoadedVersion,
-                })
+                const response = await fetchResolvedSkill(
+                    props.skillName,
+                    {
+                        version: values.skill.version,
+                        before_version: oldestLoadedVersion,
+                    },
+                    props.teamId
+                )
 
                 const existingVersionIds = new Set(values.skill.versions.map((v) => v.id))
                 const appendedVersions = response.versions.filter((v) => !existingVersionIds.has(v.id))

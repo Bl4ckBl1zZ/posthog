@@ -169,6 +169,7 @@ describe('customPropertyDefinitionsLogic', () => {
             keyColumn: 'org_id',
             warehouseSource: null,
             columnMappings: [{ column: '', property: '', description: '' }],
+            missingRowBehavior: 'keep',
             isEnabled: true,
         })
     })
@@ -357,6 +358,7 @@ describe('customPropertyDefinitionsLogic', () => {
                 // A half-filled row is dropped rather than sent.
                 { column: '', property: '', description: '' },
             ],
+            missingRowBehavior: 'remove',
             isEnabled: true,
         })
 
@@ -373,6 +375,7 @@ describe('customPropertyDefinitionsLogic', () => {
             column_property_map: { plan: 'plan_tier' },
             column_descriptions: { plan: 'The plan tier' },
             key_column: 'distinct_id',
+            missing_row_behavior: 'remove',
             is_enabled: true,
         })
     })
@@ -552,6 +555,7 @@ describe('customPropertyDefinitionsLogic', () => {
             column_property_map: { mrr: 'mrr' },
             column_descriptions: {},
             key_column: 'org_id',
+            missing_row_behavior: 'keep',
             is_enabled: true,
         })
     })
@@ -569,6 +573,32 @@ describe('customPropertyDefinitionsLogic', () => {
         ])
         // A project with views but no synced tables can still map properties.
         expect(logic.values.hasWarehouseSourceOptions).toBe(true)
+    })
+
+    it('never offers a table whose schema carries no id', async () => {
+        useMocks({
+            ...defaultMocks(),
+            get: {
+                ...defaultMocks().get,
+                [WAREHOUSE_TABLES_URL]: {
+                    count: 2,
+                    results: [
+                        buildTable(),
+                        // An unsynced table: the API can report a schema object with no id, and binding
+                        // needs the id, so offering this gives the user a pick that fails at save.
+                        buildTable({ id: 'table-2', name: 'Intercom_split', external_schema: { name: '' } }),
+                    ],
+                },
+            },
+        })
+        mountLogic()
+        await expectLogic(logic, () => logic.actions.openCreateModal()).toDispatchActions([
+            'loadWarehouseTablesSuccess',
+        ])
+        expect(logic.values.warehouseSourceOptions).toEqual([
+            { value: 'table:table-1', label: 'users', kind: 'table' },
+            { value: 'view:view-1', label: 'billing_view', kind: 'view' },
+        ])
     })
 
     it("loads a view's columns from the saved query rather than fetching a table", async () => {
@@ -794,7 +824,7 @@ describe('customPropertyDefinitionsLogic', () => {
 
     it('saves an existing person source even when its warehouse table is no longer selectable', async () => {
         // The table + column map are create-only and hidden on edit, so form validation must not
-        // require a re-selected warehouse table — only key_column and is_enabled stay editable.
+        // require a re-selected warehouse table because its sync settings stay editable.
         let patchedBody: Record<string, any> | null = null
         useMocks({
             ...defaultMocks(),
@@ -816,6 +846,7 @@ describe('customPropertyDefinitionsLogic', () => {
                     source_column: null,
                     key_column: 'distinct_id',
                     column_property_map: { plan: 'plan_tier' },
+                    missing_row_behavior: 'remove',
                 } as Partial<CustomPropertySourceApi>),
             })
         )
@@ -824,7 +855,11 @@ describe('customPropertyDefinitionsLogic', () => {
         await expectLogic(logic, () => logic.actions.submitCustomPropertyForm()).toDispatchActions([
             'submitCustomPropertyFormSuccess',
         ])
-        expect(patchedBody).toEqual({ key_column: 'distinct_id', is_enabled: false })
+        expect(patchedBody).toEqual({
+            key_column: 'distinct_id',
+            missing_row_behavior: 'remove',
+            is_enabled: false,
+        })
     })
 
     it('deletes the source when saving after switching away from data warehouse mode', async () => {

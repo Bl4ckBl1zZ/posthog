@@ -1,4 +1,3 @@
-import asyncio
 import datetime as dt
 from typing import cast
 from uuid import UUID
@@ -11,40 +10,44 @@ from temporalio.exceptions import (
     ChildWorkflowError,
     TimeoutError as TemporalTimeoutError,
 )
+from temporalio.workflow import ParentClosePolicy
 
 from posthog.temporal.common.base import PostHogWorkflow
 from posthog.temporal.common.errors import MAX_ERROR_MESSAGE_CHARS, truncate_for_temporal_payload, unwrap_temporal_cause
 from posthog.temporal.common.search_attributes import POSTHOG_SESSION_RECORDING_ID_KEY, POSTHOG_TEAM_ID_KEY
-from posthog.temporal.session_replay.rasterize_recording.activities.stuck_counter import (
-    BumpStuckCounterInput,
-    bump_stuck_counter_activity,
-)
-from posthog.temporal.session_replay.rasterize_recording.types import (
+
+from products.session_replay.backend.facade.contracts import (
     RASTERIZE_WORKFLOW_SINGLE_ATTEMPT_TIMEOUT,
+    BumpStuckCounterInput,
     RasterizeRecordingInputs,
 )
 
 with wf.unsafe.imports_passed_through():
     from django.conf import settings
 
+from products.replay_vision.backend.core.constants import APPLY_SCANNER_WORKFLOW_NAME
+from products.replay_vision.backend.error_kinds import encode_error_reason
 from products.replay_vision.backend.models.replay_scanner import ScannerType
-from products.replay_vision.backend.temporal.activities import (
-    call_scanner_provider_activity,
-    cleanup_gemini_file_activity,
-    create_observation_activity,
-    embed_observation_activity,
-    emit_classifier_tags_activity,
-    emit_observation_event_activity,
-    emit_observation_signal_activity,
-    ensure_session_asset_activity,
-    fetch_session_events_activity,
+from products.replay_vision.backend.temporal.activities.bump_stuck_counter import bump_stuck_counter_activity
+from products.replay_vision.backend.temporal.activities.call_scanner_provider import call_scanner_provider_activity
+from products.replay_vision.backend.temporal.activities.cleanup_gemini_file import cleanup_gemini_file_activity
+from products.replay_vision.backend.temporal.activities.create_observation import create_observation_activity
+from products.replay_vision.backend.temporal.activities.observation_state import (
     mark_observation_failed_activity,
     mark_observation_ineligible_activity,
-    mark_observation_running_activity,
-    mark_observation_succeeded_activity,
-    upload_video_to_gemini_activity,
 )
-from products.replay_vision.backend.temporal.constants import APPLY_SCANNER_WORKFLOW_NAME
+from products.replay_vision.backend.temporal.activities.observation_steps import (
+    finalize_observation_activity,
+    prepare_observation_activity,
+)
+from products.replay_vision.backend.temporal.activities.upload_video_to_gemini import upload_video_to_gemini_activity
+from products.replay_vision.backend.temporal.constants import (
+    CREATE_OBSERVATION_TIMEOUT,
+    FINALIZE_OBSERVATION_SCHEDULE_TO_CLOSE,
+    FINALIZE_OBSERVATION_TIMEOUT,
+    STATE_ACTIVITY_RETRY,
+    STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
+)
 from products.replay_vision.backend.temporal.errors import (
     INELIGIBLE_SESSION_ERROR_TYPE,
     SCANNER_FAILURE_ERROR_TYPE,
@@ -53,8 +56,12 @@ from products.replay_vision.backend.temporal.errors import (
     IneligibleSessionKind,
     ScannerFailureError,
 )
-from products.replay_vision.backend.temporal.scanners.base import BaseScannerOutput
-from products.replay_vision.backend.temporal.scanners.classifier import ClassifierOutput
+from products.replay_vision.backend.temporal.media_types import (
+    MEDIA_WORKFLOW_EXECUTION_TIMEOUT,
+    MEDIA_WORKFLOW_NAME,
+    ObservationMediaInputs,
+    build_media_workflow_id,
+)
 from products.replay_vision.backend.temporal.types import (
     OBSERVATION_PHASE_INDEX,
     OBSERVATION_PHASE_ORDER,
@@ -63,33 +70,16 @@ from products.replay_vision.backend.temporal.types import (
     CleanupGeminiFileInputs,
     CreateObservationInputs,
     CreateObservationOutput,
-    EmbedObservationInputs,
-    EmitClassifierTagsInputs,
-    EmitObservationEventInputs,
-    EmitObservationSignalInputs,
-    EnsureSessionAssetInputs,
-    EnsureSessionAssetOutput,
-    FetchSessionEventsInputs,
+    FinalizeObservationInputs,
     MarkObservationFailedInputs,
     MarkObservationIneligibleInputs,
-    MarkObservationRunningInputs,
-    MarkObservationSucceededInputs,
     ObservationProgress,
+    PrepareObservationInputs,
+    PrepareObservationOutput,
     ScannerCallOutput,
-    ScannerResult,
     UploadedVideo,
     UploadVideoToGeminiInputs,
 )
-
-_STATE_ACTIVITY_RETRY = common.RetryPolicy(
-    initial_interval=dt.timedelta(seconds=1),
-    maximum_interval=dt.timedelta(seconds=10),
-    maximum_attempts=5,
-)
-
-# Bounds each state write's whole retry chain, backoff included, so the failure path provably fits inside
-# APPLY_SCANNER_EXECUTION_TIMEOUT (see the arithmetic on that constant).
-_STATE_ACTIVITY_SCHEDULE_TO_CLOSE = dt.timedelta(minutes=3)
 
 # Create's `ValueError` paths (scanner missing, user not in org) won't recover on retry, and the
 # re-raised `IntegrityError`s (FK / CHECK violations; the unique-violation case is handled inside
@@ -111,12 +101,6 @@ _FETCH_RETRY = common.RetryPolicy(
     maximum_attempts=6,
 )
 
-# A transient shared-DB slowdown can time this out; retry like the other state activities (the get-or-create makes sequential retries dedup-safe).
-_ENSURE_ASSET_RETRY = common.RetryPolicy(
-    initial_interval=dt.timedelta(seconds=1),
-    maximum_interval=dt.timedelta(seconds=10),
-    maximum_attempts=5,
-)
 
 # Deterministic failures opt out via ScannerFailureError's non_retryable flag; only transient kinds re-run.
 # Attempts land at ~0s/15s/75s so the third clears a per-minute provider quota window.
@@ -142,17 +126,6 @@ _PROVIDER_CALL_RETRY = common.RetryPolicy(
 # Cleanup is best-effort; the cleanup sweep handles persistent failures.
 _CLEANUP_RETRY = common.RetryPolicy(maximum_attempts=2)
 
-# Side-effects (embeddings, tag emission) — bounded retries on transient transport failures.
-_SIDE_EFFECT_RETRY = common.RetryPolicy(
-    initial_interval=dt.timedelta(seconds=1),
-    maximum_interval=dt.timedelta(seconds=10),
-    maximum_attempts=3,
-)
-
-
-def _has_embeddable_text(model_output: object) -> bool:
-    return isinstance(model_output, BaseScannerOutput) and model_output.embedding_document() is not None
-
 
 # Provider-facing activities whose Temporal timeout means "provider slow", not a PostHog bug.
 _PROVIDER_TIMEOUT_ACTIVITY_TYPES = frozenset(
@@ -160,8 +133,9 @@ _PROVIDER_TIMEOUT_ACTIVITY_TYPES = frozenset(
 )
 
 # The rasterizer sends its own `RasterizationError.code` as the ApplicationError type. This one means the recording
-# holds no renderable snapshots. It stays retryable over there (blocks can still be landing), so by the time it
-# surfaces here the render attempts are spent and the emptiness is a property of the recording, not of one attempt.
+# holds no renderable snapshots. It is retryable over there while nothing has loaded (blocks can still be landing) and
+# final when snapshots loaded but no window has a full snapshot, so either way the emptiness surfaces here as a property
+# of the recording, not of one attempt.
 _RASTERIZER_NO_SNAPSHOTS_TYPE = "NO_SNAPSHOTS"
 
 # The rasterizer refuses a recording whose snapshot blocks exceed its size cap, to keep an oversized render from
@@ -177,15 +151,15 @@ _RASTERIZER_INFRA_TRANSIENT_TYPES = frozenset(
 )
 
 
-def _activity_timeout_kind(e: BaseException) -> str | None:
+def _activity_timeout_kind(e: BaseException) -> FailureKind | None:
     """Map an activity start-to-close/heartbeat timeout onto whichever side ran out of time."""
     if not isinstance(e, ActivityError) or not isinstance(e.cause, TemporalTimeoutError):
         return None
     if e.activity_type in _PROVIDER_TIMEOUT_ACTIVITY_TYPES:
-        return FailureKind.PROVIDER_TRANSIENT.value
+        return FailureKind.PROVIDER_TRANSIENT
     # Every other activity here talks to our own dependencies (ClickHouse, Postgres, Redis, object storage). A
     # timeout against those is capacity, so it recovers on a retry; `internal_error` would send the user to support.
-    return FailureKind.INFRA_TRANSIENT.value
+    return FailureKind.INFRA_TRANSIENT
 
 
 def _failure_type(e: BaseException) -> str | None:
@@ -226,11 +200,6 @@ def _normalized_rasterizer_infra_message(code: str) -> str:
     return f"rasterizer could not reach a PostHog dependency ({code})"
 
 
-def _encode_reason(kind: str, message: str) -> str:
-    """`kind:message` — the frontend splits on the first colon to render the kind as a badge."""
-    return f"{kind}:{message}"
-
-
 def _rasterizer_workflow_id(inputs: ApplyScannerInputs) -> str:
     # Per-scanner child id so concurrent observations of the same session don't collide on WorkflowAlreadyStartedError.
     return f"replay-vision-rasterize-{inputs.team_id}-{inputs.session_id}-{inputs.scanner_id}"
@@ -248,6 +217,7 @@ class ApplyScannerWorkflow(PostHogWorkflow):
             "step": 0,
             "total_steps": len(OBSERVATION_PHASE_ORDER),
             "rasterizer_workflow_id": None,
+            "phase_started_at": None,
         }
 
     @wf.query
@@ -258,12 +228,14 @@ class ApplyScannerWorkflow(PostHogWorkflow):
     def _advance_phase(self, phase: str, rasterizer_workflow_id: str | None = None) -> None:
         self._progress["phase"] = phase
         self._progress["step"] = OBSERVATION_PHASE_INDEX[phase]
+        self._progress["phase_started_at"] = wf.now().timestamp()
         if rasterizer_workflow_id is not None:
             self._progress["rasterizer_workflow_id"] = rasterizer_workflow_id
 
     @wf.run
     async def run(self, inputs: ApplyScannerInputs) -> None:
         workflow_id = wf.info().workflow_id
+        self._progress["phase_started_at"] = wf.now().timestamp()
 
         create_result: CreateObservationOutput = await wf.execute_activity(
             create_observation_activity,
@@ -275,9 +247,10 @@ class ApplyScannerWorkflow(PostHogWorkflow):
                 triggered_by_user_id=inputs.triggered_by_user_id,
                 workflow_id=workflow_id,
                 backfill_id=inputs.backfill_id,
+                variant_sampling_rates=inputs.variant_sampling_rates,
             ),
-            start_to_close_timeout=dt.timedelta(seconds=30),
-            schedule_to_close_timeout=_STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
+            start_to_close_timeout=CREATE_OBSERVATION_TIMEOUT,
+            schedule_to_close_timeout=STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
             retry_policy=_CREATE_OBSERVATION_RETRY,
         )
         if not create_result.was_created or create_result.observation_id is None:
@@ -285,19 +258,34 @@ class ApplyScannerWorkflow(PostHogWorkflow):
 
         observation_id = create_result.observation_id
         scanner_type = create_result.scanner_type
+        # None means the create activity's recorded output predates this field, so this run started
+        # gated on the scanner type. Keep gating it that way rather than changing a run mid-flight.
+        watches_experiment = (
+            create_result.watches_experiment
+            if create_result.watches_experiment is not None
+            else scanner_type == ScannerType.EXPERIMENT
+        )
 
         uploaded: UploadedVideo | None = None
         try:
             # Inside the try so an exhausted retry still lands the row in FAILED instead of stranding it PENDING.
-            await wf.execute_activity(
-                mark_observation_running_activity,
-                MarkObservationRunningInputs(observation_id=observation_id),
-                start_to_close_timeout=dt.timedelta(seconds=30),
-                schedule_to_close_timeout=_STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
-                retry_policy=_STATE_ACTIVITY_RETRY,
-            )
             self._advance_phase("fetching")
-            asset_result = await self._fetch_and_ensure_asset(inputs, observation_id)
+            prepared: PrepareObservationOutput = await wf.execute_activity(
+                prepare_observation_activity,
+                PrepareObservationInputs(
+                    observation_id=observation_id,
+                    team_id=inputs.team_id,
+                    session_id=inputs.session_id,
+                    # Deterministic: the create activity recorded this, so a replay reads the
+                    # same answer. Gated on the scope, so a scan whose scanner is narrowed only
+                    # by the `scope` column still gets its variant attributed.
+                    resolve_experiment=watches_experiment,
+                ),
+                start_to_close_timeout=dt.timedelta(minutes=2),
+                schedule_to_close_timeout=dt.timedelta(minutes=5),
+                retry_policy=_FETCH_RETRY,
+            )
+            asset_result, experiment_resolution = prepared.asset, prepared.experiment_resolution
             self._advance_phase("rendering", rasterizer_workflow_id=_rasterizer_workflow_id(inputs))
             await self._run_rasterize_child(inputs, asset_result.asset_id)
             self._advance_phase("uploading")
@@ -316,13 +304,20 @@ class ApplyScannerWorkflow(PostHogWorkflow):
                 CallScannerProviderInputs(
                     team_id=inputs.team_id,
                     observation_id=observation_id,
+                    exported_asset_id=asset_result.asset_id,
                     file_uri=uploaded.file_uri,
                     mime_type=uploaded.mime_type,
-                    asset_id=uploaded.asset_id,
+                    experiment_variant=(
+                        experiment_resolution.experiment_variant if experiment_resolution is not None else None
+                    ),
+                    experiment_context=(
+                        experiment_resolution.experiment_context if experiment_resolution is not None else None
+                    ),
                 ),
                 # Multi-turn tool conversation (video + on-demand event lookups) needs more headroom than a single
-                # call, and must cover both mission passes: a second pass that overruns would surface as a Temporal
-                # timeout labeled provider_transient when the real problem is the scanner's prompt.
+                # call, and must cover both mission passes: a pass that
+                # overruns would surface as a Temporal timeout labeled provider_transient when the real problem is
+                # the scanner's prompt.
                 start_to_close_timeout=dt.timedelta(minutes=20),
                 # Bounds the whole retry chain, so slow attempts can't overrun the workflow's own timeout.
                 schedule_to_close_timeout=dt.timedelta(minutes=25),
@@ -330,51 +325,26 @@ class ApplyScannerWorkflow(PostHogWorkflow):
                 retry_policy=_PROVIDER_CALL_RETRY,
             )
             self._advance_phase("finalizing")
-            signals_count = 0
-            if call_output.signals:
-                # The activity fails soft (returns 0 on any error), so there's nothing to retry. The local
-                # catch covers Temporal-level failures (timeout, worker loss) — emission is advisory and
-                # must never demote an otherwise-successful observation to FAILED.
-                try:
-                    signals_count = await wf.execute_activity(
-                        emit_observation_signal_activity,
-                        EmitObservationSignalInputs(
-                            team_id=inputs.team_id,
-                            observation_id=observation_id,
-                            exported_asset_id=asset_result.asset_id,
-                            signals=call_output.signals,
-                        ),
-                        # 30s truncated the tail on a slow facade and recorded signals_count=0; retries are
-                        # safe because each finding carries a deterministic idempotency key.
-                        start_to_close_timeout=dt.timedelta(minutes=2),
-                        heartbeat_timeout=dt.timedelta(seconds=30),
-                        retry_policy=common.RetryPolicy(maximum_attempts=3),
-                    )
-                except Exception:
-                    wf.logger.exception("Signal emission activity failed for observation %s", observation_id)
-            # Persist the billed result first — everything past this point is fail-soft delivery.
             await wf.execute_activity(
-                mark_observation_succeeded_activity,
-                MarkObservationSucceededInputs(
+                finalize_observation_activity,
+                FinalizeObservationInputs(
+                    team_id=inputs.team_id,
+                    session_id=inputs.session_id,
+                    scanner_id=inputs.scanner_id,
                     observation_id=observation_id,
                     scanner_type=scanner_type,
-                    scanner_result=ScannerResult(model_output=call_output.model_output, signals_count=signals_count),
+                    exported_asset_id=asset_result.asset_id,
+                    call_output=call_output,
+                    experiment_resolution=experiment_resolution,
+                    gemini_file_name=uploaded.gemini_file_name,
                 ),
-                start_to_close_timeout=dt.timedelta(seconds=30),
-                schedule_to_close_timeout=_STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
-                retry_policy=_STATE_ACTIVITY_RETRY,
+                start_to_close_timeout=FINALIZE_OBSERVATION_TIMEOUT,
+                schedule_to_close_timeout=FINALIZE_OBSERVATION_SCHEDULE_TO_CLOSE,
+                retry_policy=STATE_ACTIVITY_RETRY,
             )
-            try:
-                await wf.execute_activity(
-                    emit_observation_event_activity,
-                    EmitObservationEventInputs(observation_id=observation_id, model_output=call_output.model_output),
-                    start_to_close_timeout=dt.timedelta(seconds=30),
-                    schedule_to_close_timeout=_STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
-                    retry_policy=_STATE_ACTIVITY_RETRY,
-                )
-            except Exception:
-                wf.logger.exception("Event emission failed for succeeded observation %s", observation_id)
-            await self._apply_scanner_side_effects(inputs, observation_id, call_output.model_output)
+            # The finalize activity deleted the Gemini file once the result was persisted.
+            uploaded = None
+            await self._render_media(inputs, observation_id, asset_result.asset_id, call_output)
         except Exception as e:
             ineligible_kind = _extract_kind_for_type(e, INELIGIBLE_SESSION_ERROR_TYPE)
             if ineligible_kind is not None:
@@ -383,7 +353,7 @@ class ApplyScannerWorkflow(PostHogWorkflow):
                 failure_kind = (
                     _extract_kind_for_type(e, SCANNER_FAILURE_ERROR_TYPE)
                     or _activity_timeout_kind(e)
-                    or FailureKind.INTERNAL_ERROR.value
+                    or FailureKind.INTERNAL_ERROR
                 )
                 await self._mark_failed(observation_id, scanner_type, failure_kind, _root_cause_message(e))
             raise
@@ -399,31 +369,6 @@ class ApplyScannerWorkflow(PostHogWorkflow):
                     )
                 except Exception:
                     pass
-
-    async def _fetch_and_ensure_asset(
-        self, inputs: ApplyScannerInputs, observation_id: UUID
-    ) -> EnsureSessionAssetOutput:
-        fetch_task = wf.execute_activity(
-            fetch_session_events_activity,
-            FetchSessionEventsInputs(
-                observation_id=observation_id,
-                team_id=inputs.team_id,
-                session_id=inputs.session_id,
-            ),
-            start_to_close_timeout=dt.timedelta(minutes=2),
-            # Bounds the whole retry chain: six 2m attempts with backoff would otherwise stretch past 13m.
-            schedule_to_close_timeout=dt.timedelta(minutes=5),
-            retry_policy=_FETCH_RETRY,
-        )
-        asset_task = wf.execute_activity(
-            ensure_session_asset_activity,
-            EnsureSessionAssetInputs(team_id=inputs.team_id, session_id=inputs.session_id),
-            start_to_close_timeout=dt.timedelta(seconds=30),
-            schedule_to_close_timeout=_STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
-            retry_policy=_ENSURE_ASSET_RETRY,
-        )
-        _, asset_result = await asyncio.gather(fetch_task, asset_task)
-        return asset_result
 
     async def _run_rasterize_child(self, inputs: ApplyScannerInputs, asset_id: int) -> None:
         try:
@@ -450,12 +395,7 @@ class ApplyScannerWorkflow(PostHogWorkflow):
                 # "nothing to analyze" as a session with no events, which we already gate as ineligible, so calling
                 # it a failure would point the user at support over a recording that can never produce a video.
                 raise IneligibleSessionError(_root_cause_message(e), kind=IneligibleSessionKind.NO_SNAPSHOTS) from e
-            # An in-flight history from before this branch existed already scheduled the failed-mark for an
-            # oversized recording. `patched` makes those histories skip this branch and keep the old path, so
-            # switching them to the ineligible-mark on replay cannot raise a non-determinism error.
-            if _failure_type(e) == _RASTERIZER_TOO_LARGE_TYPE and wf.patched(
-                "replay-vision-too-large-ineligible-2026-08"
-            ):
+            if _failure_type(e) == _RASTERIZER_TOO_LARGE_TYPE:
                 # Gate as ineligible, not failed, so the user reads "too large" instead of a "known issue" retry prompt.
                 raise IneligibleSessionError(_root_cause_message(e), kind=IneligibleSessionKind.TOO_LARGE) from e
             rasterizer_type = _failure_type(e)
@@ -481,18 +421,17 @@ class ApplyScannerWorkflow(PostHogWorkflow):
                 ) from None
             # Direct cause only: a nested activity timeout inside the child already bumped the
             # counter there, and matching it here would double-count one run.
-            if (
-                isinstance(e, ChildWorkflowError)
-                and isinstance(e.cause, TemporalTimeoutError)
-                and wf.patched("bump-stuck-on-rasterize-timeout-2026-08")
-            ):
+            if isinstance(e, ChildWorkflowError) and isinstance(e.cause, TemporalTimeoutError):
                 # The single-attempt execution_timeout terminates the child before its own final-attempt
                 # bump can run, so a render that rode out the whole budget would never reach the
                 # quarantine threshold. Bump from here instead; the child's own bump covers every
                 # failure that surfaces as an exception.
                 try:
+                    # Histories from before the move scheduled session_replay's activity under its own name.
                     await wf.execute_activity(
-                        bump_stuck_counter_activity,
+                        bump_stuck_counter_activity
+                        if wf.patched("replay-vision-own-stuck-counter-activity-2026-12")
+                        else "bump_stuck_counter_activity",
                         BumpStuckCounterInput(team_id=inputs.team_id, session_id=inputs.session_id),
                         start_to_close_timeout=dt.timedelta(seconds=10),
                         retry_policy=common.RetryPolicy(maximum_attempts=2),
@@ -502,17 +441,52 @@ class ApplyScannerWorkflow(PostHogWorkflow):
             # Re-classify the rasterizer's failure so the user sees a rasterizer label, not a generic "internal error".
             raise ScannerFailureError(_root_cause_message(e), kind=FailureKind.RASTERIZATION_FAILED) from e
 
+    async def _render_media(
+        self,
+        inputs: ApplyScannerInputs,
+        observation_id: UUID,
+        analysis_asset_id: int,
+        call_output: ScannerCallOutput,
+    ) -> None:
+        """Render the observation's thumbnail. Fail-soft: a missing poster must never fail a paid-for scan."""
+        try:
+            # Started, not awaited: the poster is delivery, and the scan has no reason to hold a workflow
+            # slot open while one frame is cut. ABANDON keeps the child alive past the parent's close.
+            await wf.start_child_workflow(
+                MEDIA_WORKFLOW_NAME,
+                ObservationMediaInputs(
+                    team_id=inputs.team_id,
+                    observation_id=observation_id,
+                    session_id=inputs.session_id,
+                    analysis_asset_id=analysis_asset_id,
+                    signal_video_times=call_output.signal_video_spans,
+                    thumbnail_video_s=call_output.thumbnail_video_s,
+                ),
+                id=build_media_workflow_id(observation_id),
+                task_queue=settings.REPLAY_VISION_TASK_QUEUE,
+                # A retried observation reuses its id, so the render it supersedes must not block this one once
+                # it has closed, whatever it closed as. A run still open keeps the id and this start fails, which
+                # is what we want: that run is already rendering this observation.
+                id_reuse_policy=WorkflowIDReusePolicy.ALLOW_DUPLICATE,
+                parent_close_policy=ParentClosePolicy.ABANDON,
+                # The execution timeout spans every attempt and the thumbnail's own retries fill it, so a second run has no time left.
+                retry_policy=common.RetryPolicy(maximum_attempts=1),
+                execution_timeout=MEDIA_WORKFLOW_EXECUTION_TIMEOUT,
+            )
+        except Exception:
+            wf.logger.exception("Media rendering could not be started for observation %s", observation_id)
+
     async def _mark_failed(self, observation_id: UUID, scanner_type: ScannerType, kind: str, message: str) -> None:
         await wf.execute_activity(
             mark_observation_failed_activity,
             MarkObservationFailedInputs(
                 observation_id=observation_id,
                 scanner_type=scanner_type,
-                error_reason=_encode_reason(kind, message),
+                error_reason=encode_error_reason(kind, message),
             ),
             start_to_close_timeout=dt.timedelta(seconds=30),
-            schedule_to_close_timeout=_STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
-            retry_policy=_STATE_ACTIVITY_RETRY,
+            schedule_to_close_timeout=STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
+            retry_policy=STATE_ACTIVITY_RETRY,
         )
 
     async def _mark_ineligible(self, observation_id: UUID, scanner_type: ScannerType, kind: str, message: str) -> None:
@@ -521,59 +495,9 @@ class ApplyScannerWorkflow(PostHogWorkflow):
             MarkObservationIneligibleInputs(
                 observation_id=observation_id,
                 scanner_type=scanner_type,
-                error_reason=_encode_reason(kind, message),
+                error_reason=encode_error_reason(kind, message),
             ),
             start_to_close_timeout=dt.timedelta(seconds=30),
-            schedule_to_close_timeout=_STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
-            retry_policy=_STATE_ACTIVITY_RETRY,
+            schedule_to_close_timeout=STATE_ACTIVITY_SCHEDULE_TO_CLOSE,
+            retry_policy=STATE_ACTIVITY_RETRY,
         )
-
-    async def _apply_scanner_side_effects(
-        self,
-        inputs: ApplyScannerInputs,
-        observation_id: UUID,
-        model_output: object,
-    ) -> None:
-        """Dispatch scanner-type-specific side-effects after the observation is marked succeeded.
-
-        Each fails soft — the result is already persisted, and one effect's outage must not abort the rest.
-
-        Dispatch changes here are deliberately NOT gated behind `workflow.patched()`: runs are short (≤1h
-        timeout), so a deploy strands at most the handful of in-flight runs past this step, which the reaper
-        then fails as re-runnable — accepted over carrying permanent patch gates.
-        """
-        # Embed the observation's explanation text (reasoning, or the summary) for natural-language search.
-        if _has_embeddable_text(model_output):
-            try:
-                await wf.execute_activity(
-                    embed_observation_activity,
-                    EmbedObservationInputs(
-                        team_id=inputs.team_id,
-                        session_id=inputs.session_id,
-                        observation_id=observation_id,
-                        scanner_id=inputs.scanner_id,
-                        model_output=model_output,
-                    ),
-                    start_to_close_timeout=dt.timedelta(seconds=30),
-                    schedule_to_close_timeout=dt.timedelta(minutes=2),
-                    retry_policy=_SIDE_EFFECT_RETRY,
-                )
-            except Exception:
-                wf.logger.exception("Embedding emission failed for succeeded observation %s", observation_id)
-        # Classifiers additionally fan their tags out onto the recording.
-        if isinstance(model_output, ClassifierOutput):
-            try:
-                await wf.execute_activity(
-                    emit_classifier_tags_activity,
-                    EmitClassifierTagsInputs(
-                        team_id=inputs.team_id,
-                        session_id=inputs.session_id,
-                        observation_id=observation_id,
-                        classifier_output=model_output,
-                    ),
-                    start_to_close_timeout=dt.timedelta(seconds=30),
-                    schedule_to_close_timeout=dt.timedelta(minutes=2),
-                    retry_policy=_SIDE_EFFECT_RETRY,
-                )
-            except Exception:
-                wf.logger.exception("Classifier tag emission failed for succeeded observation %s", observation_id)

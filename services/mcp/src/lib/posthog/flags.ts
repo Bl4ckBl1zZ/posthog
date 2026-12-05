@@ -19,26 +19,47 @@ export async function isFeatureFlagEnabled(flagKey: string, distinctId: string, 
 /** Raw value from posthog-node for a single flag — `true`/`false` for boolean flags, a variant string for multivariate. */
 export type FlagValue = boolean | string | undefined
 
-/** Shape returned by {@link evaluateFeatureFlags} and threaded through the tool-filtering and instructions layers. */
 export type EvaluatedFlags = Record<string, FlagValue>
+
+export type FlagEvaluation = {
+    flags: EvaluatedFlags
+    payloads: Record<string, unknown>
+    reportExposure?: (flagKey: string) => void
+}
 
 export async function evaluateFeatureFlags(
     flagKeys: string[],
     distinctId: string,
     groups?: FlagGroups
-): Promise<EvaluatedFlags> {
+): Promise<FlagEvaluation> {
     if (flagKeys.length === 0) {
-        return {}
+        return { flags: {}, payloads: {} }
     }
 
     const client = getPostHogClient()
     const hasGroups = groups && Object.keys(groups).length > 0
-    const allFlags = await client.getAllFlags(distinctId, { flagKeys, ...(hasGroups ? { groups } : {}) })
-    const result: EvaluatedFlags = {}
+    const snapshot = await client.evaluateFlags(distinctId, {
+        flagKeys,
+        ...(hasGroups ? { groups } : {}),
+    })
+    const flags: EvaluatedFlags = {}
+    const payloads: Record<string, unknown> = {}
     for (const key of flagKeys) {
-        result[key] = allFlags[key] as FlagValue
+        const value = snapshot.getFlag(key, { sendFeatureFlagEvents: false })
+        flags[key] = value
+        const payload = snapshot.getFlagPayload(key)
+        const hasPayload = payload !== undefined && payload !== null && payload !== ''
+        if (value !== undefined && value !== false && hasPayload) {
+            payloads[key] = payload
+        }
     }
-    return result
+    return {
+        flags,
+        payloads,
+        reportExposure: (flagKey) => {
+            snapshot.getFlag(flagKey, { sendFeatureFlagEvents: true })
+        },
+    }
 }
 
 // Env var (or Cloudflare var) holding a JSON object of flag overrides, e.g.

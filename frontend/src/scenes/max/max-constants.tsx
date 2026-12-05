@@ -22,6 +22,7 @@ import { isObject } from 'lib/utils/guards'
 import { Scene } from 'scenes/sceneTypes'
 
 import { iconForType } from '~/layout/panel-layout/ProjectTree/defaultTree'
+import { insightsModel } from '~/models/insightsModel'
 import {
     AgentMode,
     AssistantTool,
@@ -29,7 +30,7 @@ import {
     AssistantToolCallMessage,
     TaskExecutionStatus,
 } from '~/queries/schema/schema-assistant-messages'
-import { RecordingUniversalFilters } from '~/types'
+import { InsightShortId, RecordingUniversalFilters } from '~/types'
 
 export interface EnhancedToolCall extends AssistantToolCall {
     status: TaskExecutionStatus
@@ -41,6 +42,24 @@ export interface EnhancedToolCall extends AssistantToolCall {
 
 export interface DisplayFormatterContext {
     registeredToolMap: Record<string, ToolRegistration>
+}
+
+/**
+ * Longest message the server accepts. Mirrors `MAX_MESSAGE_CONTENT_LENGTH` in ee/api/conversation.py;
+ * keep the two in sync. Anything longer comes back as a 400 on the `content` field.
+ */
+export const MAX_MESSAGE_LENGTH = 40000
+
+/** Shown when a message is over `MAX_MESSAGE_LENGTH`, both before sending and if the server rejects it. */
+export const MESSAGE_TOO_LONG = `Your message is too long. Shorten it to ${MAX_MESSAGE_LENGTH.toLocaleString()} characters or fewer.`
+
+/**
+ * Counts the way the server's `CharField` does: it trims whitespace, then measures Unicode code
+ * points (Python `len`), not UTF-16 units. Emoji are one code point each but two UTF-16 units, so
+ * `String.length` would reject messages the server accepts.
+ */
+export function messageLength(content: string): number {
+    return Array.from(content.trim()).length
 }
 
 /** Static tool definition for display purposes. */
@@ -64,6 +83,7 @@ export interface ToolDefinition<N extends string = string> {
         toolCall: EnhancedToolCall,
         { registeredToolMap }: DisplayFormatterContext
     ) => string | [text: string, widgetDef: RecordingsWidgetDef | ReplayVisionScanWidgetDef | null]
+    onResult?: (result: any) => void
     /**
      * If only available in a specific product, specify it here.
      * We're using Scene instead of ProductKey, because that's more flexible (specifically for SQL editor there
@@ -86,7 +106,7 @@ export interface ToolDefinition<N extends string = string> {
 }
 
 /** Active instance of a tool. */
-export interface ToolRegistration extends Pick<ToolDefinition, 'name' | 'description'> {
+export interface ToolRegistration extends Partial<Pick<ToolDefinition, 'name' | 'description'>> {
     /** A unique identifier for the tool */
     identifier: keyof typeof TOOL_DEFINITIONS
     /**
@@ -187,8 +207,9 @@ const OUTCOMES_THAT_MINT_AN_OBSERVATION = ['started', 'already_running', 'alread
  */
 function replayVisionScanWidgetDef(toolCall: EnhancedToolCall): ReplayVisionScanWidgetDef | null {
     const payload = toolCall.result?.ui_payload?.scan_replay_vision_sessions
-    const scanId = typeof payload?.scan_id === 'string' ? payload.scan_id : null
-    if (!scanId || !Array.isArray(payload?.results)) {
+    // Older payloads carry only `scan_id`, which named the scanner before it named the scan request.
+    const scanId = payload?.scanner_id ?? payload?.scan_id
+    if (typeof scanId !== 'string' || !Array.isArray(payload?.results)) {
         return null
     }
     const results = payload.results as { session_id?: unknown; scan_outcome?: unknown }[]
@@ -574,7 +595,15 @@ export const TOOL_DEFINITIONS: Record<AssistantTool, ToolDefinition> = {
         icon: iconForType('product_analytics'),
         product: Scene.Insight,
         modes: [AgentMode.ProductAnalytics],
+        onResult: (result) => {
+            if (result?.saved_insight?.short_id) {
+                insightsModel.actions.insightSaved(result.saved_insight.short_id as InsightShortId)
+            }
+        },
         displayFormatter: (toolCall, { registeredToolMap }) => {
+            if (toolCall.args?.insight_id) {
+                return toolCall.status === 'completed' ? 'Updated insight' : 'Updating insight...'
+            }
             const isEditing = registeredToolMap.create_insight
             if (isEditing) {
                 return toolCall.status === 'completed'
@@ -612,34 +641,6 @@ export const TOOL_DEFINITIONS: Record<AssistantTool, ToolDefinition> = {
                 return ['Filtered recordings', widgetDef]
             }
             return ['Filtering recordings...', widgetDef]
-        },
-    },
-    analyze_user_interviews: {
-        name: 'Analyze user interviews',
-        description: 'Analyze user interviews, summarizing pages of feedback, and extracting learnings',
-        product: Scene.UserInterviews,
-        flag: FEATURE_FLAGS.USER_INTERVIEWS,
-        icon: iconForType('user_interview'),
-        modes: [AgentMode.UserInterview],
-        displayFormatter: (toolCall) => {
-            if (toolCall.status === 'completed') {
-                return 'Analyzed user interviews'
-            }
-            return 'Analyzing user interviews...'
-        },
-    },
-    create_user_interview_topic: {
-        name: 'Set up user interviews',
-        description: 'Set up user interviews — plan a research topic, target participants, and draft questions',
-        product: Scene.UserInterviews,
-        flag: FEATURE_FLAGS.USER_INTERVIEWS,
-        icon: iconForType('user_interview'),
-        modes: [AgentMode.UserInterview],
-        displayFormatter: (toolCall) => {
-            if (toolCall.status === 'completed') {
-                return 'Created interview topic'
-            }
-            return 'Setting up interview topic...'
         },
     },
     create_hog_function_filters: {
@@ -740,7 +741,11 @@ export const TOOL_DEFINITIONS: Record<AssistantTool, ToolDefinition> = {
         modes: [AgentMode.ErrorTracking],
         displayFormatter: (toolCall) => {
             if (toolCall.status === 'completed') {
-                return 'Found issues'
+                const issues = toolCall.result?.ui_payload?.search_error_tracking_issues?.issues
+                if (!Array.isArray(issues)) {
+                    return 'Searched issues'
+                }
+                return issues.length > 0 ? 'Found issues' : 'No issues found'
             }
             return 'Searching issues...'
         },
@@ -771,16 +776,16 @@ export const TOOL_DEFINITIONS: Record<AssistantTool, ToolDefinition> = {
             return 'Summarizing experiment results...'
         },
     },
-    summarize_replay_vision_summaries: {
-        name: 'Summarize session summaries',
-        description: 'Summarize session summaries across a Replay Vision summarizer scanner',
+    compare_replay_vision_variants: {
+        name: 'Compare experiment variants',
+        description: 'Compare experiment variants: what an experiment scanner found in each variant',
         icon: iconForType('session_replay'),
         modes: [AgentMode.SessionReplay],
         displayFormatter: (toolCall) => {
             if (toolCall.status === 'completed') {
-                return 'Summarized session summaries'
+                return 'Compared experiment variants'
             }
-            return 'Summarizing session summaries...'
+            return 'Comparing experiment variants...'
         },
     },
     draft_replay_vision_scanner_prompt: {
@@ -817,6 +822,18 @@ export const TOOL_DEFINITIONS: Record<AssistantTool, ToolDefinition> = {
                 return 'Starting scans...'
             }
             return ['Scanned recordings', replayVisionScanWidgetDef(toolCall)]
+        },
+    },
+    get_replay_vision_scan_results: {
+        name: 'Read scan results',
+        description: 'Read scan results for each recording in a Replay Vision scan, failures included',
+        icon: iconForType('session_replay'),
+        modes: [AgentMode.SessionReplay],
+        displayFormatter: (toolCall) => {
+            if (toolCall.status === 'completed') {
+                return 'Read the scan results'
+            }
+            return 'Reading the scan results...'
         },
     },
     retry_replay_vision_observation: {
@@ -915,6 +932,18 @@ export const TOOL_DEFINITIONS: Record<AssistantTool, ToolDefinition> = {
             return 'Rate a result...'
         },
     },
+    get_replay_vision_observation_stats: {
+        name: 'Count observations',
+        description: "Count observations: a scanner's exact total and its breakdown by status and result",
+        icon: iconForType('session_replay'),
+        modes: [AgentMode.SessionReplay],
+        displayFormatter: (toolCall) => {
+            if (toolCall.status === 'completed') {
+                return 'Counted observations'
+            }
+            return 'Counting observations...'
+        },
+    },
     analyze_replay_vision_impact: {
         name: 'Measure impact',
         description: "Measure impact: how many sessions and people a scanner's findings affected",
@@ -925,18 +954,6 @@ export const TOOL_DEFINITIONS: Record<AssistantTool, ToolDefinition> = {
                 return 'Measure impact'
             }
             return 'Measure impact...'
-        },
-    },
-    suggest_replay_vision_tags: {
-        name: 'Suggest categories',
-        description: 'Suggest categories for a classifier, grounded in what it has seen',
-        icon: iconForType('session_replay'),
-        modes: [AgentMode.SessionReplay],
-        displayFormatter: (toolCall) => {
-            if (toolCall.status === 'completed') {
-                return 'Suggest categories'
-            }
-            return 'Suggest categories...'
         },
     },
     create_survey: {
@@ -1540,13 +1557,6 @@ export const MODE_DEFINITIONS: Record<
             Scene.AIObservabilityPlayground,
             Scene.AIObservabilityUsers,
         ]),
-    },
-    [AgentMode.UserInterview]: {
-        name: 'User interviews',
-        description: 'Sets up live AI voice interviews and analyzes interview transcripts.',
-        icon: iconForType('user_interview'),
-        scenes: new Set([Scene.UserInterviews, Scene.UserInterview, Scene.UserInterviewResponse]),
-        flag: 'USER_INTERVIEWS',
     },
     [AgentMode.CustomerAnalytics]: {
         name: 'Customer analytics',

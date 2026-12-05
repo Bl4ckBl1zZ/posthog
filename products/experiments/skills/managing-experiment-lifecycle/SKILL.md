@@ -1,6 +1,8 @@
 ---
 name: managing-experiment-lifecycle
-description: "Guides experiment state transitions: launching, pausing, resuming, freezing/unfreezing exposure, ending, shipping variants, archiving, resetting, duplicating, and copying to another project. Covers preconditions, implications for variant assignment and analysis, and the decision framework for when to use each action.\nTRIGGER when: user asks to launch, pause, resume, end, ship, archive, reset, duplicate, or copy an experiment to another project, or to freeze/unfreeze exposure (stop enrolling new users while metrics keep flowing, or reopen enrollment).\nDO NOT TRIGGER when: user is creating an experiment (use creating-experiments), configuring rollout (use configuring-experiment-rollout), or setting up metrics (use configuring-experiment-analytics)."
+metadata:
+  audience: customer
+description: "Guides experiment state transitions: launching, pausing, resuming, freezing/unfreezing exposure, ending, shipping variants, archiving, resetting, duplicating, copying to another project, and migrating a legacy experiment to the new experiments engine. Covers preconditions, implications for variant assignment and analysis, and the decision framework for when to use each action.\nTRIGGER when: user asks to launch, pause, resume, end, ship, archive, reset, duplicate, or copy an experiment to another project, to freeze/unfreeze exposure (stop enrolling new users while metrics keep flowing, or reopen enrollment), or to migrate, convert, move or upgrade a legacy experiment to the new engine or the new metric format.\nDO NOT TRIGGER when: user is creating an experiment (use creating-experiments), configuring rollout (use configuring-experiment-rollout), or setting up metrics (use configuring-experiment-analytics)."
 ---
 
 # Managing experiment lifecycle
@@ -36,6 +38,7 @@ Transitions draft → running. Activates the feature flag and sets `start_date`.
 
 - **Preconditions**: must be in draft, flag needs 2-20 multivariate variants (no specific key required; the baseline defaults to "control" when present, else the first variant)
 - **Pre-launch checklist**: has at least one metric? Variants correct? Flag implemented in code?
+- **Findings at launch**: the result can start with `pre_launch_health`, the findings of the draft's configuration checks, read just before the launch. A finding does not stop the launch. Tell the user each finding and its fix. A fix that says what to do before the launch is now a step to take on the running experiment. If that step changes the feature flag, tell the user to also move the experiment's start date to after the change, because users exposed before it can switch variants. Some of these checks run only on a draft, so `experiment-health-get` on the running experiment does not return those findings again.
 - **Variants**: users start being bucketed into variants based on the configured split
 - **Analysis**: data collection begins from `start_date`
 
@@ -45,7 +48,7 @@ One optional item worth a single mention at launch, when the change is user-faci
 short survey, shown when users finish the experimented flow (e.g. triggered by the form's submit event),
 collects qualitative feedback (a rating, an optional comment) alongside the metrics, from day one. Offer it once as setup advice, drop it if declined, and
 never let it delay the launch. Do **not** raise it at end or ship-variant time — there it reads as a gate
-on rolling out. → See [`references/qualitative-feedback.md`](../diagnosing-experiment-results/references/qualitative-feedback.md) in [[diagnosing-experiment-results]]
+on rolling out. → See [`references/qualitative-feedback.md`](../diagnosing-experiment-health/references/qualitative-feedback.md) in [[diagnosing-experiment-health]]
 
 ### Pause (`experiment-pause`)
 
@@ -205,6 +208,29 @@ Copies an experiment into a **different project in the same organization** as a 
 **Confirm the source experiment and target project by name before calling** — this writes into a project the user
 isn't looking at. The returned experiment (and its id) belongs to the target project.
 
+### Migrate to the new engine (`experiment-migrate`)
+
+Moves a legacy experiment (`is_legacy: true`, metrics of kind `ExperimentTrendsQuery` or `ExperimentFunnelsQuery`) onto the new experiments engine.
+
+Never hand-roll this.
+Creating a new experiment and copying the metrics over produces a second feature flag, so the new experiment starts with no exposures and no data.
+`experiment-migrate` reuses the original flag, so the migrated experiment keeps its audience from the first minute.
+
+- **Preconditions**: the experiment must be legacy. A 400 says it is already on the new engine.
+- **What happens**: a new experiment is created with the same configuration and the metrics converted to the new format. The legacy one is left untouched, so the project ends up with two experiments on one feature flag. Legacy experiments no longer show results, so migrating is the only way to get results for one.
+- **Legacy shared metrics**: converted in the same call. Each gets a new shared metric that the migrated experiment links to.
+- **Variants**: unchanged — the flag is shared, so users keep the variant they have.
+- **Analysis**: the migrated experiment reads the same exposures. Results are computed by the new engine, so numbers can differ from what the legacy view used to show.
+
+**Tell the user there will be two experiments before you call it**, and link both afterwards.
+Calling it again returns the experiment the first call created, so a retry is safe.
+
+No request body.
+
+A legacy experiment also refuses most edits: `experiment-update` returns 400 for anything but name, description and end_date.
+Those three still work on the legacy experiment, so edit it directly and do not migrate for them.
+Migrate only when the user asks for it, wants results for the experiment, or requests a change to a field the guard blocks. Apply that change to the migrated experiment.
+
 ## Decision framework
 
 | Situation                                          | Action                   | Tool                           |
@@ -220,6 +246,7 @@ isn't looking at. The returned experiment (and its id) belongs to the target pro
 | Need to start over with same config                | Reset to draft           | `experiment-reset`             |
 | Want a similar experiment with a fresh start       | Duplicate                | `experiment-duplicate`         |
 | Want the same experiment in a different project    | Copy to another project  | `experiment-copy-to-project`   |
+| Experiment is legacy and needs the new engine      | Migrate                  | `experiment-migrate`           |
 
 ## Resolving experiments
 
@@ -229,24 +256,25 @@ All lifecycle actions require an experiment ID. If you don't have one, load the
 
 ## Error handling
 
-| Error message                                                     | Meaning                              |
-| ----------------------------------------------------------------- | ------------------------------------ |
-| "Experiment has already been launched."                           | Can't launch a non-draft experiment  |
-| "Experiment has not been launched yet."                           | Can't end/pause/ship a draft         |
-| "Experiment has already ended."                                   | Can't end/pause a stopped experiment |
-| "Experiment is already paused."                                   | Use resume instead                   |
-| "Experiment is not paused."                                       | It's already active                  |
-| "Experiment is already in draft state."                           | Nothing to reset                     |
-| "Experiment is already archived."                                 | Already done                         |
-| "Experiment exposure is already frozen."                          | Nothing to freeze                    |
-| "Experiment exposure is not frozen."                              | Nothing to unfreeze                  |
-| "Cannot freeze a paused experiment. Resume it first."             | Resume, then freeze                  |
-| "Group-aggregated experiments cannot have their exposure frozen." | Structural limitation — don't retry  |
+| Error message                                                     | Meaning                                 |
+| ----------------------------------------------------------------- | --------------------------------------- |
+| "Experiment has already been launched."                           | Can't launch a non-draft experiment     |
+| "Experiment has not been launched yet."                           | Can't end/pause/ship a draft            |
+| "Experiment has already ended."                                   | Can't end/pause a stopped experiment    |
+| "Experiment is already paused."                                   | Use resume instead                      |
+| "Experiment is not paused."                                       | It's already active                     |
+| "Experiment is already in draft state."                           | Nothing to reset                        |
+| "Experiment is already archived."                                 | Already done                            |
+| "Experiment exposure is already frozen."                          | Nothing to freeze                       |
+| "Experiment exposure is not frozen."                              | Nothing to unfreeze                     |
+| "Cannot freeze a paused experiment. Resume it first."             | Resume, then freeze                     |
+| "Group-aggregated experiments cannot have their exposure frozen." | Structural limitation — don't retry     |
+| "This experiment uses legacy metric formats..."                   | Migrate it first — `experiment-migrate` |
 
 When you get a 400, explain the situation to the user rather than retrying.
 
 ## Related skills
 
 - **`creating-experiments`** — create the next experiment from scratch
-- **`diagnosing-experiment-results`** — sanity-check results before a ship or end decision
+- **`diagnosing-experiment-health`** — sanity-check results before a ship or end decision
 - **`configuring-experiment-rollout`** — split and rollout changes, which are config edits rather than lifecycle operations

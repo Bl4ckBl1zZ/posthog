@@ -56,9 +56,13 @@ const AutocompleteTrigger = React.forwardRef<HTMLButtonElement, AutocompletePrim
 )
 AutocompleteTrigger.displayName = 'AutocompleteTrigger'
 
-function AutocompleteClear({ className, ...props }: AutocompletePrimitive.Clear.Props): React.ReactElement {
+const AutocompleteClear = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Clear>,
+    AutocompletePrimitive.Clear.Props
+>(function AutocompleteClear({ className, ...props }, ref) {
     return (
         <AutocompletePrimitive.Clear
+            ref={ref}
             data-slot="autocomplete-clear"
             render={<InputGroupButton size="icon-xs" />}
             className={cn(className)}
@@ -67,36 +71,44 @@ function AutocompleteClear({ className, ...props }: AutocompletePrimitive.Clear.
             <XIcon className="pointer-events-none" />
         </AutocompletePrimitive.Clear>
     )
-}
+})
 
-function AutocompleteInput({
-    className,
-    children,
-    disabled = false,
-    showSearchIcon = true,
-    showClear = false,
-    ...props
-}: AutocompletePrimitive.Input.Props & {
-    /** Render the leading search icon (default true). */
-    showSearchIcon?: boolean
-    /** Render the trailing clear button (default false). */
-    showClear?: boolean
-}): React.ReactElement {
+const AutocompleteInput = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Input>,
+    AutocompletePrimitive.Input.Props & {
+        /** Render the leading search icon (default true). */
+        showSearchIcon?: boolean
+        /** Render the trailing clear button (default false). */
+        showClear?: boolean
+        /**
+         * Inside a dialog the input reads as the dialog's search header by default. Pass `field` for a form
+         * field whose list opens in its own popup, so it keeps the look of the dialog's other inputs.
+         */
+        surface?: 'header' | 'field'
+    }
+>(function AutocompleteInput(
+    {
+        className,
+        children,
+        disabled = false,
+        showSearchIcon = true,
+        showClear = false,
+        surface = 'header',
+        ...props
+    },
+    ref
+) {
     const anchorRef = React.useContext(AutocompleteAnchorContext)
     return (
-        <div data-slot="autocomplete-input-group-wrapper">
+        <div data-slot="autocomplete-input-group-wrapper" data-surface={surface}>
             <InputGroup ref={anchorRef} className={cn('w-auto', className)}>
                 {showSearchIcon && (
                     <InputGroupAddon align="inline-start">
                         <SearchIcon />
                     </InputGroupAddon>
                 )}
-                <AutocompletePrimitive.Input render={<InputGroupInput disabled={disabled} />} {...props} />
-                {children ? (
-                    <InputGroupAddon align="inline-end">
-                        {children}
-                    </InputGroupAddon>
-                ) : null}
+                <AutocompletePrimitive.Input ref={ref} render={<InputGroupInput disabled={disabled} />} {...props} />
+                {children ? <InputGroupAddon align="inline-end">{children}</InputGroupAddon> : null}
                 {showClear && (
                     <InputGroupAddon align="inline-end">
                         <AutocompleteClear disabled={disabled} />
@@ -110,21 +122,16 @@ function AutocompleteInput({
             />
         </div>
     )
-}
+})
 
-function AutocompleteContent({
-    className,
-    side = 'bottom',
-    sideOffset = 6,
-    align = 'start',
-    alignOffset = 0,
-    anchor: anchorProp,
-    ...props
-}: AutocompletePrimitive.Popup.Props &
-    Pick<
-        AutocompletePrimitive.Positioner.Props,
-        'side' | 'align' | 'sideOffset' | 'alignOffset' | 'anchor'
-    >): React.ReactElement {
+const AutocompleteContent = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Popup>,
+    AutocompletePrimitive.Popup.Props &
+        Pick<AutocompletePrimitive.Positioner.Props, 'side' | 'align' | 'sideOffset' | 'alignOffset' | 'anchor'>
+>(function AutocompleteContent(
+    { className, side = 'bottom', sideOffset = 6, align = 'start', alignOffset = 0, anchor: anchorProp, ...props },
+    ref
+) {
     const contextAnchor = React.useContext(AutocompleteAnchorContext)
     const anchor = anchorProp ?? contextAnchor
     return (
@@ -140,6 +147,7 @@ function AutocompleteContent({
                 className="isolate"
             >
                 <AutocompletePrimitive.Popup
+                    ref={ref}
                     data-slot="autocomplete-content"
                     className={cn('quill-autocomplete__content group/autocomplete-content', className)}
                     {...props}
@@ -147,33 +155,40 @@ function AutocompleteContent({
             </AutocompletePrimitive.Positioner>
         </AutocompletePrimitive.Portal>
     )
-}
+})
 
-function AutocompleteList({ className, ...props }: AutocompletePrimitive.List.Props): React.ReactElement {
+const AutocompleteList = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.List>,
+    AutocompletePrimitive.List.Props
+>(function AutocompleteList({ className, ...props }, ref) {
     return (
         <AutocompletePrimitive.List
+            ref={ref}
             data-slot="autocomplete-list"
-            className={cn('quill-autocomplete__list scroll-mask-t-2 scroll-mask-b-4 scroll-pb-4 scroll-pt-6 empty:hidden', className)}
+            className={cn(
+                'quill-autocomplete__list scroll-mask-t-2 scroll-mask-b-4 scroll-pb-4 scroll-pt-6 empty:hidden',
+                className
+            )}
             {...props}
         />
     )
-}
+})
 
-function AutocompleteItem({
-    className,
-    children,
-    title,
-    ...props
-}: AutocompletePrimitive.Item.Props & { title?: string }): React.ReactElement {
+const AutocompleteItem = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Item>,
+    AutocompletePrimitive.Item.Props & { title?: string }
+>(function AutocompleteItem({ className, children, title, ...props }, ref) {
     return (
         <AutocompletePrimitive.Item
+            ref={ref}
             data-slot="autocomplete-item"
             className={cn('quill-autocomplete__item', className)}
             title={title ?? (typeof children === 'string' ? children : undefined)}
             render={
                 <Button
+                    size="row"
                     left
-                    className="font-normal min-w-0 aria-selected:bg-fill-selected data-highlighted:border-ring data-highlighted:ring-2 data-highlighted:ring-ring/30 ring-offset-1"
+                    className="min-w-0 aria-selected:bg-fill-selected"
                 />
             }
             tabIndex={-1}
@@ -182,57 +197,88 @@ function AutocompleteItem({
             <span className="flex items-center gap-1.5 min-w-0 truncate">{children}</span>
         </AutocompletePrimitive.Item>
     )
-}
+})
 
-function AutocompleteGroup({ className, ...props }: AutocompletePrimitive.Group.Props): React.ReactElement {
-    return <AutocompletePrimitive.Group data-slot="autocomplete-group" className={cn('pb-1', className)} {...props} />
-}
+/**
+ * One row of a grid list, such as an emoji picker. Set `grid` on `Autocomplete` so the arrow keys move
+ * across a row and between rows. Items in a row size to their content instead of filling the width.
+ */
+const AutocompleteRow = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Row>,
+    AutocompletePrimitive.Row.Props
+>(function AutocompleteRow({ className, ...props }, ref) {
+    return (
+        <AutocompletePrimitive.Row
+            ref={ref}
+            data-slot="autocomplete-row"
+            className={cn('quill-autocomplete__row flex', className)}
+            {...props}
+        />
+    )
+})
 
-function AutocompleteLabel({ className, ...props }: AutocompletePrimitive.GroupLabel.Props): React.ReactElement {
+const AutocompleteGroup = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Group>,
+    AutocompletePrimitive.Group.Props
+>(function AutocompleteGroup({ className, ...props }, ref) {
+    return (
+        <AutocompletePrimitive.Group
+            ref={ref}
+            data-slot="autocomplete-group"
+            className={cn('pb-1', className)}
+            {...props}
+        />
+    )
+})
+
+const AutocompleteLabel = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.GroupLabel>,
+    AutocompletePrimitive.GroupLabel.Props
+>(function AutocompleteLabel({ className, ...props }, ref) {
     return (
         <AutocompletePrimitive.GroupLabel
+            ref={ref}
             data-slot="autocomplete-label"
             className={cn('quill-autocomplete__label mb-1 -mx-1 w-[calc(100%+var(--spacing)*2)]', className)}
             render={<MenuLabel />}
             {...props}
         />
     )
-}
+})
 
 function AutocompleteCollection({ ...props }: AutocompletePrimitive.Collection.Props): React.ReactElement {
     return <AutocompletePrimitive.Collection data-slot="autocomplete-collection" {...props} />
 }
 
-function AutocompleteEmpty({ className, children, ...props }: AutocompletePrimitive.Empty.Props): React.ReactElement {
-    // Nest MenuEmpty as a child rather than passing it via `render`. With
-    // `render`, MenuEmpty's `buttonVariants` `inline-flex` would merge onto
-    // the SAME element as our `quill-autocomplete__empty`, conflicting with
-    // the `display: none` visibility rule. As a child, the parent's
-    // `display: none` collapses the whole subtree without needing
-    // `!important` to outrank the utility layer.
+const AutocompleteEmpty = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Empty>,
+    AutocompletePrimitive.Empty.Props
+>(function AutocompleteEmpty({ className, ...props }, ref) {
+    // Base UI renders the children only when nothing matches, so `empty:hidden` is the whole visibility rule.
     return (
         <AutocompletePrimitive.Empty
+            ref={ref}
             data-slot="autocomplete-empty"
-            className={cn('quill-autocomplete__empty', className)}
+            className={cn('empty:hidden', className)}
+            render={<MenuEmpty />}
             {...props}
-        >
-            <MenuEmpty>{children}</MenuEmpty>
-        </AutocompletePrimitive.Empty>
+        />
     )
-}
+})
 
-function AutocompleteSeparator({
-    className,
-    ...props
-}: AutocompletePrimitive.Separator.Props): React.ReactElement {
+const AutocompleteSeparator = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Separator>,
+    AutocompletePrimitive.Separator.Props
+>(function AutocompleteSeparator({ className, ...props }, ref) {
     return (
         <AutocompletePrimitive.Separator
+            ref={ref}
             data-slot="autocomplete-separator"
             className={cn('quill-autocomplete__separator my-0', className)}
             {...props}
         />
     )
-}
+})
 
 /**
  * Walks `useFilteredItems` output and returns the total leaf count.
@@ -262,20 +308,18 @@ function countAutocompleteLeaves(items: unknown): number {
  * MUST be rendered inside `<Autocomplete>` — `useFilteredItems` reads from
  * Autocomplete's Root context and will throw if no provider is mounted.
  */
-function AutocompleteStatus({
-    className,
-    children,
-    emptyContent,
-    ...props
-}: Omit<AutocompletePrimitive.Status.Props, 'children'> & {
-    /**
-     * Override the default "{count} results" rendering. Pass a function to
-     * receive the count; pass a node to render statically.
-     */
-    children?: React.ReactNode | ((count: number) => React.ReactNode)
-    /** Rendered when the filtered count is zero. */
-    emptyContent?: React.ReactNode
-}): React.ReactElement {
+const AutocompleteStatus = React.forwardRef<
+    React.ComponentRef<typeof AutocompletePrimitive.Status>,
+    Omit<AutocompletePrimitive.Status.Props, 'children'> & {
+        /**
+         * Override the default "{count} results" rendering. Pass a function to
+         * receive the count; pass a node to render statically.
+         */
+        children?: React.ReactNode | ((count: number) => React.ReactNode)
+        /** Rendered when the filtered count is zero. */
+        emptyContent?: React.ReactNode
+    }
+>(function AutocompleteStatus({ className, children, emptyContent, ...props }, ref) {
     const filtered = AutocompletePrimitive.useFilteredItems<unknown>()
     const count = countAutocompleteLeaves(filtered)
 
@@ -292,14 +336,18 @@ function AutocompleteStatus({
 
     return (
         <AutocompletePrimitive.Status
+            ref={ref}
             data-slot="autocomplete-status"
-            className={cn('quill-autocomplete__status bg-card border-b border-border text-xs text-muted-foreground px-2 py-1.5 empty:hidden', className)}
+            className={cn(
+                'quill-autocomplete__status bg-card border-b border-border text-xs text-muted-foreground px-2 py-1.5 empty:hidden',
+                className
+            )}
             {...props}
         >
             {content}
         </AutocompletePrimitive.Status>
     )
-}
+})
 
 /**
  * Hook returning the anchor ref so consumers (e.g. an external trigger)
@@ -324,6 +372,7 @@ export {
     AutocompleteItem,
     AutocompleteLabel,
     AutocompleteList,
+    AutocompleteRow,
     AutocompleteSeparator,
     AutocompleteStatus,
     AutocompleteTrigger,

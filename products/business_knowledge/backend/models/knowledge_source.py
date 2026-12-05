@@ -9,8 +9,8 @@ from .constants import CrawlMode, RefreshInterval, RefreshStatus, SourceStatus, 
 
 class KnowledgeSource(ModelActivityMixin, CreatedMetaFields, UpdatedMetaFields, UUIDModel):
     """
-    A user-created collection of business knowledge (e.g. "Product docs",
-    "Support macros"). One source groups one or more documents.
+    A collection of business knowledge (e.g. "Product docs", "Support macros").
+    One source groups one or more documents.
     """
 
     activity_logging_on_delete = True
@@ -18,9 +18,19 @@ class KnowledgeSource(ModelActivityMixin, CreatedMetaFields, UpdatedMetaFields, 
     team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="business_knowledge_sources")
     name = models.CharField(max_length=255)
     source_type = models.CharField(max_length=16, choices=SourceType.choices)
+    is_generated = models.BooleanField(
+        default=False,
+        db_default=False,
+        help_text="Whether PostHog manages this source with knowledge learned from resolved support tickets.",
+    )
     status = models.CharField(max_length=16, choices=SourceStatus.choices, default=SourceStatus.PENDING)
     # Human-facing failure reason. Empty when status != ERROR.
     error_message = models.TextField(blank=True, default="")
+    processing_claim_id = models.UUIDField(
+        null=True,
+        blank=True,
+        help_text="Token of the run that last claimed this source PROCESSING, so a stale run cannot release a newer claim.",
+    )
 
     # --- Stage 2a: URL-source fields (all nullable — additive, text sources
     # leave them empty) ---
@@ -53,6 +63,10 @@ class KnowledgeSource(ModelActivityMixin, CreatedMetaFields, UpdatedMetaFields, 
     # require a migration. Validated at the serializer layer; logic.py
     # re-reads with safe defaults.
     crawl_config = models.JSONField(default=dict, blank=True)
+    # The integration row with the secret the source reads its content with, such as a Notion token.
+    # A legacy int id or a UUID, in the string form of `IntegrationReference`. No foreign key,
+    # because the rows move to a separate credentials service.
+    credentials_integration_id = models.CharField(max_length=64, null=True, blank=True)
 
     # --- Always-on context ---
     # When True, all SAFE/READY chunks from this source are injected into every

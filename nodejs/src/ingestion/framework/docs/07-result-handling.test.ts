@@ -1,9 +1,9 @@
 /**
- * # Chapter 7: Result Handling (DLQ, DROP, REDIRECT)
+ * # Chapter 7: Result Handling (DLQ, DROP, REDIRECT, TIMEOUT)
  *
  * After processing items through pipeline steps, results need to be handled
  * properly. OK results continue through the pipeline, but non-OK results
- * (DLQ, DROP, REDIRECT) require special handling.
+ * (DLQ, DROP, REDIRECT, TIMEOUT) require special handling.
  *
  * The `handleResults()` method processes non-OK results by converting them
  * into appropriate side effects:
@@ -11,10 +11,11 @@
  * - **DLQ**: Send to dead-letter topic with error details
  * - **DROP**: Log and discard (no Kafka message)
  * - **REDIRECT**: Send to a named output (e.g. overflow)
+ * - **TIMEOUT**: Nothing (the source redelivers the message, see chapter 18)
  *
  * ## Redirect Options
  *
- * `redirect(reason, output, preserveKey?, awaitAck?)` takes two optional flags,
+ * `redirect(reason, output, { preserveKey?, awaitAck? })` takes two optional flags,
  * both defaulting to `true`:
  *
  * - **`preserveKey`** (default `true`): keep the original Kafka message key on
@@ -46,7 +47,7 @@
  * ## Configuration
  *
  * `handleResults()` requires a `PipelineConfig` with:
- * - `outputs`: IngestionOutputs containing DLQ, ingestion warnings, and any redirect outputs
+ * - `outputs`: IngestionOutputs containing the DLQ and any redirect outputs
  * - `promiseScheduler`: For scheduling async operations
  *
  * ## Required: handleSideEffects()
@@ -237,9 +238,9 @@ describe('Result Handling', () => {
                 return Promise.resolve(
                     items.map((item) => {
                         if (item.priority === 'high') {
-                            return redirect('High priority routing', HIGH_PRIORITY_OUTPUT, true) // preserveKey = true
+                            return redirect('High priority routing', HIGH_PRIORITY_OUTPUT, { preserveKey: true }) // preserveKey = true
                         } else if (item.priority === 'broadcast') {
-                            return redirect('Broadcast routing', BROADCAST_OUTPUT, false) // preserveKey = false
+                            return redirect('Broadcast routing', BROADCAST_OUTPUT, { preserveKey: false }) // preserveKey = false
                         }
                         return ok(item)
                     })
@@ -329,7 +330,7 @@ describe('Result Handling', () => {
         function createRoutingStep(): ChunkProcessingStep<{ v: string }, { v: string }, 'overflow'> {
             return function routingStep(items) {
                 // awaitAck defaults to true (fourth arg omitted)
-                return Promise.resolve(items.map(() => redirect('Overflow', OVERFLOW, true)))
+                return Promise.resolve(items.map(() => redirect('Overflow', OVERFLOW, { preserveKey: true })))
             }
         }
 
@@ -379,7 +380,9 @@ describe('Result Handling', () => {
         function createRoutingStep(): ChunkProcessingStep<{ v: string }, { v: string }, 'overflow'> {
             return function routingStep(items) {
                 // preserveKey = true, awaitAck = false
-                return Promise.resolve(items.map(() => redirect('Overflow', OVERFLOW, true, false)))
+                return Promise.resolve(
+                    items.map(() => redirect('Overflow', OVERFLOW, { preserveKey: true, awaitAck: false }))
+                )
             }
         }
 

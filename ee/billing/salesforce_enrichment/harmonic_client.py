@@ -1,4 +1,7 @@
+import time
 import asyncio
+from collections.abc import Awaitable, Callable
+from contextlib import suppress
 from typing import Any, Optional
 
 from django.conf import settings
@@ -6,7 +9,8 @@ from django.conf import settings
 import aiohttp
 
 from posthog.dataclasses import frozen
-from posthog.egress.harmonic.limiter import pace_seconds_harmonic
+from posthog.egress.harmonic.limiter import HARMONIC_WINDOW_SECONDS, admission_interval_harmonic, pace_seconds_harmonic
+from posthog.egress.harmonic.observability import record_harmonic_admission_wait
 from posthog.egress.harmonic.transport import HarmonicEgressBudgetExhausted, harmonic_request
 from posthog.egress.limiter.policies import Priority
 from posthog.exceptions_capture import capture_exception
@@ -35,9 +39,11 @@ class HarmonicCompanyLookup:
 # Harmonic documents this as the per-call cap on /enrichment_status URNs.
 _ENRICHMENT_STATUS_BATCH_SIZE = 50
 
-# Sized under the BATCH lane's share of the per-second budget, so a whole wave is admitted.
-_ENRICH_WAVE_SIZE = 10
+# Caps how many slow lookups can overlap. Admission pacing controls the request rate.
+_ENRICH_MAX_CONCURRENT_LOOKUPS = 24
 _ENRICH_MAX_ATTEMPTS = 3
+# Headroom below the lane's share, because the limiter decides in a worker thread after the pacing admits a request.
+_ENRICH_BUDGET_FRACTION = 0.8
 
 
 class AsyncHarmonicClient:
@@ -54,12 +60,21 @@ class AsyncHarmonicClient:
     starved or shed. The weekly bulk job passes ``Priority.BATCH`` explicitly so it yields to
     that traffic instead.
 
+    ``query`` is the GraphQL document for the company lookups. A caller that needs more company fields than
+    the default passes its own document, so that the payload of the other callers does not grow.
+
     Usage:
         async with AsyncHarmonicClient(priority=Priority.BATCH, source="my_job") as client:
             data = await client.enrich_company_by_domain("posthog.com")
     """
 
-    def __init__(self, *, priority: Priority = Priority.CRITICAL, source: str = "harmonic_client") -> None:
+    def __init__(
+        self,
+        *,
+        priority: Priority = Priority.CRITICAL,
+        source: str = "harmonic_client",
+        query: str = HARMONIC_COMPANY_ENRICHMENT_QUERY,
+    ) -> None:
         self.api_key = settings.HARMONIC_API_KEY
         if not self.api_key:
             raise ValueError("Missing Harmonic API key: HARMONIC_API_KEY")
@@ -68,6 +83,7 @@ class AsyncHarmonicClient:
         self._session_cm: Any = None
         self.priority = priority
         self.source = source
+        self.query = query
 
     async def __aenter__(self):
         """Async context manager entry - create session."""
@@ -120,7 +136,7 @@ class AsyncHarmonicClient:
                     # Key in a header, not a query param: aiohttp errors carry request_info.real_url,
                     # so a URL-borne key would leak into exception telemetry when a lookup raises.
                     headers={"apikey": self.api_key},
-                    json={"query": HARMONIC_COMPANY_ENRICHMENT_QUERY, "variables": variables},
+                    json={"query": self.query, "variables": variables},
                 )
                 response.raise_for_status()
                 data = await response.json()
@@ -144,7 +160,9 @@ class AsyncHarmonicClient:
 
         return None
 
-    async def enrich_company_by_domain_strict(self, domain: str) -> HarmonicCompanyLookup:
+    async def enrich_company_by_domain_strict(
+        self, domain: str, *, before_request: Optional[Callable[[], Awaitable[None]]] = None
+    ) -> HarmonicCompanyLookup:
         """Like enrich_company_by_domain, but distinguishes not-found from operational failure.
 
         Returns a company-less lookup for a genuine not-found: at least one domain variation
@@ -166,6 +184,9 @@ class AsyncHarmonicClient:
         A shed variation always re-raises and is never suppressed by a sibling not-found. A shed
         means Harmonic was never asked, so writing the miss would archive "no Harmonic company"
         over our own throttling, and the sweep would not revisit it for up to 90 days.
+
+        before_request is awaited before each Harmonic call, so a caller that paces its requests
+        paces the www. fallback too. An exception from it propagates unchanged and ends the lookup.
         """
         domain = self._clean_domain(domain)
         domain_variations = [f"{prefix}{domain}" if prefix else domain for prefix in HARMONIC_DOMAIN_VARIATIONS]
@@ -176,6 +197,8 @@ class AsyncHarmonicClient:
         saw_clean_not_found = False
         not_found_urn: Optional[str] = None
         for domain_variation in domain_variations:
+            if before_request is not None:
+                await before_request()
             try:
                 variables = {"identifiers": {"websiteUrl": f"https://{domain_variation}"}}
 
@@ -191,7 +214,7 @@ class AsyncHarmonicClient:
                     # Key in a header, not a query param: aiohttp errors carry request_info.real_url,
                     # so a URL-borne key would leak into exception telemetry when a lookup raises.
                     headers={"apikey": self.api_key},
-                    json={"query": HARMONIC_COMPANY_ENRICHMENT_QUERY, "variables": variables},
+                    json={"query": self.query, "variables": variables},
                 )
                 response.raise_for_status()
                 data = await response.json()
@@ -223,7 +246,9 @@ class AsyncHarmonicClient:
             capture_exception(last_error, {"domain": domain, "failed_variation": last_error_variation})
         return HarmonicCompanyLookup(company=None, enrichment_urn=not_found_urn)
 
-    async def _enrich_company_by_domain_observing_denial(self, domain: str) -> Optional[dict[str, Any]]:
+    async def _enrich_company_by_domain_observing_denial(
+        self, domain: str, *, before_request: Optional[Callable[[], Awaitable[None]]] = None
+    ) -> Optional[dict[str, Any]]:
         """Lookup for the batch path, which must see a denial rather than a miss.
 
         Delegates to enrich_company_by_domain_strict for its shed-always-wins precedence: a shed on
@@ -231,7 +256,7 @@ class AsyncHarmonicClient:
         a clean companyFound=false, because the shed means Harmonic was never asked. enrich_companies_batch
         relies on that to know a domain was denied, not missing, so it can retry it in a later wave.
         """
-        lookup = await self.enrich_company_by_domain_strict(domain)
+        lookup = await self.enrich_company_by_domain_strict(domain, before_request=before_request)
         return lookup.company
 
     async def get_company_by_urn(self, urn: str) -> Optional[dict[str, Any]]:
@@ -301,66 +326,73 @@ class AsyncHarmonicClient:
         return statuses
 
     async def enrich_companies_batch(self, domains: list[str]) -> list[dict[str, Any] | None]:
-        """Enrich multiple domains concurrently, in waves paced against the shared egress budget.
+        """Enrich multiple domains concurrently, one task per domain.
 
-        Pacing is recomputed per wave because pace_seconds reads live limiter state, so a wave that
-        finds the budget already drawn down waits for it.
-
-        A shed domain is retried in a later wave rather than recorded: callers persist these results
-        against a Salesforce account, and a shed means Harmonic was never asked.
+        An asyncio.Semaphore bounds how many lookups run at once (_ENRICH_MAX_CONCURRENT_LOOKUPS); admission
+        for each request, the www. fallback included, is paced individually against the shared egress budget
+        and held at least the lane's admission interval divided by _ENRICH_BUDGET_FRACTION after the previous
+        one, serialized through a lock so only the wait blocks, not the request itself. A domain shed by
+        the egress limiter waits one budget window and retries, up to _ENRICH_MAX_ATTEMPTS. A domain still
+        shed after every attempt is reported to error tracking and left None, distinctly from a genuine
+        not-found or an operational failure (also None): callers persist these results against a
+        Salesforce account, and a shed means Harmonic was never asked.
 
         Args:
             domains: List of company domains to enrich
 
         Returns:
-            List of company data dicts, same length and order as domains. A slot is None for a
-            genuine not-found or an operational failure, and also for a domain still shed after
-            every attempt: that last case is reported to error tracking first, since it must not
-            look like a genuine miss on inspection there even though the return value can't carry
-            the distinction (callers zip this list against the input domains).
+            List of company data dicts, same length and order as domains.
         """
         if not domains:
             return []
 
         results: list[dict[str, Any] | None] = [None] * len(domains)
-        pending = list(range(len(domains)))
+        semaphore = asyncio.Semaphore(_ENRICH_MAX_CONCURRENT_LOOKUPS)
+        pacing_lock = asyncio.Lock()
+        next_admission_at = 0.0
 
-        for _attempt in range(_ENRICH_MAX_ATTEMPTS):
-            if not pending:
-                break
-
-            denied: list[int] = []
-            for wave_start in range(0, len(pending), _ENRICH_WAVE_SIZE):
-                wave = pending[wave_start : wave_start + _ENRICH_WAVE_SIZE]
-
-                # CRITICAL is never shed by the transport (_raise_if_denied never raises on it), so
-                # pacing it would only add latency to an interactive caller for no admission benefit.
-                if self.priority is not Priority.CRITICAL:
-                    pace = pace_seconds_harmonic(self.priority)
-                    if pace > 0:
-                        await asyncio.sleep(pace)
-
-                wave_results: list[dict[str, Any] | BaseException | None] = await asyncio.gather(
-                    *(self._enrich_company_by_domain_observing_denial(domains[i]) for i in wave),
-                    return_exceptions=True,
+        async def wait_for_admission() -> None:
+            nonlocal next_admission_at
+            admission_started_at = time.monotonic()
+            async with pacing_lock:
+                pace = await asyncio.to_thread(pace_seconds_harmonic, self.priority)
+                # The interval keeps admissions inside the lane even while the limiter cannot yet
+                # see the calls this batch admitted but has not consumed.
+                wait = max(pace, next_admission_at - time.monotonic())
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                total_wait = max(time.monotonic() - admission_started_at, wait)
+                with suppress(Exception):
+                    record_harmonic_admission_wait(total_wait, source=self.source, priority=self.priority)
+                next_admission_at = (
+                    time.monotonic() + admission_interval_harmonic(self.priority) / _ENRICH_BUDGET_FRACTION
                 )
 
-                for index, result in zip(wave, wave_results):
-                    if isinstance(result, HarmonicEgressBudgetExhausted):
-                        denied.append(index)
-                    elif isinstance(result, BaseException):
-                        capture_exception(result, {"domain": domains[index]})
-                    else:
-                        results[index] = result
+        before_request = None if self.priority is Priority.CRITICAL else wait_for_admission
 
-            pending = denied
+        async def enrich_one(index: int, domain: str) -> None:
+            for attempt in range(1, _ENRICH_MAX_ATTEMPTS + 1):
+                async with semaphore:
+                    try:
+                        results[index] = await self._enrich_company_by_domain_observing_denial(
+                            domain, before_request=before_request
+                        )
+                        return
+                    except HarmonicEgressBudgetExhausted:
+                        pass
+                    except Exception as e:
+                        capture_exception(e, {"domain": domain})
+                        return
 
-        for index in pending:
+                if attempt < _ENRICH_MAX_ATTEMPTS:
+                    await asyncio.sleep(HARMONIC_WINDOW_SECONDS)
+
             capture_exception(
                 HarmonicEgressBudgetExhausted(
                     f"Harmonic egress budget denied this domain on every attempt ({_ENRICH_MAX_ATTEMPTS})"
                 ),
-                {"domain": domains[index]},
+                {"domain": domain},
             )
 
+        await asyncio.gather(*(enrich_one(index, domain) for index, domain in enumerate(domains)))
         return results

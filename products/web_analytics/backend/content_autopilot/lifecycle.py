@@ -4,6 +4,7 @@ from django.utils import timezone
 from posthog.models.team import Team
 
 from products.web_analytics.backend.models import (
+    ContentAutopilotOpportunity,
     ContentAutopilotProposal,
     ContentAutopilotRun,
     ContentAutopilotSiteProfile,
@@ -46,17 +47,40 @@ def lock_proposal(team: Team, proposal_id: str) -> ContentAutopilotProposal:
         raise ContentAutopilotLifecycleError("That proposal could not be found.") from error
 
 
+def lock_profile(
+    team_id: int, profile_id: str, *, missing_message: str = "That site could not be found."
+) -> ContentAutopilotSiteProfile:
+    try:
+        return (
+            ContentAutopilotSiteProfile.objects.for_team(team_id, canonical=True)
+            .select_for_update()
+            .get(id=profile_id, deleted=False)
+        )
+    except ContentAutopilotSiteProfile.DoesNotExist as error:
+        raise ContentAutopilotLifecycleError(missing_message) from error
+
+
+def delete_profile(*, team: Team, profile_id: str) -> ContentAutopilotSiteProfile:
+    team_id = canonical_team_id(team)
+    with transaction.atomic():
+        profile = lock_profile(team_id, profile_id)
+        now = timezone.now()
+        ContentAutopilotRun.objects.for_team(team_id, canonical=True).filter(
+            profile=profile, run_status__in=ACTIVE_RUN_STATUSES
+        ).update(
+            run_status=ContentAutopilotRun.RunStatus.CANCELED,
+            completed_at=now,
+            updated_at=now,
+        )
+        profile.deleted = True
+        profile.save(update_fields=["deleted", "updated_at"])
+        return profile
+
+
 def start_run(*, team: Team, profile_id: str, triggered_by_id: int | None) -> ContentAutopilotRun:
     team_id = canonical_team_id(team)
     with transaction.atomic():
-        try:
-            profile = (
-                ContentAutopilotSiteProfile.objects.for_team(team_id, canonical=True)
-                .select_for_update()
-                .get(id=profile_id)
-            )
-        except ContentAutopilotSiteProfile.DoesNotExist as error:
-            raise ContentAutopilotLifecycleError("Select a site before starting a content run.") from error
+        profile = lock_profile(team_id, profile_id, missing_message="Select a site before starting a content run.")
 
         if (
             ContentAutopilotRun.objects.for_team(team_id, canonical=True)
@@ -87,6 +111,10 @@ def cancel_run(*, team: Team, run_id: str) -> ContentAutopilotRun:
         locked_run = lock_run(team, run_id)
         if locked_run.run_status not in ACTIVE_RUN_STATUSES:
             raise ContentAutopilotLifecycleError("Only a pending or generating run can be canceled.")
+        if locked_run.run_status == ContentAutopilotRun.RunStatus.PENDING:
+            ContentAutopilotOpportunity.objects.for_team(canonical_team_id(team), canonical=True).filter(
+                run=locked_run, status=ContentAutopilotOpportunity.Status.QUEUED
+            ).update(status=ContentAutopilotOpportunity.Status.NEW, updated_at=timezone.now())
         locked_run.run_status = ContentAutopilotRun.RunStatus.CANCELED
         locked_run.completed_at = timezone.now()
         locked_run.save(update_fields=["run_status", "completed_at", "updated_at"])

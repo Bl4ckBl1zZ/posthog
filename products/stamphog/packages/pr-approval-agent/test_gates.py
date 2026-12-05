@@ -4,10 +4,12 @@ from pathlib import Path
 
 import pytest
 
+import yaml
 import gates
 from gates import (
     DEPENDENCY_ECOSYSTEMS,
     build_ownership,
+    classify_files,
     dependency_manifests_without_lockfile,
     detect_deny_categories,
     detect_ownership,
@@ -16,7 +18,7 @@ from gates import (
     is_size_exempt,
     substantive_size,
 )
-from policy import OwnershipSource
+from policy import OwnershipSource, bundled_defaults_dir, load_policy, merge_policy, repo_root
 
 # ── False positives that should NOT trigger ──────────────────────
 
@@ -85,6 +87,10 @@ from policy import OwnershipSource
             id="message-routing-test-not-infra",
         ),
         pytest.param(
+            ["rust/capture-apm-metrics/src/k8s_resource_attributes.rs"],
+            id="rust-k8s-source-not-infra",
+        ),
+        pytest.param(
             ["products/web_analytics/backend/temporal/health_checks/authorized_urls.py"],
             id="authorized-urls-domain-config-not-auth",
         ),
@@ -107,6 +113,31 @@ from policy import OwnershipSource
         pytest.param(
             ["common/esbuilder/tsconfig.json"],
             id="tsconfig-not-deps",
+        ),
+        pytest.param(
+            ["frontend/src/lib/api.ts"],
+            id="busy-api-client-not-guardrail",
+        ),
+        pytest.param(
+            ["posthog/test/repo_invariants/setup_receivers_baseline.txt"],
+            id="busy-receivers-baseline-not-guardrail",
+        ),
+        pytest.param(
+            ["posthog/egress/slack/client.py"],
+            id="egress-domain-not-guardrail",
+        ),
+        pytest.param(
+            ["tools/release/feature-product.yaml"],
+            id="product-yaml-suffix-not-manifest",
+        ),
+        pytest.param([".agents/skills/django-migrations/SKILL.md"], id="migrations-skill-markdown"),
+        pytest.param(
+            ["posthog/templates/admin_console/downloads/recording_deletion_certificate.html"],
+            id="deletion-certificate-template",
+        ),
+        pytest.param(
+            ["products/authorization/package.json", "products/authorization/tsconfig.json"],
+            id="authorization-product-config",
         ),
     ],
 )
@@ -177,8 +208,23 @@ def test_no_false_positive(files: list[str]) -> None:
         ),
         pytest.param(
             [".github/workflows/ci.yml"],
-            "infra_cicd",
+            "ci_workflows",
             id="github-workflow",
+        ),
+        pytest.param(
+            [".depot/workflows/ci-backend.yml"],
+            "ci_workflows",
+            id="depot-workflow",
+        ),
+        pytest.param(
+            [".github/workflows/ci-security.yaml"],
+            "infra_cicd",
+            id="security-owned-workflow",
+        ),
+        pytest.param(
+            [".depot/workflows/ci-security.yaml"],
+            "infra_cicd",
+            id="security-owned-depot-workflow",
         ),
         pytest.param(
             ["bin/deploy-hobby"],
@@ -194,6 +240,11 @@ def test_no_false_positive(files: list[str]) -> None:
             [".github/pr-deploy/values.yaml.tmpl"],
             "infra_cicd",
             id="pr-deploy-directory",
+        ),
+        pytest.param(
+            ["rust/capture/k8s/deployment.yaml"],
+            "infra_cicd",
+            id="k8s-manifest-under-rust",
         ),
         pytest.param(
             ["posthog/models/two_factor_auth.py"],
@@ -235,6 +286,48 @@ def test_no_false_positive(files: list[str]) -> None:
             "deps_toolchain",
             id="manifest-with-lockfile",
         ),
+        pytest.param(
+            [".semgrep/rules/devex/url-naming.yaml"],
+            "devex_guardrails",
+            id="devex-semgrep-rule",
+        ),
+        pytest.param(
+            ["frontend/src/lib/api-ratchet-baseline.txt"],
+            "devex_guardrails",
+            id="api-ratchet-baseline",
+        ),
+        pytest.param(
+            ["posthog/egress/AGENTS.md"],
+            "devex_guardrails",
+            id="egress-agents-md-matches-lowercased",
+        ),
+        pytest.param(
+            [".agents/code-style.md"],
+            "agent_steering",
+            id="root-agents-topic-guide",
+        ),
+        pytest.param(
+            ["posthog/ingress/verify/hmac.py"],
+            "request_boundaries",
+            id="ingress-shared-verify",
+        ),
+        pytest.param(
+            ["posthog/test/repo_invariants/test_startup_import_budget.py"],
+            "devex_guardrails",
+            id="startup-budget-invariant-test",
+        ),
+        pytest.param(
+            ["tools/hogli-commands/hogli_commands/product/checks.py"],
+            "devex_guardrails",
+            id="product-lint",
+        ),
+        pytest.param(["docker-compose.hobby.yml"], "infra_cicd", id="hobby-compose-stays-infra"),
+        pytest.param(["docker-compose.base.yml"], "infra_cicd", id="base-compose-extended-by-hobby"),
+        pytest.param(["docker-compose.dev.yml"], "infra_cicd", id="dev-compose-feeds-image-builds"),
+        pytest.param(["docker-compose.dev-full.yml"], "dev_stack", id="local-compose-owner-only"),
+        pytest.param(["posthog/temporal/owners.yaml"], "ownership_files", id="nested-owners-yaml"),
+        pytest.param(["products/authorization/backend/roles.py"], "auth", id="authorization-code-stays-auth"),
+        pytest.param([".agents/skills/django-migrations/migrations/0001.py"], "migrations", id="skill-migration-code"),
     ],
 )
 def test_true_positive(files: list[str], expected_category: str) -> None:
@@ -264,27 +357,129 @@ def test_title_scrutiny_flags(subject: str, expected_flags: list[str]) -> None:
     assert detect_title_scrutiny_flags(subject) == expected_flags
 
 
-# ── Deny-list bypass via ignored_files ───────────────────────────
+@pytest.fixture
+def deny_exceptions(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    raw = merge_policy(
+        yaml.safe_load((bundled_defaults_dir() / "policy.yml").read_text()),
+        yaml.safe_load((repo_root() / ".stamphog" / "policy.yml").read_text()),
+    )
+    raw["deny"]["billing"]["match"]["any"][0] = "Billing"
+    raw["deny_exceptions"] = {
+        "billing": [
+            {
+                "keyword": "BILLING",
+                "path_prefixes": ["APPS/", "argocd/", "shared/", "state/", "charts/"],
+                "extensions": [".YAML", ".yml"],
+            },
+            {"keyword": "billing", "path_prefixes": ["apps/billing.v2/"], "extensions": [".tar.gz"]},
+        ],
+        "infra_cicd": [{"path_prefixes": [".github/"]}],
+        "auth": [{"keyword": "permission", "path_prefixes": ["apps/billing.v2/"], "extensions": [".yaml"]}],
+    }
+    policy_path = tmp_path / "policy.yml"
+    policy_path.write_text(yaml.safe_dump(raw))
+    policy = load_policy(
+        policy_path, lockfile_names=gates._ALL_LOCKFILE_NAMES, ownership_formats=gates.OWNERSHIP_FORMAT_LOCATORS
+    )
+    monkeypatch.setattr(gates, "DENY_PATTERNS", gates._compile_patterns(policy.deny_pattern_defs()))
+    monkeypatch.setattr(
+        gates, "DENY_EXCEPTIONS", gates._compile_deny_exceptions(policy.deny_pattern_defs(), policy.deny_exceptions)
+    )
 
 
-def test_ignored_files_bypass_deny_list() -> None:
-    files = [
-        "posthog/migrations/1117_alter_integration_kind.py",
-        "posthog/migrations/max_migration.txt",
-    ]
-    ignored = set(files)
+@pytest.mark.parametrize(
+    "files, expected",
+    [
+        pytest.param(["apps/billing/values.yaml"], [], id="billing-yaml"),
+        pytest.param(["ARGocd/BILLING/VALUES.YML"], [], id="case-insensitive"),
+        pytest.param(["shared/billing.yaml", "state/billing.yml", "charts/billing/values.yaml"], [], id="all-prefixes"),
+        pytest.param(["apps/payment-billing/values.yaml"], ["billing"], id="payment-in-same-path"),
+        pytest.param(["apps/stripe-billing/values.yaml"], ["billing"], id="stripe-in-same-path"),
+        pytest.param(["apps/invoice-billing/values.yaml"], ["billing"], id="invoice-in-same-path"),
+        pytest.param(["apps/pricing-billing/values.yaml"], ["billing"], id="pricing-in-same-path"),
+        pytest.param(["apps/billing/values.json"], ["billing"], id="wrong-extension"),
+        pytest.param(["apps/billing/values.yaml.py"], ["billing"], id="lookalike-extension"),
+        pytest.param(["apps-other/billing/values.yaml"], ["billing"], id="lookalike-prefix"),
+        pytest.param(["src/apps/billing/values.yaml"], ["billing"], id="nested-prefix"),
+        pytest.param(["apps/billing.v2/values.tar.gz"], [], id="compound-suffix-and-literal-dot-prefix"),
+        pytest.param(["apps/billing-v2/values.tar.gz"], ["billing"], id="dot-prefix-is-literal"),
+        pytest.param(["apps/billing.v2/values.tar.gz.py"], ["billing"], id="compound-suffix-is-terminal"),
+        pytest.param(["apps/billing.v2/permission.yaml"], [], id="path-only-keyword-exception"),
+        pytest.param(["apps/billing.v2/permission-auth.yaml"], ["auth"], id="path-only-keeps-other-auth-pattern"),
+        pytest.param(["apps/billing/permission.yaml"], ["auth"], id="path-only-keeps-other-scopes"),
+        pytest.param(["apps/billing/values.yaml", "src/billing.py"], ["billing"], id="non-exempt-file"),
+        pytest.param(["apps/billing/auth.yaml"], ["auth"], id="auth-stays-protected"),
+        pytest.param(["apps/billing/secret.yaml"], ["crypto_secrets"], id="secrets-stay-protected"),
+        pytest.param(["apps/billing/openapi.yaml"], ["public_api"], id="api-stays-protected"),
+        pytest.param(["apps/billing/migrations/change.yaml"], ["migrations"], id="migrations-stay-protected"),
+        pytest.param(["apps/billing/owners.yaml"], ["ownership_files"], id="ownership-stays-protected"),
+        pytest.param([".github/helm/check.py"], [], id="category-exception-without-extension"),
+        pytest.param([".github/pr-deploy"], [], id="category-path-pattern"),
+        pytest.param([".github-other/helm/check.py"], ["infra_cicd"], id="category-prefix-lookalike"),
+        pytest.param([".github/helm/check.py", "terraform/main.tf"], ["infra_cicd"], id="category-mixed-files"),
+        pytest.param([".github/workflows/codeql.yml"], ["ci_workflows"], id="other-category-same-file"),
+    ],
+)
+def test_deny_exceptions_are_per_pattern_and_per_file(deny_exceptions, files: list[str], expected: list[str]) -> None:
+    assert detect_deny_categories(files) == expected
 
-    assert detect_deny_categories(files, ignored_files=ignored) == []
+
+def test_disabling_deny_exceptions_keeps_lifted_files(deny_exceptions) -> None:
+    files = ["apps/billing/values.yaml", "posthog/migrations/0999_add_column.py"]
+    lifted = {"migrations": {"posthog/migrations/0999_add_column.py"}}
+
+    assert detect_deny_categories(files, lifted) == []
+    assert detect_deny_categories(files, lifted, apply_exceptions=False) == ["billing"]
+    assert detect_title_scrutiny_flags("fix: billing helm auth") == ["auth", "billing", "infra_cicd"]
 
 
-def test_ignored_files_does_not_bypass_other_deny_list_files() -> None:
-    files = [
-        "posthog/migrations/1117_alter_integration_kind.py",
-        "posthog/migrations/1118_add_column.py",
-    ]
-    ignored = {"posthog/migrations/1117_alter_integration_kind.py"}
+# ── Deny-list bypass via lifted_files ────────────────────────────
 
-    assert detect_deny_categories(files, ignored_files=ignored) == ["migrations"]
+
+@pytest.mark.parametrize(
+    "files, lifted, expected",
+    [
+        pytest.param(
+            ["posthog/migrations/1117_alter_integration_kind.py", "posthog/migrations/max_migration.txt"],
+            {
+                "migrations": {
+                    "posthog/migrations/1117_alter_integration_kind.py",
+                    "posthog/migrations/max_migration.txt",
+                }
+            },
+            [],
+            id="lifted-files-pass",
+        ),
+        pytest.param(
+            ["posthog/migrations/1117_alter_integration_kind.py", "posthog/migrations/1118_add_column.py"],
+            {"migrations": {"posthog/migrations/1117_alter_integration_kind.py"}},
+            ["migrations"],
+            id="unlisted-file-still-denies",
+        ),
+        pytest.param(
+            ["ee/billing/migrations/0001_add_plan.py"],
+            {"migrations": {"ee/billing/migrations/0001_add_plan.py"}},
+            ["billing"],
+            id="lift-covers-only-its-category",
+        ),
+        pytest.param(
+            [".stamphog/policy.yml"],
+            {"migrations": {".stamphog/policy.yml"}},
+            ["stamphog_policy"],
+            id="lift-never-reaches-another-category",
+        ),
+        pytest.param(
+            ["Posthog/migrations/0001_add_col.py"],
+            {"migrations": {"posthog/migrations/0001_add_col.py"}},
+            ["migrations"],
+            id="lift-matches-exact-case",
+        ),
+    ],
+)
+def test_lifted_files_bypass_only_their_category(
+    files: list[str], lifted: dict[str, set[str]], expected: list[str]
+) -> None:
+    assert detect_deny_categories(files, lifted) == expected
 
 
 # ── Data warehouse connector exemption (auth + billing) ──────────
@@ -355,16 +550,34 @@ def test_dwh_source_mixed_still_denies() -> None:
         pytest.param("posthog/test/__snapshots__/helper.py", True, id="snapshots-inside-test-dir-exempt"),
         pytest.param("frontend/src/generated/core/api.schemas.ts", True, id="generated-dir"),
         pytest.param("products/tasks/frontend/generated/api.ts", True, id="product-generated-dir"),
-        pytest.param("services/mcp/src/api/generated.ts", True, id="mcp-client-generated-ts"),
-        # Pinned to the one path CI regenerates and diffs. A file merely named generated.ts
-        # elsewhere has no drift check behind it, so it stays reviewable.
-        pytest.param("products/growth/frontend/generated.ts", False, id="generated-ts-off-the-checked-path"),
+        # A repository marks its own generated files in .gitattributes, so a bare generated.ts counts here.
+        pytest.param("services/mcp/src/api/generated.ts", False, id="bare-generated-ts-counted"),
         pytest.param("frontend/src/scenes/generatedReport.ts", False, id="generated-prefix-counted"),
         pytest.param("services/mcp/src/api/generated_helpers.ts", False, id="generated-underscore-counted"),
-        pytest.param("frontend/src/queries/schema/schema-general.ts", True, id="queries-schema"),
+        pytest.param("frontend/src/queries/schema/schema-general.ts", False, id="hand-written-schema-counted"),
         pytest.param("frontend/src/types.gen.ts", True, id="dot-gen-suffix"),
-        pytest.param("pnpm-lock.yaml", False, id="lockfile-yaml-counted"),
+        pytest.param(
+            "products/desktop/packages/workspace-server/src/db/migrations/meta/0009_snapshot.json",
+            True,
+            id="drizzle-snapshot",
+        ),
+        pytest.param(
+            "products/desktop/packages/workspace-server/src/db/migrations/meta/_journal.json",
+            False,
+            id="drizzle-journal-counted",
+        ),
+        pytest.param("frontend/src/meta/0001_snapshot.ts", False, id="snapshot-named-code-counted"),
+        pytest.param("config/meta/0001_snapshot.json", False, id="snapshot-outside-migrations-counted"),
+        pytest.param("pnpm-lock.yaml", True, id="lockfile-pnpm"),
+        pytest.param("frontend/package-lock.json", True, id="lockfile-npm"),
+        pytest.param("rust/go.sum", True, id="lockfile-go-sum"),
         pytest.param("uv.lock", True, id="lockfile-lock-ext"),
+        pytest.param("posthog/migrations/1100_add_column.py", True, id="django-migration"),
+        pytest.param("products/tasks/backend/migrations/0001_initial.py", True, id="product-django-migration"),
+        pytest.param("posthog/migrations/helpers.py", False, id="migrations-dir-helper-counted"),
+        pytest.param("posthog/migrations/1100_add_column.sql", False, id="migration-numbered-sql-counted"),
+        pytest.param("frontend/src/scenes/insights/Insight.stories.tsx", True, id="storybook-story"),
+        pytest.param("frontend/src/scenes/insights/stories.tsx", False, id="stories-named-module-counted"),
         pytest.param("posthog/api/insight.py", False, id="python-code"),
         pytest.param("frontend/src/scenes/insights/Insight.tsx", False, id="frontend-code"),
         pytest.param("posthog/settings/web.py", False, id="settings-code"),
@@ -407,12 +620,20 @@ def test_substantive_size_counts_only_non_exempt_files() -> None:
         {"filename": "frontend/src/generated/core/api.ts", "additions": 900, "deletions": 900},
         {"filename": "posthog/api/insight.py", "additions": 30, "deletions": 10},
         {"filename": "posthog/api/test/test_insight.py", "additions": 50, "deletions": 0},
+        {"filename": "posthog/schema.py", "additions": 700, "deletions": 300},
     ]
 
-    lines, file_count = substantive_size(files)
+    size = substantive_size(files, frozenset({"posthog/schema.py"}))
 
-    assert lines == 40
-    assert file_count == 1
+    assert (size.lines, size.files) == (40, 1)
+
+
+def test_storybook_story_is_size_exempt_but_not_a_test() -> None:
+    # The "test" class opens the T0 auto-approve path, and a story is shipped frontend code.
+    story = "frontend/src/scenes/insights/Insight.stories.tsx"
+
+    assert is_size_exempt(story)
+    assert classify_files([story])["categories"] == {"frontend": 1}
 
 
 # ── Dependency manifests without a lockfile ──────────────────────
@@ -527,6 +748,7 @@ def test_resolver_owner_normalization(
     expected_individuals: list[str],
     expected_owned: int,
 ) -> None:
+    (tmp_path / "owners.yaml").write_text("version: 1\nowners: []\nalias_files: [product.yaml]\n")
     product_dir = tmp_path / "products" / "foo"
     product_dir.mkdir(parents=True)
     (product_dir / "product.yaml").write_text(owners_yaml)
@@ -541,6 +763,7 @@ def test_resolver_owner_normalization(
 
 
 def test_ownership_cross_team_and_unowned(tmp_path: Path) -> None:
+    (tmp_path / "owners.yaml").write_text("version: 1\nowners: []\nalias_files: [product.yaml]\n")
     product_dir = tmp_path / "products" / "foo"
     product_dir.mkdir(parents=True)
     (product_dir / "product.yaml").write_text("owners:\n  - team-a\n  - team-b\n")
@@ -561,6 +784,7 @@ def test_ownership_counts_a_products_generated_directory_and_nothing_wider(tmp_p
     # changes anywhere in the repo, so a team owning only those was not touched by the change. The
     # match names one directory shape on purpose: AGENTS.md rules out a general harmless-file rule,
     # and a bare `generated/` match would catch hand-editable code elsewhere in the tree.
+    (tmp_path / "owners.yaml").write_text("version: 1\nowners: []\nalias_files: [product.yaml]\n")
     product_dir = tmp_path / "products" / "foo"
     product_dir.mkdir(parents=True)
     (product_dir / "product.yaml").write_text("owners:\n  - team-a\n")
@@ -590,5 +814,40 @@ def test_owners_candidates_are_fixed_offsets_from_this_file() -> None:
     # controls. The sandbox would then import that directory, and the sandbox holds the run's LLM
     # credentials. Both candidates must stay fixed offsets from the engine's own file.
     engine_dir = Path(gates.__file__).resolve().parent
-    assert gates._OWNERS_PKG_CANDIDATES[0] == engine_dir.parent / "owners"
-    assert gates._OWNERS_PKG_CANDIDATES[1] == engine_dir.parents[3] / "tools" / "owners"
+    assert gates._OWNERS_PKG_CANDIDATES == (
+        engine_dir.parent / "owners",
+        engine_dir.parents[3] / "packages" / "owners-yaml",
+    )
+
+
+@pytest.mark.parametrize(
+    "engine_file, resolver_dir, planted_dirs",
+    [
+        pytest.param(
+            "root/products/stamphog/packages/pr-approval-agent/gates.py",
+            "root/packages/owners-yaml",
+            (),
+            id="monorepo",
+        ),
+        pytest.param("root/tools/pr-approval-agent/gates.py", "root/tools/owners", (), id="sandbox-and-vendored"),
+        pytest.param(
+            "root/a/b/c/pr-approval-agent/gates.py",
+            "root/a/b/c/owners",
+            ("root/packages/owners-yaml",),
+            id="sandbox-engine-moved-by-pr-symlink",
+        ),
+    ],
+)
+def test_the_owners_package_is_found_in_both_engine_layouts(
+    tmp_path: Path, engine_file: str, resolver_dir: str, planted_dirs: tuple[str, ...]
+) -> None:
+    expected = tmp_path / resolver_dir
+    for package_dir in (resolver_dir, *planted_dirs):
+        (tmp_path / package_dir / "owners_yaml").mkdir(parents=True)
+    engine_path = tmp_path / engine_file
+    engine_path.parent.mkdir(parents=True)
+    engine_path.touch()
+
+    found = [candidate for candidate in gates._owners_pkg_candidates(engine_path) if candidate.is_dir()]
+
+    assert found[0] == expected.resolve()

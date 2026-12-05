@@ -86,6 +86,9 @@ fork_invariants:
     - path: products/replay_vision/backend/temporal/activities/call_scanner_provider_anthropic.py
       contains: 'AsyncAnthropic'
       why: 'Replay Vision Anthropic scanner provider'
+    - path: products/replay_vision/backend/api/cloud_only.py
+      contains: 'is_replay_vision_self_hosted'
+      why: 'Replay Vision stays available on self-hosted with the Anthropic provider'
     - path: products/replay_vision/backend/feature_flag.py
       contains: '_self_hosted_flag_client'
       why: 'local feature flag evaluation when self-hosted'

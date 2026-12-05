@@ -1,17 +1,19 @@
+from collections import defaultdict
+from collections.abc import Collection
 from datetime import timedelta
 from decimal import Decimal
-from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Optional, cast
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
-from django.contrib.postgres.indexes import HashIndex
+from django.contrib.postgres.indexes import GinIndex, HashIndex, OpClass
 from django.core.cache import cache
 from django.core.validators import MaxValueValidator, MinLengthValidator, MinValueValidator
 from django.db import connection, models, transaction
 from django.db.models import QuerySet
 from django.db.models.fields.json import KeyTransform
+from django.db.models.functions import Upper
 from django.db.models.signals import post_delete, post_save
 
 import pytz
@@ -19,44 +21,49 @@ import pydantic
 
 from posthog.clickhouse.query_tagging import Feature, Product, tag_queries, tags_context
 from posthog.cloud_utils import is_cloud
+from posthog.constants import GroupTypeIndex
 from posthog.helpers.session_recording_playlist_templates import DEFAULT_PLAYLISTS
-from posthog.models.filters.mixins.utils import cached_property
-from posthog.models.filters.utils import GroupTypeIndex
+from posthog.migration_helpers import deprecate_field
 from posthog.models.instance_setting import get_instance_setting
 from posthog.models.organization import Organization, OrganizationMembership
-from posthog.models.signals import mutable_receiver, secret_api_token_rotated
+from posthog.models.signals import mutable_receiver
 from posthog.models.utils import (
     UUIDTClassicModel,
+    generate_random_token_heatmap_screenshot,
     generate_random_token_project,
-    generate_random_token_secret,
     mask_key_value,
     sane_repr,
     validate_rate_limit,
 )
 from posthog.ph_client import feature_enabled_or_false
 from posthog.rbac.decorators import field_access_control
-from posthog.session_recordings.models.session_recording_playlist import SessionRecordingPlaylist
 from posthog.settings.utils import get_list
 
 # Relocated to the Django-free posthog.week_start_day module so the HogQL engine can use it
 # without booting Django; re-exported here for existing callers.
 from posthog.week_start_day import WeekStartDay  # noqa: F401
 
-from products.customer_analytics.backend.facade.constants import DEFAULT_ACTIVITY_EVENT
-
 from ...hogql.modifiers import set_default_modifier_values
 from ...schema_enums import CurrencyCode, PersonsOnEventsMode
-from .extensions import get_or_create_team_extension
+from .extensions import TeamExtensionDescriptor
 from .team_caching import get_team_in_cache, set_team_in_cache
 
 if TYPE_CHECKING:
     from posthog.schema import PathCleaningFilter
 
+    from posthog.hogql.constants import HogQLGlobalSettings
     from posthog.hogql.database.database import Database
 
     from posthog.models.user import User
 
 TIMEZONES = [(tz, tz) for tz in pytz.all_timezones]
+
+
+# nosemgrep: tuple-return-prefer-dataclass -- Django's `choices` contract is (value, label) pairs.
+def timezone_choices() -> list[tuple[str, str]]:
+    # Callable so a pytz release that adds a zone doesn't generate a no-op migration.
+    return TIMEZONES
+
 
 # TODO: DEPRECATED; delete when these attributes can be fully removed from `Team` model
 DEPRECATED_ATTRS = (
@@ -82,10 +89,9 @@ assert len(CURRENCY_CODE_CHOICES) == 152
 
 DEFAULT_CURRENCY = CurrencyCode.USD.value
 
-ASYNC_USER_PRODUCT_LIST_SYNC_THRESHOLD = 100
+ASYNC_DEFAULT_STARRED_PRODUCTS_THRESHOLD = 100
 
 
-# keep in sync with posthog/frontend/src/scenes/project/Settings/ExtraTeamSettings.tsx
 class AvailableExtraSettings:
     pass
 
@@ -136,43 +142,28 @@ class TeamManager(models.Manager):
         team.extra_settings.setdefault("recorder_script", "posthog-recorder")
 
         # Create default dashboards (demo projects skip above)
-        from posthog.helpers.dashboard_templates import create_from_template  # noqa: PLC0415 — breaks team import cycle
+        from products.dashboards.backend.facade import api as dashboards_api  # noqa: PLC0415 — breaks team import cycle
 
-        from products.dashboards.backend.models.dashboard import Dashboard  # noqa: PLC0415 — breaks team import cycle
-        from products.dashboards.backend.models.dashboard_templates import (  # noqa: PLC0415 — breaks team import cycle
-            DashboardTemplate,
-        )
-
-        template = DashboardTemplate.default_signup_template()
-        dashboard = Dashboard.objects.db_manager(self.db).create(
-            name="Your starter dashboard",
-            pinned=True,
-            team=team,
-            description=template.dashboard_description or "",
-        )
-        create_from_template(dashboard, template)
-        team.primary_dashboard = dashboard
+        starter_dashboard = dashboards_api.create_starter_dashboard(team_id=team.id)
+        team.primary_dashboard_id = starter_dashboard.id
 
         # Create default session recording playlists
-        for playlist in DEFAULT_PLAYLISTS:
-            SessionRecordingPlaylist.objects.create(
-                team=team,
-                name=str(playlist["name"]),
-                filters=playlist["filters"],
-                description=str(playlist.get("description", "")),
-                type="filters",
-            )
+        from products.session_replay.backend.facade import (
+            api as session_replay_api,  # noqa: PLC0415 -- breaks the team import cycle
+        )
+
+        session_replay_api.create_default_playlists(team.id, DEFAULT_PLAYLISTS)
         team.save()
 
-        # Add UserProductList for all users who have access to this new team
+        # Star the default products for all users who have access to this new team
         # For large orgs, dispatch async to avoid request timeouts
-        from posthog.tasks.tasks import sync_user_product_lists_for_new_team
+        from posthog.tasks.tasks import star_default_products_for_new_team
 
         user_count = OrganizationMembership.objects.filter(organization_id=team.organization_id).count()
-        if user_count > ASYNC_USER_PRODUCT_LIST_SYNC_THRESHOLD:
-            sync_user_product_lists_for_new_team.delay(team.id)
+        if user_count > ASYNC_DEFAULT_STARRED_PRODUCTS_THRESHOLD:
+            transaction.on_commit(lambda: star_default_products_for_new_team.delay(team.id))
         else:
-            sync_user_product_lists_for_new_team(team.id)
+            star_default_products_for_new_team(team.id)
 
         return team
 
@@ -218,21 +209,6 @@ class TeamManager(models.Manager):
         except Team.DoesNotExist:
             return None
 
-    def get_team_from_cache_or_secret_api_token(self, secret_api_token: Optional[str]) -> Optional["Team"]:
-        if not secret_api_token:
-            return None
-        try:
-            team = get_team_in_cache(secret_api_token)
-            if team:
-                return team
-
-            team = Team.objects.get(secret_api_token=secret_api_token)
-            set_team_in_cache(secret_api_token, team)
-            return team
-
-        except Team.DoesNotExist:
-            return None
-
     def increment_id_sequence(self) -> int:
         """Increment the `Team.id` field's sequence and return the latest value.
 
@@ -262,6 +238,7 @@ class BusinessModel(models.TextChoices):
 class SessionRecordingRetentionPeriod(models.TextChoices):
     THIRTY_DAYS = "30d", "30 Days"
     NINETY_DAYS = "90d", "90 Days"
+    SIX_MONTHS = "6m", "6 Months"
     ONE_YEAR = "1y", "1 Year"
     FIVE_YEARS = "5y", "5 Years"
 
@@ -283,6 +260,10 @@ class Team(UUIDTClassicModel):
                 condition=models.Q(conversations_enabled=True),
                 name="posthog_team_widget_token_idx",
             ),
+            # The admin console looks teams up by any part of their name. Django compiles icontains to
+            # UPPER(name) LIKE UPPER(pattern) on Postgres, so the index is on UPPER(name).
+            GinIndex(OpClass(Upper("name"), name="gin_trgm_ops"), name="posthog_team_name_trgm"),
+            models.Index(fields=["updated_at"], name="posthog_team_updated_at_idx"),
         ]
         constraints = [
             models.CheckConstraint(
@@ -354,17 +335,6 @@ class Team(UUIDTClassicModel):
     ingested_production_event_last_checked_at = models.DateTimeField(null=True, blank=True)
 
     person_processing_opt_out = field_access_control(models.BooleanField(null=True, default=False), "project", "admin")
-    secret_api_token = models.CharField(
-        max_length=200,
-        null=True,
-        blank=True,
-    )
-    secret_api_token_backup = models.CharField(
-        max_length=200,
-        null=True,
-        blank=True,
-    )
-
     # Session recording
     session_recording_opt_in = field_access_control(models.BooleanField(default=False), "project", "admin")
     session_recording_sample_rate = field_access_control(
@@ -595,7 +565,7 @@ class Team(UUIDTClassicModel):
     )
 
     timezone = field_access_control(
-        models.CharField(max_length=240, choices=TIMEZONES, default="UTC"), "project", "admin"
+        models.CharField(max_length=240, choices=timezone_choices, default="UTC"), "project", "admin"
     )
     data_attributes = field_access_control(
         models.JSONField(default=get_default_data_attributes, blank=True), "project", "admin"
@@ -628,7 +598,7 @@ class Team(UUIDTClassicModel):
         "dashboards.Dashboard",
         on_delete=models.SET_NULL,
         null=True,
-        related_name="primary_dashboard_teams",
+        related_name="+",
         blank=True,
     )  # Dashboard shown on project homepage
 
@@ -648,12 +618,7 @@ class Team(UUIDTClassicModel):
     def aggregate_users_by_distinct_id(self) -> bool:
         return str(self.pk) in get_list(get_instance_setting("AGGREGATE_BY_DISTINCT_IDS_TEAMS"))
 
-    # This correlation_config is intended to be used initially for
-    # `excluded_person_property_names` but will be used as a general config
-    # repository for correlation related settings.
-    # NOTE: we're not doing any schema checking here, just storing whatever is
-    # thrown at us. Correlation code can handle schema related issues.
-    correlation_config = field_access_control(models.JSONField(default=dict, null=True, blank=True), "project", "admin")
+    correlation_config = deprecate_field(models.JSONField(default=dict, null=True, blank=True))
 
     # DEPRECATED, DISUSED: recordings on CH are cleared with Clickhouse's TTL
     session_recording_retention_period_days = models.IntegerField(null=True, default=None, blank=True)
@@ -703,41 +668,6 @@ class Team(UUIDTClassicModel):
         "admin",
     )
 
-    experiment_recalculation_time = field_access_control(
-        models.TimeField(
-            null=True,
-            blank=True,
-            help_text="Time of day (UTC) when experiment metrics should be recalculated. If not set, uses the default recalculation time.",
-        ),
-        "project",
-        "admin",
-    )
-
-    default_experiment_confidence_level = field_access_control(
-        models.DecimalField(
-            max_digits=3,
-            decimal_places=2,
-            null=True,
-            blank=True,
-            help_text="Default confidence level for new experiments in this environment. Valid values: 0.90, 0.95, 0.99.",
-        ),
-        "project",
-        "admin",
-    )
-
-    default_experiment_stats_method = field_access_control(
-        models.CharField(
-            max_length=20,
-            choices=Organization.DefaultExperimentStatsMethod,
-            default=Organization.DefaultExperimentStatsMethod.BAYESIAN,
-            help_text="Default statistical method for new experiments in this environment.",
-            null=True,
-            blank=True,
-        ),
-        "project",
-        "admin",
-    )
-
     business_model = field_access_control(
         models.CharField(
             max_length=10,
@@ -763,37 +693,21 @@ class Team(UUIDTClassicModel):
     # without raising. A config no serializer exposes needs no accessor here, and is reached through
     # the helper the way TeamFeatureFlagDefaultsConfig is.
 
-    @cached_property
-    def revenue_analytics_config(self):
-        from .team_revenue_analytics_config import TeamRevenueAnalyticsConfig
-
-        return get_or_create_team_extension(self, TeamRevenueAnalyticsConfig)
-
-    @cached_property
-    def marketing_analytics_config(self):
-        from .team_marketing_analytics_config import TeamMarketingAnalyticsConfig
-
-        return get_or_create_team_extension(self, TeamMarketingAnalyticsConfig)
-
-    @cached_property
-    def customer_analytics_config(self):
-        from products.customer_analytics.backend.facade.team_extension import TeamCustomerAnalyticsConfig
-
-        return get_or_create_team_extension(
-            self, TeamCustomerAnalyticsConfig, defaults={"activity_event": DEFAULT_ACTIVITY_EVENT}
-        )
-
-    @cached_property
-    def workflows_config(self):
-        from products.workflows.backend.models.team_workflows_config import TeamWorkflowsConfig
-
-        return get_or_create_team_extension(self, TeamWorkflowsConfig)
-
-    @cached_property
-    def feature_flag_policy_config(self):
-        from products.feature_flags.backend.models.team_feature_flag_policy_config import TeamFeatureFlagPolicyConfig
-
-        return get_or_create_team_extension(self, TeamFeatureFlagPolicyConfig)
+    revenue_analytics_config = TeamExtensionDescriptor(
+        "posthog.models.team.team_revenue_analytics_config", "TeamRevenueAnalyticsConfig"
+    )
+    marketing_analytics_config = TeamExtensionDescriptor(
+        "posthog.models.team.team_marketing_analytics_config", "TeamMarketingAnalyticsConfig"
+    )
+    customer_analytics_config = TeamExtensionDescriptor(
+        "products.customer_analytics.backend.facade.team_extension", "TeamCustomerAnalyticsConfig"
+    )
+    workflows_config = TeamExtensionDescriptor(
+        "products.workflows.backend.facade.team_extension", "TeamWorkflowsConfig"
+    )
+    feature_flag_policy_config = TeamExtensionDescriptor(
+        "products.feature_flags.backend.models.team_feature_flag_policy_config", "TeamFeatureFlagPolicyConfig"
+    )
 
     @property
     def default_modifiers(self) -> dict:
@@ -801,8 +715,12 @@ class Team(UUIDTClassicModel):
         # where this model loads in every process.
         from posthog.schema import HogQLQueryModifiers  # noqa: PLC0415
 
+        from posthog.models.event.new_events_schema import project_moved_to_new_events_table  # noqa: PLC0415
+
         modifiers = HogQLQueryModifiers()
         set_default_modifier_values(modifiers, self)
+        # Whether PostHog moved the project. Project settings hides the early opt-in switch once it is true.
+        modifiers.useNewEventsSchema = project_moved_to_new_events_table(self.pk)
         return modifiers.model_dump()
 
     @property
@@ -892,11 +810,9 @@ class Team(UUIDTClassicModel):
         enabled_teams = get_list(get_instance_setting("STRICT_CACHING_TEAMS"))
         return str(self.pk) in enabled_teams or "all" in enabled_teams
 
-    @cached_property
-    def persons_seen_so_far(self) -> int:
-        return self.count_persons_seen_so_far()
-
-    def count_persons_seen_so_far(self, database: Optional["Database"] = None) -> int:
+    def count_persons_seen_so_far(
+        self, database: Optional["Database"] = None, settings: Optional["HogQLGlobalSettings"] = None
+    ) -> int:
         from posthog.schema import HogQLQueryModifiers
 
         from posthog.hogql.context import HogQLContext
@@ -916,11 +832,8 @@ class Team(UUIDTClassicModel):
                 # The v1 pin survives a shared database: the persons table reads the dedup mode from
                 # each query's modifiers at print time, not from the database.
                 context=HogQLContext(team_id=self.pk, database=database),
+                settings=settings,
             ).results[0][0]
-
-    @lru_cache(maxsize=5)  # noqa: B019 - TODO: refactor to module-level cache
-    def groups_seen_so_far(self, group_type_index: GroupTypeIndex) -> int:
-        return self.count_groups_seen_so_far(group_type_index)
 
     def count_groups_seen_so_far(self, group_type_index: GroupTypeIndex, database: Optional["Database"] = None) -> int:
         from posthog.hogql import ast  # noqa: PLC0415 — breaks team import cycle
@@ -986,8 +899,18 @@ class Team(UUIDTClassicModel):
 
     def _persist_api_token_change(self, *, old_token: str, user: "User", is_impersonated_session: bool) -> None:
         from posthog.models.activity_logging.activity_log import Change, Detail, log_activity
+        from posthog.storage.team_metadata_signal_handlers import enqueue_retired_token_metadata_clear_on_commit
+        from posthog.tasks.remote_config import update_team_remote_config
+        from posthog.tasks.team_access_cache_tasks import invalidate_team_tokens_sync
 
         self.save()
+        # The auth entries go first, because the metadata clear removes the entry they still point to.
+        transaction.on_commit(lambda: invalidate_team_tokens_sync(self.id))
+        enqueue_retired_token_metadata_clear_on_commit(self.id, old_token)
+        # The post_save receiver also dispatches the plain remote config sync for this save.
+        # A worker that predates the old_token argument rejects this task. That worker still
+        # runs the plain sync, which writes the new token's Redis entry.
+        transaction.on_commit(lambda: update_team_remote_config.delay(self.id, old_token=old_token))
         set_team_in_cache(old_token, None)
         set_team_in_cache(self.api_token, self)
         log_activity(
@@ -1013,65 +936,6 @@ class Team(UUIDTClassicModel):
         )
 
         self._notify_vercel_of_token_rotation()
-
-    def rotate_secret_token_and_save(self, *, user: "User", is_impersonated_session: bool):
-        from posthog.models.activity_logging.activity_log import Change, Detail, log_activity
-
-        # Rotate the tokens
-        old_primary_token = self.secret_api_token
-        new_token = generate_random_token_secret()
-        expired_token = self.secret_api_token_backup
-        self.secret_api_token = new_token
-        self.secret_api_token_backup = old_primary_token
-        self.save()
-
-        set_team_in_cache(new_token, self)
-        # Old token needs to continue to work until it's deleted.
-        if old_primary_token:
-            set_team_in_cache(old_primary_token, self)
-        if expired_token:
-            # Clear the previous backup token from cache since it's being replaced
-            set_team_in_cache(expired_token, None)
-
-        secret_api_token_rotated.send(sender=self.__class__, team=self)
-
-        # Build up the changes.
-
-        masked_old_primary_token = mask_key_value(old_primary_token) if old_primary_token else None
-
-        before = {
-            "secret_api_token": masked_old_primary_token,
-        }
-        after = {
-            "secret_api_token": mask_key_value(new_token),
-        }
-
-        if masked_old_primary_token:
-            # We rotated keys rather than generated a new one.
-            before["secret_api_token_backup"] = mask_key_value(expired_token) if expired_token else None
-            after["secret_api_token_backup"] = masked_old_primary_token
-
-        log_activity(
-            organization_id=self.organization_id,
-            team_id=self.pk,
-            user=cast("User", user),
-            was_impersonated=is_impersonated_session,
-            scope="Team",
-            item_id=self.pk,
-            activity="updated",
-            detail=Detail(
-                name=str(self.name),
-                changes=[
-                    Change(
-                        type="Team",
-                        action="created" if old_primary_token is None else "changed",
-                        field="secret_api_token",
-                        before=before,
-                        after=after,
-                    )
-                ],
-            ),
-        )
 
     def generate_conversations_public_token_and_save(self, *, user: "User", is_impersonated_session: bool):
         """Generate or regenerate the conversations public token for widget authentication."""
@@ -1106,41 +970,46 @@ class Team(UUIDTClassicModel):
             ),
         )
 
-    def delete_secret_token_backup_and_save(self, *, user: "User", is_impersonated_session: bool):
+    @property
+    def heatmaps_screenshot_secret(self) -> str | None:
+        from posthog.models.team.team_heatmap_config import TeamHeatmapConfig
+
+        config = TeamHeatmapConfig.objects.filter(team_id=self.pk).first()
+        return config.screenshot_secret if config else None
+
+    def rotate_heatmaps_screenshot_secret_and_save(self, *, user: "User", is_impersonated_session: bool) -> None:
         from posthog.models.activity_logging.activity_log import Change, Detail, log_activity
-        from posthog.models.utils import mask_key_value
+        from posthog.models.team.extensions import get_or_create_team_extension
+        from posthog.models.team.team_heatmap_config import TeamHeatmapConfig
 
-        old_backup_token = self.secret_api_token_backup
-        if not old_backup_token:
-            # Nothing to delete.
-            return
+        get_or_create_team_extension(self, TeamHeatmapConfig)
+        with transaction.atomic():
+            config = TeamHeatmapConfig.objects.select_for_update().get(team_id=self.pk)
+            old_secret = config.screenshot_secret
+            config.screenshot_secret = generate_random_token_heatmap_screenshot()
+            config.save(update_fields=["screenshot_secret"])
 
-        masked_old_backup_token = mask_key_value(old_backup_token)
-        self.secret_api_token_backup = None
-        self.save()
-        set_team_in_cache(old_backup_token, None)
-
-        log_activity(
-            organization_id=self.organization_id,
-            team_id=self.pk,
-            user=cast("User", user),
-            was_impersonated=is_impersonated_session,
-            scope="Team",
-            item_id=self.pk,
-            activity="updated",
-            detail=Detail(
-                name=str(self.name),
-                changes=[
-                    Change(
-                        type="Team",
-                        action="deleted",
-                        field="secret_api_token_backup",
-                        before=masked_old_backup_token,
-                        after=None,
-                    )
-                ],
-            ),
-        )
+            log_activity(
+                organization_id=self.organization_id,
+                team_id=self.pk,
+                user=cast("User", user),
+                was_impersonated=is_impersonated_session,
+                scope="Team",
+                item_id=self.pk,
+                activity="updated",
+                detail=Detail(
+                    name=str(self.name),
+                    changes=[
+                        Change(
+                            type="Team",
+                            action="created" if old_secret is None else "changed",
+                            field="heatmaps_screenshot_secret",
+                            before="redacted" if old_secret else None,
+                            after="redacted",
+                        )
+                    ],
+                ),
+            )
 
     def get_is_generating_demo_data(self) -> bool:
         cache_key = f"is_generating_demo_data_{self.id}"
@@ -1153,86 +1022,101 @@ class Team(UUIDTClassicModel):
         cache.set(cache_key, "True")  # Create an item in the cache that we can use to see if the demo data is ready
         create_data_for_demo_team.delay(self.id, initiating_user.id, cache_key)
 
-    def all_users_with_access(self) -> QuerySet["User"]:
-        from posthog.constants import AvailableFeature
-        from posthog.models.organization import OrganizationMembership
-        from posthog.models.user import User
+    def all_users_with_access(self, *, user_uuids: Optional[Collection[str]] = None) -> QuerySet["User"]:
+        from posthog.constants import AvailableFeature  # noqa: PLC0415
+        from posthog.models.user import User  # noqa: PLC0415
 
-        from products.access_control.backend.models.access_control import AccessControl
-        from products.access_control.backend.models.role import RoleMembership
+        from products.access_control.backend.facade.subject_access_control import (  # noqa: PLC0415 - circular
+            SubjectAccessControl,
+        )
+        from products.access_control.backend.models.access_control import AccessControl  # noqa: PLC0415
+        from products.access_control.backend.models.role import RoleMembership  # noqa: PLC0415
 
-        # Without ACCESS_CONTROL there is no notion of private teams — all org members have access.
-        # Mirrors User.teams and UserTeamPermissions.effective_membership_level_for_parent_membership.
-        if not self.organization.is_feature_available(AvailableFeature.ACCESS_CONTROL):
-            user_ids_queryset = OrganizationMembership.objects.filter(organization_id=self.organization_id).values_list(
-                "user_id", flat=True
+        organization = self.organization
+        member_queryset = OrganizationMembership.objects.filter(organization_id=self.organization_id)
+        if user_uuids is not None:
+            member_queryset = member_queryset.filter(user__uuid__in=user_uuids)
+        # An organization without ACCESS_CONTROL has no private projects, so every active member
+        # has access. Return a SQL subquery so `.exists()`, `.count()`, and `.filter()` callers
+        # answer in Postgres instead of materializing every membership here first.
+        if not organization.is_feature_available(AvailableFeature.ACCESS_CONTROL):
+            member_user_ids = member_queryset.values_list("user_id", flat=True)
+            return User.objects.filter(is_active=True, id__in=member_user_ids)
+
+        team_rows = list(AccessControl.objects.filter(team_id=self.id, resource="project", resource_id=str(self.id)))
+        role_based_access_supported = organization.is_feature_available(AvailableFeature.ROLE_BASED_ACCESS)
+        # A rule that can give one member a different answer than the next: an own-member rule,
+        # or (when the entitlement is on) a role rule.
+        has_discriminating_rules = any(
+            row.organization_member_id is not None or (row.role_id is not None and role_based_access_supported)
+            for row in team_rows
+        )
+
+        # Fast path: without a discriminating rule, every active member resolves to the same
+        # answer and the per-member subject below just reruns that one decision. Stay in SQL.
+        if not has_discriminating_rules:
+            default_row = next(
+                (row for row in team_rows if row.organization_member_id is None and row.role_id is None), None
             )
-            return User.objects.filter(is_active=True, id__in=user_ids_queryset)
-
-        # First, check if the team is private
-        team_is_private = AccessControl.objects.filter(
-            team_id=self.id,
-            resource="project",
-            resource_id=str(self.id),
-            organization_member=None,
-            role=None,
-            access_level="none",
-        ).exists()
-
-        if not team_is_private:
-            # If team is not private, all organization members have access
-            user_ids_queryset = OrganizationMembership.objects.filter(organization_id=self.organization_id).values_list(
-                "user_id", flat=True
-            )
-        else:
-            # Team is private, need to check specific access
-
-            # Get all organization admins and owners
-            admin_user_ids = OrganizationMembership.objects.filter(
-                organization_id=self.organization_id,
-                level__gte=OrganizationMembership.Level.ADMIN,
-            ).values_list("user_id", flat=True)
-
-            # Get users with specific access control entries for this team
-            # First, get organization memberships with access to this team
-            org_memberships_with_access = AccessControl.objects.filter(
-                team_id=self.id,
-                resource="project",
-                resource_id=str(self.id),
-                organization_member__isnull=False,
-                access_level__in=["member", "admin"],
-            ).values_list("organization_member", flat=True)
-
-            # Then get the user IDs from those memberships
-            member_access_user_ids = OrganizationMembership.objects.filter(
-                id__in=org_memberships_with_access
-            ).values_list("user_id", flat=True)
-
-            # Role-backed access only contributes when the org has ROLE_BASED_ACCESS —
-            # same gate as the UI's "Roles" block on the project access settings page.
-            if self.organization.is_feature_available(AvailableFeature.ROLE_BASED_ACCESS):
-                roles_with_access = AccessControl.objects.filter(
-                    team_id=self.id,
-                    resource="project",
-                    resource_id=str(self.id),
-                    role__isnull=False,
-                    access_level__in=["member", "admin"],
-                ).values_list("role", flat=True)
-
-                role_user_ids = (
-                    RoleMembership.objects.filter(role_id__in=roles_with_access)
-                    .valid_for_authorization()
-                    .values_list("organization_member__user_id", flat=True)
-                    .distinct()
-                )
+            default_level = default_row.access_level if default_row else None
+            if default_level in (None, "member", "admin"):
+                # No default rule falls through to the facade's admin default; "member"/"admin"
+                # default rules grant access to every active org member.
+                member_user_ids = member_queryset.values_list("user_id", flat=True)
             else:
-                # Empty queryset (not a list) so `.union()` keeps working.
-                role_user_ids = RoleMembership.objects.none().values_list("organization_member__user_id", flat=True)
+                # Default "none" denies every member; only org admins and owners pass the
+                # subject's admin bypass.
+                member_user_ids = (
+                    member_queryset.with_effective_level()
+                    .filter(resolved_level__gte=OrganizationMembership.Level.ADMIN)
+                    .values_list("user_id", flat=True)
+                )
+            return User.objects.filter(is_active=True, id__in=member_user_ids)
 
-            # Union all sets of user IDs
-            user_ids_queryset = cast(Any, admin_user_ids).union(member_access_user_ids, role_user_ids)
+        # General case: resolve each active member through `SubjectAccessControl`, seeding its
+        # pool from the single team-rules fetch so N subjects share one query rather than running
+        # N of them. Only load the user columns subject resolution actually reads (its id).
+        memberships = list(
+            member_queryset.filter(user__is_active=True)
+            .select_related("user")
+            .only("id", "user_id", "level", "user__id")
+        )
 
-        return User.objects.filter(is_active=True, id__in=user_ids_queryset)
+        # Roles the facade uses to resolve each user. User-keyed rather than keyed on the
+        # `organization_member` FK because that FK is NULL on legacy `RoleMembership` rows, so
+        # the enforced API gate (which goes through `user.role_memberships`) would honor a role
+        # rule we would silently drop and the two resolvers would disagree. Only roles a project
+        # rule names here can change an answer, so filter at the query to that set.
+        named_role_ids = {row.role_id for row in team_rows if row.role_id is not None}
+        role_ids_by_user: dict[int, list[str]] = defaultdict(list)
+        if role_based_access_supported and named_role_ids:
+            role_lookup_user_ids: list[int] = [m.user_id for m in memberships]
+            for user_id, role_id in (
+                RoleMembership.objects.filter(
+                    user_id__in=role_lookup_user_ids,
+                    role_id__in=named_role_ids,
+                    role__organization_id=self.organization_id,
+                )
+                .valid_for_authorization()
+                .values_list("user_id", "role_id")
+            ):
+                role_ids_by_user[user_id].append(str(role_id))
+
+        user_ids: list[int] = []
+        for membership in memberships:
+            # Seed the organization that `SubjectAccessControl.rbac_supported` reads so each
+            # subject does not re-fetch the one organization every membership here already lives in.
+            membership.organization = organization
+            subject = SubjectAccessControl(
+                user=membership.user,
+                team=self,
+                org_membership=membership,
+                member=membership,
+            )
+            subject.preload_access_controls(team_rows, subject_role_ids=role_ids_by_user.get(membership.user_id, []))
+            if subject.has_project_access:
+                user_ids.append(membership.user_id)
+        return User.objects.filter(id__in=user_ids)
 
     def __str__(self):
         if self.name:

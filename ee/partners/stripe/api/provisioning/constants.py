@@ -3,6 +3,20 @@
 from __future__ import annotations
 
 import re
+from typing import TypeGuard
+
+from django.core.cache import caches
+from django.utils.connection import ConnectionProxy
+
+provisioning_cache = ConnectionProxy(caches, "provisioning")
+provisioning_memo_cache = ConnectionProxy(caches, "provisioning_memo")
+
+SINGLE_USE_TOKEN_RE = re.compile(r"[A-Za-z0-9_\-]{1,128}")
+
+
+def is_well_formed_token(token: object) -> TypeGuard[str]:
+    return isinstance(token, str) and SINGLE_USE_TOKEN_RE.fullmatch(token) is not None
+
 
 SUPPORTED_VERSIONS = ["0.1d"]
 MAX_TIMESTAMP_DRIFT_SECONDS = 300
@@ -14,6 +28,9 @@ DEEP_LINK_MAX_PATH_LENGTH = 2000
 # Control chars, whitespace, and backslashes never appear in a legitimate in-app path; they are the
 # building blocks of header-injection and backslash-host open-redirect tricks, so reject them outright.
 DEEP_LINK_DISALLOWED_PATH_CHARS = re.compile(r"[\x00-\x20\x7f-\x9f\\]")
+
+# Pinned: the verify-email scene matches this exact value to pick the copy it shows.
+VERIFY_EMAIL_REASON = "stripe_deep_link"
 
 ACCESS_TOKEN_EXPIRY_SECONDS = 365 * 24 * 3600
 

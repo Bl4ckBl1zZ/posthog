@@ -17,7 +17,7 @@ if TYPE_CHECKING:
     from posthog.hogql.modifiers import HogQLQueryModifiers
     from posthog.hogql.timings import HogQLTimings
 
-    from posthog.models import Team
+    from posthog.models import Team, User
 
 
 SentimentMessage = dict[str, Any]
@@ -114,6 +114,7 @@ def load_generation_sentiment_evaluations_for_traces(
     *,
     team: Team,
     trace_ids: Sequence[str],
+    user: User | None = None,
     generation_ids: Sequence[str] | None = None,
     timings: HogQLTimings | None = None,
     modifiers: HogQLQueryModifiers | None = None,
@@ -148,8 +149,10 @@ def load_generation_sentiment_evaluations_for_traces(
             ),
         },
         team=team,
+        user=user,
         query_type=query_type,
         fall_back_to_events=True,
+        posthog_tables_only=True,
         timings=timings,
         modifiers=modifiers,
         limit_context=limit_context,
@@ -169,7 +172,7 @@ def load_generation_sentiment_evaluations_for_traces(
 
     return SentimentEvaluationLookup(
         by_trace_id={
-            trace_id: _aggregate_trace_sentiment(generation_results)
+            trace_id: aggregate_trace_sentiment(generation_results)
             for trace_id, generation_results in by_trace_generation.items()
         },
         by_generation_id=by_generation_id,
@@ -180,6 +183,7 @@ def load_trace_sentiment_evaluations(
     *,
     team: Team,
     trace_ids: Sequence[str],
+    user: User | None = None,
     timings: HogQLTimings | None = None,
     modifiers: HogQLQueryModifiers | None = None,
     limit_context: LimitContext | None = None,
@@ -197,8 +201,10 @@ def load_trace_sentiment_evaluations(
             "limit": ast.Constant(value=len(unique_trace_ids)),
         },
         team=team,
+        user=user,
         query_type=query_type,
         fall_back_to_events=True,
+        posthog_tables_only=True,
         timings=timings,
         modifiers=modifiers,
         limit_context=limit_context,
@@ -220,7 +226,7 @@ def load_trace_sentiment_evaluations(
             )
 
         if normalized_generation_results:
-            by_trace_id[str(trace_id)] = _aggregate_trace_sentiment(normalized_generation_results)
+            by_trace_id[str(trace_id)] = aggregate_trace_sentiment(normalized_generation_results)
 
     return by_trace_id
 
@@ -270,7 +276,7 @@ def normalize_sentiment_result(
     }
 
 
-def _aggregate_trace_sentiment(generation_results: list[tuple[str, SentimentResult]]) -> SentimentResult:
+def aggregate_trace_sentiment(generation_results: list[tuple[str, SentimentResult]]) -> SentimentResult:
     flat_messages: dict[str, SentimentMessage] = {}
     score_dicts: list[dict[str, float]] = []
 

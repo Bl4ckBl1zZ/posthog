@@ -4,6 +4,7 @@
         "backend:test": "pytest -c ../../pytest.ini --rootdir ../.. backend/ -v --tb=short"
     },
     "dependencies": {
+        "@posthog/quill": "workspace:*",
         "@posthog/quill-charts": "workspace:*",
         "kea": "catalog:",
         "kea-forms": "catalog:",
@@ -16,7 +17,8 @@
         "yaml": "catalog:"
     },
     "devDependencies": {
-        "@testing-library/react": "^14.3.1",
+        "@testing-library/dom": "^10.4.2",
+        "@testing-library/react": "^16.3.3",
         "kea-test-utils": "catalog:"
     },
     "peerDependencies": {
@@ -26,15 +28,17 @@
         "@testing-library/jest-dom": "*",
         "@testing-library/react": "*",
         "@testing-library/user-event": "*",
+        "@types/d3": "*",
         "@types/papaparse": "*",
         "@types/react": "*",
         "clsx": "*",
-        "eslint": "*",
+        "d3": "*",
         "jest": "*",
         "papaparse": "*",
         "react": "*",
         "stylelint": "*",
-        "typescript": "catalog:*",
+        "typescript": "catalog:compiler-api",
+        "typescript-native": "catalog:",
         "use-debounce": "*"
     }
 }

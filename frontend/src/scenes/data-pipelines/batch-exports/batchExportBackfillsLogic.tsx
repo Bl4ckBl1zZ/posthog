@@ -41,15 +41,11 @@ export interface batchExportBackfillsLogicActions {
     openBackfillModal: () => {
         value: true
     } // batchExportBackfillModalLogic
-    submitBackfillFormSuccess: (backfillForm: {
-        earliest_backfill: boolean
-        end_at?: Dayjs | undefined
-        start_at?: Dayjs | undefined
-    }) => {
+    submitBackfillFormSuccess: (backfillForm: { earliest_backfill: boolean; end_at?: Dayjs; start_at?: Dayjs }) => {
         backfillForm: {
             earliest_backfill: boolean
-            end_at?: Dayjs | undefined
-            start_at?: Dayjs | undefined
+            end_at?: Dayjs
+            start_at?: Dayjs
         }
     } // batchExportBackfillModalLogic
     cancelBackfill: (backfill: BatchExportBackfill) => {
@@ -156,6 +152,7 @@ export const batchExportBackfillsLogic = kea<batchExportBackfillsLogicType>([
                         return values.backfillsPaginatedResponse
                     }
                     try {
+                        // nosemgrep: prefer-codegen-api -- Legacy raw API call with a URL built at runtime and an unchecked response type. Use a generated function if one covers this endpoint.
                         const res = await api.get<PaginatedResponse<RawBatchExportBackfill>>(nextUrl)
                         res.results = [...(values.backfillsPaginatedResponse?.results ?? []), ...res.results]
 

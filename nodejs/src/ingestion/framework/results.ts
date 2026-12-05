@@ -5,6 +5,7 @@ export enum PipelineResultType {
     DLQ,
     DROP,
     REDIRECT,
+    TIMEOUT,
 }
 
 export type PipelineResultOk<T> = {
@@ -32,6 +33,15 @@ export type PipelineResultRedirect<R extends string = never> = {
     output: R
     preserveKey?: boolean
     awaitAck?: boolean
+    /** Added to the headers of the redirected message, on top of the original ones. */
+    headers?: Record<string, string>
+    sideEffects: Promise<unknown>[]
+    warnings: PipelineWarning[]
+}
+/** The budget cut the element off. Its message is not acked, so its source redelivers it. */
+export type PipelineResultTimeout = {
+    type: PipelineResultType.TIMEOUT
+    reason: string
     sideEffects: Promise<unknown>[]
     warnings: PipelineWarning[]
 }
@@ -48,6 +58,7 @@ export type PipelineResult<T, R extends string = never> =
     | PipelineResultDlq
     | PipelineResultDrop
     | PipelineResultRedirect<R>
+    | PipelineResultTimeout
 
 /**
  * Helper functions for creating pipeline step results
@@ -77,6 +88,14 @@ export function drop<T>(
     return { type: PipelineResultType.DROP, reason, sideEffects, warnings }
 }
 
+export function timeout<T>(
+    reason: string,
+    sideEffects: Promise<unknown>[] = [],
+    warnings: PipelineWarning[] = []
+): PipelineResult<T> {
+    return { type: PipelineResultType.TIMEOUT, reason, sideEffects, warnings }
+}
+
 /**
  * Create a redirect result targeting a named output.
  *
@@ -86,17 +105,22 @@ export function drop<T>(
 export function redirect<T, R extends string>(
     reason: string,
     output: R,
-    preserveKey: boolean = true,
-    awaitAck: boolean = true,
-    sideEffects: Promise<unknown>[] = [],
-    warnings: PipelineWarning[] = []
+    options: {
+        preserveKey?: boolean
+        awaitAck?: boolean
+        sideEffects?: Promise<unknown>[]
+        warnings?: PipelineWarning[]
+        headers?: Record<string, string>
+    } = {}
 ): PipelineResult<T, R> {
+    const { preserveKey = true, awaitAck = true, sideEffects = [], warnings = [], headers } = options
     return {
         type: PipelineResultType.REDIRECT,
         reason,
         output,
         preserveKey,
         awaitAck,
+        headers,
         sideEffects,
         warnings,
     }
@@ -121,4 +145,10 @@ export function isRedirectResult<T, R extends string = never>(
     result: PipelineResult<T, R>
 ): result is PipelineResultRedirect<R> {
     return result.type === PipelineResultType.REDIRECT
+}
+
+export function isTimeoutResult<T, R extends string = never>(
+    result: PipelineResult<T, R>
+): result is PipelineResultTimeout {
+    return result.type === PipelineResultType.TIMEOUT
 }

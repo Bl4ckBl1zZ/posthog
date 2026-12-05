@@ -1,16 +1,23 @@
+from unittest.mock import patch
+
 from parameterized import parameterized
 
+from posthog.schema import NativeMarketingSource
+
 from posthog.models.integration import OauthIntegration
+from posthog.models.team import Team
 
 from products.marketing_analytics.backend.services.native_integrations import (
     DISPLAY_NAMES,
     EXTERNAL_SOURCE_TYPE_TO_NATIVE,
     KEY_TO_NATIVE,
+    NATIVE_SOURCE_FEATURE_FLAGS,
     NATIVE_TO_KEY,
     OAUTH_KIND_BY_NATIVE,
     aliases_for,
     canonical_source_aliases,
     display_name_for_key,
+    is_native_source_enabled,
     lookup_alias,
     normalize,
 )
@@ -104,6 +111,10 @@ class TestAliasesFor:
 class TestDisplayNames:
     @parameterized.expand(
         [
+            ("amazon_ads", "Amazon Ads"),
+            ("rokt_ads", "Rokt Ads"),
+            ("apple_ads", "Apple Ads"),
+            ("openai_ads", "OpenAI Ads"),
             ("google_ads", "Google Ads"),
             ("meta_ads", "Meta Ads"),
             ("bing_ads", "Bing Ads"),
@@ -120,24 +131,53 @@ class TestDisplayNames:
 
 class TestStructuralInvariants:
     def test_native_to_key_is_bijection_with_key_to_native(self):
+        assert set(NATIVE_TO_KEY) == set(NativeMarketingSource)
         assert {v: k for k, v in NATIVE_TO_KEY.items()} == KEY_TO_NATIVE
 
     def test_display_names_cover_all_natives(self):
-        for native in NATIVE_TO_KEY.keys():
+        for native in NativeMarketingSource:
             assert native in DISPLAY_NAMES
 
     def test_external_source_type_resolves_to_native(self):
+        assert set(EXTERNAL_SOURCE_TYPE_TO_NATIVE.values()) == set(NativeMarketingSource)
         for source_type, native in EXTERNAL_SOURCE_TYPE_TO_NATIVE.items():
             assert native in NATIVE_TO_KEY
             assert isinstance(source_type, str)
 
     def test_every_oauth_kind_is_one_the_authorize_endpoint_accepts(self):
-        # Spelled out means it can drift, and a kind `authorize` rejects is a Connect button
-        # that 400s. `supported_kinds` is what that endpoint validates against.
-        unknown = set(OAUTH_KIND_BY_NATIVE.values()) - set(OauthIntegration.supported_kinds)
+        # X Ads uses a separate OAuth 1.0a branch in IntegrationViewSet.authorize.
+        supported_kinds = set(OauthIntegration.supported_kinds) | {"twitter-ads"}
+        unknown = set(OAUTH_KIND_BY_NATIVE.values()) - supported_kinds
 
         assert not unknown, f"{sorted(unknown)} are not kinds the authorize endpoint accepts"
 
-    def test_every_native_integration_has_an_oauth_kind(self):
-        for native in NATIVE_TO_KEY:
-            assert native in OAUTH_KIND_BY_NATIVE, f"{native} has no OAuth kind, so it can't be connected"
+    def test_only_credential_based_integrations_lack_an_oauth_kind(self) -> None:
+        assert set(NativeMarketingSource) - set(OAUTH_KIND_BY_NATIVE) == {
+            NativeMarketingSource.AMAZON_ADS,
+            NativeMarketingSource.ROKT_ADS,
+            NativeMarketingSource.APPLE_SEARCH_ADS,
+            NativeMarketingSource.OPEN_AI_ADS,
+        }
+
+
+class TestNativeSourceFeatureFlags:
+    @parameterized.expand([(None,), (False,), (True,), ("control",)])
+    def test_source_rollout_does_not_disable_existing_integrations(self, enabled: bool | str | None) -> None:
+        team = Team(id=1, organization_id="00000000-0000-0000-0000-000000000001")
+        with (
+            patch.dict(NATIVE_SOURCE_FEATURE_FLAGS, {"AppleSearchAds": "test-source-rollout"}, clear=True),
+            patch(
+                "products.marketing_analytics.backend.services.native_integrations.get_feature_flag_or_none",
+                return_value=enabled,
+            ) as evaluate,
+        ):
+            assert is_native_source_enabled("AppleSearchAds", team) is (enabled is True)
+            evaluate.assert_called_once_with(
+                "test-source-rollout",
+                str(team.uuid),
+                groups={"organization": str(team.organization_id)},
+                group_properties={"organization": {"id": str(team.organization_id)}},
+            )
+            evaluate.reset_mock()
+            assert is_native_source_enabled("GoogleAds", team)
+            evaluate.assert_not_called()

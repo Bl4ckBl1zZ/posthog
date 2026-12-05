@@ -9,6 +9,8 @@ import { ExternalDataSourceConfiguration } from 'scenes/web-analytics/tabs/marke
 import { UtmAuditTab } from 'scenes/web-analytics/tabs/marketing-analytics/frontend/components/UtmAuditTab/UtmAuditTab'
 import { SetupSection } from 'scenes/web-analytics/tabs/marketing-analytics/frontend/logic/marketingAnalyticsLogic'
 
+import { DetectedSources } from 'products/marketing_analytics/frontend/dashboard/DetectedSources'
+
 import { SECTION_LABEL } from './sectionRouting'
 import { SuggestedActions } from './SuggestedActions'
 
@@ -36,6 +38,7 @@ export const SETUP_SECTIONS: SetupSectionDef[] = [
         content: (
             <>
                 <LegacyOAuthReconnectBanner />
+                <DetectedSources showRescan={false} />
                 <ExternalDataSourceConfiguration />
             </>
         ),
@@ -49,8 +52,6 @@ export const SETUP_SECTIONS: SetupSectionDef[] = [
     {
         key: SetupSection.UTM_MAPPING,
         label: SECTION_LABEL[SetupSection.UTM_MAPPING],
-        // Reachable until now only through a modal behind the
-        // `advance-marketing-analytics-settings` flag.
         description: 'Map UTM values that do not match what the ad platform reports.',
         content: (
             <div className="deprecated-space-y-6">

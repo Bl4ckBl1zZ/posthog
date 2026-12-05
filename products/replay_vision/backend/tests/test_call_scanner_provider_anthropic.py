@@ -7,35 +7,40 @@ from unittest.mock import AsyncMock, patch
 
 from pydantic import BaseModel
 
+from products.replay_vision.backend.core.scanners.base import MissionStep
 from products.replay_vision.backend.temporal.activities.call_scanner_provider_anthropic import (
     VideoFrame,
+    _AnthropicSession,
     _extract_video_frames,
     _frame_content,
     _load_video_asset,
-    _run_anthropic_step,
 )
-from products.replay_vision.backend.temporal.scanners.base import MissionStep
+from products.replay_vision.backend.temporal.errors import FailureKind, ScannerFailureError
+from products.replay_vision.backend.temporal.lookups import Lookup, LookupPlan
+
+_MODULE = "products.replay_vision.backend.temporal.activities.call_scanner_provider_anthropic"
 
 
 class _Core(BaseModel):
     verdict: str
 
 
+class _Side(BaseModel):
+    note: str
+
+
 class _ToolUse:
     type = "tool_use"
 
-    def __init__(self, block_id: str, name: str, tool_input: dict[str, Any]) -> None:
-        self.id = block_id
+    def __init__(self, name: str, tool_input: dict[str, Any]) -> None:
         self.name = name
         self.input = tool_input
 
-    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
-        return {"type": self.type, "id": self.id, "name": self.name, "input": self.input}
-
 
 class _Response:
-    def __init__(self, *content: _ToolUse) -> None:
+    def __init__(self, *content: _ToolUse, stop_reason: str = "tool_use") -> None:
         self.content = list(content)
+        self.stop_reason = stop_reason
 
 
 class _Messages:
@@ -44,7 +49,8 @@ class _Messages:
         self.calls: list[dict[str, Any]] = []
 
     async def create(self, **kwargs: Any) -> _Response:
-        self.calls.append(kwargs)
+        # Snapshot the conversation: the session keeps appending to the same list.
+        self.calls.append({**kwargs, "messages": list(kwargs["messages"])})
         return next(self.responses)
 
 
@@ -53,62 +59,85 @@ class _Client:
         self.messages = _Messages(responses)
 
 
-async def _run_step(client: _Client, messages: list[dict[str, Any]], dispatch: Any):
-    return await _run_anthropic_step(
+def _session(client: _Client) -> _AnthropicSession:
+    return _AnthropicSession(
         client=cast(Any, client),
         model="claude-test",
         system="system",
-        messages=messages,
-        step=MissionStep(name="core", instruction="classify", response_model=_Core),
-        dispatch=dispatch,
         team_id=1,
         metric_labels={"provider": "anthropic", "model": "claude-test", "scanner_type": "monitor"},
     )
 
 
-@pytest.mark.asyncio
-async def test_runs_event_lookup_before_accepting_structured_result() -> None:
-    client = _Client(
-        [
-            _Response(_ToolUse("lookup-1", "get_events_around", {"rec_t": 12})),
-            _Response(_ToolUse("result-1", "submit_replay_vision_core", {"verdict": "yes"})),
-        ]
-    )
-    messages: list[dict[str, Any]] = [{"role": "user", "content": "frames"}]
-    lookups: list[dict[str, Any]] = []
+def _answer(step: str, value: dict[str, Any]) -> _Response:
+    return _Response(_ToolUse(f"submit_replay_vision_{step}", value))
 
-    def dispatch(value: dict[str, Any]) -> dict[str, Any]:
-        lookups.append(value)
-        return {"events": []}
 
-    result = await _run_step(client, messages, dispatch)
-
-    assert result == _Core(verdict="yes")
-    assert lookups == [{"rec_t": 12}]
-    assert messages[2]["content"][0]["tool_use_id"] == "lookup-1"
-    assert messages[-1]["content"][0]["tool_use_id"] == "result-1"
+_FRAMES = [VideoFrame(timestamp_seconds=0, content=b"jpeg")]
 
 
 @pytest.mark.asyncio
-async def test_rejects_invalid_structured_result_twice() -> None:
+async def test_lookup_round_answers_the_plan_before_the_step() -> None:
+    plan = LookupPlan(lookups=[Lookup(source="events", vid_t=12)])
+    client = _Client([_answer("lookups", plan.model_dump()), _answer("core", {"verdict": "yes"})])
+    seen_plans: list[LookupPlan | None] = []
+
+    def look_up(value: LookupPlan | None) -> list[dict[str, Any]]:
+        seen_plans.append(value)
+        return [{"source": "events", "vid_t": 12, "rows": []}]
+
+    step = MissionStep(name="core", instruction="classify", response_model=_Core, plan_instruction="plan lookups")
+    outputs = await _session(client).run_steps(steps=[step], frames=_FRAMES, look_up=look_up)
+
+    assert outputs == {"core": _Core(verdict="yes")}
+    assert seen_plans == [plan]
+    answer_turn = client.messages.calls[1]["messages"]
+    assert [message["role"] for message in answer_turn] == ["user", "assistant", "user"]
+    assert answer_turn[0]["content"][-1]["text"] == "plan lookups"
+    assert client.messages.calls[1]["tool_choice"] == {"type": "tool", "name": "submit_replay_vision_core"}
+
+
+@pytest.mark.asyncio
+async def test_invalid_answer_is_re_prompted_once_then_fails_a_required_step() -> None:
+    client = _Client([_answer("core", {}), _answer("core", {"wrong": "shape"})])
+    step = MissionStep(name="core", instruction="classify", response_model=_Core)
+
+    with pytest.raises(ScannerFailureError) as exc_info:
+        await _session(client).run_steps(steps=[step], frames=_FRAMES, look_up=lambda plan: [])
+
+    assert exc_info.value.kind is FailureKind.VALIDATION_FAILED
+    retry_turn = client.messages.calls[1]["messages"]
+    assert "Your previous attempt failed" in retry_turn[-1]["content"][-1]["text"]
+
+
+@pytest.mark.asyncio
+async def test_failed_optional_step_is_rolled_back_so_the_next_step_stays_clean() -> None:
     client = _Client(
         [
-            _Response(_ToolUse("result-1", "submit_replay_vision_core", {})),
-            _Response(_ToolUse("result-2", "submit_replay_vision_core", {"wrong": "shape"})),
+            _answer("core", {"verdict": "yes"}),
+            _answer("side", {}),
+            _answer("side", {}),
+            _answer("last", {"note": "done"}),
         ]
     )
-    messages: list[dict[str, Any]] = [{"role": "user", "content": "frames"}]
+    steps = [
+        MissionStep(name="core", instruction="classify", response_model=_Core),
+        MissionStep(name="side", instruction="optional", response_model=_Side, required=False),
+        MissionStep(name="last", instruction="finish", response_model=_Side),
+    ]
 
-    result = await _run_step(client, messages, lambda value: {})
+    outputs = await _session(client).run_steps(steps=steps, frames=_FRAMES, look_up=lambda plan: [])
 
-    assert result is None
-    assert messages[-1]["content"][0]["is_error"] is True
+    assert outputs == {"core": _Core(verdict="yes"), "last": _Side(note="done")}
+    last_turn = client.messages.calls[-1]["messages"]
+    assert [message["role"] for message in last_turn] == ["user", "assistant", "user"]
+    assert last_turn[-1]["content"] == [{"type": "text", "text": "finish"}]
 
 
-def test_frame_content_includes_timestamp_and_jpeg_data() -> None:
+def test_frame_content_labels_frames_in_video_seconds() -> None:
     content = _frame_content([VideoFrame(timestamp_seconds=7, content=b"jpeg")])
 
-    assert content[1]["text"] == "Frame at approximately REC_T=7 seconds:"
+    assert content[1]["text"] == "Frame at approximately t 7 (video seconds):"
     assert content[2]["source"] == {
         "type": "base64",
         "media_type": "image/jpeg",
@@ -119,23 +148,16 @@ def test_frame_content_includes_timestamp_and_jpeg_data() -> None:
 @pytest.mark.asyncio
 async def test_load_video_asset_retries_a_temporarily_empty_object() -> None:
     asset = SimpleNamespace(content=b"", content_location="exports/video.mp4", export_format="video/mp4")
+    queryset = SimpleNamespace(afirst=AsyncMock(return_value=asset))
 
     with (
-        patch(
-            "products.replay_vision.backend.temporal.activities.call_scanner_provider_anthropic.ExportedAsset.objects.aget",
-            new=AsyncMock(return_value=asset),
-        ),
-        patch(
-            "products.replay_vision.backend.temporal.activities.call_scanner_provider_anthropic.object_storage.read_bytes",
-            side_effect=[b"", b"video"],
-        ) as read_bytes,
-        patch(
-            "products.replay_vision.backend.temporal.activities.call_scanner_provider_anthropic.asyncio.sleep",
-            new=AsyncMock(),
-        ) as sleep,
+        patch(f"{_MODULE}.ExportedAsset.objects.filter", return_value=queryset) as filter_assets,
+        patch(f"{_MODULE}.object_storage.read_bytes", side_effect=[b"", b"video"]) as read_bytes,
+        patch(f"{_MODULE}.asyncio.sleep", new=AsyncMock()) as sleep,
     ):
-        content, mime_type = await _load_video_asset(2)
+        content, mime_type = await _load_video_asset(1, 2)
 
+    filter_assets.assert_called_once_with(team_id=1, pk=2)
     assert content == b"video"
     assert mime_type == "video/mp4"
     assert read_bytes.call_count == 2

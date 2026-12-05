@@ -1,6 +1,10 @@
 import { CyclotronJobInputSchemaType, CyclotronJobInputType } from '~/types'
 
-import { CyclotronJobInputsValidation, TEMPLATING_MISMATCH_WARNINGS } from './CyclotronJobInputsValidation'
+import {
+    CyclotronJobInputsValidation,
+    MISSING_INTEGRATION_ERROR,
+    TEMPLATING_MISMATCH_WARNINGS,
+} from './CyclotronJobInputsValidation'
 
 describe('CyclotronJobInputsValidation', () => {
     describe('validate', () => {
@@ -148,6 +152,24 @@ describe('CyclotronJobInputsValidation', () => {
 
                 expect(result.valid).toBe(false)
                 expect(result.errors.integration).toBe('Value must be an Integration ID')
+            })
+
+            it.each([
+                ['the integration was deleted', [{ id: 2 }], MISSING_INTEGRATION_ERROR],
+                ['the integration exists', [{ id: 1 }, { id: 2 }], undefined],
+                ['integrations have not loaded', null, undefined],
+            ])('flags a missing integration only when %s', (_name, integrations, expected) => {
+                const schema: CyclotronJobInputSchemaType[] = [
+                    { key: 'integration', type: 'integration', label: 'Integration' },
+                ]
+
+                const result = CyclotronJobInputsValidation.validate(
+                    { integration: { value: 1 } },
+                    schema,
+                    integrations
+                )
+
+                expect(result.errors.integration).toBe(expected)
             })
         })
 
@@ -346,8 +368,60 @@ describe('CyclotronJobInputsValidation', () => {
 
                 expect(result.valid).toBe(false)
                 expect(result.errors).toEqual({
-                    config: 'Liquid template error: tag "invalid" not found, line:1, col:1',
+                    config: 'Liquid template error at "key1": tag "invalid" not found, line:1, col:1',
                 })
+            })
+
+            // The runtime renders every string leaf it finds, so validation has to reach
+            // the same leaves: nested objects and arrays, not only immediate values.
+            it.each([
+                ['a nested dictionary value', { nested: { name: '{% invalid %}' } }, 'nested.name'],
+                ['an array item', { list: ['valid', '{% invalid %}'] }, 'list[1]'],
+                ['a dictionary inside an array item', { list: [{ name: '{% invalid %}' }] }, 'list[0].name'],
+            ])('should validate templating in %s', (_desc, value, path) => {
+                const inputs = { config: { templating: 'liquid' as const, value } }
+                const schema: CyclotronJobInputSchemaType[] = [{ key: 'config', type: 'dictionary', label: 'Config' }]
+
+                const result = CyclotronJobInputsValidation.validate(inputs, schema)
+
+                expect(result.valid).toBe(false)
+                expect(result.errors.config).toBe(
+                    `Liquid template error at "${path}": tag "invalid" not found, line:1, col:1`
+                )
+            })
+
+            it.each([
+                ['an object value', { nested: { name: '{% invalid %}' } }, 'nested.name'],
+                ['an array value', ['valid', '{% invalid %}'], '[1]'],
+            ])('should validate templating in a json %s', (_desc, value, path) => {
+                const inputs = { config: { templating: 'liquid' as const, value } }
+                const schema: CyclotronJobInputSchemaType[] = [{ key: 'config', type: 'json', label: 'Config' }]
+
+                const result = CyclotronJobInputsValidation.validate(inputs, schema)
+
+                expect(result.valid).toBe(false)
+                expect(result.errors.config).toBe(
+                    `Liquid template error at "${path}": tag "invalid" not found, line:1, col:1`
+                )
+            })
+
+            it.each([
+                [
+                    'liquid' as const,
+                    {
+                        nested: { name: '{{ event.properties.name }}' },
+                        list: ['{{ event.properties.id }}', 'plain'],
+                    },
+                ],
+                ['hog' as const, { nested: { plan: "{{'plan': person.properties.plan}}" } }],
+            ])('should pass when nested %s templates are valid', (templating, value) => {
+                const inputs = { config: { templating, value } }
+                const schema: CyclotronJobInputSchemaType[] = [{ key: 'config', type: 'dictionary', label: 'Config' }]
+
+                const result = CyclotronJobInputsValidation.validate(inputs, schema)
+
+                expect(result.valid).toBe(true)
+                expect(result.errors).toEqual({})
             })
         })
 

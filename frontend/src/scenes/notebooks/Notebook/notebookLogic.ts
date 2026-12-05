@@ -22,9 +22,11 @@ import posthog from 'posthog-js'
 
 import { lemonToast } from '@posthog/lemon-ui'
 
-import api from 'lib/api'
+import api, { ApiConfig } from 'lib/api'
+import { streamEvents } from 'lib/api-stream'
 import { getSeriesColor } from 'lib/colors'
 import { activityLogLogic } from 'lib/components/ActivityLog/activityLogLogic'
+import { commentsLogic } from 'lib/components/Comments/commentsLogic'
 import {
     markdownCrc,
     mergeNotebookMarkdownChanges,
@@ -40,8 +42,9 @@ import { copyToClipboard } from 'lib/utils/copyToClipboard'
 import { downloadFile } from 'lib/utils/dom'
 import { getCurrentTeamId } from 'lib/utils/getAppContext'
 import { objectsEqual } from 'lib/utils/objects'
+import { RetainedValues } from 'lib/utils/retainedValues'
+import { retryImport } from 'lib/utils/retryImport'
 import { slugify } from 'lib/utils/strings'
-import { commentsLogic } from 'scenes/comments/commentsLogic'
 import { urls } from 'scenes/urls'
 import { userLogic } from 'scenes/userLogic'
 
@@ -53,9 +56,10 @@ import {
     notebooksModel,
     openNotebook,
 } from '~/models/notebooksModel'
+import { RESPONSE_CACHE_TTL } from '~/queries/nodes/DataNode/responseCache'
+import { isHogQLQuery } from '~/queries/schema/node-guards'
 import type { NotebookArtifactContent } from '~/queries/schema/schema-assistant-messages'
 import { AnyResponseType } from '~/queries/schema/schema-general'
-import { isHogQLQuery } from '~/queries/utils'
 import {
     AccessControlLevel,
     InsightModel,
@@ -65,27 +69,23 @@ import {
     SidePanelTab,
 } from '~/types'
 
-import { notebooksCollabPresenceCreate } from 'products/notebooks/frontend/generated/api'
-import type { NotebookCollabCursorApi } from 'products/notebooks/frontend/generated/api.schemas'
+import {
+    getNotebooksCollabStreamRetrieveUrl,
+    notebooksCollabPresenceCreate,
+    notebooksPartialUpdate,
+} from 'products/notebooks/frontend/generated/api'
+import type { NotebookApi, NotebookCollabCursorApi } from 'products/notebooks/frontend/generated/api.schemas'
 
+import type { Node } from '../../../queries/schema/schema-general'
 import type { CommentType, UserType } from '../../../types'
 import {
     buildNotebookDependencyGraph,
-    collectDuckSqlNodes,
-    collectHogqlSqlNodes,
     collectNodeIndices,
-    collectPythonNodes,
     collectNotebookFrameNodes,
+    collectRunnableCellNodeIds,
     collectSqlV2Nodes,
 } from '../Nodes/notebookNodeContent'
-import type {
-    DuckSqlNodeSummary,
-    HogqlSqlNodeSummary,
-    NotebookDependencyGraph,
-    PythonNodeSummary,
-    NotebookFrameNodeSummary,
-    SqlV2NodeSummary,
-} from '../Nodes/notebookNodeContent'
+import type { NotebookDependencyGraph, NotebookFrameNodeSummary, SqlV2NodeSummary } from '../Nodes/notebookNodeContent'
 import type { notebookNodeLogicType } from '../Nodes/notebookNodeLogic'
 import { NotebookNodeType, NotebookSyncStatus, NotebookTarget, NotebookType } from '../types'
 import type { NotebookListItemType, NotebookVariableApi } from '../types'
@@ -102,12 +102,12 @@ import {
     isMarkdownNotebookContent,
     notebookArtifactContentToMarkdown,
 } from './markdownNotebookV2'
-import { NOTEBOOKS_VERSION, migrate } from './migrations/migrate'
+import { NOTEBOOKS_VERSION } from './migrations/notebooksVersion'
 import { buildNotebookOpenedEvent } from './notebookAnalytics'
 import { shouldWarnBeforeLeavingNotebook } from './notebookBeforeUnload'
 import { notebookKernelInfoLogic } from './notebookKernelInfoLogic'
 import type { NotebookKernelInfo } from './notebookKernelInfoLogic'
-import { notebookNodeStalenessLogic } from './notebookNodeStalenessLogic'
+import { notebookNodeStalenessLogic, NotebookNodeRunTerminalStatus } from './notebookNodeStalenessLogic'
 import {
     NOTEBOOK_AI_PRESENCE_CLIENT_ID,
     NOTEBOOK_AI_PRESENCE_NAME,
@@ -127,6 +127,7 @@ import {
     getNotebookVariableErrors,
     droppedSavedNotebookVariables,
     getRunnableNotebookVariables,
+    changedNotebookVariableNames,
     getSavableNotebookVariables,
     isNotebookVariableDraft,
     parseNotebookVariables,
@@ -276,6 +277,23 @@ export type NotebookLogicProps = {
     cachedInlineQueryResultsByNodeId?: Record<string, AnyResponseType>
 }
 
+const retainedNotebooks = new RetainedValues<NotebookType>({
+    maxEntries: 50,
+    ttlMs: RESPONSE_CACHE_TTL,
+    maxTotalSize: 30_000_000,
+    maxEntrySize: 10_000_000,
+    sizeOf: (notebook) => JSON.stringify(notebook.content ?? null).length,
+})
+
+function canRetainNotebook(props: NotebookLogicProps): boolean {
+    return (
+        (props.mode ?? 'notebook') === 'notebook' &&
+        !props.cachedNotebook &&
+        props.shortId !== SCRATCHPAD_NOTEBOOK.short_id &&
+        !props.shortId.startsWith('template-')
+    )
+}
+
 async function runWhenNotebookIsReady(waitForNotebook: () => boolean, fn: () => any): Promise<any | null> {
     const maxWaitMs = 5000
     const startTime = Date.now()
@@ -310,9 +328,8 @@ export interface notebookLogicValues {
     canvasFiltersOverride: any
     containerSize: 'medium' | 'small'
     content: JSONContent
+    contentAtLastRun: JSONContent | null
     dependencyGraph: NotebookDependencyGraph
-    duckSqlNodeIndices: Map<string, number>
-    duckSqlNodeSummaries: DuckSqlNodeSummary[]
     editingNodeIds: Record<string, true>
     editingNodeLogics: BuiltLogic<notebookNodeLogicType>[]
     findNodeLogic: (type: NotebookNodeType, attributes: Record<string, any>) => notebookNodeLogicType | null
@@ -321,8 +338,6 @@ export interface notebookLogicValues {
     getSharedCachedInlineQueryResults: (nodeId: string | null | undefined) => AnyResponseType | null
     getSharedCachedInsight: (shortId: string | null | undefined) => InsightModel | null
     hasUnsavedVariables: boolean
-    hogqlSqlNodeIndices: Map<string, number>
-    hogqlSqlNodeSummaries: HogqlSqlNodeSummary[]
     isEditable: boolean
     isLocalOnly: boolean
     isShareModalOpen: boolean
@@ -344,6 +359,7 @@ export interface notebookLogicValues {
     markdownRemoteParticipants: NotebookRemoteParticipant[]
     markdownRemotePresence: Record<string, NotebookRemotePresenceState>
     mode: NotebookLogicMode
+    mountedEditorCount: number
     newNotebook: NotebookType | null
     newNotebookLoading: boolean
     nodeLogics: Record<string, BuiltLogic<notebookNodeLogicType>>
@@ -354,8 +370,7 @@ export interface notebookLogicValues {
     notebookPresenceParticipants: NotebookPresenceParticipant[]
     personUUIDFromCanvasOverride: string | null
     previewContent: JSONContent | null
-    pythonNodeIndices: Map<string, number>
-    pythonNodeSummaries: PythonNodeSummary[]
+    runnableCellNodeIds: string[]
     runnableVariables: NotebookVariable[]
     shortId: string
     shouldBeEditable: boolean
@@ -381,6 +396,15 @@ export interface notebookLogicActions {
         callback: ((event: { sent: boolean }) => void) | undefined
         context: Record<string, any> | null
     } // commentsLogic
+    nodeRunFinished: (
+        nodeId: string,
+        status: NotebookNodeRunTerminalStatus,
+        content: JSONContent | null
+    ) => {
+        content: JSONContent | null
+        nodeId: string
+        status: NotebookNodeRunTerminalStatus
+    } // notebookNodeStalenessLogic
     setShowVariables: (showVariables: boolean | null) => {
         showVariables: boolean | null
     } // notebookSettingsLogic
@@ -492,6 +516,12 @@ export interface notebookLogicActions {
             value: true
         }
     }
+    notebookEditorMounted: () => {
+        value: true
+    }
+    notebookEditorUnmounted: () => {
+        value: true
+    }
     notebookVariablesSaved: (variables: NotebookVariableApi[]) => {
         variables: NotebookVariableApi[]
     }
@@ -551,6 +581,9 @@ export interface notebookLogicActions {
         error: string
         errorObject?: any
     }
+    saveNotebookNow: () => {
+        value: true
+    }
     saveNotebookSuccess: (
         notebook: NotebookType | null,
         payload?: {
@@ -576,6 +609,9 @@ export interface notebookLogicActions {
     }
     setContainerSize: (containerSize: 'medium' | 'small') => {
         containerSize: 'medium' | 'small'
+    }
+    setContentAtLastRun: (content: JSONContent | null) => {
+        content: JSONContent | null
     }
     setEditable: (editable: boolean) => {
         editable: boolean
@@ -612,8 +648,12 @@ export interface notebookLogicActions {
     setShowHistory: (showHistory: boolean) => {
         showHistory: boolean
     }
-    setVariables: (variables: NotebookVariable[]) => {
+    setVariables: (
+        variables: NotebookVariable[],
+        widgetInput?: string
+    ) => {
         variables: NotebookVariable[]
+        widgetInput: string | undefined
     }
     showMarkdownMergeConflictDetails: (conflicts: NotebookCollaborationConflict[]) => {
         conflicts: NotebookCollaborationConflict[]
@@ -683,16 +723,11 @@ export interface notebookLogicMeta {
             nodeLogics: Record<string, BuiltLogic<notebookNodeLogicType>>,
             content: JSONContent
         ) => BuiltLogic<notebookNodeLogicType>[]
-        pythonNodeSummaries: (content: JSONContent) => PythonNodeSummary[]
-        duckSqlNodeSummaries: (content: JSONContent) => DuckSqlNodeSummary[]
-        hogqlSqlNodeSummaries: (content: JSONContent) => HogqlSqlNodeSummary[]
         sqlV2NodeSummaries: (content: JSONContent) => SqlV2NodeSummary[]
+        runnableCellNodeIds: (content: JSONContent) => string[]
         frameNodeSummaries: (content: JSONContent) => NotebookFrameNodeSummary[]
-        dependencyGraph: (content: JSONContent) => NotebookDependencyGraph
-        pythonNodeIndices: (content: JSONContent) => Map<string, number>
+        dependencyGraph: (contentAtLastRun: JSONContent | null) => NotebookDependencyGraph
         sqlNodeIndices: (content: JSONContent) => Map<string, number>
-        duckSqlNodeIndices: (content: JSONContent) => Map<string, number>
-        hogqlSqlNodeIndices: (content: JSONContent) => Map<string, number>
         isShowingLeftColumn: (showHistory: boolean) => boolean
         variables: (localVariables: NotebookVariable[] | null, notebook: NotebookType | null) => NotebookVariable[]
         variableErrors: (variables: NotebookVariable[], content: JSONContent) => (string | null)[]
@@ -709,7 +744,7 @@ export interface notebookLogicMeta {
         cachedInlineQueryResultsByNodeId: (arg: any) => Record<string, AnyResponseType>
         getSharedCachedInsight: (
             isShared: boolean,
-            cachedInsightsByShortId: Record<string, InsightModel>
+            cachedInsightsByShortId: Record<string, InsightModel<Node<Record<string, any>>>>
         ) => (shortId: string | null | undefined) => InsightModel | null
         getSharedCachedInlineQueryResults: (
             isShared: boolean,
@@ -730,7 +765,8 @@ export type notebookLogicType = MakeLogicType<
 export const notebookLogic = kea<notebookLogicType>([
     props({} as NotebookLogicProps),
     path((key) => ['scenes', 'notebooks', 'Notebook', 'notebookLogic', key]),
-    key(({ shortId, mode }) => `${shortId}-${mode}`),
+    // Keep the legacy suffix because scratchpad content is persisted under this key.
+    key(({ shortId, mode }) => `${shortId}-${mode === 'canvas' ? mode : undefined}`),
 
     connect((props: NotebookLogicProps) => ({
         values: [
@@ -767,9 +803,14 @@ export const notebookLogic = kea<notebookLogicType>([
                 item_id: props.shortId,
             }),
             ['setItemContext', 'maybeLoadComments'],
+            // Connected so the dependency-graph snapshot can refresh when a cell run finishes.
+            notebookNodeStalenessLogic({ shortId: props.shortId }),
+            ['nodeRunFinished'],
         ],
     })),
     actions({
+        notebookEditorMounted: true,
+        notebookEditorUnmounted: true,
         setAutosavePaused: (paused: boolean) => ({ paused }),
         setMarkdownEditorInteractionActive: (active: boolean) => ({ active }),
         setMarkdownAIPresenceActive: (active: boolean) => ({ active }),
@@ -786,7 +827,7 @@ export const notebookLogic = kea<notebookLogicType>([
             skipCapture,
         }),
         clearLocalContent: true,
-        setVariables: (variables: NotebookVariable[]) => ({ variables }),
+        setVariables: (variables: NotebookVariable[], widgetInput?: string) => ({ variables, widgetInput }),
         clearLocalVariables: true,
         notebookVariablesSaved: (variables: NotebookVariableApi[]) => ({ variables }),
         setPreviewContent: (jsonContent: JSONContent) => ({ jsonContent }),
@@ -810,6 +851,7 @@ export const notebookLogic = kea<notebookLogicType>([
         showMarkdownMergeConflictDetails: (conflicts: NotebookCollaborationConflict[]) => ({ conflicts }),
         dismissMarkdownMergeConflictDetails: true,
         saveNotebook: (notebook: Pick<NotebookType, 'content' | 'title'>) => ({ notebook }),
+        saveNotebookNow: true,
         renameNotebook: (title: string) => ({ title }),
         setEditingNodeEditing: (nodeId: string, editing: boolean) => ({ nodeId, editing }),
         exportJSON: true,
@@ -826,6 +868,7 @@ export const notebookLogic = kea<notebookLogicType>([
         }),
         setShowHistory: (showHistory: boolean) => ({ showHistory }),
         setContainerSize: (containerSize: 'small' | 'medium') => ({ containerSize }),
+        setContentAtLastRun: (content: JSONContent | null) => ({ content }),
         insertComment: (context: Record<string, any>) => ({ context }),
         selectComment: (itemContextId: string) => ({ itemContextId }),
         openShareModal: true,
@@ -833,6 +876,13 @@ export const notebookLogic = kea<notebookLogicType>([
         setAccessDeniedToNotebook: true,
     }),
     reducers(({ props }) => ({
+        mountedEditorCount: [
+            0,
+            {
+                notebookEditorMounted: (count) => count + 1,
+                notebookEditorUnmounted: (count) => Math.max(0, count - 1),
+            },
+        ],
         isShareModalOpen: [
             false,
             {
@@ -847,6 +897,13 @@ export const notebookLogic = kea<notebookLogicType>([
             {
                 setLocalContent: (_, { jsonContent }) => jsonContent,
                 clearLocalContent: () => null,
+            },
+        ],
+        // The document as of the last run: a cell output exists only after its cell has run.
+        contentAtLastRun: [
+            null as JSONContent | null,
+            {
+                setContentAtLastRun: (_, { content }) => content,
             },
         ],
         // Local edits ahead of the saved notebook; null means "nothing edited yet, use the server's".
@@ -985,7 +1042,7 @@ export const notebookLogic = kea<notebookLogicType>([
     })),
     loaders(({ values, props, actions, cache }) => ({
         notebook: [
-            null as NotebookType | null,
+            (canRetainNotebook(props) ? retainedNotebooks.get(props.shortId) : null) as NotebookType | null,
             {
                 loadNotebook: async () => {
                     let response: NotebookType | null = null
@@ -1017,17 +1074,20 @@ export const notebookLogic = kea<notebookLogicType>([
                             })
                         } catch (e: any) {
                             if (e.status === 403 && e.code === 'permission_denied') {
+                                retainedNotebooks.delete(props.shortId)
                                 actions.setAccessDeniedToNotebook()
                             } else if (e.status === 304) {
                                 // Indicates nothing has changed
                                 return values.notebook
                             } else if (e.status === 404) {
+                                retainedNotebooks.delete(props.shortId)
                                 return null
                             }
                             throw e
                         }
                     }
 
+                    const { migrate } = await retryImport(() => import('./migrations/migrate'))
                     return await migrate(response, { skipApiUpgrade: !!values.isShared })
                 },
 
@@ -1220,6 +1280,8 @@ export const notebookLogic = kea<notebookLogicType>([
         // Extends the loader reducer: canonical remote states (streamed diffs, 409 replays)
         // land in `notebook` without a refetch.
         notebook: {
+            // A retained copy can render before the server denies access, so it must not stay on screen.
+            setAccessDeniedToNotebook: () => null,
             loadNotebookSuccess: (state, { notebook }) => keepNewestNotebookResponse(state, notebook),
             saveNotebookSuccess: (state, { notebook }) => keepNewestNotebookResponse(state, notebook),
             applyRemoteNotebookContent: (state, { content, version }) =>
@@ -1436,16 +1498,13 @@ export const notebookLogic = kea<notebookLogicType>([
             },
         ],
 
-        pythonNodeSummaries: [(s) => [s.content], (content: JSONContent) => collectPythonNodes(content)],
-        duckSqlNodeSummaries: [(s) => [s.content], (content: JSONContent) => collectDuckSqlNodes(content)],
-        hogqlSqlNodeSummaries: [(s) => [s.content], (content: JSONContent) => collectHogqlSqlNodes(content)],
         sqlV2NodeSummaries: [(s) => [s.content], (content: JSONContent) => collectSqlV2Nodes(content)],
+        runnableCellNodeIds: [(s) => [s.content], (content: JSONContent) => collectRunnableCellNodeIds(content)],
         frameNodeSummaries: [(s) => [s.content], (content: JSONContent) => collectNotebookFrameNodes(content)],
-        dependencyGraph: [(s) => [s.content], (content: JSONContent) => buildNotebookDependencyGraph(content)],
-
-        pythonNodeIndices: [
-            (s) => [s.content],
-            (content: JSONContent) => collectNodeIndices(content, (node) => node.type === NotebookNodeType.Python),
+        dependencyGraph: [
+            // Keyed on the last-run snapshot, not live content, so typing does not rebuild it.
+            (s) => [s.contentAtLastRun],
+            (contentAtLastRun: JSONContent | null) => buildNotebookDependencyGraph(contentAtLastRun),
         ],
 
         sqlNodeIndices: [
@@ -1458,14 +1517,6 @@ export const notebookLogic = kea<notebookLogicType>([
                         (isHogQLQuery(node.attrs?.query) ||
                             (node.attrs?.query?.source && isHogQLQuery(node.attrs.query.source)))
                 ),
-        ],
-        duckSqlNodeIndices: [
-            (s) => [s.content],
-            (content: JSONContent) => collectNodeIndices(content, (node) => node.type === NotebookNodeType.DuckSQL),
-        ],
-        hogqlSqlNodeIndices: [
-            (s) => [s.content],
-            (content: JSONContent) => collectNodeIndices(content, (node) => node.type === NotebookNodeType.HogQLSQL),
         ],
 
         isShowingLeftColumn: [(s) => [s.showHistory], (showHistory: boolean) => showHistory],
@@ -1581,38 +1632,51 @@ export const notebookLogic = kea<notebookLogicType>([
     listeners(({ values, actions, cache, props, selectors }) => ({
         // Variables save on their own PATCH rather than through the markdown save path: they are
         // a notebook property, not document content. Debounced so typing a name is one request.
-        setVariables: async ({ variables }, breakpoint, _action, previousState) => {
+        setVariables: async ({ variables, widgetInput }, breakpoint, _action, previousState) => {
+            if (widgetInput) {
+                const pending: Set<string> = (cache.pendingWidgetInputs ??= new Set<string>())
+                pending.add(widgetInput)
+            }
             // Every cell that reads a changed variable now shows a result computed from the old
             // value, so mark it (and its downstream) stale — the same contract as an upstream
             // cell's run landing. Diffed against the pre-reducer state so a rename counts as
             // both halves: the old name disappeared and the new one appeared.
-            const previous = selectors.variables(previousState)
-            const previousByName = new Map(previous.map((variable) => [variable.name, variable.value]))
-            const nextByName = new Map(variables.map((variable) => [variable.name, variable.value]))
-            const affected = new Set<string>()
-            for (const [name, value] of nextByName) {
-                if (!previousByName.has(name) || previousByName.get(name) !== value) {
-                    affected.add(name)
-                }
-            }
-            for (const name of previousByName.keys()) {
-                if (!nextByName.has(name)) {
-                    affected.add(name)
-                }
-            }
+            const affected = changedNotebookVariableNames(selectors.variables(previousState), variables)
             notebookNodeStalenessLogic
                 .findMounted({ shortId: props.shortId })
-                ?.actions.variablesChanged([...affected].filter(Boolean), values.content)
+                ?.actions.variablesChanged(affected, values.content)
 
             if (values.isLocalOnly || !values.notebook) {
                 return
             }
+            const runSavedWidgetInputs = (): void => {
+                const changed: Set<string> | undefined = cache.savedWidgetInputsToRun
+                cache.pendingWidgetInputs?.clear()
+                if (changed?.size) {
+                    const names = [...changed]
+                    changed.clear()
+                    notebookNodeStalenessLogic
+                        .findMounted({ shortId: props.shortId })
+                        ?.actions.runForWidgetVariables(names, values.content)
+                }
+            }
             await breakpoint(500)
+
+            // A slider can return to its original value while the first PATCH is in flight.
+            // Compare against the value that reached the server before skipping the second save.
+            if (cache.pendingWidgetInputs?.size && cache.variableWrite) {
+                const earlier: NotebookApi | null = await cache.variableWrite.catch(() => null)
+                breakpoint()
+                if (earlier?.variables) {
+                    actions.notebookVariablesSaved(earlier.variables)
+                }
+            }
 
             // Adding a row, or typing a name the API would reject, changes nothing the server can
             // store. Saving anyway returned a 400 and an error toast for a row the person had not
             // finished filling in.
             if (!values.hasUnsavedVariables) {
+                runSavedWidgetInputs()
                 return
             }
 
@@ -1631,12 +1695,30 @@ export const notebookLogic = kea<notebookLogicType>([
                 return
             }
 
-            let response: NotebookType
+            let response: NotebookApi
             try {
-                response = await api.notebooks.update(props.shortId, { variables: savable })
+                cache.variableWrite = notebooksPartialUpdate(String(ApiConfig.getCurrentTeamId()), props.shortId, {
+                    variables: savable,
+                })
+                response = await cache.variableWrite
+                const pending: Set<string> | undefined = cache.pendingWidgetInputs
+                if (pending?.size) {
+                    const changed: Set<string> = (cache.savedWidgetInputsToRun ??= new Set<string>())
+                    for (const name of changedNotebookVariableNames(
+                        saved,
+                        parseNotebookVariables(response.variables ?? savable)
+                    )) {
+                        if (pending.has(name)) {
+                            changed.add(name)
+                        }
+                    }
+                }
             } catch (error) {
                 // The bar keeps the edit, so the next change retries it. Losing a value silently
                 // would be worse than an error the user can act on.
+                if (cache.pendingWidgetInputs?.size) {
+                    posthog.capture('notebook widget input update', { phase: 'save_failed' })
+                }
                 lemonToast.error('Could not save notebook variables')
                 posthog.captureException(error)
                 return
@@ -1647,12 +1729,35 @@ export const notebookLogic = kea<notebookLogicType>([
             // the newer save replaced. Outside the catch above: this throws to abort, not to fail.
             breakpoint()
 
-            actions.receiveNotebookUpdate(response)
+            delete cache.variableWrite
+            const editor = response.last_modified_by
+            actions.receiveNotebookUpdate({
+                ...values.notebook,
+                title: response.title ?? undefined,
+                last_modified_at: response.last_modified_at,
+                last_modified_by: editor
+                    ? {
+                          id: editor.id,
+                          uuid: editor.uuid,
+                          distinct_id: editor.distinct_id ?? '',
+                          email: editor.email,
+                          first_name: editor.first_name ?? '',
+                          last_name: editor.last_name,
+                          is_email_verified: editor.is_email_verified,
+                          role_at_organization: editor.role_at_organization,
+                          hedgehog_config:
+                              values.notebook.last_modified_by?.id === editor.id
+                                  ? values.notebook.last_modified_by.hedgehog_config
+                                  : undefined,
+                      }
+                    : null,
+            })
             // notebooksModel only holds list rows, so the notebook this logic renders from needs
             // the saved list too. Without it the bar drops back to the copy the page loaded with
             // and the row the person just named disappears. An absent field falls back to what we
             // sent, which the server accepted, rather than to "no variables".
             actions.notebookVariablesSaved(response.variables ?? savable)
+            runSavedWidgetInputs()
             // Only drop the local copy when it still matches what we just saved — a keystroke that
             // landed during the request is newer and must survive to its own save. A draft that
             // was held back lives only in the local copy, so that copy has to stay.
@@ -1669,6 +1774,7 @@ export const notebookLogic = kea<notebookLogicType>([
             cache.disposables.add(
                 () => {
                     const controller = new AbortController()
+                    let retryAttempt = 0
 
                     const onMessage = (msg: EventSourceMessage): void => {
                         if (msg.id) {
@@ -1729,14 +1835,19 @@ export const notebookLogic = kea<notebookLogicType>([
                         actions.handleMarkdownStreamEvent({ version, diff, baseCrc, clientId })
                     }
 
-                    const onError = (error: any): void => {
+                    const onError = (error: any): number | void => {
                         if (controller.signal.aborted) {
                             return
                         }
-                        const message = error instanceof Error ? error.message : String(error)
-                        posthog.captureException(error instanceof Error ? error : new Error(message), {
-                            action: 'notebook markdown stream',
-                        })
+                        if (retryAttempt === 0) {
+                            const message = error instanceof Error ? error.message : String(error)
+                            posthog.captureException(error instanceof Error ? error : new Error(message), {
+                                action: 'notebook markdown stream',
+                            })
+                        }
+                        const retryDelay = Math.min(1000 * 2 ** retryAttempt, 30_000)
+                        retryAttempt = Math.min(retryAttempt + 1, 5)
+                        return retryDelay
                     }
 
                     const onClose = (): void => {
@@ -1746,26 +1857,33 @@ export const notebookLogic = kea<notebookLogicType>([
                         actions.connectMarkdownUpdateStream()
                     }
 
-                    void api.notebooks
-                        .collabStream(values.shortId, {
+                    void streamEvents(
+                        getNotebooksCollabStreamRetrieveUrl(String(ApiConfig.getCurrentProjectId()), values.shortId),
+                        {
                             onMessage,
                             onError,
+                            onOpen: () => {
+                                retryAttempt = 0
+                            },
                             onClose,
                             signal: controller.signal,
-                            lastEventId: cache.markdownUpdateStreamLastEventId,
-                        })
-                        .catch((error) => {
-                            if (controller.signal.aborted) {
-                                return
-                            }
-                            onError(error)
-                            actions.connectMarkdownUpdateStream()
-                        })
+                            headers: {
+                                'Last-Event-ID':
+                                    cache.markdownUpdateStreamLastEventId ?? `${values.notebook?.version ?? 0}-1`,
+                            },
+                        }
+                    ).catch((error) => {
+                        if (controller.signal.aborted) {
+                            return
+                        }
+                        onError(error)
+                        actions.connectMarkdownUpdateStream()
+                    })
 
                     return () => controller.abort()
                 },
                 'markdownUpdateStream',
-                { pauseOnPageHidden: false }
+                { pauseOnPageHidden: true }
             )
 
             cache.disposables.add(() => {
@@ -1974,6 +2092,20 @@ export const notebookLogic = kea<notebookLogicType>([
             actions.setLocalContent(buildMarkdownNotebookContent(nextMarkdown, values.markdownEditorNodeId))
         },
 
+        saveNotebookNow: () => {
+            // Autosave already saves every edit, so this only skips its debounce and repeats the
+            // gates that path applies. No local content means the notebook is already saved.
+            if (values.previewContent || values.autosavePaused || values.isLocalOnly) {
+                return
+            }
+
+            if (!values.localContent || !values.content || values.notebookLoading) {
+                return
+            }
+
+            actions.saveNotebook({ content: values.content, title: values.title })
+        },
+
         setLocalContent: async ({ jsonContent, skipCapture }, breakpoint) => {
             if (
                 values.mode !== 'canvas' &&
@@ -2087,6 +2219,9 @@ export const notebookLogic = kea<notebookLogicType>([
             actions.maybeLoadComments()
             actions.processPendingMarkdownStreamEvents()
 
+            // Seed the snapshot so an opened notebook shows its links before any rerun.
+            actions.setContentAtLastRun(values.content)
+
             // `notebook opened` is a human/browser open — capture once per mount. This listener
             // also runs on every polling refresh (scheduleNotebookRefresh above), so gate on a
             // per-instance flag; the flag resets on remount, so revisiting counts as a new open.
@@ -2100,6 +2235,15 @@ export const notebookLogic = kea<notebookLogicType>([
         },
         loadNotebookFailure: () => {
             actions.processPendingMarkdownStreamEvents()
+        },
+
+        // Only a successful run carries the executed document; failed and interrupted runs pass
+        // null and leave the snapshot, so the links keep matching what the kernel last ran. This is
+        // the document the staleness logic records too, so the two stay consistent.
+        nodeRunFinished: ({ content }) => {
+            if (content) {
+                actions.setContentAtLastRun(content)
+            }
         },
 
         exportJSON: () => {
@@ -2170,8 +2314,11 @@ export const notebookLogic = kea<notebookLogicType>([
         },
     })),
 
-    subscriptions(({ actions }) => ({
+    subscriptions(({ actions, props }) => ({
         notebook: (notebook?: NotebookType) => {
+            if (notebook && canRetainNotebook(props)) {
+                retainedNotebooks.set(props.shortId, notebook)
+            }
             // Keep the list logic up to date with any changes
             if (notebook && notebook.short_id !== SCRATCHPAD_NOTEBOOK.short_id) {
                 actions.receiveNotebookUpdate(notebook)
@@ -2207,14 +2354,19 @@ export const notebookLogic = kea<notebookLogicType>([
                 isLocalOnly: logic.values.isLocalOnly,
                 isEditable: logic.values.isEditable,
                 syncStatus: logic.values.syncStatus,
+                hasMountedEditor: logic.values.mountedEditorCount > 0,
                 currentPathname: router.values.location.pathname,
                 newPathname: newLocation?.pathname,
             }),
         message: 'Leave notebook?\nChanges you made may not be saved.',
     })),
 
-    afterMount(({ props }) => {
-        drainPendingNotebookOperations(props.shortId)
+    afterMount(({ props, values, actions }) => {
+        drainPendingNotebookOperations(props.shortId, notebookLogic(props))
+        // A retained copy renders at once, so check it against the server straight away.
+        if (values.notebook && canRetainNotebook(props)) {
+            actions.loadNotebook()
+        }
     }),
 
     beforeUnmount(() => {

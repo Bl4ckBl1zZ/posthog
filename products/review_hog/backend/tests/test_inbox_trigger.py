@@ -16,7 +16,7 @@ from posthog.models.user import User
 import products.review_hog.backend.temporal.client  # noqa: F401
 from products.review_hog.backend.models import ReviewUserSettings
 from products.review_hog.backend.receivers import resolve_stamphog_acting_reviewer
-from products.signals.backend.enums import ReportPriority
+from products.signals.backend.facade.taxonomy import ReportPriority
 from products.signals.backend.models import SignalReport, SignalReportArtefact
 from products.tasks.backend.models import Task, TaskRun
 
@@ -39,6 +39,11 @@ class TestInboxTrigger(BaseTest):
         busy_patcher = patch(_WORKFLOW_RUNNING, return_value=False)
         self.addCleanup(busy_patcher.stop)
         busy_patcher.start()
+        # The task's PR links to its source report, and that dispatches the Origin and tracker edit
+        # of the PR body. Celery runs it eagerly in tests, and without GitHub it raises a retry.
+        tracker_patcher = patch("products.signals.backend.tasks.link_report_tracker_issues.delay")
+        self.addCleanup(tracker_patcher.stop)
+        tracker_patcher.start()
         self.signal_report = SignalReport.objects.create(
             team=self.team, status=SignalReport.Status.IN_PROGRESS, signal_count=1, total_weight=1.0
         )
@@ -65,7 +70,7 @@ class TestInboxTrigger(BaseTest):
     def _opt_in(self, user: User, **flags: bool) -> None:
         # No explicit flags means the classic ReviewHog inbox opt-in.
         ReviewUserSettings.objects.for_team(self.team.id).create(
-            team=self.team, user=user, **(flags or {"review_inbox_prs": True})
+            team=self.team, user=user, preferences=flags or {"review_inbox_prs": True}
         )
 
     def _task(
@@ -157,6 +162,7 @@ class TestInboxTrigger(BaseTest):
             publish=True,
             acting_user_id=self.alice.id,
             trigger_source="inbox",
+            review_mode="flash",
             signal_report_id=str(task.signal_report_id),
             signal_priority=None,
             pr_url=_PR_URL,
@@ -238,7 +244,7 @@ class TestInboxTrigger(BaseTest):
 
     @patch(_STAMPHOG_QUEUE)
     @patch(_START, return_value="wf-1")
-    def test_soft_deleted_task_does_not_trigger(self, mock_start, mock_queue) -> None:
+    def test_a_soft_deleted_task_starts_neither_review(self, mock_start, mock_queue) -> None:
         # A soft-deleted task's run can still save output and re-fire the receiver; its PR is
         # disowned work, and the webhook leg already excludes deleted tasks, so the first review
         # (the one that mints the approval) must not fire either.

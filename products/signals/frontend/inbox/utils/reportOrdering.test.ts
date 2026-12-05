@@ -9,7 +9,6 @@ function report(id: string, overrides: Partial<SignalReport>): SignalReport {
         status: SignalReportStatus.READY,
         total_weight: 0,
         signal_count: 1,
-        relevant_user_count: null,
         artefact_count: 0,
         is_suggested_reviewer: false,
         priority: 'P2',
@@ -66,5 +65,21 @@ describe('compareSignalReports', () => {
         expect(rows.map((r) => r.id)).toEqual(['whole-second', 'fractional'])
         rows.sort(compareSignalReports('created_at', 'desc'))
         expect(rows.map((r) => r.id)).toEqual(['fractional', 'whole-second'])
+    })
+    it('orders a model sort by the probability, stale scores included, and puts unscored reports last', () => {
+        const ranking = (probability: number, status: 'scored' | 'stale' = 'scored'): SignalReport['ranking'] => ({
+            status,
+            model: 'report_embeddings@2026-06-01',
+            scored_at: '2026-06-01T00:00:00Z',
+            predictions: [{ outcome: 'fix', probability, lift: null, readable: true }],
+        })
+        const rows = [
+            report('unscored', { ranking: null }),
+            report('low', { ranking: ranking(0.1) }),
+            report('stale-high', { ranking: ranking(0.9, 'stale') }),
+            report('high', { ranking: ranking(0.5) }),
+        ]
+        rows.sort(compareSignalReports('ranking_fix', 'desc'))
+        expect(rows.map((r) => r.id)).toEqual(['stale-high', 'high', 'low', 'unscored'])
     })
 })

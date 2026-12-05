@@ -3,22 +3,29 @@ use std::time::Duration;
 
 use assignment_coordination::store::{EtcdStore, StoreConfig};
 use axum::{routing::get, Router};
+use common_log_redaction::ScrubbingFields;
 use envconfig::Envconfig;
 use k8s_awareness::K8sAwareness;
-use lifecycle::{ComponentOptions, Manager};
+use lifecycle::{ComponentOptions, Handle, Manager};
 use metrics_exporter_prometheus::{Matcher, PrometheusBuilder, PrometheusHandle};
-use personhog_common::grpc::{tracked_tcp_incoming, GrpcMetricsLayer};
+use personhog_common::grpc::{tracked_tcp_incoming_until, until_incoming_ends, GrpcMetricsLayer};
 use personhog_common::metrics::WRITE_PATH_LATENCY_BUCKETS_MS;
+use personhog_coordination::changelog::{
+    keep_changelog_live, keep_changelog_live_every, load_changelog_config, LiveChangelog,
+    CHANGELOG_BOOT_POLL_INTERVAL, FOLLOWER_RECONCILE_INTERVAL,
+};
 use personhog_coordination::coordinator::{Coordinator, CoordinatorConfig};
 use personhog_coordination::routing_table::{RoutingTable, RoutingTableConfig, StashHandler};
 use personhog_coordination::store::PersonhogStore;
 use personhog_coordination::strategy::StickyBalancedStrategy;
-use personhog_router::backend::discovery::{EndpointConfig, EndpointDiscovery};
+use personhog_router::backend::discovery::{DiscoveryReadiness, EndpointConfig, EndpointDiscovery};
 use personhog_router::backend::{
-    LeaderBackend, LeaderBackendConfig, ReplicaBackend, ReplicaDnsConfig, StashTable,
+    ChannelBackend, DnsBackendConfig, FollowerBackend, FollowerInstance, LeaderBackend,
+    LeaderBackendConfig, StashTable,
 };
-use personhog_router::config::{Config, ReplicaDiscoveryMode, RouterMode};
-use personhog_router::proxy::RawProxyService;
+use personhog_router::config::{Config, DiscoveryMode, RouterMode};
+use personhog_router::followers::{parse_instances, FollowerInstanceSpec, NoHold};
+use personhog_router::proxy::{IdentityProxyService, LifecycleProxyService, RawProxyService};
 use personhog_router::stash_handler::RouterStashHandler;
 use tokio_util::sync::CancellationToken;
 use tonic::transport::Server;
@@ -29,6 +36,208 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
 common_alloc::used!();
+
+fn routing_table_config(config: &Config) -> RoutingTableConfig {
+    RoutingTableConfig {
+        router_name: config.pod_name.clone(),
+        lease_ttl: config.lease_ttl,
+        heartbeat_interval: config.heartbeat_interval(),
+        participant_stall_threshold: config.participant_stall_threshold(),
+        reconcile_failure_budget: config.router_reconcile_failure_budget,
+        run_retry_budget: config.router_run_retry_budget,
+        run_retry_backoff: Duration::from_millis(config.router_run_retry_backoff_ms),
+        reconcile_interval: config.router_reconcile_interval(),
+        max_txn_ops: config.etcd_max_txn_ops,
+    }
+}
+
+fn coordinator_config(config: &Config) -> CoordinatorConfig {
+    CoordinatorConfig {
+        name: config.pod_name.clone(),
+        leader_lease_ttl: config.coordinator_lease_ttl,
+        keepalive_interval: config.coordinator_keepalive_interval(),
+        standby_poll_interval: config.coordinator_standby_poll_interval(),
+        run_retry_backoff: config.coordinator_run_retry_backoff(),
+        backoff_decay_window: config.coordinator_backoff_decay_window(),
+        rebalance_debounce_interval: config.coordinator_rebalance_debounce_interval(),
+        reconcile_interval: config.coordinator_reconcile_interval(),
+        handoff_deadline: config.coordinator_handoff_deadline(),
+        warming_deadline: config.coordinator_warming_deadline(),
+        // The same server limit the routing table's ack
+        // batches mirror: one env, one `--max-txn-ops`.
+        max_txn_ops: config.etcd_max_txn_ops,
+        migration_pre_flip_deadline: config.coordinator_migration_pre_flip_deadline(),
+        migration_debounce_interval: config.coordinator_migration_debounce_interval(),
+    }
+}
+
+/// The handles of one follower instance: its routing table, and its coordinator when this
+/// router is a coordinator candidate.
+type FollowerHandles = (lifecycle::Handle, Option<lifecycle::Handle>);
+
+/// How long a router that could not join its follower instances waits before it tries again.
+const FOLLOWER_JOIN_RETRY: Duration = Duration::from_secs(5);
+
+/// Join each follower instance in the background. Until that is done, a replica answers
+/// every read.
+fn start_followers(
+    config: &Config,
+    instances: Vec<(FollowerInstanceSpec, FollowerHandles)>,
+    changelog_handle: lifecycle::Handle,
+) -> Arc<FollowerBackend> {
+    let backend = Arc::new(FollowerBackend::new(
+        Duration::from_millis(config.follower_connect_timeout_ms),
+        Duration::from_millis(config.follower_request_timeout_ms),
+    ));
+    tokio::spawn(join_followers(
+        config.clone(),
+        instances,
+        changelog_handle,
+        Arc::clone(&backend),
+    ));
+    backend
+}
+
+/// One follower instance's store, once etcd can be reached. `None` is a shutdown.
+async fn follower_store(
+    config: &Config,
+    spec: &FollowerInstanceSpec,
+    shutdown: &CancellationToken,
+) -> Option<Arc<PersonhogStore>> {
+    loop {
+        let connect = EtcdStore::connect_with_member_failover(StoreConfig {
+            endpoints: config.etcd_endpoint_list(),
+            prefix: spec.etcd_prefix.clone(),
+        });
+        let connected = tokio::select! {
+            () = shutdown.cancelled() => return None,
+            connected = connect => connected,
+        };
+        match connected {
+            Ok(store) => {
+                let store = PersonhogStore::new(store).with_config_prefix(&config.etcd_prefix);
+                return Some(Arc::new(store));
+            }
+            Err(e) => {
+                tracing::warn!(instance = %spec.name, error = %e, "could not connect to etcd for a follower instance");
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return None,
+            () = tokio::time::sleep(FOLLOWER_JOIN_RETRY) => {}
+        }
+    }
+}
+
+/// The changelog config, once it can be read. `None` is a shutdown.
+async fn follower_changelog(
+    store: &Arc<PersonhogStore>,
+    shutdown: &CancellationToken,
+) -> Option<LiveChangelog> {
+    loop {
+        match load_changelog_config(store, CHANGELOG_BOOT_POLL_INTERVAL, shutdown).await {
+            Ok(loaded) => return loaded.map(LiveChangelog::new),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not load the changelog config from etcd");
+            }
+        }
+        tokio::select! {
+            () = shutdown.cancelled() => return None,
+            () = tokio::time::sleep(FOLLOWER_JOIN_RETRY) => {}
+        }
+    }
+}
+
+/// Join each follower instance as a router and, where enabled, as a coordinator
+/// candidate. Each instance keeps its own registrations and assignments under its own
+/// prefix and takes the changelog config from the leaders' prefix.
+async fn join_followers(
+    config: Config,
+    instances: Vec<(FollowerInstanceSpec, FollowerHandles)>,
+    changelog_handle: lifecycle::Handle,
+    backend: Arc<FollowerBackend>,
+) {
+    let shutdown = changelog_handle.shutdown_token();
+    let mut backends = Vec::with_capacity(instances.len());
+    let mut changelog: Option<LiveChangelog> = None;
+    let mut changelog_handle = Some(changelog_handle);
+    for (spec, (table_handle, coordinator_handle)) in instances {
+        tracing::info!(instance = %spec.name, prefix = %spec.etcd_prefix, "joining a follower instance");
+        let Some(store) = follower_store(&config, &spec, &shutdown).await else {
+            return;
+        };
+
+        // Every instance reads the same config, so the first one's store keeps it live.
+        if let Some(handle) = changelog_handle.take() {
+            let Some(live) = follower_changelog(&store, &shutdown).await else {
+                return;
+            };
+            changelog = Some(live.clone());
+            let store = Arc::clone(&store);
+            tokio::spawn(async move {
+                let _guard = handle.process_scope();
+                let cancel = CancellationToken::new();
+                tokio::select! {
+                    _ = handle.shutdown_signal() => cancel.cancel(),
+                    _ = keep_changelog_live_every(
+                        store,
+                        live,
+                        FOLLOWER_RECONCILE_INTERVAL,
+                        cancel.clone(),
+                    ) => {}
+                }
+            });
+        }
+
+        let routing_table = RoutingTable::new(Arc::clone(&store), routing_table_config(&config));
+        let addresses = routing_table.addresses_handle();
+        backends.push(FollowerInstance {
+            name: Arc::from(spec.name.as_str()),
+            table: routing_table.table_handle(),
+            addresses: Arc::new(move |pod_name: &str| {
+                addresses
+                    .read()
+                    .expect("addresses lock poisoned")
+                    .get(pod_name)
+                    .map(|address| format!("http://{address}"))
+            }),
+        });
+        let instance = spec.name.clone();
+        tokio::spawn(async move {
+            let _guard = table_handle.process_scope();
+            let shutdown = table_handle.shutdown_token();
+            // Any replica answers while the table is down, so the router keeps serving.
+            while let Err(e) = routing_table.run(shutdown.clone(), Arc::new(NoHold)).await {
+                metrics::counter!(
+                    "personhog_router_follower_table_restarts_total",
+                    "instance" => instance.clone()
+                )
+                .increment(1);
+                tracing::error!(%instance, error = %e, "follower routing table stopped; joining again");
+                tokio::select! {
+                    () = shutdown.cancelled() => break,
+                    () = tokio::time::sleep(FOLLOWER_JOIN_RETRY) => {}
+                }
+            }
+        });
+
+        if let Some(handle) = coordinator_handle {
+            let coordinator = Coordinator::new(
+                store,
+                coordinator_config(&config),
+                Arc::new(StickyBalancedStrategy),
+                None,
+            );
+            tokio::spawn(async move {
+                let _guard = handle.process_scope();
+                coordinator.run(handle.shutdown_token()).await;
+            });
+        }
+    }
+    if let Some(changelog) = changelog {
+        backend.join(backends, changelog);
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -51,6 +260,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Initialize tracing
     let log_layer = fmt::layer()
+        .fmt_fields(ScrubbingFields)
         .with_target(true)
         .with_thread_ids(true)
         .with_level(true);
@@ -70,6 +280,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("Replica discovery mode: {}", config.replica_discovery_mode);
     tracing::info!("Replica URL: {}", config.replica_url);
     tracing::info!("Backend timeout: {}ms", config.backend_timeout_ms);
+    tracing::info!(
+        "Identity proxy: {}",
+        if config.identity_enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+    if config.identity_enabled {
+        tracing::info!(
+            "Identity discovery mode: {}",
+            config.identity_discovery_mode
+        );
+        tracing::info!("Identity URL: {}", config.identity_url);
+        tracing::info!("Identity timeout: {}ms", config.identity_timeout_ms);
+    }
     tracing::info!("Metrics port: {}", config.metrics_port);
     tracing::info!(
         "Retry config: max_retries={}, initial_backoff={}ms, max_backoff={}ms",
@@ -124,73 +350,91 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         (None, None)
     };
 
-    // Register discovery handle before monitor_background() consumes the manager
-    let discovery_handle = if config.replica_discovery_mode == ReplicaDiscoveryMode::K8s {
-        Some(
-            manager.register(
-                "replica-discovery",
-                ComponentOptions::new()
-                    .with_graceful_shutdown(config.phase1_graceful_shutdown())
-                    .with_shutdown_phase(1),
-            ),
-        )
-    } else {
-        None
+    // Register discovery handles before monitor_background() consumes the manager
+    let discovery_options = || {
+        ComponentOptions::new()
+            .with_graceful_shutdown(config.phase1_graceful_shutdown())
+            .with_shutdown_phase(1)
     };
+    let replica_discovery_handle = (config.replica_discovery_mode == DiscoveryMode::K8s)
+        .then(|| manager.register("replica-discovery", discovery_options()));
+    let identity_discovery_handle = (config.identity_enabled
+        && config.identity_discovery_mode == DiscoveryMode::K8s)
+        .then(|| manager.register("identity-discovery", discovery_options()));
+    let changelog_handle = (config.router_mode == RouterMode::Leader)
+        .then(|| manager.register("changelog-config", ComponentOptions::new()));
+
+    // A router of either mode joins the follower instances it is given.
+    let follower_instances: Vec<(FollowerInstanceSpec, FollowerHandles)> = parse_instances(
+        &config.follower_instances,
+        &config.follower_preferred_instance,
+    )
+    .expect("Invalid FOLLOWER_INSTANCES")
+    .into_iter()
+    .map(|spec| {
+        let table = manager.register(
+            &format!("follower-routing-table-{}", spec.name),
+            ComponentOptions::new()
+                .with_graceful_shutdown(config.phase1_graceful_shutdown())
+                .with_shutdown_phase(1),
+        );
+        let coordinator = config.coordinator_enabled.then(|| {
+            manager.register(
+                &format!("follower-coordinator-{}", spec.name),
+                ComponentOptions::new()
+                    .with_graceful_shutdown(config.coordinator_graceful_shutdown())
+                    .with_shutdown_phase(1),
+            )
+        });
+        (spec, (table, coordinator))
+    })
+    .collect();
+    let follower_changelog_handle = (!follower_instances.is_empty())
+        .then(|| manager.register("follower-changelog-config", ComponentOptions::new()));
 
     let readiness = manager.readiness_handler();
     let liveness = manager.liveness_handler();
 
     let monitor_guard = manager.monitor_background();
 
-    // Create backend connection(s) to personhog-replica
-    let (replica_backend, discovery_readiness) = match config.replica_discovery_mode {
-        ReplicaDiscoveryMode::Dns => (
-            Arc::new(ReplicaBackend::new_dns(ReplicaDnsConfig {
-                url: config.replica_url.clone(),
-                timeout: config.backend_timeout(),
-                retry_config: config.retry_config(),
-                keepalive_interval: config.backend_keepalive_interval(),
-                keepalive_timeout: config.backend_keepalive_timeout(),
-                num_channels: config.replica_channels,
-            })),
-            None,
-        ),
-        ReplicaDiscoveryMode::K8s => {
-            let kube_client = kube::Client::try_default()
-                .await
-                .expect("failed to create K8s client for replica discovery");
-            let namespace = config
-                .resolve_replica_namespace()
-                .expect("failed to resolve replica service namespace");
+    let (replica_backend, discovery_readiness) = build_channel_backend(
+        BackendSpec {
+            role: "replica",
+            discovery_mode: config.replica_discovery_mode,
+            url: config.replica_url.clone(),
+            num_channels: config.replica_channels,
+            service_name: config.replica_service_name.clone(),
+            namespace: Config::resolve_replica_namespace,
+            port: config.replica_port,
+            timeout: config.backend_timeout(),
+        },
+        &config,
+        replica_discovery_handle,
+    )
+    .await;
 
-            let discovery_handle =
-                discovery_handle.expect("discovery handle must be registered in k8s mode");
-
-            let (channel, disc_readiness, discovery) = EndpointDiscovery::new(
-                kube_client,
-                namespace,
-                config.replica_service_name.clone(),
-                config.replica_port,
-                EndpointConfig {
-                    timeout: config.backend_timeout(),
-                    connect_timeout: config.backend_connect_timeout(),
-                    keepalive_interval: config.backend_keepalive_interval(),
-                    keepalive_timeout: config.backend_keepalive_timeout(),
-                },
-                discovery_handle.shutdown_token(),
-            );
-
-            tokio::spawn(async move {
-                let _guard = discovery_handle.process_scope();
-                discovery.run().await;
-            });
-
-            (
-                Arc::new(ReplicaBackend::new_k8s(channel, config.retry_config())),
-                Some(disc_readiness),
-            )
-        }
+    // Identity readiness gates each identity request in the proxy rather
+    // than the pod, so an identity outage never pulls a router out of the
+    // write path.
+    let identity_backend = if config.identity_enabled {
+        let (backend, _readiness) = build_channel_backend(
+            BackendSpec {
+                role: "identity",
+                discovery_mode: config.identity_discovery_mode,
+                url: config.identity_url.clone(),
+                num_channels: config.identity_channels,
+                service_name: config.identity_service_name.clone(),
+                namespace: Config::resolve_identity_namespace,
+                port: config.identity_port,
+                timeout: config.identity_timeout(),
+            },
+            &config,
+            identity_discovery_handle,
+        )
+        .await;
+        Some(backend)
+    } else {
+        None
     };
 
     // Metrics/health HTTP server (spawned after backend creation so it can
@@ -244,34 +488,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             endpoints: config.etcd_endpoint_list(),
             prefix: config.etcd_prefix.clone(),
         };
-        let etcd_store = EtcdStore::connect(etcd_config)
+        let etcd_store = EtcdStore::connect_with_member_failover(etcd_config)
             .await
             .expect("Failed to connect to etcd");
         let store = Arc::new(PersonhogStore::new(etcd_store));
 
-        // Read total_partitions from etcd (set by kafka-assigner)
-        let num_partitions = store
-            .get_total_partitions()
-            .await
-            .expect("Failed to read total_partitions from etcd");
-        tracing::info!(num_partitions, "loaded partition count from etcd");
+        let boot_shutdown = changelog_handle
+            .as_ref()
+            .expect("changelog handle must be registered in leader mode")
+            .shutdown_token();
+        let Some(loaded) =
+            load_changelog_config(&store, CHANGELOG_BOOT_POLL_INTERVAL, &boot_shutdown)
+                .await
+                .expect("Failed to load the changelog config from etcd")
+        else {
+            return Ok(());
+        };
+        let num_partitions = loaded.partitions;
+        tracing::info!(
+            num_partitions,
+            epoch = loaded.epoch,
+            "loaded changelog config"
+        );
+        let changelog = LiveChangelog::new(loaded).holding_floor();
 
         // Build the routing table and leader backend, sharing the same
         // partition-to-pod mapping so both see consistent state.
-        let routing_table_config = RoutingTableConfig {
-            router_name: config.pod_name.clone(),
-            lease_ttl: config.lease_ttl,
-            heartbeat_interval: config.heartbeat_interval(),
-            participant_stall_threshold: config.participant_stall_threshold(),
-            reconcile_failure_budget: config.router_reconcile_failure_budget,
-            run_retry_budget: config.router_run_retry_budget,
-            run_retry_backoff: Duration::from_millis(config.router_run_retry_backoff_ms),
-            reconcile_interval: config.router_reconcile_interval(),
-            max_txn_ops: config.etcd_max_txn_ops,
-        };
-
         let coordination_routing_table =
-            RoutingTable::new(Arc::clone(&store), routing_table_config);
+            RoutingTable::new(Arc::clone(&store), routing_table_config(&config));
 
         let shared_table = coordination_routing_table.table_handle();
         // Addresses come from the same etcd records that carry ownership
@@ -290,19 +534,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .map(|address| format!("http://{address}"))
             }),
             LeaderBackendConfig {
-                num_partitions,
+                changelog: changelog.clone(),
                 timeout: config.backend_timeout(),
+                keepalive_interval: config.backend_keepalive_interval(),
+                keepalive_timeout: config.backend_keepalive_timeout(),
+                num_channels: config.leader_channels,
+                http2_windows: config.backend_http2_windows(),
             },
             StashTable::with_bounds(
                 config.stash_max_messages_per_partition,
                 config.stash_max_bytes_per_partition,
+                changelog.clone(),
             ),
         ));
+
+        // New requests hash under the live partition count.
+        {
+            let store = Arc::clone(&store);
+            let changelog = leader_backend.changelog().clone();
+            let handle =
+                changelog_handle.expect("changelog handle must be registered in leader mode");
+            tokio::spawn(async move {
+                let _guard = handle.process_scope();
+                let cancel = CancellationToken::new();
+                tokio::select! {
+                    _ = handle.shutdown_signal() => cancel.cancel(),
+                    _ = keep_changelog_live(store, changelog, cancel.clone()) => {}
+                }
+            });
+        }
 
         let stash_handler: Arc<dyn StashHandler> = Arc::new(RouterStashHandler::new(
             Arc::clone(&leader_backend),
             config.stash_max_wait(),
             config.stash_drain_concurrency,
+            Arc::clone(&store),
         ));
 
         // Start routing table (etcd registration + assignment/handoff watches)
@@ -345,21 +611,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             let coordinator = Coordinator::new(
                 store,
-                CoordinatorConfig {
-                    name: config.pod_name.clone(),
-                    leader_lease_ttl: config.coordinator_lease_ttl,
-                    keepalive_interval: config.coordinator_keepalive_interval(),
-                    standby_poll_interval: config.coordinator_standby_poll_interval(),
-                    run_retry_backoff: config.coordinator_run_retry_backoff(),
-                    backoff_decay_window: config.coordinator_backoff_decay_window(),
-                    rebalance_debounce_interval: config.coordinator_rebalance_debounce_interval(),
-                    reconcile_interval: config.coordinator_reconcile_interval(),
-                    handoff_deadline: config.coordinator_handoff_deadline(),
-                    warming_deadline: config.coordinator_warming_deadline(),
-                    // The same server limit the routing table's ack
-                    // batches mirror: one env, one `--max-txn-ops`.
-                    max_txn_ops: config.etcd_max_txn_ops,
-                },
+                coordinator_config(&config),
                 Arc::new(StickyBalancedStrategy),
                 k8s_awareness,
             );
@@ -384,10 +636,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    let follower_backend = follower_changelog_handle
+        .map(|handle| start_followers(&config, follower_instances, handle));
+
     // gRPC server
     let grpc_addr = config.grpc_address;
     let keepalive_interval = config.grpc_keepalive_interval();
     let keepalive_timeout = config.grpc_keepalive_timeout();
+    let max_connection_age = config.grpc_max_connection_age();
+    let http2_windows = config.grpc_http2_windows();
     let max_recv = config.grpc_max_recv_message_size;
     let retry_config = config.retry_config();
     tracing::info!("Starting gRPC server on {}", grpc_addr);
@@ -401,21 +658,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return;
             }
         };
-        let incoming = tracked_tcp_incoming(listener);
+        let incoming = tracked_tcp_incoming_until(listener, grpc_handle.shutdown_token());
 
         let proxy = RawProxyService::new(
             replica_backend,
+            identity_backend,
             leader_backend,
             retry_config,
             max_recv,
             config.response_size_warn_bytes,
         );
-        let result = Server::builder()
-            .http2_keepalive_interval(keepalive_interval)
-            .http2_keepalive_timeout(keepalive_timeout)
+        let proxy = match follower_backend {
+            Some(follower) => proxy.with_follower(follower),
+            None => proxy,
+        };
+        let mut server = http2_windows.apply_to_server(
+            Server::builder()
+                .http2_keepalive_interval(keepalive_interval)
+                .http2_keepalive_timeout(keepalive_timeout),
+        );
+        if let Some(age) = max_connection_age {
+            server = server.max_connection_age(age);
+        }
+        let result = server
             .layer(GrpcMetricsLayer::default())
-            .add_service(proxy)
-            .serve_with_incoming_shutdown(incoming, grpc_handle.shutdown_signal())
+            .add_service(proxy.clone())
+            .add_service(IdentityProxyService(proxy.clone()))
+            .add_service(LifecycleProxyService(proxy))
+            .serve_with_incoming_shutdown(incoming, until_incoming_ends())
             .await;
 
         if let Err(e) = result {
@@ -425,6 +695,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     monitor_guard.wait().await?;
     Ok(())
+}
+
+/// What one channel backend needs to dial its pods in either discovery
+/// mode; the replica and identity backends differ only in these values.
+struct BackendSpec {
+    role: &'static str,
+    discovery_mode: DiscoveryMode,
+    url: String,
+    num_channels: usize,
+    service_name: String,
+    namespace: fn(&Config) -> Result<String, String>,
+    port: u16,
+    timeout: Duration,
+}
+
+/// Build a channel backend; in k8s mode this also starts its EndpointSlice
+/// discovery task under `discovery_handle` and returns the readiness the
+/// task drives.
+async fn build_channel_backend(
+    spec: BackendSpec,
+    config: &Config,
+    discovery_handle: Option<Handle>,
+) -> (Arc<ChannelBackend>, Option<DiscoveryReadiness>) {
+    let role = spec.role;
+    match spec.discovery_mode {
+        DiscoveryMode::Dns => (
+            Arc::new(ChannelBackend::new_dns(
+                role,
+                DnsBackendConfig {
+                    url: spec.url,
+                    timeout: spec.timeout,
+                    retry_config: config.retry_config(),
+                    keepalive_interval: config.backend_keepalive_interval(),
+                    keepalive_timeout: config.backend_keepalive_timeout(),
+                    http2_windows: config.backend_http2_windows(),
+                    num_channels: spec.num_channels,
+                },
+            )),
+            None,
+        ),
+        DiscoveryMode::K8s => {
+            let kube_client = kube::Client::try_default().await.unwrap_or_else(|e| {
+                panic!("failed to create K8s client for {role} discovery: {e}")
+            });
+            let namespace = (spec.namespace)(config)
+                .unwrap_or_else(|e| panic!("failed to resolve {role} service namespace: {e}"));
+            let discovery_handle = discovery_handle.unwrap_or_else(|| {
+                panic!("{role} discovery handle must be registered in k8s mode")
+            });
+
+            let (channel, readiness, discovery) = EndpointDiscovery::new(
+                kube_client,
+                namespace,
+                spec.service_name,
+                spec.port,
+                EndpointConfig {
+                    timeout: spec.timeout,
+                    connect_timeout: config.backend_connect_timeout(),
+                    keepalive_interval: config.backend_keepalive_interval(),
+                    keepalive_timeout: config.backend_keepalive_timeout(),
+                    http2_windows: config.backend_http2_windows(),
+                },
+                discovery_handle.shutdown_token(),
+            );
+
+            tokio::spawn(async move {
+                let _guard = discovery_handle.process_scope();
+                discovery.run().await;
+            });
+
+            (
+                Arc::new(ChannelBackend::new_k8s(
+                    role,
+                    channel,
+                    config.retry_config(),
+                    readiness.clone(),
+                )),
+                Some(readiness),
+            )
+        }
+    }
 }
 
 /// Must stay equal to `common_metrics::ETCD_PAYLOAD_SIZE_BUCKETS_BYTES`,

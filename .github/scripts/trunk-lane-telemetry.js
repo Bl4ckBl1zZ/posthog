@@ -13,23 +13,32 @@
 //
 // Raw paths are deliberately not sent. A PR can touch thousands of them, they
 // blow past property limits, and in aggregate the directory histogram answers
-// the same questions. The exception is tripwire_files, which names the handful
-// of paths that widened the PR, because that is the field that says which rule
-// to go tune, alongside tripwire_domains for how far each one reached.
+// the same questions. The first exception is tripwire_files, which names the
+// handful of paths that widened the PR, because that is the field that says
+// which rule to go tune, alongside tripwire_domains for how far each one reached.
+// The second is the two cross_lane file lists, capped the same way, because the
+// CI report names those files to the author.
 //
 // Input:  changed file paths, one per line, on stdin
 //         IMPACTED_TARGETS — the JSON uploaded to Trunk, {"impactedTargets": ...}
 // Output: JSON object of event properties on stdout
 
+const crypto = require('crypto')
 const fs = require('fs')
+const path = require('path')
 const {
     ALL,
     allKnownTargets,
     buildContext,
+    computeTargets,
+    extendContext,
+    findDeletedFiles,
     isTripwire,
     tripwireDomain,
+    withoutHoglint,
     REPO_ROOT,
 } = require('./trunk-impacted-targets')
+const { crossLaneFiles } = require('./trunk-cross-lane')
 
 // Enough to name the culprit without turning a wide PR into a huge payload.
 const MAX_LISTED = 20
@@ -44,7 +53,7 @@ function domainOf(target) {
 // universe tells them apart. Without it the dashboard would read every widening
 // as a PR that legitimately claimed every lane, which is the distinction this
 // event exists to make.
-function buildProperties(changedFiles, impactedTargets, universe) {
+function buildProperties(changedFiles, impactedTargets, universe, crossLane = null, semgrepDomains = null) {
     const targets = Array.isArray(impactedTargets) ? impactedTargets : []
     const isAll = impactedTargets === ALL || (Boolean(universe) && targets.length === universe.length)
     const isProse = targets.length === 1 && targets[0] === 'prose'
@@ -70,7 +79,6 @@ function buildProperties(changedFiles, impactedTargets, universe) {
     // Which blast radius each tripwire claimed, so a domain that turns out to
     // widen more than its share is visible without re-deriving it from paths.
     const tripwireDomains = {}
-    let semgrepDomains = null
     for (const file of tripwireFiles) {
         let domain = tripwireDomain(file)
         if (domain === 'semgrep') {
@@ -106,6 +114,12 @@ function buildProperties(changedFiles, impactedTargets, universe) {
         target_domains: targetDomains,
         tripwire_files: tripwireFiles.slice(0, MAX_LISTED),
         tripwire_domains: tripwireDomains,
+        // Null when no verdict could be given.
+        cross_lane: crossLane ? crossLane.mixed : null,
+        cross_lane_heavy_files: crossLane ? crossLane.heavyFiles.slice(0, MAX_LISTED) : [],
+        cross_lane_light_files: crossLane ? crossLane.lightFiles.slice(0, MAX_LISTED) : [],
+        cross_lane_heavy_file_count: crossLane ? crossLane.heavyFiles.length : 0,
+        cross_lane_light_file_count: crossLane ? crossLane.lightFiles.length : 0,
         // Separates the three ways a PR ends up in one lane: a rule that
         // deliberately widened it, a path no rule claimed (the early warning
         // that the script needs a rule for a directory someone just added), and
@@ -121,7 +135,92 @@ function buildProperties(changedFiles, impactedTargets, universe) {
     }
 }
 
-module.exports = { buildProperties }
+function summarizeLane(changedFiles, impactedTargets, context, deletedFiles = null) {
+    let universe = null
+    try {
+        universe = context ? allKnownTargets(context) : null
+    } catch (error) {
+        console.error(`Could not enumerate the target universe (${error.message}); is_all reports the sentinel only`)
+    }
+    let crossLane = null
+    if (context) {
+        try {
+            crossLane = crossLaneFiles(
+                changedFiles,
+                extendContext(context, { deletedFiles: deletedFiles ?? findDeletedFiles(changedFiles) })
+            )
+        } catch (error) {
+            console.error(
+                `Could not classify the change set by lane side (${error.message}); cross_lane reports unknown`
+            )
+        }
+    }
+    return buildProperties(changedFiles, impactedTargets, universe, crossLane, context?.semgrepDomains)
+}
+
+// Bump when a field changes meaning, so a reader of old artifacts can tell the shapes apart.
+const CLAIMS_FORMAT = 1
+
+// The lane rules a claim was computed with. Two runs with the same value applied the same rules,
+// so their claims can be compared even when their head SHAs differ. hoglint_run.py pins the
+// Hoglint version, which decides the import graph, and resolve-changed-files.sh decides which
+// files a claim starts from.
+const POLICY_FILES = ['trunk-impacted-targets.js', 'hoglint-evidence.js', 'hoglint_run.py', 'resolve-changed-files.sh']
+
+function policyRevision() {
+    const hash = crypto.createHash('sha256')
+    for (const file of POLICY_FILES) {
+        hash.update(fs.readFileSync(path.join(__dirname, file)))
+    }
+    return hash.digest('hex').slice(0, 16)
+}
+
+// The lanes each file claims on its own, its dependent cascade included, grouped by identical
+// claim, so a widened PR shows the files that widened it. Rules over the whole change set, such as
+// the rust crate closure, can make the PR's targets differ from the union of these, so the
+// top-level targets stay the record of what was uploaded.
+function attributeFiles(changedFiles, context, hoglint) {
+    const fileContext = hoglint.watched_status === '' ? withoutHoglint(context) : context
+    const groups = new Map()
+    for (const file of changedFiles) {
+        let targets
+        try {
+            targets = computeTargets([file], fileContext)
+        } catch (error) {
+            // The same answer the target script gives when its computation fails.
+            targets = ALL
+        }
+        const key = JSON.stringify(targets)
+        if (!groups.has(key)) {
+            groups.set(key, { targets, files: [] })
+        }
+        groups.get(key).files.push(file)
+    }
+    return [...groups.values()]
+}
+
+// The full record of a lane decision, for the claims artifact: every target, the rules and the
+// Hoglint answer it was computed with, and the files behind each claim. `hoglint` is
+// watchedTelemetry's answer, with an empty status when no Hoglint run happened.
+function describeClaims(changedFiles, impactedTargets, context, hoglint) {
+    let universe = null
+    try {
+        universe = context ? allKnownTargets(context) : null
+    } catch (error) {
+        console.error(`Could not enumerate the target universe (${error.message}); is_all reports the sentinel only`)
+    }
+    const targets = Array.isArray(impactedTargets) ? impactedTargets : []
+    return {
+        format: CLAIMS_FORMAT,
+        policy: policyRevision(),
+        targets: impactedTargets,
+        is_all: impactedTargets === ALL || (Boolean(universe) && targets.length === universe.length),
+        hoglint,
+        by_file: context && changedFiles.length > 0 ? attributeFiles(changedFiles, context, hoglint) : null,
+    }
+}
+
+module.exports = { buildProperties, describeClaims, summarizeLane }
 
 if (require.main === module) {
     const changedFiles = fs
@@ -135,11 +234,11 @@ if (require.main === module) {
     } catch (error) {
         console.error(`Could not read IMPACTED_TARGETS (${error.message}); reporting the file side only`)
     }
-    let universe = null
+    let context = null
     try {
-        universe = allKnownTargets(buildContext(REPO_ROOT))
+        context = buildContext(REPO_ROOT)
     } catch (error) {
-        console.error(`Could not enumerate the target universe (${error.message}); is_all reports the sentinel only`)
+        console.error(`Could not build the lane context (${error.message})`)
     }
-    process.stdout.write(JSON.stringify(buildProperties(changedFiles, impactedTargets, universe)))
+    process.stdout.write(JSON.stringify(summarizeLane(changedFiles, impactedTargets, context)))
 }

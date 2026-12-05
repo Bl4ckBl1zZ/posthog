@@ -1,14 +1,16 @@
 import type { Decorator, Meta, StoryObj } from '@storybook/react'
-import { useMountedLogic } from 'kea'
+import { waitFor, within } from '@testing-library/dom'
 import { router } from 'kea-router'
 import { useEffect } from 'react'
 
 import { FEATURE_FLAGS } from 'lib/constants'
-import { wizardActiveSessionDetectorLogic } from 'scenes/onboarding/shared/wizard-sync/wizardActiveSessionDetectorLogic'
-import { SELF_DRIVING_WORKFLOW_ID } from 'scenes/onboarding/shared/wizard-sync/workflows'
 import { urls } from 'scenes/urls'
 
 import { mswDecorator } from '~/mocks/browser'
+
+import type { ReportPageApi, SignalViewApi } from 'products/today/frontend/generated/api.schemas'
+
+import { expect, userEvent } from 'storybook/test'
 
 import {
     allReports,
@@ -16,13 +18,16 @@ import {
     mockReviewers,
     mockSignals,
     mockSourceConfigs,
+    mockSourceMetadata,
     mockTask,
     mockTeamConfig,
-    pullRequestReports,
+    reportTabReports,
 } from './__mocks__/inboxMocks'
-import { mockLargeScoutFleet, mockScoutConfigs, mockScoutRuns } from './__mocks__/scoutConfigs'
+import { mockLargeScoutFleet, mockScoutConfigs, mockScoutRuns, mockScoutSuggestionSet } from './__mocks__/scoutConfigs'
+import { InboxStateFilter } from './components/shell/InboxStateFilter'
 import { InboxScene } from './InboxScene'
 import { INBOX_LAST_UI_STATE_STORAGE_KEY } from './logics/inboxOnboardingLogic'
+import { reportListLogic, sectionListLogicProps } from './logics/reportListLogic'
 
 // Full Inbox scene with a populated report list. Use this to polish the holistic
 // layout: header, page tabs, the Reports view switcher, scope picker, filter bar, and the
@@ -40,6 +45,15 @@ function routeTo(pathname: string, searchParams: Record<string, string> = {}): D
 
 const sceneMocks = mswDecorator({
     get: {
+        '/api/projects/:id/signals/trial/': { enabled: false, grant_status: 'not_claimed' },
+        '/api/projects/:id/integrations/github/available_installations/': {
+            discovery_id: '11111111-1111-4111-8111-111111111111',
+            discovered_at: '2026-06-11T00:00:00Z',
+            installations: [],
+            personal_github_connected: false,
+            personal_github_login: null,
+            personal_discovery_status: 'not_connected',
+        },
         '/api/projects/:id/signals/reports': () => [
             200,
             { results: allReports, count: allReports.length, next: null, previous: null },
@@ -57,6 +71,8 @@ const sceneMocks = mswDecorator({
             200,
             { report: null, signals: mockSignals(req.params.reportId as string, 4) },
         ],
+        // Must precede the `:taskId` handler, which would otherwise swallow this path.
+        '/api/projects/:id/tasks/repo_routing_rules/': () => [200, []],
         '/api/projects/:id/tasks/:taskId': (req) => [200, mockTask(req.params.taskId as string)],
         '/api/projects/:id/signals/source_configs': () => [200, mockSourceConfigs],
         '/api/projects/:id/signals/config': () => [200, mockTeamConfig],
@@ -65,6 +81,9 @@ const sceneMocks = mswDecorator({
         '/api/projects/:id/signals/scout/runs/recent-per-scout': () => [200, []],
         '/api/projects/:id/external_data_sources': () => [200, { results: [], count: 0 }],
         '/api/projects/:id/external_data_sources/': () => [200, { results: [], count: 0 }],
+    },
+    post: {
+        '/api/projects/:id/signals/reports/source_metadata/': mockSourceMetadata(allReports),
     },
 })
 
@@ -77,8 +96,7 @@ const meta: Meta = {
         mockDate: '2026-06-11',
         featureFlags: {
             [FEATURE_FLAGS.PRODUCT_AUTONOMY]: true,
-            [FEATURE_FLAGS.INBOX_SELF_DRIVING_EMPTY_STATE]: 'empty-state',
-            [FEATURE_FLAGS.INBOX_REDESIGN]: true,
+            [FEATURE_FLAGS.SIGNALS_REPORT_METRICS]: true,
         },
         // The scene shell keeps a loader element mounted past the VR wait window, so don't block on it.
         testOptions: { waitForLoadersToDisappear: false },
@@ -90,6 +108,222 @@ export default meta
 type Story = StoryObj
 
 export const Inbox: Story = {}
+
+function statusAvailabilityMocks(monitoringCount: number): Decorator {
+    return mswDecorator({
+        get: {
+            '/api/projects/:id/signals/reports': ({ request }) => [
+                200,
+                {
+                    results: [],
+                    count: new URL(request.url).searchParams.get('status') === 'monitoring' ? monitoringCount : 0,
+                    next: null,
+                    previous: null,
+                },
+            ],
+        },
+    })
+}
+
+export const MonitoringReportsExist: Story = {
+    parameters: {
+        featureFlags: { [FEATURE_FLAGS.SIGNALS_REPORT_MONITORING]: false },
+        testOptions: { snapshotBrowsers: [] },
+    },
+    decorators: [statusAvailabilityMocks(1)],
+    render: () => (
+        <div className="p-4">
+            <InboxStateFilter />
+        </div>
+    ),
+    play: async ({ canvasElement }) => {
+        const canvas = within(canvasElement)
+        await userEvent.click(await canvas.findByRole('button', { name: /statuses/ }))
+        await waitFor(() => expect(within(document.body).getByText('Monitoring', { exact: true })).toBeVisible())
+    },
+}
+
+export const NoMonitoringReports: Story = {
+    ...MonitoringReportsExist,
+    decorators: [statusAvailabilityMocks(0)],
+    play: async ({ canvasElement }) => {
+        const canvas = within(canvasElement)
+        await waitFor(() =>
+            expect(reportListLogic(sectionListLogicProps('outcome-monitoring')).values.hasProjectReports).toBe(false)
+        )
+        await userEvent.click(await canvas.findByRole('button', { name: /statuses/ }))
+        expect(within(document.body).queryByText('Monitoring', { exact: true })).not.toBeInTheDocument()
+    },
+}
+
+const valueSummaryMocks = mswDecorator({
+    get: {
+        '/api/projects/:team_id/signals/inbox_summary/': {
+            period_start: '2026-06-04T00:00:00Z',
+            period_end: '2026-06-11T00:00:00Z',
+            merged_pr_count: 12,
+            people_count: 5,
+            participation_complete: true,
+            pull_requests: Array.from({ length: 12 }, (_, index) => ({
+                repository: index % 3 === 0 ? 'PostHog/posthog-js' : 'PostHog/posthog',
+                number: 111094 - index,
+                url: `https://github.com/${index % 3 === 0 ? 'PostHog/posthog-js' : 'PostHog/posthog'}/pull/${111094 - index}`,
+            })),
+            people: [
+                { id: 1, login: 'sam-example' },
+                { id: 2, login: 'alex-example' },
+                { id: 3, login: 'riley-example' },
+                { id: 4, login: 'taylor-example' },
+                { id: 5, login: 'jordan-example' },
+            ],
+        },
+    },
+})
+
+export const ReportsNarrow: Story = {
+    parameters: {
+        featureFlags: {
+            ...meta.parameters?.featureFlags,
+            [FEATURE_FLAGS.INBOX_TIME_WINDOW]: true,
+            [FEATURE_FLAGS.INBOX_SOURCE_FILTER]: true,
+        },
+        testOptions: { viewport: { width: 390, height: 844 }, waitForLoadersToDisappear: false },
+    },
+    play: async ({ canvas }) => {
+        await userEvent.click(await canvas.findByLabelText('Filters'))
+        // The panel renders in a popover outside the story root, and fades in after the click.
+        await waitFor(() => expect(within(document.body).getByText('Reset to default')).toBeVisible())
+    },
+}
+
+const TAGGED_REPORT_TAGS = ['billing', 'silent-failure', 'payments', 'retry-logic', 'customer-impact']
+const taggedReports = allReports.map((report, index) =>
+    index === 0 ? { ...report, tags: TAGGED_REPORT_TAGS } : report
+)
+
+export const ReportsTagFilter: Story = {
+    parameters: {
+        featureFlags: { ...meta.parameters?.featureFlags, [FEATURE_FLAGS.INBOX_TAG_FILTER]: true },
+        testOptions: { snapshotBrowsers: [] },
+    },
+    decorators: [
+        mswDecorator({
+            get: {
+                '/api/projects/:id/signals/reports/tag_options/': () => [
+                    200,
+                    { tags: [...TAGGED_REPORT_TAGS, 'docs-gap', 'onboarding'] },
+                ],
+                '/api/projects/:id/signals/reports': () => [
+                    200,
+                    { results: taggedReports, count: taggedReports.length, next: null, previous: null },
+                ],
+            },
+        }),
+    ],
+    play: async ({ canvas }) => {
+        await userEvent.click(await canvas.findByLabelText('Tags: any'))
+        await waitFor(() => expect(within(document.body).getByText('docs-gap')).toBeVisible())
+    },
+}
+
+export const WithValueSummary: Story = {
+    parameters: {
+        featureFlags: {
+            ...meta.parameters?.featureFlags,
+            [FEATURE_FLAGS.SIGNALS_INBOX_VALUE_SUMMARY]: true,
+        },
+    },
+    decorators: [valueSummaryMocks],
+}
+
+function reportWithEvidenceItems(count: number): Story {
+    return {
+        decorators: [
+            routeTo(urls.inboxReport('reports', reportTabReports[0].id)),
+            mswDecorator({
+                get: {
+                    '/api/projects/:id/signals/reports/:reportId/signals': (req) => [
+                        200,
+                        { report: null, signals: mockSignals(req.params.reportId as string, count) },
+                    ],
+                },
+            }),
+        ],
+    }
+}
+
+export const ReportWithManyEvidenceItems: Story = reportWithEvidenceItems(12)
+export const ReportWithTwoEvidenceItems: Story = reportWithEvidenceItems(2)
+export const ReportWithoutEvidence: Story = reportWithEvidenceItems(0)
+
+// The scene mounts outside the app shell, which declares the container that the Quill list breaks on.
+const mainContentContainer: Decorator = (Story) => (
+    <div className="@container/main-content">
+        <Story />
+    </div>
+)
+
+const quillFlags = {
+    ...meta.parameters?.featureFlags,
+    [FEATURE_FLAGS.TODAY_RAIL_NAV]: true,
+    [FEATURE_FLAGS.SELF_DRIVING_QUILL_UI]: 'test',
+    [FEATURE_FLAGS.INBOX_TIME_WINDOW]: true,
+    [FEATURE_FLAGS.INBOX_SOURCE_FILTER]: true,
+}
+
+export const QuillInbox: Story = {
+    decorators: [mainContentContainer],
+    parameters: {
+        featureFlags: quillFlags,
+        testOptions: { snapshotBrowsers: [], waitForSelector: '[data-attr="inbox-report-row"]' },
+    },
+}
+
+const triageEvidence = (index: number, source: string, headline: string): SignalViewApi => ({
+    signal_id: `triage-evidence-${index}`,
+    source_product: source,
+    source_type: 'issue',
+    source_id: `triage-source-${index}`,
+    content: headline,
+    timestamp: `2026-08-${28 - index}T09:00:00Z`,
+    extra: {},
+    headline,
+    lead: headline,
+    meta: '',
+    cited: null,
+    recording: null,
+    link: null,
+    preview: null,
+})
+
+const triagePage: ReportPageApi = {
+    lead: 'The invite form accepts a recipient row without an email address, so the request fails after submit.',
+    proposal: 'Validate each recipient row before submit, and show the error next to the row that fails.',
+    impact_sentence: '',
+    named_pull_request: null,
+    solution_names_pull_request: false,
+    evidence: [
+        triageEvidence(
+            0,
+            'error_tracking',
+            'The invite request returns 500 for a recipient row without an email address'
+        ),
+        triageEvidence(1, 'session_replay', '4 people sent the invite form 3 times and then left the page'),
+        triageEvidence(2, 'logs', 'The invite handler logged a missing email address for 212 requests'),
+    ],
+    source_count: 9,
+    impact_numbers: [],
+    last_seen: null,
+}
+
+export const QuillTriage: Story = {
+    decorators: [
+        routeTo(urls.inboxTriage()),
+        mswDecorator({ get: { '/api/projects/:id/today/reports/:reportId/page/': () => [200, triagePage] } }),
+        mainContentContainer,
+    ],
+    parameters: { featureFlags: quillFlags, testOptions: { snapshotBrowsers: [] } },
+}
 
 // Triage mode over the Needs-a-decision queue: one report at a time, keyboard-driven.
 export const Triage: Story = {
@@ -108,65 +342,121 @@ export const Scouts: Story = {
     ],
 }
 
-export const Settings: Story = {
-    decorators: [routeTo(urls.inbox('settings'))],
-}
-
-// The layout the flag replaces: one tab per report list, the Runs and Configuration tabs, and the
-// setup rail. Story parameters replace the meta's, so the meta-level flags are re-listed.
-const LEGACY_FLAGS = {
-    [FEATURE_FLAGS.PRODUCT_AUTONOMY]: true,
-    [FEATURE_FLAGS.INBOX_SELF_DRIVING_EMPTY_STATE]: 'empty-state',
-    [FEATURE_FLAGS.INBOX_REDESIGN]: false,
-}
-
-export const Legacy: Story = {
-    parameters: {
-        featureFlags: LEGACY_FLAGS,
-        testOptions: { waitForLoadersToDisappear: true },
+const findingsRuns = [
+    {
+        run_id: 'findings-run-errors',
+        skill_name: 'signals-scout-error-tracking',
+        emitted_count: 2,
+        emitted_finding_ids: ['checkout-500s', 'invite-null-email'],
+        sent_message_count: 0,
+        emitted_report_ids: [],
+        created_at: '2026-06-10T18:00:00Z',
     },
-    decorators: [routeTo(urls.inbox('pulls'))],
+    {
+        run_id: 'findings-run-replay',
+        skill_name: 'signals-scout-session-replay',
+        emitted_count: 1,
+        emitted_finding_ids: ['rage-clicks-billing'],
+        sent_message_count: 0,
+        emitted_report_ids: [reportTabReports[0].id],
+        created_at: '2026-06-10T12:00:00Z',
+    },
+].map((run) => ({
+    ...run,
+    total_spend: null,
+    skill_version: 1,
+    status: 'completed' as const,
+    started_at: run.created_at,
+    completed_at: run.created_at,
+    task_url: null,
+    summary: 'Filed what changed since the last run.',
+    edited_report_ids: [],
+    metadata: {},
+}))
+
+const findingsEmissions = [
+    {
+        id: 'emission-checkout-500s',
+        run_id: 'findings-run-errors',
+        finding_id: 'checkout-500s',
+        description: 'A new TypeError on the checkout page started at 14:00 and now affects about one in ten sessions.',
+        severity: 'P1' as const,
+        tags: ['new-error', 'checkout'],
+        source_id: 'run:findings-run-errors:finding:checkout-500s',
+        emitted_at: '2026-06-10T18:10:00Z',
+    },
+    {
+        id: 'emission-invite-null-email',
+        run_id: 'findings-run-errors',
+        finding_id: 'invite-null-email',
+        description: 'Team invites with an empty recipient row raise a 500 instead of a validation error.',
+        severity: 'P2' as const,
+        tags: ['regression'],
+        source_id: 'run:findings-run-errors:finding:invite-null-email',
+        emitted_at: '2026-06-10T18:08:00Z',
+    },
+    {
+        id: 'emission-rage-clicks-billing',
+        run_id: 'findings-run-replay',
+        finding_id: 'rage-clicks-billing',
+        description: 'People rage-click the disabled upgrade button on the billing page before they leave.',
+        severity: 'P3' as const,
+        tags: ['usability'],
+        source_id: 'run:findings-run-replay:finding:rage-clicks-billing',
+        emitted_at: '2026-06-10T12:12:00Z',
+    },
+]
+
+function findingsMocks(emissionsFail = false): Decorator {
+    return mswDecorator({
+        get: {
+            '/api/projects/:id/signals/scout/configs': () => [200, mockScoutConfigs],
+            '/api/projects/:id/signals/scout/runs': () => [200, findingsRuns],
+            '/api/projects/:id/signals/scout/runs/findings/summary/': () => [200, null],
+            '/api/projects/:id/signals/scout/metadata/current/': () => [200, null],
+            '/api/projects/:id/signals/scout/scratchpad/': () => [200, []],
+            '/api/projects/:id/signals/scout/suggestions/': () => [200, mockScoutSuggestionSet()],
+            '/api/projects/:id/vision/scanners/': { count: 0, next: null, previous: null, results: [] },
+        },
+        post: {
+            '/api/projects/:id/signals/scout/configs/sync/': () => [200, mockScoutConfigs],
+            '/api/projects/:id/signals/scout/runs/emissions/batch/': () =>
+                emissionsFail ? [500, { detail: 'Server error' }] : [200, findingsEmissions],
+            '/api/projects/:id/signals/scout/runs/emissions/reports/batch/': () => [
+                200,
+                [
+                    {
+                        finding_id: 'invite-null-email',
+                        source_id: 'run:findings-run-errors:finding:invite-null-email',
+                        report: { id: reportTabReports[0].id, title: reportTabReports[0].title, status: 'ready' },
+                    },
+                ],
+            ],
+        },
+    })
 }
 
-export const LegacyReport: Story = {
-    parameters: { featureFlags: LEGACY_FLAGS },
-    decorators: [routeTo(urls.inboxReport('pulls', pullRequestReports[0].id))],
+export const ScoutFindings: Story = {
+    decorators: [routeTo(urls.inboxFindings()), findingsMocks()],
+    play: async ({ canvas }) => {
+        await expect(canvas.findByText(/rage-click the disabled upgrade button/)).resolves.toBeVisible()
+    },
 }
 
-export const LegacyScouts: Story = {
-    parameters: { featureFlags: LEGACY_FLAGS },
-    decorators: [
-        routeTo(urls.inbox('scouts')),
-        mswDecorator({
-            get: {
-                '/api/projects/:id/signals/scout/configs': () => [200, mockScoutConfigs],
-                '/api/projects/:id/signals/scout/runs/recent-per-scout': () => [200, mockScoutRuns(mockScoutConfigs)],
-            },
-        }),
-    ],
+export const ScoutFindingsLoadFailed: Story = {
+    decorators: [routeTo(urls.inboxFindings()), findingsMocks(true)],
+    play: async ({ canvas }) => {
+        await expect(canvas.findByText(/Couldn't load signals/)).resolves.toBeVisible()
+    },
+}
+
+export const Sources: Story = {
+    decorators: [routeTo(urls.inbox('sources'))],
+    parameters: { testOptions: { snapshotBrowsers: [] } },
 }
 
 // Set up (sources enabled) but no reports yet – exercises the empty list states.
 export const Empty: Story = {
-    decorators: [
-        mswDecorator({
-            get: {
-                '/api/projects/:id/signals/reports': () => [200, { results: [], count: 0, next: null, previous: null }],
-                '/api/projects/:id/signals/source_configs': () => [200, mockSourceConfigs],
-                '/api/projects/:id/signals/scout/configs': () => [200, mockScoutConfigs],
-            },
-        }),
-    ],
-}
-
-export const EmptyControl: Story = {
-    parameters: {
-        featureFlags: {
-            [FEATURE_FLAGS.PRODUCT_AUTONOMY]: true,
-            [FEATURE_FLAGS.INBOX_SELF_DRIVING_EMPTY_STATE]: 'control',
-            [FEATURE_FLAGS.INBOX_REDESIGN]: true,
-        },
-    },
     decorators: [
         mswDecorator({
             get: {
@@ -190,34 +480,41 @@ export const EmptyWithManyScouts: Story = {
     ],
 }
 
-export const InstallingSelfDriving: Story = {
+// Fresh project: nothing watching and nothing in the inbox → the full-pane welcome page (no tab row).
+export const SelfDrivingOnboarding: Story = {
+    name: 'Welcome page with GitHub and manual setup',
     decorators: [
-        (Story) => {
-            useMountedLogic(wizardActiveSessionDetectorLogic)
-            useEffect(() => {
-                wizardActiveSessionDetectorLogic.actions.markActive(SELF_DRIVING_WORKFLOW_ID)
-                return () => wizardActiveSessionDetectorLogic.actions.markInactive()
-            }, [])
-            return <Story />
-        },
         mswDecorator({
             get: {
                 '/api/projects/:id/signals/reports': () => [200, { results: [], count: 0, next: null, previous: null }],
                 '/api/projects/:id/signals/source_configs': () => [200, { results: [], count: 0 }],
                 '/api/projects/:id/signals/scout/configs': () => [200, []],
+                '/api/projects/:id/signals/onboarding/': { draft: null, completed_at: null },
+            },
+            post: {
+                '/api/projects/:id/signals/onboarding/expose/': { draft: null, completed_at: null },
             },
         }),
     ],
 }
 
-// Fresh project: nothing watching and nothing in the inbox → the full-pane welcome page (no tab row).
-export const SelfDrivingOnboarding: Story = {
+export const GuidedOnboardingComplete: Story = {
     decorators: [
+        ...(Array.isArray(Empty.decorators) ? Empty.decorators : []),
         mswDecorator({
             get: {
-                '/api/projects/:id/signals/reports': () => [200, { results: [], count: 0, next: null, previous: null }],
-                '/api/projects/:id/signals/source_configs': () => [200, { results: [], count: 0 }],
-                '/api/projects/:id/signals/scout/configs': () => [200, []],
+                '/api/projects/:id/signals/onboarding/': {
+                    draft: {
+                        step: 'github',
+                        sources: [],
+                        scanner_ids: [],
+                        suggestions: [],
+
+                        automatic_implementation: false,
+                        implementation_priority: 'P1',
+                    },
+                    completed_at: '2026-06-11T10:00:00Z',
+                },
             },
         }),
     ],
@@ -243,10 +540,14 @@ export const SelfDrivingVerdictPending: Story = {
     ],
 }
 
-// Had self-driving before (reports exist) but nothing is watching now → the sleek re-enable banner
-// over the normal inbox, so existing work stays accessible. Reports are mocked explicitly (not
-// inherited) so "existing work" is unambiguous and the banner – not the takeover – is shown.
+// Had self-driving before (reports exist) but nothing is watching now and the in-app setup never
+// completed → the sleek re-enable banner over the normal inbox, so existing work stays accessible.
+// Reports are mocked explicitly (not inherited) so "existing work" is unambiguous and the banner –
+// not the takeover – is shown.
 export const SelfDrivingPaused: Story = {
+    play: async ({ canvas }) => {
+        await expect(canvas.findByText('Self-driving is paused')).resolves.toBeVisible()
+    },
     decorators: [
         mswDecorator({
             get: {
@@ -256,6 +557,7 @@ export const SelfDrivingPaused: Story = {
                 ],
                 '/api/projects/:id/signals/source_configs': () => [200, { results: [], count: 0 }],
                 '/api/projects/:id/signals/scout/configs': () => [200, []],
+                '/api/projects/:id/signals/onboarding/': { draft: null, completed_at: null },
             },
         }),
     ],

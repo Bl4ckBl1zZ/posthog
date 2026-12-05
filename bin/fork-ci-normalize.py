@@ -13,9 +13,9 @@ fork's changes on top. See .github/fork-ci-policy.yml.
 
 from __future__ import annotations
 
-import argparse
 import re
 import sys
+import argparse
 from pathlib import Path
 from typing import Any
 
@@ -41,10 +41,35 @@ def target_files() -> list[Path]:
     return workflows + actions
 
 
+INLINE_LIST = re.compile(r"^(?P<head>[^#\n]*?\[)(?P<items>[^\]\n]*)(?P<tail>\].*)$")
+
+
 def rewrite_runners(text: str, rules: list[dict[str, str]]) -> str:
-    for rule in rules:
-        text = re.sub(rule["match"], rule["replace"], text)
-    return text
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        updated = line
+        for rule in rules:
+            updated = re.sub(rule["match"], rule["replace"], updated)
+        if updated != line:
+            updated = dedupe_inline_list(updated)
+        lines[index] = updated
+    return "\n".join(lines)
+
+
+def dedupe_inline_list(line: str) -> str:
+    """Drop repeats from an inline list such as `runner: [a, b]`.
+
+    Two upstream runner labels can map to the same GitHub-hosted runner, and actionlint rejects a
+    matrix that lists one value twice.
+    """
+    match = INLINE_LIST.match(line)
+    if match is None:
+        return line
+    items = [item.strip() for item in match.group("items").split(",")]
+    unique = list(dict.fromkeys(items))
+    if len(unique) == len(items):
+        return line
+    return f"{match.group('head')}{', '.join(unique)}{match.group('tail')}"
 
 
 def rewrite_actions(text: str, rules: list[dict[str, Any]]) -> str:
@@ -52,7 +77,7 @@ def rewrite_actions(text: str, rules: list[dict[str, Any]]) -> str:
         pattern = re.compile(rf"(uses:\s*){re.escape(rule['from'])}@\S+(?:\s+#.*)?$", re.MULTILINE)
         if not pattern.search(text):
             continue
-        text = pattern.sub(lambda m: m.group(1) + rule["to"], text)
+        text = pattern.sub(lambda m, replacement=rule["to"]: m.group(1) + replacement, text)
         drop = rule.get("drop_inputs") or []
         if drop:
             text = drop_step_inputs(text, rule["to"].split("@", 1)[0], drop)
@@ -134,7 +159,7 @@ def restrict_triggers(text: str, keep: list[str]) -> str:
     header, inline = ON_KEY.match(lines[start]).groups()
     if inline.strip() and not inline.strip().startswith("#"):
         # `on: push` / `on: [push, pull_request]` — a shorthand with nothing to keep.
-        return "\n".join(lines[:start] + [f"{header}:", "    workflow_dispatch:"] + lines[end:])
+        return "\n".join([*lines[:start], f"{header}:", "    workflow_dispatch:", *lines[end:]])
 
     body = lines[start + 1 : end]
     kept: list[str] = []
@@ -175,7 +200,7 @@ def restrict_triggers(text: str, keep: list[str]) -> str:
     # Keep the blank line that separated `on:` from the next top-level key.
     if end < len(lines) and not lines[end - 1].strip():
         kept.append("")
-    return "\n".join(lines[:start] + [f"{header}:"] + kept + lines[end:])
+    return "\n".join([*lines[:start], f"{header}:", *kept, *lines[end:]])
 
 
 def normalize(path: Path, policy: dict[str, Any]) -> str:
@@ -232,17 +257,19 @@ def main() -> int:
     failures = check_invariants(policy)
 
     for name in changed:
-        print(f"{'pending' if args.check else 'normalized'}: {name}")
+        sys.stdout.write(f"{'pending' if args.check else 'normalized'}: {name}\n")
     for failure in failures:
-        print(f"fork invariant lost: {failure}", file=sys.stderr)
+        sys.stderr.write(f"fork invariant lost: {failure}\n")
 
     if failures:
         return 1
     if args.check and changed:
-        print(f"\n{len(changed)} file(s) drift from .github/fork-ci-policy.yml. Run bin/fork-ci-normalize.py.", file=sys.stderr)
+        sys.stderr.write(
+            f"\n{len(changed)} file(s) drift from .github/fork-ci-policy.yml. Run bin/fork-ci-normalize.py." + "\n"
+        )
         return 1
     if not changed and not args.invariants_only:
-        print("CI policy already applied.")
+        sys.stdout.write("CI policy already applied.\n")
     return 0
 
 

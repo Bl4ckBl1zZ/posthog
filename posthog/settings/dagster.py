@@ -13,19 +13,17 @@ QUERY_LOG_ARCHIVE_EXPORT_S3_BUCKET: str = os.getenv(
     "QUERY_LOG_ARCHIVE_EXPORT_S3_BUCKET", _QUERY_LOG_ARCHIVE_EXPORT_BUCKETS.get(CLOUD_DEPLOYMENT or "", "")
 )
 CLICKHOUSE_BACKUPS_BUCKET: str | None = os.getenv("CLICKHOUSE_BACKUPS_BUCKET")
-CLICKHOUSE_BACKUPS_MAX_BANDWIDTH: int = int(os.getenv("CLICKHOUSE_BACKUPS_MAX_BANDWIDTH", "100000000"))
 
-CLICKHOUSE_FULL_BACKUP_SCHEDULE: str = os.getenv("CLICKHOUSE_FULL_BACKUP_SCHEDULE", "0 22 * * 5")
-CLICKHOUSE_INCREMENTAL_BACKUP_SCHEDULE: str = os.getenv("CLICKHOUSE_INCREMENTAL_BACKUP_SCHEDULE", "0 22 * * 0-4,6")
 SQUASH_PERSON_OVERRIDES_SCHEDULE: str = os.getenv(
     "SQUASH_PERSON_OVERRIDES_SCHEDULE", "0 22 * * 6"
 )  # At 22:00 (10 PM) on Saturday
+# Each region's quietest hour on its persons writer, measured over 14 days. Charts overrides it
+# per deployment; the default is the US value.
+PERSON_PG_CLEANUP_DRAIN_SCHEDULE: str = os.getenv("PERSON_PG_CLEANUP_DRAIN_SCHEDULE", "0 8 * * *")
 DAGSTER_DOMAIN: str | None = os.getenv("DAGSTER_DOMAIN")
 
 DAGSTER_UI_HOST: str = os.getenv("DAGSTER_UI_HOST", "localhost")
 DAGSTER_UI_PORT: int = int(os.getenv("DAGSTER_UI_PORT", 3030))
-
-DAGSTER_AI_EVALS_S3_BUCKET: str = os.getenv("DAGSTER_AI_EVALS_S3_BUCKET", "ai-evals")
 
 DAGSTER_FAVICONS_S3_BUCKET: str = os.getenv("DAGSTER_FAVICONS_S3_BUCKET", "posthog")
 

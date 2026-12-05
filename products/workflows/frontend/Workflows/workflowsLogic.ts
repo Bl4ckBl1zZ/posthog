@@ -1,15 +1,21 @@
 import { MakeLogicType, actions, kea, key, listeners, path, reducers, selectors } from 'kea'
 import { loaders } from 'kea-loaders'
 import { actionToUrl, router, urlToAction } from 'kea-router'
+import posthog from 'posthog-js'
 
 import { LemonDialog, PaginationManual, lemonToast } from '@posthog/lemon-ui'
 
-import api, { CountedPaginatedResponse } from 'lib/api'
+import api, { ApiConfig, CountedPaginatedResponse, HogFlowListType } from 'lib/api'
+import { buildUserScopedPersistenceConfig } from 'lib/logic/persistence'
 import { objectsEqual } from 'lib/utils/objects'
 import { urls } from 'scenes/urls'
 
 import { deleteFromTree } from '~/layout/panel-layout/ProjectTree/projectTreeLogic'
 
+import { fetchStoredWorkflow, isLiveOnSandboxSender } from '../Channels/sandboxSender'
+import { hogFlowsPartialUpdate } from '../generated/api'
+import type { PatchedHogFlowUpdateApi } from '../generated/api.schemas'
+import { confirmEnableOnSandboxSender } from './confirmEnableOnSandboxSender'
 import type { HogFlow } from './hogflows/types'
 import { prepareWorkflowDuplicate } from './workflowDuplication'
 
@@ -17,9 +23,13 @@ export type WorkflowStatusFilter = 'all' | 'active' | 'draft' | 'archived'
 
 const WORKFLOW_STATUS_FILTERS: WorkflowStatusFilter[] = ['all', 'active', 'draft', 'archived']
 
-export type WorkflowTypeFilter = 'all' | 'messaging' | 'automation'
+export type WorkflowTypeFilter = 'all' | 'messaging' | 'automation' | 'loop'
 
-const WORKFLOW_TYPE_FILTERS: WorkflowTypeFilter[] = ['all', 'messaging', 'automation']
+// What this page covers. A surface that grows its own page drops out of this list, rather than every
+// other list learning to exclude it.
+const WORKFLOWS_PAGE_TYPES: HogFlowListType[] = ['messaging', 'automation', 'loop']
+
+const WORKFLOW_TYPE_FILTERS: WorkflowTypeFilter[] = ['all', 'messaging', 'automation', 'loop']
 
 export type WorkflowTriggerTypeFilter = 'all' | (NonNullable<HogFlow['trigger']> extends { type: infer T } ? T : never)
 
@@ -47,8 +57,13 @@ export interface WorkflowsFilters {
     status: WorkflowStatusFilter
     type: WorkflowTypeFilter
     triggerType: WorkflowTriggerTypeFilter
+    tags: string[]
     page: number
 }
+
+// The search params actionToUrl writes below. A URL that carries none of them states no filters at all,
+// which is different from stating that every filter is off.
+const FILTER_URL_PARAMS = ['search', 'created_by', 'status', 'type', 'trigger_type', 'tags', 'page']
 
 const DEFAULT_FILTERS: WorkflowsFilters = {
     search: '',
@@ -56,6 +71,7 @@ const DEFAULT_FILTERS: WorkflowsFilters = {
     status: 'all',
     type: 'all',
     triggerType: 'all',
+    tags: [],
     page: 1,
 }
 
@@ -65,8 +81,10 @@ interface WorkflowsListParams {
     search?: string
     status?: HogFlow['status']
     created_by?: string
-    type?: Exclude<WorkflowTypeFilter, 'all'>
+    type?: HogFlowListType[]
     trigger?: string
+    tags?: string
+    suggestions_first?: boolean
     limit: number
     offset: number
 }
@@ -76,6 +94,7 @@ export interface workflowsLogicValues {
     allArchivedSelected: boolean
     filters: WorkflowsFilters
     hasLoadedWorkflows: boolean
+    localWorkflowTags: Record<string, string[]>
     pagination: PaginationManual
     paramsFromFilters: WorkflowsListParams
     selectedArchivedCount: number
@@ -194,6 +213,9 @@ export interface workflowsLogicActions {
     selectAllArchivedWorkflows: (ids: string[]) => {
         ids: string[]
     }
+    selectTypeTab: (type: WorkflowTypeFilter) => {
+        type: WorkflowTypeFilter
+    }
     setFilters: (
         filters: Partial<WorkflowsFilters>,
         replace?: boolean
@@ -201,10 +223,30 @@ export interface workflowsLogicActions {
         filters: Partial<WorkflowsFilters>
         replace: boolean | undefined
     }
+    setSavedWorkflowTags: (
+        id: string,
+        tags: string[]
+    ) => {
+        id: string
+        tags: string[]
+    }
+    setTagsFilter: (
+        tags: string[],
+        source: 'filter' | 'tag_click'
+    ) => {
+        source: 'filter' | 'tag_click'
+        tags: string[]
+    }
     toggleArchivedWorkflowSelection: (id: string) => {
         id: string
     }
-    toggleWorkflowStatus: (workflow: HogFlow) => {
+    toggleWorkflowStatus: (
+        workflow: HogFlow,
+        sandboxSenderConfirmed?: boolean,
+        checkedUpdatedAt?: string
+    ) => {
+        checkedUpdatedAt: string | undefined
+        sandboxSenderConfirmed: boolean
         workflow: HogFlow
     }
     toggleWorkflowStatusFailure: (
@@ -217,13 +259,24 @@ export interface workflowsLogicActions {
     toggleWorkflowStatusSuccess: (
         workflows: WorkflowsResult,
         payload?: {
+            checkedUpdatedAt: string | undefined
+            sandboxSenderConfirmed: boolean
             workflow: HogFlow
         }
     ) => {
         workflows: WorkflowsResult
         payload?: {
+            checkedUpdatedAt: string | undefined
+            sandboxSenderConfirmed: boolean
             workflow: HogFlow
         }
+    }
+    updateWorkflowTags: (
+        workflow: HogFlow,
+        tags: string[]
+    ) => {
+        tags: string[]
+        workflow: HogFlow
     }
 }
 
@@ -249,7 +302,15 @@ export const workflowsLogic = kea<workflowsLogicType>([
     key(() => 'workflowsLogic'),
     path(['products', 'workflows', 'frontend', 'workflowsLogic']),
     actions({
-        toggleWorkflowStatus: (workflow: HogFlow) => ({ workflow }),
+        toggleWorkflowStatus: (
+            workflow: HogFlow,
+            sandboxSenderConfirmed: boolean = false,
+            checkedUpdatedAt?: string
+        ) => ({
+            workflow,
+            sandboxSenderConfirmed,
+            checkedUpdatedAt,
+        }),
         duplicateWorkflow: (workflow: HogFlow) => ({ workflow }),
         archiveWorkflow: (workflow: HogFlow) => ({ workflow }),
         restoreWorkflow: (workflow: HogFlow) => ({ workflow }),
@@ -257,13 +318,21 @@ export const workflowsLogic = kea<workflowsLogicType>([
         deleteSelectedWorkflows: true,
         loadWorkflows: () => ({}),
         setFilters: (filters: Partial<WorkflowsFilters>, replace?: boolean) => ({ filters, replace }),
+        selectTypeTab: (type: WorkflowTypeFilter) => ({ type }),
         toggleArchivedWorkflowSelection: (id: string) => ({ id }),
         selectAllArchivedWorkflows: (ids: string[]) => ({ ids }),
         clearArchivedWorkflowSelection: true,
+        updateWorkflowTags: (workflow: HogFlow, tags: string[]) => ({ workflow, tags }),
+        setSavedWorkflowTags: (id: string, tags: string[]) => ({ id, tags }),
+        setTagsFilter: (tags: string[], source: 'filter' | 'tag_click') => ({ tags, source }),
     }),
-    reducers({
+    reducers(() => ({
         filters: [
             DEFAULT_FILTERS,
+            // The list unmounts when a workflow opens, so the filters are persisted to survive that and
+            // be restored when the user comes back to the list. The key carries the user and the team, so
+            // another account or another project never reads these filters.
+            buildUserScopedPersistenceConfig('workflows_list_filters__'),
             {
                 setFilters: (state, { filters, replace }) => {
                     const next = replace ? { ...DEFAULT_FILTERS, ...filters } : { ...state, ...filters }
@@ -299,8 +368,17 @@ export const workflowsLogic = kea<workflowsLogicType>([
                 loadWorkflowsSuccess: () => true,
             },
         ],
-    }),
-    loaders(({ actions, values }) => ({
+        // Tags edited in a row show at once, before the save returns. A reload brings the saved tags.
+        localWorkflowTags: [
+            {} as Record<string, string[]>,
+            {
+                updateWorkflowTags: (state, { workflow, tags }) => ({ ...state, [workflow.id]: tags }),
+                setSavedWorkflowTags: (state, { id, tags }) => ({ ...state, [id]: tags }),
+                loadWorkflowsSuccess: () => ({}),
+            },
+        ],
+    })),
+    loaders(({ actions, values, cache }) => ({
         workflows: [
             { results: [], count: 0 } as WorkflowsResult,
             {
@@ -311,14 +389,78 @@ export const workflowsLogic = kea<workflowsLogicType>([
                     breakpoint()
                     return response
                 },
-                toggleWorkflowStatus: async ({ workflow }) => {
-                    await api.hogFlows.updateHogFlow(workflow.id, {
-                        status: workflow.status === 'active' ? 'draft' : 'active',
-                    })
-                    // Reload instead of patching in place: the new status may no longer match the
-                    // active status filter, so the row has to be re-fetched through the server query.
-                    actions.loadWorkflows()
-                    return values.workflows
+                toggleWorkflowStatus: async ({ workflow, sandboxSenderConfirmed, checkedUpdatedAt }) => {
+                    const status = workflow.status === 'active' ? 'draft' : 'active'
+                    // A second Enable before the first one's check and write finish would open a second dialog
+                    // or send a second write that the first one makes stale.
+                    cache.enablingIds ??= new Set<string>()
+                    if (status === 'active') {
+                        if (cache.enablingIds.has(workflow.id)) {
+                            return values.workflows
+                        }
+                        cache.enablingIds.add(workflow.id)
+                    }
+                    try {
+                        let baseUpdatedAt = checkedUpdatedAt
+                        if (status === 'active' && !sandboxSenderConfirmed) {
+                            // The row can be older than the server's steps, so the check reads the server's copy.
+                            const live = await fetchStoredWorkflow(workflow.id)
+                            // A dialog opened after the user left would ask about a workflow they no longer see.
+                            if (cache.disposables.isDisposed) {
+                                return { results: [], count: 0 }
+                            }
+                            if (!live) {
+                                lemonToast.error(
+                                    "Couldn't check this workflow's email steps. Refresh the page and try again."
+                                )
+                                return values.workflows
+                            }
+                            if (live.status !== workflow.status) {
+                                // Another tab enabled or archived it since the list loaded; enabling the stale row
+                                // would skip the restore an archived workflow needs.
+                                lemonToast.warning(
+                                    'This workflow was edited somewhere else. Review it, then enable it again.'
+                                )
+                                actions.loadWorkflows()
+                                return values.workflows
+                            }
+                            if (isLiveOnSandboxSender({ ...live, status })) {
+                                confirmEnableOnSandboxSender(workflow.id, 'list', () =>
+                                    actions.toggleWorkflowStatus(workflow, true, live.updated_at)
+                                )
+                                return values.workflows
+                            }
+                            baseUpdatedAt = live.updated_at
+                        }
+                        // The server rejects the write with a 409 when the steps changed after the check above, and
+                        // refuses an enable onto the test sender that showed no warning.
+                        const body: PatchedHogFlowUpdateApi & {
+                            base_updated_at?: string
+                            sandbox_sender_warned?: boolean
+                        } = {
+                            status,
+                            ...(baseUpdatedAt ? { base_updated_at: baseUpdatedAt } : {}),
+                            ...(status === 'active' ? { sandbox_sender_warned: sandboxSenderConfirmed } : {}),
+                        }
+                        try {
+                            await hogFlowsPartialUpdate(String(ApiConfig.getCurrentTeamId()), workflow.id, body)
+                        } catch (error: any) {
+                            if (error?.status !== 409) {
+                                throw error
+                            }
+                            lemonToast.warning(
+                                'This workflow was edited somewhere else. Review it, then enable it again.'
+                            )
+                        }
+                        // Reload instead of patching in place: the new status may no longer match the
+                        // active status filter, so the row has to be re-fetched through the server query.
+                        actions.loadWorkflows()
+                        return values.workflows
+                    } finally {
+                        if (status === 'active') {
+                            cache.enablingIds.delete(workflow.id)
+                        }
+                    }
                 },
                 duplicateWorkflow: async ({ workflow }) => {
                     await api.hogFlows.createHogFlow(prepareWorkflowDuplicate(workflow))
@@ -417,9 +559,16 @@ export const workflowsLogic = kea<workflowsLogicType>([
                 search: filters.search || undefined,
                 status: filters.status !== 'all' ? filters.status : undefined,
                 created_by: filters.createdBy || undefined,
-                type: filters.type !== 'all' ? filters.type : undefined,
+                // Name the types this page covers rather than the one it hides, so a surface that
+                // grows its own page drops out here instead of every list learning to exclude it.
+                // Server-side keeps `count` honest, which dropping rows from the page did not.
+                type: filters.type !== 'all' ? [filters.type] : WORKFLOWS_PAGE_TYPES,
                 // The API filters triggers by JSON containment, so the type goes over as a JSON object.
                 trigger: filters.triggerType !== 'all' ? JSON.stringify({ type: filters.triggerType }) : undefined,
+                tags: filters.tags.length ? JSON.stringify(filters.tags) : undefined,
+                // Only this page sorts a waiting suggestion above recency; every other reader of the
+                // list keeps recency, so one stale workflow cannot push fresh ones off their first page.
+                suggestions_first: true,
                 limit: WORKFLOWS_PER_PAGE,
                 offset: filters.page ? (filters.page - 1) * WORKFLOWS_PER_PAGE : 0,
             }),
@@ -444,11 +593,39 @@ export const workflowsLogic = kea<workflowsLogicType>([
             (selectedIds: Set<string>): number => selectedIds.size,
         ],
     }),
-    listeners(({ actions, values }) => ({
+    listeners(({ actions, values, cache }) => ({
+        selectTypeTab: ({ type }) => {
+            actions.setFilters({ type })
+            // pinned: analytics event name - renaming breaks dashboards
+            posthog.capture('workflows type tab selected', { type })
+        },
         setFilters: async (_, breakpoint) => {
             // Debounce so typing in the search box doesn't fire a request per keystroke.
             await breakpoint(300)
             actions.loadWorkflows()
+        },
+        setTagsFilter: ({ tags, source }) => {
+            actions.setFilters({ tags })
+            posthog.capture('workflows tag filter changed', { tags_count: tags.length, source })
+        },
+        updateWorkflowTags: async ({ workflow, tags }) => {
+            // Every pick in the open picker saves the whole list, so chain a workflow's saves: an
+            // earlier list landing last would drop the tags picked after it.
+            const pending: Record<string, Promise<void>> = cache.tagSaves ?? (cache.tagSaves = {})
+            const save = (pending[workflow.id] ?? Promise.resolve()).then(async () => {
+                // Only the tags go over the wire, so a row edit never touches the workflow's content.
+                const saved = await hogFlowsPartialUpdate(String(ApiConfig.getCurrentTeamId()), workflow.id, { tags })
+                posthog.capture('workflow tags updated', { source: 'workflows_list', tags_count: tags.length })
+                // The server lowercases and trims each name, so show what it stored, not what was typed.
+                actions.setSavedWorkflowTags(workflow.id, saved.tags ? [...saved.tags] : tags)
+            })
+            pending[workflow.id] = save.catch(() => {})
+            try {
+                await save
+            } catch (error: any) {
+                lemonToast.error(`Failed to save tags: ${error?.detail || error?.message || 'Unknown error'}`)
+                actions.loadWorkflows()
+            }
         },
         loadWorkflowsSuccess: ({ workflows }) => {
             // A page past the end (stale link, or rows deleted since) would otherwise leave the user on a
@@ -500,7 +677,7 @@ export const workflowsLogic = kea<workflowsLogicType>([
         const buildURL = (): [string, Record<string, any>, Record<string, any>, { replace: boolean }] => {
             const searchParams = { ...router.values.searchParams }
 
-            const setOrDelete = (key: string, value: string | number | null | undefined): void => {
+            const setOrDelete = (key: string, value: string | number | string[] | null | undefined): void => {
                 if (value) {
                     searchParams[key] = value
                 } else {
@@ -513,6 +690,7 @@ export const workflowsLogic = kea<workflowsLogicType>([
             setOrDelete('status', values.filters.status !== 'all' ? values.filters.status : null)
             setOrDelete('type', values.filters.type !== 'all' ? values.filters.type : null)
             setOrDelete('trigger_type', values.filters.triggerType !== 'all' ? values.filters.triggerType : null)
+            setOrDelete('tags', values.filters.tags.length ? values.filters.tags : null)
             setOrDelete('page', values.filters.page > 1 ? values.filters.page : null)
 
             return [router.values.location.pathname, searchParams, router.values.hashParams, { replace: true }]
@@ -522,17 +700,29 @@ export const workflowsLogic = kea<workflowsLogicType>([
             setFilters: buildURL,
         }
     }),
-    urlToAction(({ actions, values }) => ({
-        [urls.workflows()]: (_, searchParams) => {
+    urlToAction(({ actions, values }) => {
+        const syncFiltersFromUrl = (_: Record<string, any>, searchParams: Record<string, any>): void => {
+            // An in-app link back to the list, such as the breadcrumb out of a workflow, carries no filter
+            // params. Parsing that URL would clear every filter, so the filters held in state are restored
+            // and written back into the URL instead.
+            if (!FILTER_URL_PARAMS.some((param) => param in searchParams)) {
+                if (!objectsEqual(values.filters, DEFAULT_FILTERS)) {
+                    actions.setFilters(values.filters)
+                }
+                return
+            }
             const status = searchParams['status']
             const type = searchParams['type']
             const triggerType = searchParams['trigger_type']
+            const tags = searchParams['tags']
             const parsed: WorkflowsFilters = {
                 search: searchParams['search'] ? String(searchParams['search']) : '',
                 createdBy: searchParams['created_by'] ? String(searchParams['created_by']) : null,
                 status: WORKFLOW_STATUS_FILTERS.includes(status) ? status : 'all',
                 type: WORKFLOW_TYPE_FILTERS.includes(type) ? type : 'all',
                 triggerType: WORKFLOW_TRIGGER_TYPE_FILTERS.includes(triggerType) ? triggerType : 'all',
+                // kea-router parses a JSON array in the URL back into an array.
+                tags: Array.isArray(tags) ? tags.map(String) : typeof tags === 'string' && tags ? [tags] : [],
                 // Anything unparseable, zero, or negative falls back to page 1 rather than reaching
                 // the offset maths as NaN or a negative number.
                 page: Math.max(1, parseInt(String(searchParams['page'])) || 1),
@@ -540,6 +730,11 @@ export const workflowsLogic = kea<workflowsLogicType>([
             if (!objectsEqual(parsed, values.filters)) {
                 actions.setFilters(parsed, true)
             }
-        },
-    })),
+        }
+        // The list renders on both the bare scene URL and its explicit tab URL, so shared links work from either.
+        return {
+            [urls.workflows()]: syncFiltersFromUrl,
+            [urls.workflows('workflows')]: syncFiltersFromUrl,
+        }
+    }),
 ])

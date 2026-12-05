@@ -1,7 +1,5 @@
 from typing import TYPE_CHECKING, Optional, overload
 
-import posthoganalytics
-
 from posthog.cloud_utils import is_cloud
 from posthog.schema_enums import (
     BounceRatePageViewMode,
@@ -45,16 +43,6 @@ def create_default_modifiers_for_user(
     else:
         modifiers = modifiers.model_copy()
 
-    modifiers.useMaterializedViews = posthoganalytics.feature_enabled(
-        "data-modeling",
-        str(user.distinct_id),
-        person_properties={
-            "email": user.email,
-        },
-        only_evaluate_locally=True,
-        send_feature_flag_events=False,
-    )
-
     return create_default_modifiers_for_team(team, modifiers)
 
 
@@ -63,7 +51,7 @@ def create_default_modifiers_for_team(
 ) -> "HogQLQueryModifiers":
     from pydantic import ValidationError  # noqa: PLC0415
 
-    from posthog.schema import CustomBotDefinition, CustomChannelRule, HogQLQueryModifiers  # noqa: PLC0415
+    from posthog.schema import CustomChannelRule, HogQLQueryModifiers  # noqa: PLC0415
 
     if modifiers is None:
         modifiers = HogQLQueryModifiers()
@@ -75,6 +63,13 @@ def create_default_modifiers_for_team(
 
     if isinstance(team.modifiers, dict):
         for key, value in team.modifiers.items():
+            # A modifier removed from the schema can stay stored on a project, and the model rejects unknown fields.
+            if key not in HogQLQueryModifiers.model_fields:
+                continue
+            # A project's early opt-in. It is applied after this loop, because a query's modifier, an enclosing
+            # query and a staff switch outrank it.
+            if key == "useNewEventsSchema":
+                continue
             if getattr(modifiers, key, None) is None:
                 if key == "customChannelTypeRules":
                     # don't break all queries if customChannelTypeRules are invalid
@@ -85,25 +80,65 @@ def create_default_modifiers_for_team(
                     except ValidationError:
                         pass
                 elif key == "customBotDefinitions":
-                    # drop the definitions that don't parse, keep the rest — one bad entry should
-                    # not take a project's whole bot list out of every query. A non-dict entry
-                    # (from a hand-edited modifiers JSON) is unparseable, so drop it too rather than
-                    # let it reach compile_definitions and crash every classification query.
+                    # parse_rules drops the entries that don't parse — one bad entry should not
+                    # take a project's whole bot list out of every query. warn_on_drop=False
+                    # because this runs per query; the API list and save paths report drops.
+                    from products.web_analytics.backend.hogql_queries.custom_bot_definitions import (  # noqa: PLC0415
+                        parse_rules,
+                    )
+
                     if isinstance(value, list):
-                        definitions = []
-                        for definition in value:
-                            if not isinstance(definition, dict):
-                                continue
-                            try:
-                                definitions.append(CustomBotDefinition(**definition))
-                            except ValidationError:
-                                pass
-                        setattr(modifiers, key, definitions)
+                        setattr(modifiers, key, parse_rules(value, warn_on_drop=False))
                 else:
                     setattr(modifiers, key, value)
 
+    # Deferred: keeps posthog.models off this module's import path.
+    from posthog.models.event.new_events_schema import (  # noqa: PLC0415
+        events_table_override,
+        project_opted_in_to_new_events_table,
+    )
+
+    if events_table_override(modifiers) is None and project_opted_in_to_new_events_table(team):
+        modifiers.useNewEventsSchema = True
+
     if modifiers.optimizeProjections is None:
         modifiers.optimizeProjections = True
+
+    if modifiers.materializeRepeatedCTEs is None and is_cloud():
+        from posthog.ph_client import (
+            feature_enabled_or_false,  # noqa: PLC0415 -- keeps the analytics client off django.setup's import path
+        )
+
+        if feature_enabled_or_false(
+            "hogql-materialize-repeated-ctes",
+            str(team.uuid),
+            groups={"organization": str(team.organization_id), "project": str(team.id)},
+            only_evaluate_locally=True,
+            send_feature_flag_events=False,
+        ):
+            modifiers.materializeRepeatedCTEs = True
+
+    if modifiers.optimizeCrossJoins is None and is_cloud():
+        from posthog.ph_client import (
+            feature_enabled_or_false,  # noqa: PLC0415 -- keeps the analytics client off django.setup's import path
+        )
+
+        if feature_enabled_or_false(
+            "hogql-optimize-cross-joins",
+            str(team.uuid),
+            groups={"organization": str(team.organization_id), "project": str(team.id)},
+            only_evaluate_locally=True,
+            send_feature_flag_events=False,
+        ):
+            modifiers.optimizeCrossJoins = True
+
+    from products.web_analytics.backend.hogql_queries.cookieless_flag import (  # noqa: PLC0415 - keeps posthog.schema off the django.setup() import path
+        resolve_cookieless_traffic_is_regular_modifier,
+    )
+
+    modifiers.cookielessTrafficIsRegular = resolve_cookieless_traffic_is_regular_modifier(
+        team, modifiers.cookielessTrafficIsRegular
+    )
 
     set_default_modifier_values(modifiers, team)
 

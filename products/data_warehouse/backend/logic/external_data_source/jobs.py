@@ -8,6 +8,7 @@ from prometheus_client import Counter
 from structlog.types import FilteringBoundLogger
 
 from posthog.exceptions_capture import capture_exception
+from posthog.models.utils import strip_null_bytes
 
 from products.data_warehouse.backend.tasks.tasks import schedule_external_data_failure_digest
 from products.warehouse_sources.backend.facade.models import ExternalDataJob, ExternalDataSchema
@@ -38,9 +39,39 @@ FINALIZE_QUEUE_SWEEP_ERRORS = Counter(
 )
 
 
+def _move_failure_streak(
+    schema: ExternalDataSchema, status: ExternalDataJobStatus, *, counts_as_source_failure: bool
+) -> bool:
+    """Move the schema's failure streak for one run's outcome. Returns whether it changed.
+
+    Only the first terminal write of a run may call this. A run is finalized more than once: the
+    load consumer and the workflow both write, and an auto-disable teardown re-fails still-running
+    jobs, so each repeat would otherwise charge the same run again.
+    """
+    if status == ExternalDataJobStatus.FAILED and counts_as_source_failure:
+        schema.note_failed_run(dt.datetime.now(dt.UTC))
+        return True
+    if status == ExternalDataJobStatus.COMPLETED:
+        schema.clear_failure_streak()
+        return True
+    return False
+
+
 def update_external_job_status(
-    job_id: str, team_id: int, status: ExternalDataJobStatus, logger: FilteringBoundLogger, latest_error: str | None
+    job_id: str,
+    team_id: int,
+    status: ExternalDataJobStatus,
+    logger: FilteringBoundLogger,
+    latest_error: str | None,
+    counts_as_source_failure: bool = True,
 ) -> ExternalDataJob:
+    """Record a run's terminal status on the job and its schema.
+
+    Pass `counts_as_source_failure=False` for a failure that says nothing about the source: a
+    worker restart, an unreachable app DB, a lock takeover, a cancellation. Only a failure that
+    does say something moves the schema's failure streak, which decides the retry cap and the run
+    gap of its next runs (see `retry_limits`).
+    """
     is_first_terminal_transition = False
     with transaction.atomic():
         model = ExternalDataJob.objects.select_for_update().get(id=job_id, team_id=team_id)
@@ -82,7 +113,9 @@ def update_external_job_status(
         # otherwise clobber the actionable error. Takeover recovery (Failed -> Completed) is exempt
         # — it deliberately replaces the sentinel with the successful run's empty error.
         preserve_existing_error = was_already_terminal and not is_takeover_recovery and existing_error is not None
-        error_to_persist = existing_error if preserve_existing_error else latest_error
+        # latest_error is raw driver/vendor text and can carry a NUL byte, which Postgres text
+        # columns reject outright.
+        error_to_persist = strip_null_bytes(existing_error if preserve_existing_error else latest_error)
         model.latest_error = error_to_persist
 
         # Only stamp finished_at and emit metrics on the first terminal transition. Takeover
@@ -119,6 +152,13 @@ def update_external_job_status(
         # moves: billing is what blocks this schema now.
         billing_limited_run = schema_status == ExternalDataSchemaStatus.BILLING_LIMIT_REACHED
 
+        # The streak moves for a halted schema too. Its schedule keeps running, and the streak is
+        # the only thing that spaces out those runs, so skipping it lets a source that never
+        # answers fail on every slot.
+        streak_moved = is_first_terminal_transition and _move_failure_streak(
+            schema, status, counts_as_source_failure=counts_as_source_failure
+        )
+
         if schema.cdc_halted:
             logger.info(
                 "dwh_schema_status_update_skipped_cdc_halted",
@@ -126,11 +166,17 @@ def update_external_job_status(
                 schema_id=str(schema.id),
                 requested_status=schema_status,
             )
+            if streak_moved:
+                schema.save(update_fields=["sync_type_config", "updated_at"])
         else:
             schema.status = schema_status
             if not billing_limited_run:
                 schema.latest_error = error_to_persist
-            schema.save(update_fields=["status", "latest_error", "updated_at"])
+            schema_update_fields = ["status", "latest_error", "updated_at"]
+            if streak_moved:
+                schema_update_fields.append("sync_type_config")
+
+            schema.save(update_fields=schema_update_fields)
 
         # Every risky terminal write (any non-Completed terminal, plus the takeover-recovery
         # Completed flip) can leave still-claimable batches in the v3 queue; a straggler loaded
@@ -143,8 +189,20 @@ def update_external_job_status(
             and (status != ExternalDataJobStatus.COMPLETED or is_takeover_recovery)
         )
         if should_sweep_queue:
+            # The loader still loads the incremental batches of most failed jobs: Failed stays
+            # absorbing, so they can neither complete the job nor promote its cursor, and the
+            # primary key merge makes the next run's re-read idempotent. Sweeping them would throw
+            # away rows that were already extracted, and after worker restarts it would leave a
+            # gap, because the next job continues from the cursor this run committed.
+            exclude_sync_types = _sync_types_the_loader_drains(status, error_to_persist)
             transaction.on_commit(
-                partial(_sweep_v3_queue_batches_swallowing_errors, job_id=job_id, status=status, logger=logger)
+                partial(
+                    _sweep_v3_queue_batches_swallowing_errors,
+                    job_id=job_id,
+                    status=status,
+                    exclude_sync_types=exclude_sync_types,
+                    logger=logger,
+                )
             )
 
     model.refresh_from_db()
@@ -172,13 +230,29 @@ def _is_cancellation(error: BaseException) -> bool:
     return isinstance(error, asyncio.CancelledError) or type(error).__name__ == "CancelledError"
 
 
+def _sync_types_the_loader_drains(status: ExternalDataJobStatus, latest_error: str | None) -> list[str] | None:
+    # Deferred: the consumer module is heavy and imports back through this module.
+    from products.warehouse_sources.backend.facade.pipelines import (
+        DRAINABLE_AFTER_FAILURE_SYNC_TYPE,
+        loader_drains_failed_job,
+    )
+
+    if loader_drains_failed_job(status, latest_error):
+        return [DRAINABLE_AFTER_FAILURE_SYNC_TYPE]
+    return None
+
+
 def _sweep_v3_queue_batches_swallowing_errors(
-    *, job_id: str, status: ExternalDataJobStatus, logger: FilteringBoundLogger
+    *,
+    job_id: str,
+    status: ExternalDataJobStatus,
+    exclude_sync_types: list[str] | None = None,
+    logger: FilteringBoundLogger,
 ) -> None:
     # A queue-DB error must never surface into the caller that just committed the status write.
     # The stale-stranded reconcile sweep on the loader retries what this misses.
     try:
-        _sweep_v3_queue_batches(job_id=job_id, status=status, logger=logger)
+        _sweep_v3_queue_batches(job_id=job_id, status=status, exclude_sync_types=exclude_sync_types, logger=logger)
     except Exception as e:
         if _is_cancellation(e):
             # Activity cancellation, not a sweep failure — propagate so the caller's own cancellation
@@ -189,8 +263,14 @@ def _sweep_v3_queue_batches_swallowing_errors(
         capture_exception(e)
 
 
-def _sweep_v3_queue_batches(*, job_id: str, status: ExternalDataJobStatus, logger: FilteringBoundLogger) -> None:
-    """Fail any still-non-terminal queue batches of a v3 job that just went terminal."""
+def _sweep_v3_queue_batches(
+    *,
+    job_id: str,
+    status: ExternalDataJobStatus,
+    exclude_sync_types: list[str] | None = None,
+    logger: FilteringBoundLogger,
+) -> None:
+    """Fail the non-terminal queue batches of a v3 job that just went terminal, except the excluded sync types."""
     # Deferred: the queue package imports back through this module (see postgres_queue.consumer),
     # so a top-level import would cycle.
     import psycopg
@@ -205,6 +285,7 @@ def _sweep_v3_queue_batches(*, job_id: str, status: ExternalDataJobStatus, logge
             conn,
             job_id=job_id,
             reason=f"job finalized as {status} before its queue drained",
+            exclude_sync_types=exclude_sync_types,
         )
     finally:
         conn.close()
@@ -216,4 +297,5 @@ def _sweep_v3_queue_batches(*, job_id: str, status: ExternalDataJobStatus, logge
             job_id=job_id,
             status=status,
             batch_count=swept,
+            spared_sync_types=exclude_sync_types,
         )

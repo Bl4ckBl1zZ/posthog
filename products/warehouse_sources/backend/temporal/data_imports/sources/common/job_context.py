@@ -24,9 +24,9 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
-from structlog.contextvars import bind_contextvars, unbind_contextvars
+from structlog.contextvars import bind_contextvars, clear_contextvars, unbind_contextvars
 
-from posthog.exceptions_capture import bind_exception_context, exception_context
+from posthog.exceptions_capture import _ambient_exception_properties, bind_exception_context, exception_context
 
 if TYPE_CHECKING:
     import uuid
@@ -44,6 +44,8 @@ class JobContext:
     schema_name: str | None = None
     sync_type: str | None = None
     pipeline_version: str | None = None
+    # The Temporal run the sync belongs to. Customer log lines are grouped by it in the sync's log viewer.
+    workflow_run_id: str | None = None
 
     def as_log_fields(self) -> dict[str, int | str]:
         return {
@@ -100,6 +102,7 @@ def _make_context(
     schema_name: str | None = None,
     sync_type: str | None = None,
     pipeline_version: str | None = None,
+    workflow_run_id: str | None = None,
 ) -> JobContext:
     return JobContext(
         team_id=team_id,
@@ -110,6 +113,7 @@ def _make_context(
         schema_name=schema_name,
         sync_type=sync_type,
         pipeline_version=pipeline_version,
+        workflow_run_id=workflow_run_id,
     )
 
 
@@ -123,6 +127,7 @@ def bind_job_context(
     schema_name: str | None = None,
     sync_type: str | None = None,
     pipeline_version: str | None = None,
+    workflow_run_id: str | None = None,
 ) -> JobContext:
     """Set the current `JobContext`, bind matching structlog contextvars, and attach the source
     to every exception captured for the rest of this sync.
@@ -141,6 +146,7 @@ def bind_job_context(
         schema_name=schema_name,
         sync_type=sync_type,
         pipeline_version=pipeline_version,
+        workflow_run_id=workflow_run_id,
     )
     _current_job_context.set(ctx)
     bind_contextvars(
@@ -164,6 +170,7 @@ def scoped_job_context(
     schema_name: str | None = None,
     sync_type: str | None = None,
     pipeline_version: str | None = None,
+    workflow_run_id: str | None = None,
 ) -> Iterator[JobContext]:
     """Context-manager variant for tests / synthetic call sites.
 
@@ -179,6 +186,7 @@ def scoped_job_context(
         schema_name=schema_name,
         sync_type=sync_type,
         pipeline_version=pipeline_version,
+        workflow_run_id=workflow_run_id,
     )
     token = _current_job_context.set(ctx)
     bind_contextvars(
@@ -193,3 +201,22 @@ def scoped_job_context(
     finally:
         _current_job_context.reset(token)
         unbind_contextvars(*_BOUND_LOG_FIELD_NAMES)
+
+
+@contextmanager
+def isolated_job_context() -> Iterator[None]:
+    """Run a block with no job context, log fields, or exception context bound, and restore them on exit.
+
+    `bind_job_context` never resets what it sets, because production runs each Temporal activity in a
+    fresh context. Tests that run activity code on the main thread use this, so that state cannot reach
+    later tests.
+    """
+    job_token = _current_job_context.set(None)
+    exception_token = _ambient_exception_properties.set(None)
+    clear_contextvars()
+    try:
+        yield
+    finally:
+        _current_job_context.reset(job_token)
+        _ambient_exception_properties.reset(exception_token)
+        clear_contextvars()

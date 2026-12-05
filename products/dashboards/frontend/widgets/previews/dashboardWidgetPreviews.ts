@@ -1,9 +1,13 @@
+import { NotebookWidgetPreview } from 'products/notebooks/frontend/NotebookDashboardWidget/NotebookDashboardWidget'
+
 import type { DashboardWidgetCatalogKey } from '../../widget_types/catalog'
 import { ActivityEventsWidgetPreview } from './ActivityEventsWidgetPreview'
+import { CanvasAppWidgetPreview } from './CanvasAppWidgetPreview'
 import { ConversationsWidgetPreview } from './ConversationsWidgetPreview'
 import { ErrorTrackingWidgetPreview } from './ErrorTrackingWidgetPreview'
 import { ExperimentResultsWidgetPreview, ExperimentsListWidgetPreview } from './ExperimentsWidgetPreviews'
 import { LogsWidgetPreview } from './LogsWidgetPreview'
+import { MetricsTableWidgetPreview } from './MetricsTableWidgetPreview'
 import { SessionReplayWidgetPreview } from './SessionReplayWidgetPreview'
 import { SurveyResultsWidgetPreview } from './SurveysWidgetPreviews'
 
@@ -13,6 +17,7 @@ import { SurveyResultsWidgetPreview } from './SurveysWidgetPreviews'
 // on every logged-in page load.
 /** New widget types: add preview components here. See products/dashboards/CONTRIBUTING.md. */
 export const DASHBOARD_WIDGET_PREVIEWS: Record<DashboardWidgetCatalogKey, () => JSX.Element> = {
+    notebook_widget: NotebookWidgetPreview,
     conversations_recent_tickets: ConversationsWidgetPreview,
     activity_events_list: ActivityEventsWidgetPreview,
     error_tracking_list: ErrorTrackingWidgetPreview,
@@ -21,4 +26,6 @@ export const DASHBOARD_WIDGET_PREVIEWS: Record<DashboardWidgetCatalogKey, () => 
     experiment_results: ExperimentResultsWidgetPreview,
     survey_results: SurveyResultsWidgetPreview,
     logs_list: LogsWidgetPreview,
+    metrics_table: MetricsTableWidgetPreview,
+    canvas_app: CanvasAppWidgetPreview,
 }

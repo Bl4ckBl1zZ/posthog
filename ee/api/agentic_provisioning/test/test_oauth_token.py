@@ -1,22 +1,36 @@
 import uuid
 from datetime import timedelta
+from urllib.parse import urlencode
+
+from unittest.mock import patch
 
 from django.core.cache import cache
 from django.utils import timezone
 
 from parameterized import parameterized
 
+from posthog.api.id_jag import JWT_BEARER_GRANT_TYPE
+from posthog.api.oauth.client_assertion import PRIVATE_KEY_REQUIRED_MESSAGE
 from posthog.constants import AvailableFeature
-from posthog.models.oauth import OAuthAccessToken, OAuthApplication
+from posthog.models.oauth import OAuthAccessToken, OAuthApplication, OAuthRefreshToken
 from posthog.models.organization import OrganizationMembership
 from posthog.models.team.team import Team
 
 from products.access_control.backend.models.access_control import AccessControl
 
-from ee.api.agentic_provisioning.constants import AUTH_CODE_CACHE_PREFIX
-from ee.api.agentic_provisioning.test.base import TEST_PARTNER_SCOPES, ProvisioningTestBase, provisioning_config
+from ee.api.agentic_provisioning.constants import AUTH_CODE_CACHE_PREFIX, PARTNER_TOKEN_EXPIRY_SECONDS
+from ee.api.agentic_provisioning.test.base import (
+    TEST_PARTNER_CLIENT_SECRET,
+    TEST_PARTNER_JWKS_URI,
+    TEST_PARTNER_SCOPES,
+    ConcurrentRedeemAfterRead,
+    ProvisioningTestBase,
+    UnreachableCache,
+    provisioning_config,
+)
 
 TOKEN_URL = "/api/agentic/oauth/token"
+OAUTH_TOKEN_URL = "/oauth/token/"
 
 
 class TestOAuthTokenExchange(ProvisioningTestBase):
@@ -35,25 +49,39 @@ class TestOAuthTokenExchange(ProvisioningTestBase):
         cache.set(key, data, timeout=300)
         return code, verifier
 
-    def _exchange_code(self, code: str, verifier: str):
+    def _exchange_code(self, code: str, verifier: str, partner: OAuthApplication | None = None):
         return self._post_api(
             TOKEN_URL,
             {
                 "grant_type": "authorization_code",
                 "code": code,
                 "code_verifier": verifier,
-                **self._client_credentials(),
+                **self._client_auth(partner),
             },
         )
 
-    def _refresh(self, refresh_token: str):
+    def _refresh(self, refresh_token: str, partner: OAuthApplication | None = None):
         return self._post_api(
             TOKEN_URL,
-            {"grant_type": "refresh_token", "refresh_token": refresh_token, **self._client_credentials()},
+            {"grant_type": "refresh_token", "refresh_token": refresh_token, **self._client_auth(partner)},
         )
 
     def _stamp_session_revoke(self, when=None) -> None:
         OAuthApplication.objects.filter(id=self.partner.id).update(sessions_revoked_at=when or timezone.now())
+
+    def _client_secret_partner(self, **provisioning: bool) -> OAuthApplication:
+        return OAuthApplication.objects.create(
+            client_id="client-secret-token-partner",
+            name="Client Secret Token Partner",
+            client_secret=TEST_PARTNER_CLIENT_SECRET,
+            client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+            redirect_uris="https://partner.example.com/callback",
+            algorithm="RS256",
+            scopes=TEST_PARTNER_SCOPES,
+            is_provisioning_partner=True,
+            _provisioning_config=provisioning_config(active=True, **provisioning),
+        )
 
     def test_valid_code_exchange_returns_tokens(self):
         res = self._request_bearer_token()
@@ -103,6 +131,25 @@ class TestOAuthTokenExchange(ProvisioningTestBase):
         assert res.status_code == 400
         assert res.json()["error"] == "invalid_grant"
 
+    @parameterized.expand([("oversized", "a" * 129), ("not_url_safe", "abc$def"), ("not_a_string", 123)])
+    def test_malformed_code_is_rejected_without_a_cache_read(self, _name, code):
+        with (
+            patch("ee.api.agentic_provisioning.region_proxy.get_instance_region", return_value="US"),
+            patch("ee.api.agentic_provisioning.region_proxy.provisioning_cache", UnreachableCache()),
+            patch("ee.api.agentic_provisioning.views.oauth_token.provisioning_cache", UnreachableCache()),
+        ):
+            res = self._post_api(TOKEN_URL, {"grant_type": "authorization_code", "code": code, "code_verifier": "x"})
+        assert res.status_code == 400
+        assert res.json()["error"] == "invalid_grant"
+
+    def test_code_redeemed_by_a_concurrent_request_mints_nothing(self):
+        code, verifier = self._mint_auth_code()
+        with patch("ee.api.agentic_provisioning.views.oauth_token.provisioning_cache", ConcurrentRedeemAfterRead()):
+            res = self._exchange_code(code, verifier)
+        assert res.status_code == 400
+        assert res.json()["error"] == "invalid_grant"
+        assert not OAuthAccessToken.objects.filter(application=self.partner).exists()
+
     @parameterized.expand(
         [
             (
@@ -132,64 +179,74 @@ class TestOAuthTokenExchange(ProvisioningTestBase):
         assert res.status_code == 401
         assert res.json()["error_description"] == "code_verifier is required for PKCE"
 
+    def _partner_that_dropped_its_key(self, *, public: bool) -> tuple[OAuthApplication, str]:
+        """A partner that got its tokens while it signed, then lost its key, as a CIMD refresh does when the
+        metadata document drops `jwks_uri`."""
+        partner = self._client_secret_partner()
+        partner.jwks_uri = TEST_PARTNER_JWKS_URI
+        partner.save(update_fields=["jwks_uri"])
+        refresh_token = self._request_bearer_token(partner=partner).json()["refresh_token"]
+
+        partner.jwks_uri = None
+        update_fields = ["jwks_uri"]
+        if public:
+            partner.client_type = OAuthApplication.CLIENT_PUBLIC
+            partner.client_secret = ""
+            update_fields += ["client_type", "client_secret"]
+        partner.save(update_fields=update_fields)
+        return partner, refresh_token
+
     @parameterized.expand(
         [
-            ("missing_credentials", None),
-            ("wrong_secret", "not-the-real-secret"),
+            ("public_code_exchange", True, "authorization_code", TOKEN_URL),
+            ("public_refresh", True, "refresh_token", TOKEN_URL),
+            ("client_secret_code_exchange", False, "authorization_code", TOKEN_URL),
+            ("client_secret_refresh", False, "refresh_token", TOKEN_URL),
+            ("public_refresh_at_oauth_token", True, "refresh_token", OAUTH_TOKEN_URL),
+            ("client_secret_refresh_at_oauth_token", False, "refresh_token", OAUTH_TOKEN_URL),
         ]
     )
-    def test_confidential_partner_without_valid_secret_cannot_exchange_code(self, _name, secret):
-        code, verifier = self._mint_auth_code()
-        body = {"grant_type": "authorization_code", "code": code, "code_verifier": verifier}
-        if secret is not None:
-            body.update(self._client_credentials(secret=secret))
+    def test_unsigned_token_request(self, _name: str, public: bool, grant_type: str, url: str) -> None:
+        partner, refresh_token = self._partner_that_dropped_its_key(public=public)
+        credentials = {"client_id": partner.client_id} if public else self._client_auth(partner)
+        if grant_type == "authorization_code":
+            code, verifier = self._mint_auth_code(partner=partner)
+            body = {"grant_type": grant_type, "code": code, "code_verifier": verifier, **credentials}
+        else:
+            body = {"grant_type": grant_type, "refresh_token": refresh_token, **credentials}
 
-        res = self._post_api(TOKEN_URL, body)
+        with patch("posthoganalytics.capture") as capture:
+            res = self._post_api(url, body)
 
-        assert res.status_code == 401
+        assert res.status_code == 401, res.json()
         assert res.json()["error"] == "invalid_client"
-        # Client authentication runs before the code is consumed, so a rejected attempt must
-        # leave the caller able to retry with the right secret.
-        assert self._exchange_code(code, verifier).status_code == 200
+        assert res.json()["error_description"] == PRIVATE_KEY_REQUIRED_MESSAGE
+        tags = {call.kwargs.get("properties", {}).get("provisioning_signing") for call in capture.call_args_list}
+        assert "refused" in tags
 
-    def test_confidential_partner_without_valid_secret_cannot_refresh(self):
-        refresh_token = self._request_bearer_token().json()["refresh_token"]
+    @parameterized.expand([("public", True), ("client_secret", False)])
+    def test_refused_partner_can_still_revoke_its_tokens(self, _name: str, public: bool) -> None:
+        partner, refresh_token = self._partner_that_dropped_its_key(public=public)
+        credentials = {"client_id": partner.client_id} if public else self._client_auth(partner)
 
         res = self._post_api(
-            TOKEN_URL,
-            {
-                "grant_type": "refresh_token",
-                "refresh_token": refresh_token,
-                **self._client_credentials(secret="not-the-real-secret"),
-            },
+            "/oauth/revoke/",
+            urlencode({"token": refresh_token, "token_type_hint": "refresh_token", **credentials}).encode(),
+            content_type="application/x-www-form-urlencoded",
+        )
+
+        assert res.status_code == 200, res.content
+        assert not OAuthRefreshToken.objects.filter(token=refresh_token, revoked__isnull=True).exists()
+
+    def test_refused_partner_gets_a_401_from_the_jwt_bearer_grant(self):
+        partner = self._client_secret_partner()
+        res = self._post_api(
+            OAUTH_TOKEN_URL,
+            {"grant_type": JWT_BEARER_GRANT_TYPE, "assertion": "not-an-id-jag", **self._client_auth(partner)},
         )
 
         assert res.status_code == 401
         assert res.json()["error"] == "invalid_client"
-        # The rejected refresh must not have revoked the caller's only token.
-        assert self._refresh(refresh_token).status_code == 200
-
-    def test_pkce_partner_exchanges_code_without_a_secret(self):
-        # PKCE partners are public clients: code_verifier is their only client authentication,
-        # so requiring a secret from confidential partners must not reach them.
-        pkce_partner = OAuthApplication.objects.create(
-            client_id="pkce-token-partner",
-            name="PKCE Token Partner",
-            client_secret="",
-            client_type=OAuthApplication.CLIENT_PUBLIC,
-            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
-            redirect_uris="https://partner.example.com/callback",
-            algorithm="RS256",
-            scopes=TEST_PARTNER_SCOPES,
-            is_provisioning_partner=True,
-            _provisioning_config=provisioning_config(active=True),
-        )
-        code, verifier = self._mint_auth_code(partner=pkce_partner)
-
-        res = self._post_api(TOKEN_URL, {"grant_type": "authorization_code", "code": code, "code_verifier": verifier})
-
-        assert res.status_code == 200
-        assert res.json()["access_token"].startswith("pha_")
 
     def test_pkce_mismatch_returns_400_without_consuming_code(self):
         code, verifier = self._mint_auth_code()
@@ -217,7 +274,7 @@ class TestOAuthTokenExchange(ProvisioningTestBase):
 
     def test_omitted_request_scopes_resolve_to_app_ceiling(self):
         verifier, challenge = self._pkce_pair()
-        res = self._post_with_client_secret(
+        res = self._post_as_partner(
             "/api/agentic/provisioning/account_requests",
             data={
                 "id": "req_scopeless",
@@ -247,6 +304,67 @@ class TestOAuthTokenExchange(ProvisioningTestBase):
         replay = self._refresh(first["refresh_token"])
         assert replay.status_code == 400
         assert replay.json()["error"] == "invalid_grant"
+
+    def test_refresh_issues_partner_lifetime_token(self) -> None:
+        first = self._request_bearer_token().json()
+
+        res = self._refresh(first["refresh_token"])
+
+        assert res.status_code == 200
+        assert res.json()["expires_in"] == PARTNER_TOKEN_EXPIRY_SECONDS
+        token = OAuthAccessToken.objects.get(token=res.json()["access_token"])
+        assert token.expires <= timezone.now() + timedelta(seconds=PARTNER_TOKEN_EXPIRY_SECONDS)
+
+    def test_refresh_rejects_partner_whose_flag_was_cleared(self) -> None:
+        first = self._request_bearer_token().json()
+        OAuthApplication.objects.filter(pk=self.partner.pk).update(is_provisioning_partner=False)
+
+        res = self._refresh(first["refresh_token"])
+
+        assert res.status_code == 400
+        assert res.json()["error"] == "invalid_grant"
+        refresh_token = OAuthRefreshToken.objects.get(token=first["refresh_token"])
+        assert refresh_token.revoked is None
+        assert OAuthAccessToken.objects.filter(token=first["access_token"]).exists()
+
+    def test_refresh_rejects_token_of_app_that_is_not_a_partner(self) -> None:
+        app = OAuthApplication.objects.create(
+            client_id="ordinary-public-client",
+            name="Ordinary Public Client",
+            client_secret="",
+            client_type=OAuthApplication.CLIENT_PUBLIC,
+            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+            redirect_uris="https://client.example.com/callback",
+            algorithm="RS256",
+            scopes=TEST_PARTNER_SCOPES,
+        )
+        access_token = OAuthAccessToken.objects.create(
+            application=app,
+            token="ordinary_access_token",
+            user=self.user,
+            expires=timezone.now() + timedelta(hours=1),
+            scope="query:read",
+            scoped_teams=[self.team.id],
+        )
+        refresh_token = OAuthRefreshToken.objects.create(
+            application=app,
+            token="ordinary_refresh_token",
+            user=self.user,
+            access_token=access_token,
+            scoped_teams=[self.team.id],
+        )
+
+        res = self._post_api(
+            TOKEN_URL,
+            {"grant_type": "refresh_token", "refresh_token": refresh_token.token, "client_id": app.client_id},
+        )
+
+        assert res.status_code == 400
+        assert res.json()["error"] == "invalid_grant"
+        refresh_token.refresh_from_db()
+        assert refresh_token.revoked is None
+        assert refresh_token.access_token_id == access_token.id
+        assert list(OAuthAccessToken.objects.filter(application=app).values_list("id", flat=True)) == [access_token.id]
 
     def test_direct_mint_within_ceiling_grants_requested_scopes(self):
         self._set_app_ceiling(["query:read", "project:read"])

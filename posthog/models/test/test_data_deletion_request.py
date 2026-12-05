@@ -3,24 +3,38 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from freezegun import freeze_time
+import time_machine
+from posthog.test.base import materialized
 from unittest.mock import patch
 
 from django.core.exceptions import ValidationError
+from django.db import transaction
 from django.test import override_settings
 from django.utils import timezone
 
+from posthog.clickhouse.client import sync_execute
 from posthog.models import data_deletion_request as ddr
 from posthog.models.data_deletion_request import (
     DataDeletionRequest,
+    PendingUuidDeletions,
     RequestStatus,
     RequestType,
     auto_approve_blocker,
     cached_compile_hogql_predicate,
+    compile_hogql_predicate,
+    event_removal_where,
     invalidate_compiled_predicate_cache,
 )
+from posthog.models.deletion_targets import FLAG_EVALUATIONS, FLAG_EVALUATIONS_HOGQL_TABLE
+from posthog.models.flag_evaluations.sql import FLAG_EVALUATIONS_SOURCE_EVENT
 from posthog.models.organization import Organization
 from posthog.models.team import Team
+from posthog.models.user import User
+
+from products.data_modeling.backend.facade.models import DataWarehouseSavedQuery
+from products.event_definitions.backend.models import PropertyDefinition
+from products.feature_flags.backend.facade.enums import FlagEvaluationsMode
+from products.feature_flags.backend.models.organization_feature_flags_config import OrganizationFeatureFlagsConfig
 
 LOCMEM_CACHE = {"default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache", "LOCATION": "ddr-test"}}
 
@@ -196,6 +210,42 @@ def test_hogql_predicate_subquery_is_team_scoped(db):
     assert f"equals(team_id, {team_a.id})" not in sql_b
 
 
+@pytest.mark.parametrize(
+    "flag_calls",
+    [
+        "SELECT distinct_id FROM events WHERE event = '$feature_flag_called' "
+        "AND properties.$feature_flag = 'probe-flag' AND timestamp >= now() - INTERVAL 7 DAY",
+        "SELECT distinct_id FROM events WHERE event IN ('$pageview', '$feature_flag_called') "
+        "AND timestamp >= now() - INTERVAL 7 DAY",
+        "SELECT e.distinct_id FROM events AS e JOIN (SELECT 'probe' AS id) AS d "
+        "ON e.distinct_id = d.id WHERE event = '$feature_flag_called'",
+    ],
+    ids=["only_flag_calls", "flag_calls_with_other_events", "flag_calls_behind_a_join"],
+)
+@pytest.mark.parametrize("through_a_view", [False, True])
+def test_compile_hogql_predicate_keeps_a_flag_call_subquery_on_events(team, flag_calls, through_a_view):
+    from posthog.models.data_deletion_request import compile_hogql_predicate
+
+    OrganizationFeatureFlagsConfig.objects.update_or_create(
+        organization=team.organization,
+        defaults={"flag_evaluations_mode": FlagEvaluationsMode.FLAG_EVALUATIONS_ONLY},
+    )
+    if through_a_view:
+        DataWarehouseSavedQuery.objects.create(
+            team=team,
+            name="flag_calls",
+            query={"kind": "HogQLQuery", "query": flag_calls},
+            columns={"distinct_id": "String"},
+        )
+        flag_calls = "SELECT distinct_id FROM flag_calls"
+    predicate = f"distinct_id IN ({flag_calls})"
+    request = DataDeletionRequest(**_base_kwargs(team_id=team.id, events=["$pageview"], hogql_predicate=predicate))
+
+    sql, _ = compile_hogql_predicate(request)
+
+    assert "flag_evaluations" not in sql
+
+
 def test_compile_hogql_predicate_returns_sql_and_values(team):
     from posthog.models.data_deletion_request import compile_hogql_predicate
 
@@ -282,7 +332,7 @@ def test_compile_hogql_predicate_missing_team_raises_validation_error(db):
         compile_hogql_predicate(request)
 
 
-@freeze_time("2026-06-17T12:00:00Z")
+@time_machine.travel("2026-06-17T12:00:00Z", tick=False)
 def test_compile_hogql_predicate_boolean_person_property_not_coerced(team):
     """A boolean-typed person property compared to a non-``true``/``false`` string must not be
     coerced to Bool. The coercion (``accurateCastOrNull(transform(...), 'Bool')``) maps the
@@ -316,6 +366,108 @@ def test_compile_hogql_predicate_boolean_person_property_not_coerced(team):
     assert "person_properties_map_custom" in sql
     assert "accurateCastOrNull" not in sql
     assert "transform(" not in sql
+
+
+@pytest.fixture
+def materialized_browser():
+    with materialized("events", "$browser"):
+        yield
+
+
+def _flag_call_request(team: Team, hogql_predicate: str) -> DataDeletionRequest:
+    # OPTIMIZED is the cloud setting. It makes events read non-$ keys and $feature/ keys from
+    # property-group maps, which flag_evaluations does not have.
+    team.modifiers = {"propertyGroupsMode": "optimized"}
+    team.save()
+    return DataDeletionRequest(
+        **_base_kwargs(team_id=team.id, events=[FLAG_EVALUATIONS_SOURCE_EVENT], hogql_predicate=hogql_predicate)
+    )
+
+
+@pytest.mark.parametrize("table_visible", [True, False], ids=["org_sees_the_table", "org_mode_hides_the_table"])
+def test_compile_hogql_predicate_against_flag_evaluations_reads_its_own_columns(
+    team, materialized_browser, table_visible
+):
+    request = _flag_call_request(team, "properties.$browser = 'Chrome'")
+    events_sql, _ = compile_hogql_predicate(request)
+
+    with patch(
+        "products.feature_flags.backend.facade.flags.is_flag_evaluations_table_enabled", return_value=table_visible
+    ):
+        flag_sql, values = compile_hogql_predicate(request, hogql_table=FLAG_EVALUATIONS_HOGQL_TABLE)
+
+    assert "mat_$browser" in events_sql
+    assert "mat_$browser" not in flag_sql
+    assert "Chrome" in values.values()
+
+
+@pytest.mark.parametrize(
+    "predicate",
+    ["person_id = '5f1c9e2a-0b7d-4e63-9a48-2c3d1e7f6b90'", "person.id = '5f1c9e2a-0b7d-4e63-9a48-2c3d1e7f6b90'"],
+    ids=["person_id", "person_id_through_person"],
+)
+def test_event_removal_where_refuses_a_predicate_that_needs_a_join_on_flag_evaluations(team, predicate):
+    with pytest.raises(ValidationError, match="join"):
+        event_removal_where(_flag_call_request(team, predicate), FLAG_EVALUATIONS)
+
+
+# A missing key, a JSON null and an escaped quote are the rows where two ways of reading a property can
+# disagree.
+_PARITY_ROW_PROPERTIES = [
+    '{"$plan": "pro"}',
+    '{"$plan": "free"}',
+    '{"$plan": ""}',
+    '{"$plan": null}',
+    "{}",
+    '{"$plan": "a\\"b"}',
+    '{"$plan": 5}',
+    '{"$plan": true}',
+]
+
+
+def _matches_by_row(read_table: str, team_id: int, fragment: str, values: dict) -> dict[str, bool]:
+    rows = sync_execute(
+        f"SELECT properties, ({fragment}) FROM {read_table} WHERE team_id = %(team_id)s",
+        {**values, "team_id": team_id},
+    )
+    return {properties: bool(matched) for properties, matched in rows}
+
+
+@pytest.mark.parametrize(
+    "property_type, predicate",
+    [
+        pytest.param(None, "properties.$plan = 'pro'", id="equals"),
+        pytest.param(None, "properties.$plan = ''", id="equals_empty_string"),
+        pytest.param(None, "properties.$plan = 'a\"b'", id="equals_escaped_quote"),
+        pytest.param(None, "properties.$plan != 'pro'", id="not_equals"),
+        pytest.param(None, "properties.$plan IN ('pro', 'team')", id="in"),
+        pytest.param(None, "properties.$plan > 'free'", id="greater"),
+        pytest.param(None, "properties.$plan IS NULL", id="is_null"),
+        pytest.param(None, "properties.$plan LIKE 'pr%'", id="like"),
+        pytest.param("Numeric", "properties.$plan > 1", id="numeric_greater"),
+        pytest.param("Boolean", "properties.$plan = true", id="boolean_equals"),
+        pytest.param(None, "person.properties.$plan = 'pro'", id="person_property_equals"),
+    ],
+)
+def test_flag_evaluations_predicate_matches_the_rows_the_events_predicate_matches(team, property_type, predicate):
+    if property_type is not None:
+        PropertyDefinition.objects.create(
+            team=team, name="$plan", type=PropertyDefinition.Type.EVENT, property_type=property_type
+        )
+    request = _flag_call_request(team, predicate)
+    events_sql, events_values = compile_hogql_predicate(request)
+    assert "properties_group_" not in events_sql
+    flag_sql, flag_values = compile_hogql_predicate(request, hogql_table=FLAG_EVALUATIONS_HOGQL_TABLE)
+
+    now = timezone.now()
+    rows = [(team.id, FLAG_EVALUATIONS_SOURCE_EVENT, uuid_lib.uuid4(), now, p, p) for p in _PARITY_ROW_PROPERTIES]
+    columns = "(team_id, event, uuid, timestamp, properties, person_properties)"
+    sync_execute(f"INSERT INTO writable_events {columns} VALUES", rows)
+    sync_execute(f"INSERT INTO writable_flag_evaluations {columns} VALUES", rows)
+
+    events_matches = _matches_by_row("events", team.id, events_sql, events_values)
+    assert events_matches.keys() == set(_PARITY_ROW_PROPERTIES)
+    assert _matches_by_row("flag_evaluations", team.id, flag_sql, flag_values) == events_matches
 
 
 def test_rendered_count_query_substitutes_parameters():
@@ -524,6 +676,58 @@ def test_event_and_property_removal_rejects_person_fields(request_type, override
         request.clean()
 
 
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"hogql_query": ""}, "Provide a HogQL query"),
+        ({"execution_mode": ddr.ExecutionMode.IMMEDIATE}, "must use deferred execution"),
+        ({"events": ["$pageview"]}, "cannot use legacy event filters"),
+        ({"hogql_predicate": "event = '$pageview'"}, "cannot use legacy criteria"),
+        ({"person_distinct_ids": ["person-1"]}, "only valid for person_removal"),
+    ],
+)
+def test_hogql_event_removal_rejects_invalid_criteria(overrides: dict[str, object], match: str) -> None:
+    fields = {
+        "team_id": TEAM_ID,
+        "request_type": RequestType.HOGQL_EVENT_REMOVAL,
+        "execution_mode": ddr.ExecutionMode.DEFERRED,
+        "hogql_query": "SELECT uuid FROM events",
+    }
+    fields.update(overrides)
+    request = DataDeletionRequest(**fields)
+
+    with pytest.raises(ValidationError, match=match):
+        request.clean()
+
+
+def test_hogql_event_removal_clean_passes() -> None:
+    request = DataDeletionRequest(
+        team_id=TEAM_ID,
+        request_type=RequestType.HOGQL_EVENT_REMOVAL,
+        execution_mode=ddr.ExecutionMode.DEFERRED,
+        hogql_query="SELECT uuid FROM events WHERE event = {event_name}",
+        hogql_variables={"event_name": {"kind": "HogQLVariable", "value": "$pageview"}},
+    )
+
+    request.clean()
+
+
+@pytest.mark.parametrize(
+    "request_type", [RequestType.EVENT_REMOVAL, RequestType.PROPERTY_REMOVAL, RequestType.PERSON_REMOVAL]
+)
+def test_legacy_request_types_reject_hogql_query_snapshot(request_type: str) -> None:
+    if request_type == RequestType.EVENT_REMOVAL:
+        fields = _base_kwargs(events=["$pageview"])
+    elif request_type == RequestType.PROPERTY_REMOVAL:
+        fields = _property_kwargs()
+    else:
+        fields = _person_kwargs()
+    request = DataDeletionRequest(**fields, hogql_query="SELECT uuid FROM events")
+
+    with pytest.raises(ValidationError, match="only valid for query-backed event removal"):
+        request.clean()
+
+
 def test_team_id_immutable_after_creation():
     request = DataDeletionRequest(**_base_kwargs(events=["$pageview"]))
     request._loaded_team_id = request.team_id  # simulate a row loaded from the DB
@@ -599,23 +803,89 @@ def test_cached_compile_hogql_predicate_blank_predicate_skips_compile():
         assert cached_compile_hogql_predicate(request) == ("", {})
 
 
-@freeze_time("2026-06-17T12:00:00Z")
+@pytest.mark.django_db
+def test_verify_queued_query_backed_request_counts_pending_queue_rows(team):
+    request = DataDeletionRequest.objects.create(
+        team_id=team.pk,
+        request_type=RequestType.HOGQL_EVENT_REMOVAL,
+        hogql_query="SELECT uuid FROM events",
+        execution_mode="deferred",
+        status=RequestStatus.QUEUED,
+    )
+
+    with patch("posthog.clickhouse.client.sync_execute", side_effect=[[[1]], [[0]]]) as execute:
+        pending = ddr.verify_queued_request(request)
+        completed = ddr.verify_queued_request(request)
+
+    assert pending == ddr.VerifyOutcome(remaining=1, promoted=False)
+    assert completed == ddr.VerifyOutcome(remaining=0, promoted=True)
+    request.refresh_from_db()
+    assert request.status == RequestStatus.COMPLETED
+    query, params = execute.call_args_list[0].args
+    assert "adhoc_events_deletion FINAL" in query
+    assert params == {"team_id": team.pk, "request_id": str(request.pk)}
+
+
+@pytest.mark.parametrize("has_creator", [True, False], ids=["counts_selected_uuids", "refuses_without_creator"])
+def test_query_backed_deletion_stats_count_what_the_query_selects(team, has_creator):
+    creator = User.objects.create_and_join(team.organization, "creator@example.com", None)
+    request = DataDeletionRequest(
+        team_id=team.id,
+        request_type=RequestType.HOGQL_EVENT_REMOVAL,
+        hogql_query="SELECT uuid FROM events WHERE event = '$pageview'",
+        hogql_variables={},
+        execution_mode="deferred",
+        created_by=creator if has_creator else None,
+    )
+    now = timezone.now()
+    rows = [(team.id, event, uuid_lib.uuid4(), now) for event in ["$pageview", "$pageview", "$autocapture"]]
+    sync_execute("INSERT INTO writable_events (team_id, event, uuid, timestamp) VALUES", rows)
+
+    if not has_creator:
+        with pytest.raises(ValueError, match="no creator"):
+            ddr.fetch_deletion_stats(request)
+        return
+    assert ddr.fetch_deletion_stats(request) == {
+        "count": 2,
+        "min_timestamp": None,
+        "max_timestamp": None,
+        "part_count": None,
+        "parts_size": None,
+        "parts_row_count": None,
+    }
+
+
+OTHER_TEAM_ID = TEAM_ID + 1
+
+
+def _other_teams_at_the_limit(last_team_uuids: int) -> dict[int, int]:
+    return {**{OTHER_TEAM_ID + i: 250_000 for i in range(39)}, OTHER_TEAM_ID + 39: last_team_uuids}
+
+
+@time_machine.travel("2026-06-17T12:00:00Z", tick=False)
 @pytest.mark.parametrize(
-    "overrides,expected_fragment",
+    "overrides,pending,expected_fragment",
     [
-        ({}, None),
-        ({"request_type": RequestType.PROPERTY_REMOVAL}, "event removal"),
-        ({"request_type": RequestType.PERSON_REMOVAL}, "event removal"),
-        ({"end_time": None}, "has not closed"),
+        ({}, {}, None),
+        ({"request_type": RequestType.PROPERTY_REMOVAL}, {}, "event removal"),
+        ({"request_type": RequestType.PERSON_REMOVAL}, {}, "event removal"),
+        ({"end_time": None}, {}, "has not closed"),
         # An open range keeps matching newly ingested events, so a count taken now can't bound what
         # the deferred drain deletes when it runs later.
-        ({"end_time": datetime(2026, 6, 18, tzinfo=UTC)}, "has not closed"),
-        ({"count": None}, "no matching event count"),
-        ({"count": 100_000}, "at or above"),
-        ({"count": 200_000}, "at or above"),
+        ({"end_time": datetime(2026, 6, 18, tzinfo=UTC)}, {}, "has not closed"),
+        ({"count": None}, {}, "no matching event count"),
+        ({"count": 249_999}, {}, None),
+        ({"count": 250_000}, {}, "limit per team"),
+        ({}, {TEAM_ID: 248_999}, None),
+        ({}, {TEAM_ID: 249_000}, "limit per team"),
+        ({}, {OTHER_TEAM_ID: 249_000}, None),
+        # Each other team counts toward the total only up to the limit per team.
+        ({}, {OTHER_TEAM_ID: 20_000_000}, None),
+        ({}, _other_teams_at_the_limit(248_999), None),
+        ({}, _other_teams_at_the_limit(249_000), "across all teams"),
     ],
 )
-def test_auto_approve_blocker(overrides, expected_fragment):
+def test_auto_approve_blocker(overrides, pending, expected_fragment):
     fields = {
         "team_id": TEAM_ID,
         "request_type": RequestType.EVENT_REMOVAL,
@@ -626,7 +896,8 @@ def test_auto_approve_blocker(overrides, expected_fragment):
         "count": 1_000,
         **overrides,
     }
-    blocker = auto_approve_blocker(DataDeletionRequest(**fields))
+    pending_deletions = PendingUuidDeletions(by_team=pending)
+    blocker = auto_approve_blocker(DataDeletionRequest(**fields), pending_deletions)
     if expected_fragment is None:
         assert blocker is None
     else:
@@ -670,3 +941,109 @@ def test_refresh_deletion_stats_does_not_write_over_a_concurrent_criteria_edit(t
     request.refresh_from_db()
     assert request.count is None
     assert request.stats_calculated_at is None
+
+
+@pytest.mark.parametrize(
+    "status,marked,deletable",
+    [
+        (RequestStatus.FAILED, True, False),
+        (RequestStatus.IN_PROGRESS, True, False),
+        (RequestStatus.COMPLETED, True, True),
+        (RequestStatus.FAILED, False, True),
+    ],
+)
+@pytest.mark.parametrize("delete", [lambda obj: obj.delete(), lambda obj: type(obj).objects.filter(pk=obj.pk).delete()])
+def test_a_started_unfinished_property_removal_cannot_be_deleted(team, status, marked, deletable, delete):
+    obj = DataDeletionRequest.objects.create(
+        team_id=team.id,
+        request_type=RequestType.PROPERTY_REMOVAL,
+        properties=["$ip"],
+        start_time=datetime(2026, 6, 10, tzinfo=UTC),
+        end_time=datetime(2026, 6, 16, tzinfo=UTC),
+        status=status,
+        property_removal_marker=datetime(2026, 6, 17, tzinfo=UTC) if marked else None,
+    )
+
+    if deletable:
+        delete(obj)
+    else:
+        with pytest.raises(ValidationError, match="run started and did not complete"), transaction.atomic():
+            delete(obj)
+
+    assert DataDeletionRequest.objects.filter(pk=obj.pk).exists() != deletable
+
+
+def _staff_request(**fields) -> DataDeletionRequest:
+    defaults = {
+        "team_id": TEAM_ID,
+        "request_type": RequestType.EVENT_REMOVAL,
+        "events": ["$pageview"],
+        "status": RequestStatus.DRAFT,
+    }
+    obj = DataDeletionRequest(**{**defaults, **fields})
+    obj._state.adding = False
+    return obj
+
+
+# A criteria edit reads the database to refuse a property removal whose run started.
+@pytest.mark.django_db
+@override_settings(CACHES=LOCMEM_CACHE)
+@time_machine.travel("2026-11-06T12:00:00Z", tick=False)
+@pytest.mark.parametrize(
+    "start_status,changed_fields,expected_status,stats_cleared,warned",
+    [
+        (RequestStatus.PENDING, ["events"], RequestStatus.DRAFT, True, True),
+        (RequestStatus.DRAFT, ["events"], RequestStatus.DRAFT, True, False),
+        (RequestStatus.PENDING, ["notes"], RequestStatus.PENDING, False, False),
+    ],
+)
+def test_staff_edit_of_criteria_resets_stats_and_status(
+    start_status, changed_fields, expected_status, stats_cleared, warned
+):
+    obj = _staff_request(
+        status=start_status, count=5, stats_calculated_at=timezone.now(), property_removal_marker=timezone.now()
+    )
+    user = User(email="staff@example.com", is_staff=True)
+
+    notices = obj.apply_staff_edit(user, changed_fields, is_new=False)
+
+    assert obj.status == expected_status
+    assert (obj.count is None, obj.stats_calculated_at is None, obj.property_removal_marker is None) == (
+        stats_cleared,
+        stats_cleared,
+        stats_cleared,
+    )
+    assert (obj.criteria_updated_by is user) == stats_cleared
+    assert any(notice.warning for notice in notices) == warned
+
+
+@pytest.mark.parametrize(
+    "fields,cleared",
+    [
+        ({"properties": ["$ip"], "person_properties": ["email"]}, {"properties": [], "person_properties": []}),
+        ({"person_distinct_ids": ["user-1"], "person_drop_events": True}, {"person_distinct_ids": []}),
+        (
+            {
+                "request_type": RequestType.PERSON_REMOVAL,
+                "hogql_predicate": "event = 'x'",
+                "person_distinct_ids": ["user-1"],
+                "person_drop_events": True,
+            },
+            {"events": [], "hogql_predicate": "", "person_distinct_ids": ["user-1"]},
+        ),
+        (
+            {"request_type": RequestType.PROPERTY_REMOVAL, "properties": ["$ip"], "person_properties": ["email"]},
+            {"properties": ["$ip"], "person_properties": ["email"]},
+        ),
+    ],
+)
+def test_staff_create_clears_fields_the_type_does_not_use(fields, cleared):
+    obj = DataDeletionRequest(
+        team_id=TEAM_ID, events=["$pageview"], **{"request_type": RequestType.EVENT_REMOVAL, **fields}
+    )
+    user = User(email="staff@example.com", is_staff=True)
+
+    obj.apply_staff_edit(user, [], is_new=True)
+
+    assert (obj.created_by, obj.created_by_staff) == (user, True)
+    assert {field: getattr(obj, field) for field in cleared} == cleared

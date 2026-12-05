@@ -4,13 +4,15 @@ from posthog.test.base import BaseTest
 from unittest import mock
 
 from django.conf import settings
-from django.test import override_settings
+from django.test import SimpleTestCase, override_settings
+
+from parameterized import parameterized
 
 from posthog.hogql.constants import MAX_SELECT_RETURNED_ROWS
 from posthog.hogql.context import HogQLContext
 from posthog.hogql.database.database import Database
 from posthog.hogql.database.models import TableNode
-from posthog.hogql.database.s3_table import build_function_call
+from posthog.hogql.database.s3_table import S3Table, build_function_call, compression_for_url_pattern
 from posthog.hogql.database.test.tables import create_aapl_stock_s3_table
 from posthog.hogql.errors import ExposedHogQLError
 from posthog.hogql.parser import parse_select
@@ -20,6 +22,173 @@ from posthog.hogql.query import create_default_modifiers_for_team
 from posthog.models.event.sql import DISTRIBUTED_EVENTS_JSON_TABLE
 
 from products.warehouse_sources.backend.facade.models import DataWarehouseTable
+
+
+class TestS3Compression(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("plain_file", "https://b.example.com/t/data.csv", "none"),
+            ("no_extension", "https://b.example.com/t/data", "none"),
+            ("folder", "https://b.example.com/t/", "none"),
+            ("pinned_glob", "https://b.example.com/t/*.parquet", "none"),
+            ("pinned_compressed_glob", "https://b.example.com/t/*.CSV.GZ", "gzip"),
+            ("braces_before_the_extension", "https://b.example.com/t/{a,b}.json.zst", "zstd"),
+            ("dotted_folder", "https://b.example.com/t.gz/data", "none"),
+            ("open_glob", "https://b.example.com/t/*", None),
+            ("recursive_glob", "https://b.example.com/t/**", None),
+            ("glob_after_the_stem", "https://b.example.com/t/data_*", None),
+            ("braces_in_the_extension", "https://b.example.com/t/*.{csv,csv.gz}", None),
+            ("question_mark_in_the_extension", "https://b.example.com/t/data.cs?", None),
+        ]
+    )
+    def test_compression_for_url_pattern(self, _name: str, url: str, expected: str | None) -> None:
+        assert compression_for_url_pattern(url) == expected
+
+    @parameterized.expand(
+        [
+            (
+                "s3_without_structure",
+                "https://b.example.com/t/*.csv.gz",
+                None,
+                "s3('https://b.example.com/t/*.csv.gz', 'key', 'secret', 'CSVWithNames', 'auto', 'gzip')",
+            ),
+            (
+                "s3_with_structure",
+                "https://b.example.com/t/*.csv.gz",
+                "id String",
+                "s3('https://b.example.com/t/*.csv.gz', 'key', 'secret', 'CSVWithNames', 'id String', 'gzip')",
+            ),
+            (
+                "azure",
+                "https://acct.blob.core.windows.net/c/t/*.csv.gz",
+                "id String",
+                "azureBlobStorage('https://acct.blob.core.windows.net', 'c', 't/*.csv.gz', 'key', 'secret', 'CSVWithNames', 'gzip', 'id String')",
+            ),
+        ]
+    )
+    def test_build_function_call_passes_an_explicit_codec(
+        self, _name: str, url: str, structure: str | None, expected: str
+    ) -> None:
+        res = build_function_call(
+            url, DataWarehouseTable.TableFormat.CSVWithNames, None, "key", "secret", structure, compression="gzip"
+        )
+        assert res == expected
+
+    @parameterized.expand(
+        [
+            ("pinned", "https://b.example.com/t/export.csv.br", True),
+            ("long_extension", "https://b.example.com/t/export.CSV.BROTLI", True),
+            ("brace_alternative", "https://b.example.com/t/*.{csv,csv.br}", True),
+            ("glob_after_the_extension", "https://b.example.com/t/*.br*", True),
+            ("brace_alternative_across_folders", "https://b.example.com/{a/x.csv,b/y.br}", True),
+            ("br_inside_a_brace_alternative", "https://b.example.com/t/{data.br,data.us}.csv", False),
+            ("too_many_brace_expansions", "https://b.example.com/t/" + "{a,b}" * 40 + ".csv.br", True),
+            ("lookalike_extension", "https://b.example.com/t/x.brand.csv", False),
+            ("br_inside_the_name", "https://b.example.com/t/x.br.csv", False),
+            ("br_host", "https://files.example.com.br/t/x.csv", False),
+        ]
+    )
+    def test_build_function_call_rejects_brotli_files(self, _name: str, url: str, rejected: bool) -> None:
+        if rejected:
+            with self.assertRaisesMessage(ExposedHogQLError, "Brotli"):
+                build_function_call(url, DataWarehouseTable.TableFormat.CSVWithNames, None, "key", "secret")
+        else:
+            build_function_call(url, DataWarehouseTable.TableFormat.CSVWithNames, None, "key", "secret")
+
+    @parameterized.expand([(DataWarehouseTable.TableFormat.Delta,), (DataWarehouseTable.TableFormat.DeltaS3Wrapper,)])
+    def test_build_function_call_reads_a_delta_table_in_a_br_folder(self, table_format: str) -> None:
+        build_function_call("https://b.example.com/lake/table.br", table_format, None, "key", "secret")
+
+    def test_empty_format_is_preserved(self) -> None:
+        result = build_function_call("http://url.com", "", access_key="key", access_secret="secret")
+        assert result == "s3('http://url.com', 'key', 'secret', '')"
+
+    @parameterized.expand(
+        [
+            ("key_and_secret", "key", "secret", False),
+            ("no_credential", None, None, True),
+            ("blank_key", "", "secret", True),
+            ("blank_secret", "key", "", True),
+        ]
+    )
+    def test_table_with_a_credential_prints_only_with_its_key_and_secret(
+        self, _name: str, access_key: str | None, access_secret: str | None, rejected: bool
+    ) -> None:
+        table = S3Table(
+            name="orders",
+            url="https://bucket.s3.us-east-1.amazonaws.com/orders/data.parquet",
+            format="Parquet",
+            access_key=access_key,
+            access_secret=access_secret,
+            credential_required=True,
+            fields={},
+        )
+        for print_table in (table.to_printed_clickhouse, table.to_printed_duckdb):
+            context = HogQLContext(team_id=1)
+            if rejected:
+                with self.assertRaisesMessage(ExposedHogQLError, "access key"):
+                    print_table(context)
+            else:
+                print_table(context)
+
+
+class TestS3UrlValidation(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("username", "https://reader@files.example.com/data.parquet"),
+            ("password", "https://reader:password@files.example.com/data.parquet"),
+            ("empty_userinfo", "https://@files.example.com/data.parquet"),
+            ("encoded_slash", "https://files.example.com%2F/data.parquet"),
+            ("encoded_slash_lowercase", "https://files.example.com%2f/data.parquet"),
+            ("encoded_question_mark", "https://files.example.com%3F/data.parquet"),
+            ("encoded_hash", "https://files.example.com%23/data.parquet"),
+            ("encoded_at", "https://files.example.com%40/data.parquet"),
+            ("encoded_separator", "https://files.example.com%2F@storage.googleapis.com/exports/data.parquet"),
+            ("backslash", "https://files.example.com\\@storage.googleapis.com/exports/data.parquet"),
+            ("encoded_backslash", "https://files.example.com%5C@storage.googleapis.com/exports/data.parquet"),
+            ("unclosed_bracket", "https://[::1/data.parquet"),
+            ("azure_userinfo", "https://reader@account.blob.core.windows.net/container/data.parquet"),
+        ]
+    )
+    def test_rejects_invalid_authority(self, _name: str, url: str) -> None:
+        for table_format, folder, size in (
+            ("Parquet", None, None),
+            ("Parquet", None, 2048),
+            ("Delta", None, None),
+            ("DeltaS3Wrapper", None, None),
+            ("DeltaS3Wrapper", "query", None),
+        ):
+            with (
+                self.subTest(format=table_format, folder=folder, size=size),
+                self.assertRaises(ExposedHogQLError),
+            ):
+                build_function_call(
+                    url,
+                    table_format,
+                    queryable_folder=folder,
+                    table_size_mib=size,
+                    access_key="key",
+                    access_secret="secret",
+                )
+
+    @parameterized.expand(
+        [
+            ("encoded_key", "https://files.example.com/exports/a%2Fb%3Fc%23d%40e.parquet", "s3("),
+            ("at_in_key", "https://files.example.com/exports/reader@example.com.parquet", "s3("),
+            ("local_storage", "http://localhost:19000/exports/data.parquet", "s3("),
+            (
+                "azure_encoded_key",
+                "https://account.blob.core.windows.net/container/a%2Fb%3Fc%23d%40e.parquet",
+                "azureBlobStorage(",
+            ),
+        ]
+    )
+    def test_allows_storage_paths_without_dns(self, _name: str, url: str, function: str) -> None:
+        with mock.patch("socket.getaddrinfo", side_effect=AssertionError("Unexpected DNS lookup")):
+            result = build_function_call(url, "Parquet", access_key="key", access_secret="secret")
+
+        assert result.startswith(function)
+        assert url.rsplit("/", 1)[-1] in result
 
 
 class TestS3Table(BaseTest):
@@ -380,6 +549,17 @@ class TestS3Table(BaseTest):
             res
             == "azureBlobStorage('https://tomposthogtest.blob.core.windows.net', 'somecontainer', 'path/to/file.parquet', 'tomposthogtest', 'blah', 'Parquet', 'auto')"
         )
+
+    @parameterized.expand(
+        [
+            ("host_in_path", "https://attacker.example/x.blob.core.windows.net/c/f.csv"),
+            ("suffix_subdomain", "https://x.blob.core.windows.net.attacker.example/c/f.csv"),
+        ]
+    )
+    def test_s3_build_function_call_azure_requires_azure_host(self, _name: str, url: str):
+        res = build_function_call(url, DataWarehouseTable.TableFormat.CSV, None, "key", "secret", None, None)
+
+        assert res.startswith("s3(")
 
     def test_s3_build_function_call_azure_with_context(self):
         self._init_database()

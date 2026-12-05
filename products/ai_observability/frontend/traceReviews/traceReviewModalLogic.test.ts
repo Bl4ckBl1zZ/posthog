@@ -34,25 +34,44 @@ const mockTraceReviewsApi = traceReviewsApi as jest.Mocked<typeof traceReviewsAp
 
 describe('traceReviewModalLogic', () => {
     const booleanDefinition: ScoreDefinition = {
+        tags: [],
         id: 'score_def_1',
+        short_name: '',
         name: 'Hallucination',
         description: 'Whether the model hallucinated.',
         kind: 'boolean',
         archived: false,
         current_version: 1,
         current_version_id: null,
+        scope: 'item',
+        suite_keys: [],
+        calculation: 'reported',
+        composition: null,
+        input_scorers: [],
+        dependent_composite_count: 0,
         config: {
             true_label: 'Yes',
             false_label: 'No',
         },
         created_by: null,
         created_at: '2026-03-12T00:00:00Z',
+        updated_by: null,
+        created_by_project_key_id: null,
+        updated_by_project_key_id: null,
         updated_at: '2026-03-12T00:00:00Z',
         team: MOCK_DEFAULT_TEAM.id,
     }
 
     const numericDefinition: ScoreDefinition = {
+        scope: 'item',
+        suite_keys: [],
+        calculation: 'reported',
+        composition: null,
+        input_scorers: [],
+        dependent_composite_count: 0,
+        tags: [],
         id: 'score_def_2',
+        short_name: '',
         name: 'Accuracy',
         description: 'How accurate the response was.',
         kind: 'numeric',
@@ -66,6 +85,9 @@ describe('traceReviewModalLogic', () => {
         },
         created_by: null,
         created_at: '2026-03-12T00:00:00Z',
+        updated_by: null,
+        created_by_project_key_id: null,
+        updated_by_project_key_id: null,
         updated_at: '2026-03-12T00:00:00Z',
         team: MOCK_DEFAULT_TEAM.id,
     }
@@ -164,6 +186,7 @@ describe('traceReviewModalLogic', () => {
 
         expect(mockTraceReviewsApi.getByTraceId).toHaveBeenCalledWith('trace_1', MOCK_DEFAULT_TEAM.id)
         expect(mockAIObservabilityScoreDefinitionsList).toHaveBeenCalledWith(String(MOCK_DEFAULT_TEAM.id), {
+            calculation: 'reported',
             archived: false,
             order_by: 'name',
             search: undefined,
@@ -297,6 +320,7 @@ describe('traceReviewModalLogic', () => {
         }).toFinishAllListeners()
 
         expect(mockAIObservabilityScoreDefinitionsList).toHaveBeenLastCalledWith(String(MOCK_DEFAULT_TEAM.id), {
+            calculation: 'reported',
             archived: false,
             order_by: 'name',
             search: undefined,

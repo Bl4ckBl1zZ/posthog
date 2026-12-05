@@ -1,26 +1,48 @@
+import re
 import copy
 import json
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
-from freezegun import freeze_time
-from posthog.test.base import BaseTest
-from unittest.mock import AsyncMock, patch
+import time_machine
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from django.test import SimpleTestCase
+
+import fakeredis
 from parameterized import parameterized
+from redis.exceptions import ConnectionError as RedisConnectionError
 
+from products.growth.backend.enrichment.fit_score import SCORE_VERSION
+from products.growth.backend.enrichment.icp_lists import CuratedLists
+from products.growth.backend.enrichment.scoring_rules import ScoringRules
+
+from ee.billing.salesforce_enrichment.account_fields import DESCRIPTION_MIRROR_FIELD
+from ee.billing.salesforce_enrichment.constants import (
+    ACCOUNT_FILL_FIELDS,
+    HARMONIC_ACCOUNT_ENRICHMENT_QUERY,
+    SALESFORCE_UPDATE_BATCH_SIZE,
+)
 from ee.billing.salesforce_enrichment.enrichment import (
     _extract_domain,
     _is_yc_funded,
     _normalize_datetime_string,
     _values_match,
+    add_unoccupied_fill_fields,
     enrich_accounts_async,
     get_salesforce_accounts_by_domain,
     is_excluded_domain,
+    prepare_account_update,
+    prepare_mirror_clearing_data,
     prepare_salesforce_update_data,
+    query_salesforce_accounts_chunk_async,
     transform_harmonic_data,
+    write_account_updates,
 )
+from ee.billing.salesforce_enrichment.redis_cache import get_accounts_from_redis, store_accounts_in_redis
 
 
 @contextmanager
@@ -31,6 +53,7 @@ def mock_harmonic_client():
         mock_client.__aenter__ = AsyncMock(return_value=mock_client)
         mock_client.__aexit__ = AsyncMock(return_value=None)
         mock_class.return_value = mock_client
+        mock_client.client_class = mock_class
         yield mock_client
 
 
@@ -42,7 +65,34 @@ def load_harmonic_fixture():
     return data["response"]
 
 
-class TestDomainExclusion(BaseTest):
+FIT_LISTS = CuratedLists(version="test-lists")
+INCOHERENT_FIT_LISTS = CuratedLists(
+    version="incoherent", rules=ScoringRules(source="return {'status': 'scored', 'score': 5};")
+)
+FIT_COMPONENT_FIELDS = (
+    "icp_fit_traction__c",
+    "icp_fit_capital__c",
+    "icp_fit_ai_pilled__c",
+    "icp_fit_headcount_growth__c",
+    "icp_fit_software_relevance__c",
+)
+FIT_FIELDS = (
+    "icp_fit_status__c",
+    "icp_fit_score__c",
+    "icp_fit_dq_reason__c",
+    "icp_fit_version__c",
+    "icp_fit_lists_version__c",
+    "icp_fit_evaluated_at__c",
+    "icp_fit_data_coverage__c",
+    *FIT_COMPONENT_FIELDS,
+)
+
+
+def fit_fields(record: dict[str, Any]) -> dict[str, Any]:
+    return {field: value for field, value in record.items() if field.startswith("icp_fit_")}
+
+
+class TestDomainExclusion(SimpleTestCase):
     @parameterized.expand(
         [
             # None and empty values
@@ -84,7 +134,7 @@ class TestDomainExclusion(BaseTest):
         assert result is expected, f"Failed for: {description}"
 
 
-class TestExtractDomain(BaseTest):
+class TestExtractDomain(SimpleTestCase):
     """Unit tests for _extract_domain helper function."""
 
     @parameterized.expand(
@@ -107,6 +157,7 @@ class TestExtractDomain(BaseTest):
             ("   ", None, "whitespace only"),
             ("WWW.EXAMPLE.COM", "example.com", "uppercase with www"),
             ("https://www.example.com:443/path#fragment", "example.com", "full URL with all parts"),
+            ("HTTPS://EXAMPLE.COM/", "example.com", "uppercase scheme"),
         ]
     )
     def test_extract_domain(self, input_url, expected, description):
@@ -114,7 +165,7 @@ class TestExtractDomain(BaseTest):
         assert result == expected, f"Failed for: {description}"
 
 
-class TestYCCompanyDetection(BaseTest):
+class TestYCCompanyDetection(SimpleTestCase):
     """Unit tests for Y Combinator company detection."""
 
     @parameterized.expand(
@@ -144,8 +195,8 @@ class TestYCCompanyDetection(BaseTest):
         assert result == expected, f"Failed for: {description}"
 
 
-class TestHarmonicDataTransformation(BaseTest):
-    @freeze_time("2025-07-29T12:00:00Z")
+class TestHarmonicDataTransformation(SimpleTestCase):
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_with_fixture(self):
         """Test transform_harmonic_data output structure and field mapping with real fixture."""
         harmonic_response = load_harmonic_fixture()
@@ -208,7 +259,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert isinstance(tags_v2, list)
         assert len(tags_v2) == 3
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_data_with_fixture(self):
         """Test complete pipeline: fixture → transform → Salesforce field mapping."""
         # Load and transform fixture data
@@ -229,13 +280,18 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data["harmonic_company_type__c"] == "STARTUP"
         assert salesforce_data["harmonic_industry__c"] == "Enterprise Software"
         assert "harmonic_last_update__c" in salesforce_data
-        assert salesforce_data["Founded_year__c"] == 1983
 
         # Funding fields
-        assert salesforce_data["Total_Funding__c"] == 900000000
         assert salesforce_data["harmonic_funding_stage__c"] == "EXITED"
         assert salesforce_data["harmonic_last_funding__c"] == 500000000
-        assert salesforce_data["Last_Funding_Date__c"] == "2025-02-25T00:00:00Z"
+
+        for canonical in ("Founded_year__c", "Total_Funding__c", "Last_Funding_Date__c"):
+            assert canonical not in salesforce_data
+        account_update = prepare_account_update(account_id, harmonic_response)
+        assert account_update is not None
+        assert account_update["Founded_year__c"] == 1983
+        assert account_update["Total_Funding__c"] == 900000000
+        assert account_update["Last_Funding_Date__c"] == "2025-02-25T00:00:00Z"
 
         # Current metrics
         assert salesforce_data["harmonic_headcount__c"] == 5015
@@ -264,7 +320,46 @@ class TestHarmonicDataTransformation(BaseTest):
         for key, value in salesforce_data.items():
             assert value is not None, f"Field {key} should not be None"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @parameterized.expand(
+        [
+            ("plain", "Builds analytics tools.", "Builds analytics tools."),
+            ("surrounding_whitespace", "  Builds analytics tools.  ", "Builds analytics tools."),
+            ("two_unit_characters_over_the_field_limit", "\U0001f600" * 2501, "\U0001f600" * 2500),
+            ("blank", "   ", "left out"),
+            ("missing", None, "left out"),
+        ]
+    )
+    def test_prepare_salesforce_update_writes_a_usable_description(
+        self, _name: str, description: str | None, expected: str
+    ) -> None:
+        harmonic_data = copy.deepcopy(load_harmonic_fixture())
+        harmonic_data["description"] = description
+        transformed_data = transform_harmonic_data(harmonic_data)
+        assert transformed_data is not None
+
+        salesforce_data = prepare_salesforce_update_data("001TEST", transformed_data)
+
+        assert salesforce_data is not None
+        assert salesforce_data.get("harmonic_description__c", "left out") == expected
+
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    def test_mirror_clearing_data_covers_every_stamped_field_and_no_canonical_field(self) -> None:
+        transformed_data = transform_harmonic_data(load_harmonic_fixture())
+        assert transformed_data is not None
+        stamped = prepare_salesforce_update_data("001EXAMPLE123", transformed_data)
+        assert stamped is not None
+
+        cleared = prepare_mirror_clearing_data("001EXAMPLE123")
+
+        assert set(stamped) <= set(cleared)
+        assert {k: v for k, v in cleared.items() if v is not None} == {
+            "Id": "001EXAMPLE123",
+            "harmonic_is_yc_company__c": False,
+        }
+        canonical = {*ACCOUNT_FILL_FIELDS, "Total_Funding__c", "Last_Funding_Date__c", "Founded_year__c"}
+        assert not canonical & set(cleared)
+
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_missing_funding(self):
         """Test transform_harmonic_data handles missing funding section."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -276,7 +371,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert result["funding"] == {}
         assert result["company_info"]["name"] == "Example Corp"  # Other data preserved
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_missing_company_fields(self):
         """Test transform_harmonic_data handles missing company info fields."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -293,7 +388,7 @@ class TestHarmonicDataTransformation(BaseTest):
         # Other fields should still work
         assert result["company_info"]["website"] == "https://example.com"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_malformed_website(self):
         """Test transform_harmonic_data handles malformed website data."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -304,7 +399,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert result is not None
         assert result["company_info"]["website"] is None  # Safely handles type mismatch
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_malformed_founding_date(self):
         """Test transform_harmonic_data handles malformed founding date."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -315,7 +410,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert result is not None
         assert result["company_info"]["founding_date"] is None  # Safely handles type mismatch
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_missing_traction_metrics(self):
         """Test transform_harmonic_data handles missing tractionMetrics."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -328,7 +423,7 @@ class TestHarmonicDataTransformation(BaseTest):
         # Other sections should still work
         assert result["company_info"]["name"] == "Example Corp"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_metric_missing_latest_value(self):
         """Test transform_harmonic_data handles metrics without latestMetricValue."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -343,7 +438,7 @@ class TestHarmonicDataTransformation(BaseTest):
         # Other metrics should still be present
         assert "webTraffic" in result["metrics"]
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_metric_with_null_latest_value(self):
         """Test transform_harmonic_data handles metrics with null latestMetricValue."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -357,7 +452,7 @@ class TestHarmonicDataTransformation(BaseTest):
         # Other metrics should still be present
         assert "webTraffic" in result["metrics"]
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_empty_historical_metrics(self):
         """Test transform_harmonic_data handles empty historical data."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -370,7 +465,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert result["metrics"]["headcount"]["current_value"] == 5015
         assert result["metrics"]["headcount"]["historical"] == {}
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_missing_tags(self):
         """Test transform_harmonic_data handles missing tags."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -383,7 +478,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert result["tags"] == []
         assert result["tagsV2"] == []
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_no_primary_tag_uses_first(self):
         """Test Salesforce update falls back to first tag when there's no primary tag."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -399,7 +494,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data is not None
         assert salesforce_data["harmonic_industry__c"] == "Enterprise Software"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_empty_tags(self):
         """Test Salesforce update when both tags and tagsV2 arrays are empty."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -414,7 +509,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data is not None
         assert "harmonic_industry__c" not in salesforce_data
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_with_primary_tag(self):
         """Test Salesforce update correctly extracts primary tag."""
         harmonic_data = load_harmonic_fixture()
@@ -426,7 +521,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data is not None
         assert salesforce_data["harmonic_industry__c"] == "Enterprise Software"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_fallback_to_tagsv2_market_vertical(self):
         """Test Salesforce update falls back to tagsV2 MARKET_VERTICAL when tags is empty."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -440,7 +535,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data is not None
         assert salesforce_data["harmonic_industry__c"] == "Business Intelligence"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_fallback_to_tagsv2_first_tag(self):
         """Test Salesforce update falls back to first tagsV2 tag when no MARKET_VERTICAL."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -459,7 +554,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data is not None
         assert salesforce_data["harmonic_industry__c"] == "Software"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_skips_empty_displayvalue(self):
         """Test Salesforce update skips tags with empty displayValue."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -476,7 +571,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data is not None
         assert salesforce_data["harmonic_industry__c"] == "Fallback"
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_includes_is_yc_company_field(self):
         """Test transform_harmonic_data includes is_yc_company field."""
         harmonic_data = load_harmonic_fixture()
@@ -489,7 +584,7 @@ class TestHarmonicDataTransformation(BaseTest):
         # The fixture has investors but not YC, so this should be False
         assert result["is_yc_company"] is False
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_includes_is_yc_company_with_yc_investor(self):
         """Test transform_harmonic_data sets is_yc_company=True when YC is an investor."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -504,7 +599,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert result is not None
         assert result["is_yc_company"] is True
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_transform_harmonic_data_is_yc_company_false_missing_funding(self):
         """Test transform_harmonic_data sets is_yc_company=False when no funding section."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -515,7 +610,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert result is not None
         assert result["is_yc_company"] is False
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_includes_yc_company_flag(self):
         """Test Salesforce update includes harmonic_is_yc_company__c field."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -529,7 +624,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert "harmonic_is_yc_company__c" in salesforce_data
         assert salesforce_data["harmonic_is_yc_company__c"] is True
 
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     def test_prepare_salesforce_update_yc_company_false(self):
         """Test Salesforce update includes harmonic_is_yc_company__c=False when not YC funded."""
         harmonic_data = copy.deepcopy(load_harmonic_fixture())
@@ -544,7 +639,7 @@ class TestHarmonicDataTransformation(BaseTest):
         assert salesforce_data["harmonic_is_yc_company__c"] is False
 
 
-class TestSalesforceAccountQuery(BaseTest):
+class TestSalesforceAccountQuery(SimpleTestCase):
     def test_get_salesforce_accounts_by_domain_escapes_quotes(self):
         """Test that single quotes in domain are properly escaped to prevent SOQL injection."""
         malicious_domain = "test'OR'1'='1"
@@ -587,15 +682,24 @@ class TestSalesforceAccountQuery(BaseTest):
             assert "www." not in actual_query
             assert "https://" not in actual_query
 
-    def test_get_salesforce_accounts_by_domain_returns_empty_for_invalid(self):
-        """Test that invalid domains return empty list."""
-        result = get_salesforce_accounts_by_domain("")
-        assert result == []
+    @parameterized.expand(
+        [
+            ("", "empty string"),
+            ("   ", "whitespace only"),
+        ]
+    )
+    def test_get_salesforce_accounts_by_domain_returns_empty_for_invalid(self, domain, description):
+        """Test that invalid domains return empty list without querying Salesforce."""
+        mock_sf_client = patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client")
+        with mock_sf_client as mock_get_sf:
+            mock_sf = mock_get_sf.return_value
+            mock_sf.query_all.return_value = {"records": []}
 
-    def test_get_salesforce_accounts_by_domain_returns_empty_for_whitespace(self):
-        """Test that whitespace-only domains return empty list."""
-        result = get_salesforce_accounts_by_domain("   ")
-        assert result == []
+            result = get_salesforce_accounts_by_domain(domain)
+
+            # A reachable client makes this assert the validation branch, not the connection failure path
+            assert result == [], f"Failed for: {description}"
+            assert not mock_sf.query_all.called, f"Failed for: {description}"
 
     def test_get_salesforce_accounts_by_domain_precise_matching(self):
         """Test that domain matching is precise and doesn't match unintended domains."""
@@ -628,10 +732,42 @@ class TestSalesforceAccountQuery(BaseTest):
             # Verify it doesn't use the old %domain% pattern that would match unintended domains
             assert "LIKE '%example.com%'" not in actual_query
 
-
-class TestSpecificDomainEnrichment(BaseTest):
     @pytest.mark.asyncio
-    @freeze_time("2025-07-29T12:00:00Z")
+    async def test_chunk_reads_rebuild_a_missing_cache_once_and_page_through_it(self) -> None:
+        accounts = [{"Id": f"001SYN{i:03d}", "Website": f"https://company{i}.example.com"} for i in range(7)]
+        sf = MagicMock()
+        sf.query_all.return_value = {"records": accounts}
+
+        with patch(
+            "ee.billing.salesforce_enrichment.redis_cache.get_async_client",
+            return_value=fakeredis.FakeAsyncRedis(server=fakeredis.FakeServer()),
+        ):
+            pages = [await query_salesforce_accounts_chunk_async(sf, offset, 3) for offset in (0, 3, 6, 9)]
+
+        assert pages == [accounts[0:3], accounts[3:6], accounts[6:7], []]
+        sf.query_all.assert_called_once()
+
+    @pytest.mark.asyncio
+    async def test_chunk_read_error_preserves_cached_accounts(self) -> None:
+        accounts = [{"Id": f"001SYN{i:03d}", "Website": f"https://company{i}.example.com"} for i in range(3)]
+        cached_accounts = list(reversed(accounts))
+        sf = MagicMock()
+        sf.query_all.return_value = {"records": accounts}
+        redis_client = fakeredis.FakeAsyncRedis(server=fakeredis.FakeServer())
+
+        with patch("ee.billing.salesforce_enrichment.redis_cache.get_async_client", return_value=redis_client):
+            await store_accounts_in_redis(cached_accounts)
+            with patch.object(redis_client, "lrange", side_effect=RedisConnectionError("Synthetic read failure")):
+                page = await query_salesforce_accounts_chunk_async(sf, 0, 2)
+            remaining_accounts = await get_accounts_from_redis(0, 3)
+
+        assert page == accounts[:2]
+        assert remaining_accounts == cached_accounts
+
+
+class TestSpecificDomainEnrichment(SimpleTestCase):
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     async def test_specific_domain_enrichment_success(self):
         """Test enriching a specific domain returns Harmonic data and updates Salesforce."""
         harmonic_response = load_harmonic_fixture()
@@ -680,7 +816,7 @@ class TestSpecificDomainEnrichment(BaseTest):
                         assert len(update_records) == 2
 
     @pytest.mark.asyncio
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     async def test_specific_domain_enrichment_with_full_url(self):
         """Test enriching a specific domain from a full URL."""
         harmonic_response = load_harmonic_fixture()
@@ -714,16 +850,25 @@ class TestSpecificDomainEnrichment(BaseTest):
         assert result["summary"]["salesforce_update_succeeded"] is False
         assert "excluded" in result["error"]
 
+    @parameterized.expand(
+        [
+            ("not_found", None),
+            ("empty_record", {}),
+            ("not_a_record", ["not", "a", "company"]),
+        ]
+    )
     @pytest.mark.asyncio
-    @freeze_time("2025-07-29T12:00:00Z")
-    async def test_specific_domain_enrichment_no_harmonic_data(self):
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_specific_domain_enrichment_no_harmonic_data(
+        self, _name: str, harmonic_result: dict[str, Any] | list[str] | None
+    ) -> None:
         """Test handling when Harmonic returns no data for domain."""
         mock_accounts = [
             {"Id": "001EXAMPLE1", "Name": "Test Company 1", "Domain__c": "unknown-domain.xyz"},
         ]
 
         with mock_harmonic_client() as mock_client:
-            mock_client.enrich_companies_batch = AsyncMock(return_value=[None])
+            mock_client.enrich_companies_batch = AsyncMock(return_value=[harmonic_result])
 
             with patch(
                 "ee.billing.salesforce_enrichment.enrichment.get_salesforce_accounts_by_domain",
@@ -738,7 +883,7 @@ class TestSpecificDomainEnrichment(BaseTest):
                 assert "No Harmonic data found" in result["error"]
 
     @pytest.mark.asyncio
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     async def test_specific_domain_no_salesforce_accounts(self):
         """Test handling when no Salesforce accounts match the domain."""
         with patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_accounts_by_domain", return_value=[]):
@@ -752,7 +897,7 @@ class TestSpecificDomainEnrichment(BaseTest):
             assert "No Salesforce accounts found" in result["error"]
 
     @pytest.mark.asyncio
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     async def test_specific_domain_calls_salesforce_and_updates(self):
         """Test that specific_domain queries Salesforce and updates matching accounts."""
         harmonic_response = load_harmonic_fixture()
@@ -767,7 +912,10 @@ class TestSpecificDomainEnrichment(BaseTest):
                 "ee.billing.salesforce_enrichment.enrichment.get_salesforce_accounts_by_domain",
                 return_value=mock_accounts,
             ) as mock_get_accounts:
-                with patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client"):
+                with patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client") as mock_get_sf:
+                    mock_get_sf.return_value.query_all.return_value = {
+                        "records": [{"Id": "001EXAMPLE1", "NumberOfEmployees": None, "Industry": "Retail"}]
+                    }
                     with patch(
                         "ee.billing.salesforce_enrichment.enrichment.bulk_update_salesforce_accounts"
                     ) as mock_bulk_update:
@@ -778,12 +926,15 @@ class TestSpecificDomainEnrichment(BaseTest):
 
                         # Verify Salesforce was updated
                         mock_bulk_update.assert_called_once()
+                        (update_record,) = mock_bulk_update.call_args[0][1]
+                        assert update_record["NumberOfEmployees"] == 5015
+                        assert "Industry" not in update_record
 
                         # Verify result
                         assert result["summary"]["salesforce_update_succeeded"] is True
 
     @pytest.mark.asyncio
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     async def test_specific_domain_multiple_accounts_all_updated(self):
         """Test that when multiple Salesforce accounts match a domain, all are updated."""
         harmonic_response = load_harmonic_fixture()
@@ -833,7 +984,7 @@ class TestSpecificDomainEnrichment(BaseTest):
                         assert updated_ids == {"001ACCOUNT1", "001ACCOUNT2", "001ACCOUNT3"}
 
     @pytest.mark.asyncio
-    @freeze_time("2025-07-29T12:00:00Z")
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
     async def test_specific_domain_enrichment_returns_updated_account_data(self):
         """Test that updated_salesforce_accounts contains the refreshed SF data after update."""
         harmonic_response = load_harmonic_fixture()
@@ -894,8 +1045,518 @@ class TestSpecificDomainEnrichment(BaseTest):
                         # Verify query_all was called to fetch the updated data
                         assert mock_sf.query_all.called
 
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_specific_domain_sub_entity_sends_the_clearing_record(self) -> None:
+        sub_entity = {
+            **load_harmonic_fixture(),
+            "website": {"url": "https://example.com/ventures", "domain": "example.com"},
+        }
+        mock_accounts = [{"Id": "001EXAMPLE1", "Name": "Test Company", "Domain__c": "example.com"}]
 
-class TestValuesMatch(BaseTest):
+        with (
+            mock_harmonic_client() as mock_client,
+            patch(
+                "ee.billing.salesforce_enrichment.enrichment.get_salesforce_accounts_by_domain",
+                return_value=mock_accounts,
+            ),
+            patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client") as mock_get_sf,
+            patch("ee.billing.salesforce_enrichment.enrichment.bulk_update_salesforce_accounts") as mock_bulk_update,
+        ):
+            mock_client.enrich_companies_batch = AsyncMock(return_value=[sub_entity])
+            mock_get_sf.return_value.query_all.return_value = {
+                "records": [{"Id": "001EXAMPLE1", **dict.fromkeys(ACCOUNT_FILL_FIELDS)}]
+            }
+
+            result = await enrich_accounts_async(specific_domain="example.com")
+
+        assert mock_client.client_class.call_args.kwargs["query"] == HARMONIC_ACCOUNT_ENRICHMENT_QUERY
+        assert mock_bulk_update.call_args[0][1] == [prepare_mirror_clearing_data("001EXAMPLE1")]
+        assert result["summary"]["rejected_sub_entity"] is True
+        assert result["records_rejected_sub_entity"] == 1
+        assert result["records_enriched"] == 0
+        assert result["enriched_data"] is None
+
+    async def _enrich_example_com_with_a_description(
+        self, accounts: list[dict[str, Any]], current_values: list[dict[str, Any]]
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        harmonic_response = {**load_harmonic_fixture(), "description": "Builds analytics tools."}
+        sent: dict[str, dict[str, Any]] = {}
+
+        def record_update(_path: str, *, method: str, json: dict[str, Any]) -> list[dict[str, bool]]:
+            sent.update((record["Id"], record) for record in json["records"])
+            return [{"success": True} for _ in json["records"]]
+
+        with (
+            mock_harmonic_client() as mock_client,
+            patch(
+                "ee.billing.salesforce_enrichment.enrichment.get_salesforce_accounts_by_domain",
+                return_value=accounts,
+            ),
+            patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client") as mock_get_sf,
+        ):
+            mock_client.enrich_companies_batch = AsyncMock(return_value=[harmonic_response])
+            mock_get_sf.return_value.query_all.return_value = {"records": current_values}
+            mock_get_sf.return_value.restful = record_update
+
+            result = await enrich_accounts_async(specific_domain="example.com")
+
+        return result, sent
+
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_specific_domain_fills_description_only_on_the_account_at_harmonics_root_site(self) -> None:
+        accounts = [
+            {"Id": "001PARENT", "Name": "Parent", "Domain__c": "example.com", "Website": "https://example.com"},
+            {"Id": "001SUBDOMAIN", "Name": "App", "Domain__c": "app.example.com", "Website": "https://app.example.com"},
+            {"Id": "001PROFILE", "Name": "Profile", "Domain__c": "example.com", "Website": "https://example.com/acme"},
+            {"Id": "001OTHERHOST", "Name": "Other", "Domain__c": "example.com", "Website": "https://app.example.com"},
+        ]
+        empty = dict.fromkeys(ACCOUNT_FILL_FIELDS)
+
+        _, sent = await self._enrich_example_com_with_a_description(
+            accounts, [{"Id": account["Id"], **empty, "Website": account["Website"]} for account in accounts]
+        )
+
+        assert sent["001PARENT"]["Description"] == "Builds analytics tools."
+        assert "Description" not in sent["001SUBDOMAIN"]
+        assert "Description" not in sent["001PROFILE"]
+        assert "Description" not in sent["001OTHERHOST"]
+
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_specific_domain_result_leaves_out_a_description_it_did_not_send(self) -> None:
+        accounts = [
+            {"Id": "001EMPTY", "Name": "Empty", "Domain__c": "example.com", "Website": "https://example.com"},
+            {"Id": "001SELLER", "Name": "Seller", "Domain__c": "example.com", "Website": "https://example.com"},
+        ]
+        current = {**dict.fromkeys(ACCOUNT_FILL_FIELDS), "Website": "https://example.com"}
+
+        result, _ = await self._enrich_example_com_with_a_description(
+            accounts,
+            [{"Id": "001EMPTY", **current}, {"Id": "001SELLER", **current, "Description": "Text that a seller wrote."}],
+        )
+
+        returned = {account["Id"]: account for account in result["updated_salesforce_accounts"]}
+        assert "Description" in returned["001EMPTY"]
+        assert "Description" not in returned["001SELLER"]
+
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_specific_domain_writes_the_icp_fit_fields_to_every_matching_account(self) -> None:
+        mock_accounts = [
+            {"Id": "001ACCOUNT1", "Name": "Company A", "Domain__c": "example.com"},
+            {"Id": "001ACCOUNT2", "Name": "Company B", "Domain__c": "example.com"},
+        ]
+
+        with (
+            mock_harmonic_client() as mock_client,
+            patch(
+                "ee.billing.salesforce_enrichment.enrichment.get_salesforce_accounts_by_domain",
+                return_value=mock_accounts,
+            ),
+            patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client"),
+            patch("ee.billing.salesforce_enrichment.enrichment.load_active_lists", return_value=FIT_LISTS),
+            patch("ee.billing.salesforce_enrichment.enrichment.bulk_update_salesforce_accounts") as mock_bulk_update,
+        ):
+            mock_client.enrich_companies_batch = AsyncMock(return_value=[load_harmonic_fixture()])
+
+            result = await enrich_accounts_async(specific_domain="example.com", score_icp_fit=True)
+
+        first, second = (fit_fields(record) for record in mock_bulk_update.call_args[0][1])
+        assert first["icp_fit_status__c"] == "scored"
+        assert second == first
+        assert result["records_icp_fit_evaluated"] == 2
+
+
+class _FakeSalesforce:
+    def __init__(self, accounts: list[dict[str, Any]]):
+        self.accounts = {account["Id"]: dict(account) for account in accounts}
+        self.read_account_ids: list[list[str]] = []
+        self.on_write: Callable[[str], None] = lambda _account_id: None
+
+    def query_all(self, soql: str) -> dict[str, Any]:
+        selected = soql.removeprefix("SELECT ").split(" FROM ")[0].split(", ")
+        account_ids = re.findall(r"'([^']+)'", soql.split(" WHERE ", 1)[1])
+        self.read_account_ids.append(account_ids)
+        return {
+            "records": [
+                {field: self.accounts[account_id].get(field) for field in selected}
+                for account_id in account_ids
+                if account_id in self.accounts
+            ]
+        }
+
+    def restful(self, _path: str, *, method: str, json: dict[str, Any]) -> list[dict[str, bool]]:
+        for record in json["records"]:
+            self.accounts[record["Id"]].update(record)
+            self.on_write(record["Id"])
+        return [{"success": True} for _ in json["records"]]
+
+
+def _query_returning_selected_fields(records: list[dict[str, Any]]) -> MagicMock:
+    return MagicMock(side_effect=_FakeSalesforce(records).query_all)
+
+
+class TestChunkEnrichment(SimpleTestCase):
+    SUB_ENTITY = {
+        **load_harmonic_fixture(),
+        "website": {"url": "https://example.org/ventures", "domain": "example.org"},
+    }
+    NORMAL = {
+        **load_harmonic_fixture(),
+        "socials": {"linkedin": {"url": "https://www.linkedin.example/company/ex"}},
+    }
+    CACHED_ACCOUNTS = [
+        {"Id": "001SUB", "Name": "Synthetic Ventures", "Website": "https://example.org"},
+        {"Id": "001NORMAL", "Name": "Example Corp", "Website": "https://example.com"},
+        {"Id": "001MALFORMED", "Name": "Example Org", "Website": "https://example.net"},
+    ]
+
+    async def _run_chunk(
+        self,
+        query_all: MagicMock,
+        *,
+        normal_company: dict[str, Any] | None = None,
+        score_icp_fit: bool = False,
+        load_lists: MagicMock | None = None,
+    ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        with (
+            mock_harmonic_client() as mock_client,
+            patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client") as mock_get_sf,
+            patch(
+                "ee.billing.salesforce_enrichment.enrichment.get_accounts_from_redis",
+                new=AsyncMock(return_value=self.CACHED_ACCOUNTS),
+            ),
+            patch("ee.billing.salesforce_enrichment.enrichment.posthoganalytics.capture"),
+            patch("ee.billing.salesforce_enrichment.enrichment.capture_exception"),
+            patch(
+                "ee.billing.salesforce_enrichment.enrichment.load_active_lists",
+                new=load_lists or MagicMock(return_value=FIT_LISTS),
+            ),
+        ):
+            mock_client.enrich_companies_batch = AsyncMock(
+                return_value=[self.SUB_ENTITY, normal_company or self.NORMAL, ["not", "a", "company"]]
+            )
+            mock_sf = mock_get_sf.return_value
+            mock_sf.query_all = query_all
+            mock_sf.restful.return_value = [{"success": True}, {"success": True}]
+
+            result = await enrich_accounts_async(chunk_number=0, chunk_size=10, score_icp_fit=score_icp_fit)
+
+        assert mock_client.client_class.call_args.kwargs["query"] == HARMONIC_ACCOUNT_ENRICHMENT_QUERY
+        mock_sf.restful.assert_called_once()
+        assert mock_sf.restful.call_args.args == ("composite/sobjects",)
+        assert mock_sf.restful.call_args.kwargs["method"] == "PATCH"
+        records = {
+            record["Id"]: {field: value for field, value in record.items() if field != "attributes"}
+            for record in mock_sf.restful.call_args.kwargs["json"]["records"]
+        }
+        return result, records
+
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_chunk_clears_sub_entity_accounts_and_fills_empty_fields_of_normal_ones(self) -> None:
+        empty = dict.fromkeys(ACCOUNT_FILL_FIELDS)
+        current_values = [{"Id": "001SUB", **empty}, {"Id": "001NORMAL", **empty, "NumberOfEmployees": 7}]
+
+        result, records = await self._run_chunk(MagicMock(return_value={"records": current_values}))
+
+        assert set(records) == {"001SUB", "001NORMAL"}
+
+        assert records["001SUB"] == prepare_mirror_clearing_data("001SUB")
+        assert records["001SUB"]["harmonic_company_name__c"] is None
+        assert records["001SUB"]["harmonic_is_yc_company__c"] is False
+
+        normal_record = records["001NORMAL"]
+        assert normal_record["harmonic_company_name__c"] == "Example Corp"
+        assert normal_record["Total_Funding__c"] == 900000000
+        assert normal_record["Company_LinkedIn__c"] == "https://www.linkedin.example/company/ex"
+        assert normal_record["Industry"] == "Software"
+        assert "NumberOfEmployees" not in normal_record
+
+        assert result["records_processed"] == 3
+        assert result["records_rejected_sub_entity"] == 1
+        assert result["records_enriched"] == 1
+
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_chunk_refreshes_a_description_that_still_holds_the_jobs_copy(self) -> None:
+        current_values = {
+            "Id": "001NORMAL",
+            **dict.fromkeys(ACCOUNT_FILL_FIELDS),
+            "Description": "Builds older tools.",
+            DESCRIPTION_MIRROR_FIELD: "Builds older tools.",
+            "Website": "https://example.com",
+        }
+
+        _, records = await self._run_chunk(
+            _query_returning_selected_fields([current_values]),
+            normal_company={**self.NORMAL, "description": "Builds analytics tools."},
+        )
+
+        assert records["001NORMAL"]["Description"] == "Builds analytics tools."
+        assert records["001NORMAL"][DESCRIPTION_MIRROR_FIELD] == "Builds analytics tools."
+
+    @parameterized.expand(
+        [("unchanged_root", "https://example.com", True), ("now_a_profile_page", "https://example.com/acme", False)]
+    )
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_chunk_checks_description_against_the_current_website_not_the_cached_one(
+        self, _name: str, current_website: str, filled: bool
+    ) -> None:
+        current_values = {"Id": "001NORMAL", **dict.fromkeys(ACCOUNT_FILL_FIELDS), "Website": current_website}
+
+        _, records = await self._run_chunk(_query_returning_selected_fields([current_values]))
+
+        assert ("Description" in records["001NORMAL"]) is filled
+
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_chunk_fills_nothing_when_current_values_cannot_be_read(self) -> None:
+        _, records = await self._run_chunk(MagicMock(side_effect=Exception("query failed")))
+
+        normal_record = records["001NORMAL"]
+        assert normal_record["harmonic_company_name__c"] == "Example Corp"
+        assert normal_record["Total_Funding__c"] == 900000000
+        for fill_field in (*ACCOUNT_FILL_FIELDS, DESCRIPTION_MIRROR_FIELD):
+            assert fill_field not in normal_record
+        assert records["001SUB"] == prepare_mirror_clearing_data("001SUB")
+
+    @parameterized.expand([("salesforce_connection_fails", True), ("account_query_fails", False)])
+    @pytest.mark.asyncio
+    async def test_chunk_raises_when_accounts_cannot_be_read(self, _name: str, connection_fails: bool) -> None:
+        outage = ConnectionError("Synthetic Salesforce outage")
+
+        with (
+            patch(
+                "ee.billing.salesforce_enrichment.redis_cache.get_async_client",
+                return_value=fakeredis.FakeAsyncRedis(server=fakeredis.FakeServer()),
+            ),
+            patch("ee.billing.salesforce_enrichment.enrichment.get_salesforce_client") as mock_get_sf,
+            patch("ee.billing.salesforce_enrichment.enrichment.capture_exception"),
+        ):
+            if connection_fails:
+                mock_get_sf.side_effect = outage
+            else:
+                mock_get_sf.return_value.query_all.side_effect = outage
+
+            with pytest.raises(ConnectionError):
+                await enrich_accounts_async(chunk_number=3, chunk_size=10)
+
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00.123456Z", tick=False)
+    async def test_chunk_scores_matched_companies_and_clears_sub_entities(self) -> None:
+        result, records = await self._run_chunk(MagicMock(return_value={"records": []}), score_icp_fit=True)
+
+        assert fit_fields(records["001SUB"]) == dict.fromkeys(FIT_FIELDS)
+
+        normal_fit = fit_fields(records["001NORMAL"])
+        components = [normal_fit.pop(field) for field in FIT_COMPONENT_FIELDS]
+        assert isinstance(normal_fit.pop("icp_fit_data_coverage__c"), int)
+        assert normal_fit == {
+            "icp_fit_status__c": "scored",
+            "icp_fit_score__c": sum(components),
+            "icp_fit_dq_reason__c": None,
+            "icp_fit_version__c": SCORE_VERSION,
+            "icp_fit_lists_version__c": FIT_LISTS.version,
+            "icp_fit_evaluated_at__c": "2025-07-29T12:00:00Z",
+        }
+        assert result["records_icp_fit_evaluated"] == 1
+
+    @parameterized.expand(
+        [
+            (
+                "insufficient_data",
+                {"name": "Example Corp", "website": {"url": "https://example.com", "domain": "example.com"}},
+                {"icp_fit_status__c": "insufficient_data"},
+            ),
+            (
+                "disqualified",
+                {**NORMAL, "companyType": "SCHOOL"},
+                {
+                    "icp_fit_status__c": "disqualified",
+                    "icp_fit_score__c": 0,
+                    "icp_fit_dq_reason__c": "company_type=SCHOOL",
+                },
+            ),
+        ]
+    )
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_chunk_sends_the_fields_an_unscored_status_lacks_as_nulls(
+        self, _name: str, company: dict[str, Any], status_fields: dict[str, Any]
+    ) -> None:
+        _, records = await self._run_chunk(
+            MagicMock(return_value={"records": []}), normal_company=company, score_icp_fit=True
+        )
+
+        assert fit_fields(records["001NORMAL"]) == {
+            **dict.fromkeys(FIT_FIELDS),
+            "icp_fit_version__c": SCORE_VERSION,
+            "icp_fit_lists_version__c": FIT_LISTS.version,
+            "icp_fit_evaluated_at__c": "2025-07-29T12:00:00Z",
+            **status_fields,
+        }
+
+    @parameterized.expand(
+        [
+            (
+                "long_dq_reason",
+                f"return {{'status': 'disqualified', 'score': 0, 'dq_reason': '{'x' * 300}'}};",
+                {"icp_fit_status__c": "disqualified", "icp_fit_dq_reason__c": "x" * 255},
+            ),
+            (
+                "oversized_data_coverage",
+                "return {'status': 'insufficient_data', 'flags': {'data_coverage': 1000000000000000000}};",
+                {"icp_fit_status__c": "insufficient_data", "icp_fit_data_coverage__c": None},
+            ),
+            (
+                "boolean_data_coverage",
+                "return {'status': 'insufficient_data', 'flags': {'data_coverage': true}};",
+                {"icp_fit_data_coverage__c": None},
+            ),
+            (
+                "unknown_component",
+                "return {'status': 'scored', 'score': 10, 'components': {'traction': 4, 'new_signal': 6}};",
+                {"icp_fit_score__c": 10, **dict.fromkeys(FIT_COMPONENT_FIELDS)},
+            ),
+            (
+                "components_on_a_disqualified_result",
+                "return {'status': 'disqualified', 'score': 0, 'dq_reason': 'agency', 'components': "
+                "{'traction': 9, 'capital': 9, 'ai_pilled': 9, 'headcount_growth': 9, 'software_relevance': 9}};",
+                {"icp_fit_score__c": 0, "icp_fit_dq_reason__c": "agency", **dict.fromkeys(FIT_COMPONENT_FIELDS)},
+            ),
+            (
+                "reason_on_a_scored_result",
+                "return {'status': 'scored', 'score': 5, 'dq_reason': 'agency', 'components': "
+                "{'traction': 1, 'capital': 1, 'ai_pilled': 1, 'headcount_growth': 1, 'software_relevance': 1}};",
+                {"icp_fit_dq_reason__c": None, "icp_fit_traction__c": 1},
+            ),
+        ]
+    )
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_chunk_fits_formula_output_to_the_salesforce_fields(
+        self, _name: str, formula: str, expected: dict[str, Any]
+    ) -> None:
+        lists = CuratedLists(version="edited", rules=ScoringRules(source=formula))
+
+        _, records = await self._run_chunk(
+            MagicMock(return_value={"records": []}), score_icp_fit=True, load_lists=MagicMock(return_value=lists)
+        )
+
+        normal_fit = fit_fields(records["001NORMAL"])
+        assert {field: normal_fit[field] for field in expected} == expected
+
+    @parameterized.expand(
+        [
+            ("switched_off", False, MagicMock(return_value=FIT_LISTS)),
+            ("no_active_lists", True, MagicMock(return_value=None)),
+            ("lists_cannot_be_read", True, MagicMock(side_effect=Exception("database unavailable"))),
+            ("formula_result_is_incoherent", True, MagicMock(return_value=INCOHERENT_FIT_LISTS)),
+        ]
+    )
+    @pytest.mark.asyncio
+    @time_machine.travel("2025-07-29T12:00:00Z", tick=False)
+    async def test_chunk_writes_the_mirrors_without_fit_fields(
+        self, _name: str, score_icp_fit: bool, load_lists: MagicMock
+    ) -> None:
+        result, records = await self._run_chunk(
+            MagicMock(return_value={"records": []}), score_icp_fit=score_icp_fit, load_lists=load_lists
+        )
+
+        normal_record = records["001NORMAL"]
+        assert normal_record["harmonic_company_name__c"] == "Example Corp"
+        assert fit_fields(normal_record) == {}
+        assert result["records_icp_fit_evaluated"] == 0
+
+
+class TestAddUnoccupiedFillFields(SimpleTestCase):
+    @parameterized.expand(
+        [
+            ("every_batch_is_read", False, SALESFORCE_UPDATE_BATCH_SIZE + 1),
+            ("a_failed_batch_does_not_stop_the_next", True, 1),
+        ]
+    )
+    def test_reads_accounts_in_batches(self, _name: str, first_batch_fails: bool, expected_filled: int) -> None:
+        account_ids = [f"001{index:015d}" for index in range(SALESFORCE_UPDATE_BATCH_SIZE + 1)]
+        update_records: list[dict[str, Any]] = [{"Id": account_id} for account_id in account_ids]
+
+        def query_all(query: str) -> dict[str, list[dict[str, Any]]]:
+            if first_batch_fails and account_ids[0] in query:
+                raise Exception("query failed")
+            return {
+                "records": [
+                    {"Id": account_id, "NumberOfEmployees": None} for account_id in account_ids if account_id in query
+                ]
+            }
+
+        sf = MagicMock()
+        sf.query_all.side_effect = query_all
+
+        with patch("ee.billing.salesforce_enrichment.enrichment.capture_exception"):
+            add_unoccupied_fill_fields(
+                sf,
+                update_records,
+                dict.fromkeys(account_ids, {"NumberOfEmployees": 120}),
+                dict.fromkeys(account_ids, "example.com"),
+            )
+
+        assert sf.query_all.call_count == 2
+        assert sum(record.get("NumberOfEmployees") == 120 for record in update_records) == expected_filled
+
+    @parameterized.expand(
+        [
+            ("root", "https://example.com", True),
+            ("locale_landing_page", "https://example.com/en", True),
+            ("uppercase_scheme", "HTTPS://EXAMPLE.COM/", True),
+            ("page_below_root", "https://example.com/acme", False),
+            ("another_domain", "https://example.org", False),
+            ("no_website", None, False),
+        ]
+    )
+    def test_description_needs_a_current_root_website_on_the_queried_domain(
+        self, _name: str, website: str | None, filled: bool
+    ) -> None:
+        sf = _FakeSalesforce([{"Id": "001X", **dict.fromkeys(ACCOUNT_FILL_FIELDS), "Website": website}])
+        update_records: list[dict[str, Any]] = [{"Id": "001X"}]
+
+        add_unoccupied_fill_fields(
+            cast(Any, sf), update_records, {"001X": {"Description": "Builds analytics tools."}}, {"001X": "example.com"}
+        )
+
+        assert ("Description" in update_records[0]) is filled
+
+
+class TestWriteAccountUpdates(SimpleTestCase):
+    def test_an_edit_made_while_an_earlier_batch_is_written_is_kept(self) -> None:
+        job_copy = {"Description": "Builds older tools.", DESCRIPTION_MIRROR_FIELD: "Builds older tools."}
+        accounts: list[dict[str, Any]] = [
+            {"Id": account_id, **dict.fromkeys(ACCOUNT_FILL_FIELDS), **job_copy, "Website": "https://example.com"}
+            for account_id in ("001FIRST", "001SECOND")
+        ]
+        sf = _FakeSalesforce(accounts)
+
+        def seller_edits_the_second_account(written_account_id: str) -> None:
+            if written_account_id == "001FIRST":
+                sf.accounts["001SECOND"]["Description"] = "Text that a seller wrote."
+
+        sf.on_write = seller_edits_the_second_account
+        new_text = "Builds analytics tools."
+        update_records = [{"Id": account["Id"], DESCRIPTION_MIRROR_FIELD: new_text} for account in accounts]
+        fill_fields = {account["Id"]: {"Description": new_text} for account in accounts}
+
+        with patch("ee.billing.salesforce_enrichment.enrichment.SALESFORCE_UPDATE_BATCH_SIZE", 1):
+            write_account_updates(cast(Any, sf), update_records, fill_fields, dict.fromkeys(fill_fields, "example.com"))
+
+        assert sf.accounts["001FIRST"]["Description"] == new_text
+        assert sf.accounts["001SECOND"]["Description"] == "Text that a seller wrote."
+        assert sf.read_account_ids == [["001FIRST"], ["001SECOND"]]
+
+
+class TestValuesMatch(SimpleTestCase):
     @parameterized.expand(
         [
             ("2025-07-29T12:00:00Z", "2025-07-29T12:00:00.000+0000", True, "ISO Z to Salesforce format"),

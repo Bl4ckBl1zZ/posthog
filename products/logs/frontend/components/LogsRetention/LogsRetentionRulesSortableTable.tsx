@@ -23,21 +23,19 @@ import { useEffect, useState } from 'react'
 import { IconPlus } from '@posthog/icons'
 import { LemonButton, LemonSwitch } from '@posthog/lemon-ui'
 
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { SortableDragIcon } from 'lib/lemon-ui/icons'
-import { urls } from 'scenes/urls'
 
 import { LogsRetentionRuleApi } from 'products/logs/frontend/generated/api.schemas'
 
+import { ruleEnabledToggleDisabledReason } from '../ruleEnabledToggleDisabledReason'
 import { logsRetentionSectionLogic } from './logsRetentionSectionLogic'
-
-/** Read the retention tier out of the rule's config JSON for display. */
-function retentionDaysLabel(rule: LogsRetentionRuleApi): string {
-    const days = (rule.config as Record<string, unknown> | undefined)?.retention_days
-    return typeof days === 'number' ? `${days} days` : '—'
-}
+import { QuillLogsRetentionRulesSortableTable } from './QuillLogsRetentionRulesSortableTable'
+import { retentionDaysLabel } from './retentionDaysLabel'
 
 interface SortableRowProps {
     row: LogsRetentionRuleApi
+    detailUrl: string
     orderIndex: number
     disabledReason: string | null
     ruleEnabledTogglePendingId: string | null
@@ -47,6 +45,7 @@ interface SortableRowProps {
 
 function SortableRow({
     row,
+    detailUrl,
     orderIndex,
     disabledReason,
     ruleEnabledTogglePendingId,
@@ -87,12 +86,7 @@ function SortableRow({
             </td>
             <td className="py-2 px-2 w-12 text-center text-muted text-sm font-medium align-middle">{orderIndex + 1}</td>
             <td className="py-2 px-2 min-w-0 align-middle">
-                <LemonButton
-                    size="small"
-                    type="tertiary"
-                    to={urls.logsRetentionDetail(row.id)}
-                    data-attr="logs-retention-rule-link"
-                >
+                <LemonButton size="small" type="tertiary" to={detailUrl} data-attr="logs-retention-rule-link">
                     <strong>{row.name}</strong>
                 </LemonButton>
             </td>
@@ -103,13 +97,11 @@ function SortableRow({
                 <LemonSwitch
                     checked={row.enabled ?? false}
                     onChange={(checked) => onSetRuleEnabled(row.id, checked)}
-                    disabledReason={
-                        ruleEnabledTogglePendingId === row.id
-                            ? 'Saving…'
-                            : saveRulesOrderPending
-                              ? 'Updating order…'
-                              : undefined
-                    }
+                    disabledReason={ruleEnabledToggleDisabledReason(
+                        row.id,
+                        ruleEnabledTogglePendingId,
+                        saveRulesOrderPending
+                    )}
                     data-attr="logs-retention-rule-enabled-switch"
                 />
             </td>
@@ -118,7 +110,7 @@ function SortableRow({
 }
 
 export function LogsRetentionRulesSortableTable(): JSX.Element {
-    const { rules, rulesLoading, saveRulesOrderPending, ruleEnabledTogglePendingId } =
+    const { product, rules, rulesLoading, saveRulesOrderPending, ruleEnabledTogglePendingId } =
         useValues(logsRetentionSectionLogic)
     const { loadRules, saveRulesOrder, setRuleEnabled } = useActions(logsRetentionSectionLogic)
 
@@ -137,6 +129,7 @@ export function LogsRetentionRulesSortableTable(): JSX.Element {
         }),
         useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
     )
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     const handleDragEnd = (event: DragEndEvent): void => {
         setIsDragging(false)
@@ -161,11 +154,30 @@ export function LogsRetentionRulesSortableTable(): JSX.Element {
               ? 'Add another rule to reorder'
               : null
 
+    if (todayRailNav) {
+        return (
+            <QuillLogsRetentionRulesSortableTable
+                product={product}
+                rules={localRules}
+                initialLoading={rulesLoading && rules.length === 0}
+                reloading={rulesLoading && rules.length > 0}
+                sensors={sensors}
+                dragDisabledReason={dragDisabledReason}
+                ruleEnabledTogglePendingId={ruleEnabledTogglePendingId}
+                saveRulesOrderPending={saveRulesOrderPending}
+                onDraggingChange={setIsDragging}
+                onDragEnd={handleDragEnd}
+                onSetRuleEnabled={setRuleEnabled}
+                onRefresh={loadRules}
+            />
+        )
+    }
+
     if (rulesLoading && rules.length === 0) {
         return (
             <div>
                 <div className="flex justify-end mb-2">
-                    <LemonButton type="primary" icon={<IconPlus />} to={urls.logsRetentionNew()}>
+                    <LemonButton type="primary" icon={<IconPlus />} to={product.urls.newRule()}>
                         New retention rule
                     </LemonButton>
                 </div>
@@ -177,7 +189,7 @@ export function LogsRetentionRulesSortableTable(): JSX.Element {
     return (
         <div>
             <div className="flex justify-end mb-2">
-                <LemonButton type="primary" icon={<IconPlus />} to={urls.logsRetentionNew()}>
+                <LemonButton type="primary" icon={<IconPlus />} to={product.urls.newRule()}>
                     New retention rule
                 </LemonButton>
             </div>
@@ -228,6 +240,7 @@ export function LogsRetentionRulesSortableTable(): JSX.Element {
                                         <SortableRow
                                             key={row.id}
                                             row={row}
+                                            detailUrl={product.urls.ruleDetail(row.id)}
                                             orderIndex={index}
                                             disabledReason={dragDisabledReason}
                                             ruleEnabledTogglePendingId={ruleEnabledTogglePendingId}

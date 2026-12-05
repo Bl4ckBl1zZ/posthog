@@ -1,5 +1,8 @@
 ---
 name: setting-up-warehouse-properties
+metadata:
+  audience: customer
+  feature_flag: customer-analytics-csp
 description: >
   Populate person or group properties from a data warehouse table or materialized view, so warehouse columns
   become properties usable in feature flags, cohorts, and insights. Use when the user wants to "sync my Postgres
@@ -102,7 +105,9 @@ Create the definition first, then the source:
    is ignored (it only drives how an account property renders, since profile properties are written as raw `$set` /
    `$group_set` values).
 2. `custom-property-sources-create` with the definition id, exactly one of `external_data_schema` or
-   `saved_query`, the whole `column_property_map`, and `key_column` set to the identifier from step 2.
+   `saved_query`, the whole `column_property_map`, and `key_column` set to the identifier from step 2. Person
+   sources may also set `missing_row_behavior: remove` when membership in the table should control whether the
+   mapped properties stay on a person. The default is `keep`, which preserves existing behavior.
 
 The mapping and the binding are **create-only**. To change which columns are mapped, delete the property and
 create it again — so it is worth getting the proposal right rather than iterating on a live mapping.
@@ -121,6 +126,7 @@ explains itself:
 | `changed`   | Every value already matches what was last sent; a re-run is expected to be quiet |
 | `existing`  | No row's identifier matched a person or group — usually the wrong key column     |
 | `produced`  | Nothing reached capture; check `skipped_missing_person`                          |
+| `removed`   | No previously matched person left the table on a complete read                   |
 
 A run that reads rows but shows `existing: 0` is the wrong-key-column case almost every time.
 
@@ -130,6 +136,9 @@ A run that reads rows but shows `existing: 0` is the wrong-key-column case almos
   update" is answered by the table's sync frequency.
 - A source that fails repeatedly is **disabled automatically** after five consecutive failures. Re-enabling it
   resets the streak and triggers a fresh backfill.
+- When that happens, the person who created the source gets a notification. If Customer analytics tasks are
+  available to them, PostHog also assigns them a task. The task reaches email only if they have turned the task
+  digest on.
 - "Sync now" runs the underlying table, which for a synced table is a real, billable warehouse sync, and for a
   materialized view is a materialization. It is not a cheap no-op — do not call it to "check" a mapping when
   `custom-property-sources-runs-list` answers the question for free.

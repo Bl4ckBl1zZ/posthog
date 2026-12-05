@@ -3,8 +3,10 @@ import { router } from 'kea-router'
 
 import { IconGear } from '@posthog/icons'
 
+import { FEATURE_FLAGS } from 'lib/constants'
 import { useOnMountEffect } from 'lib/hooks/useOnMountEffect'
 import { LemonSelect, LemonSelectOption } from 'lib/lemon-ui/LemonSelect'
+import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import { newInternalTab } from 'lib/utils/newInternalTab'
 import { urls } from 'scenes/urls'
 
@@ -12,11 +14,14 @@ import {
     ADD_DIRECT_CONNECTION_PREFIX,
     CONFIGURE_SOURCES,
     type ConnectionSelectOption,
+    type ConnectionSelectorConfig,
     POSTHOG_WAREHOUSE,
-    addHiddenSelectedConnectionOption,
+    getConnectionSelectOptions,
     connectionSelectorLogic,
     getConnectionSelectorValue,
-} from './connectionSelectorLogic'
+    isConnectionSelectorRestricted,
+} from 'products/data_warehouse/frontend/shared/logics/connectionSelectorLogic'
+
 import { sqlEditorLogic } from './sqlEditorLogic'
 
 const sourceIcon = (src: string): JSX.Element => (
@@ -25,25 +30,37 @@ const sourceIcon = (src: string): JSX.Element => (
 
 interface ConnectionSelectorProps {
     tabId: string
+    connectionSelectorConfig?: ConnectionSelectorConfig
 }
 
-export function ConnectionSelector({ tabId }: ConnectionSelectorProps): JSX.Element | null {
+export function ConnectionSelector({ tabId, connectionSelectorConfig }: ConnectionSelectorProps): JSX.Element | null {
     const logic = sqlEditorLogic({ tabId })
     const { sourceQuery, selectedConnectionId } = useValues(logic)
-    const { connectionOptions, connectionOptionsLoading, connectionSelectOptions } =
+    const { connectionOptions, connectionOptionsLoading, connectionOptionsLoadFailed, connectionSelectOptions } =
         useValues(connectionSelectorLogic())
     const { maybeLoadConnectionOptions } = useActions(connectionSelectorLogic())
-    const { setSourceQuery, syncUrlWithQuery } = useActions(logic)
+    const { setSourceQuery, syncUrlWithQuery, setExecutionTarget } = useActions(logic)
+    const { featureFlags } = useValues(featureFlagLogic)
+    const hostedTrinoEnabled = !!featureFlags[FEATURE_FLAGS.MANAGED_TRINO_QUERY]
+    const restricted = isConnectionSelectorRestricted(connectionSelectorConfig)
 
     useOnMountEffect(() => {
         maybeLoadConnectionOptions()
     })
-    const connectionSelectorValue = getConnectionSelectorValue(connectionOptionsLoading, selectedConnectionId)
-    const displayedConnectionSelectOptions = addHiddenSelectedConnectionOption(
+    const connectionSelectorValue =
+        sourceQuery.source.executionTarget === 'managed_trino'
+            ? 'managed_trino'
+            : getConnectionSelectorValue(
+                  connectionOptionsLoading || (restricted && connectionOptions === null),
+                  selectedConnectionId
+              )
+    const displayedConnectionSelectOptions = getConnectionSelectOptions(
         connectionSelectOptions,
         connectionOptions,
         connectionOptionsLoading,
-        selectedConnectionId
+        sourceQuery.source.executionTarget === 'managed_trino' ? 'managed_trino' : selectedConnectionId,
+        connectionSelectorConfig,
+        connectionOptionsLoadFailed
     )
     // Strip the legacy top-level connectionId so source.connectionId stays canonical.
     const { connectionId: _legacyConnectionId, ...sourceQueryWithoutLegacyConnectionId } =
@@ -53,6 +70,7 @@ export function ConnectionSelector({ tabId }: ConnectionSelectorProps): JSX.Elem
 
     return (
         <LemonSelect
+            data-attr="sql-editor-connection-selector"
             size="small"
             fullWidth
             // min-w-0 lets the flex item shrink past the label's min-content width, and
@@ -61,12 +79,36 @@ export function ConnectionSelector({ tabId }: ConnectionSelectorProps): JSX.Elem
             className="flex-1 min-w-0"
             truncateText={{ maxWidthClass: 'max-w-full' }}
             value={connectionSelectorValue}
+            menu={{
+                className: restricted ? 'ph-no-capture' : undefined,
+                onVisibilityChange: (visible) => visible && maybeLoadConnectionOptions(),
+            }}
+            status={
+                displayedConnectionSelectOptions.some((group) =>
+                    group.options.some((option) => option.value === connectionSelectorValue && option.disabledReason)
+                )
+                    ? 'danger'
+                    : undefined
+            }
             onChange={(nextValue) => {
+                if (
+                    restricted &&
+                    !displayedConnectionSelectOptions.some((group) =>
+                        group.options.some((option) => option.value === nextValue && !option.disabled)
+                    )
+                ) {
+                    return
+                }
+                if (nextValue === 'managed_trino') {
+                    setExecutionTarget('managed_trino')
+                    return
+                }
                 if (!nextValue || nextValue === POSTHOG_WAREHOUSE) {
                     setSourceQuery({
                         ...sourceQueryWithoutLegacyConnectionId,
                         source: {
                             ...sourceQuery.source,
+                            executionTarget: undefined,
                             connectionId: undefined,
                             sendRawQuery: undefined,
                         },
@@ -92,6 +134,7 @@ export function ConnectionSelector({ tabId }: ConnectionSelectorProps): JSX.Elem
                     ...sourceQueryWithoutLegacyConnectionId,
                     source: {
                         ...sourceQuery.source,
+                        executionTarget: undefined,
                         connectionId: nextValue,
                         sendRawQuery: undefined,
                     },
@@ -99,7 +142,27 @@ export function ConnectionSelector({ tabId }: ConnectionSelectorProps): JSX.Elem
                 syncUrlWithQuery()
             }}
             options={displayedConnectionSelectOptions.map((group) => ({
-                options: group.options.map(toLemonSelectOption),
+                options: group.options.flatMap((option) => {
+                    const connectionOption = toLemonSelectOption(option)
+                    if (
+                        option.value === POSTHOG_WAREHOUSE &&
+                        !restricted &&
+                        (hostedTrinoEnabled || sourceQuery.source.executionTarget === 'managed_trino')
+                    ) {
+                        return [
+                            connectionOption,
+                            {
+                                label: 'PostHog (Trino)',
+                                value: 'managed_trino',
+                                icon: connectionOption.icon,
+                                disabledReason: hostedTrinoEnabled
+                                    ? undefined
+                                    : 'PostHog (Trino) queries are not enabled for this organization',
+                            },
+                        ]
+                    }
+                    return [connectionOption]
+                }),
             }))}
         />
     )
@@ -117,6 +180,7 @@ function toLemonSelectOption(option: ConnectionSelectOption): LemonSelectOption<
         label: option.label,
         icon,
         hidden: option.hidden,
+        disabledReason: option.disabledReason ?? (option.disabled ? 'Loading connections' : undefined),
         sideAction: option.managementUrl
             ? {
                   onClick: () => newInternalTab(option.managementUrl),

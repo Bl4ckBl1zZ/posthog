@@ -23,10 +23,11 @@ _TAG_RE = re.compile(r"</?[a-zA-Z_][^>]*>")
 _LLM_MARKER_RE = re.compile(
     r"</?\s*(?:"
     r"system|user|assistant|human|insight_data|user_context|subscription_title|core_memory"
-    # AI subscription synthesis prompt framing tags — sanitize so a crafted event name
-    # or prompt can't escape the `<user_prompt>` / `<project_context>` / `<plan_intent>` /
-    # `<query_results>` envelope and inject instruction-shaped content into the LLM context.
-    r"|user_prompt|project_context|plan_intent|query_results"
+    # AI subscription prompt framing tags. Strip them so that a crafted event name or prompt can't
+    # escape the `<user_prompt>` / `<event_names>` / `<project_context>` / `<plan_intent>` /
+    # `<query_results>` / `<coverage>` / `<items_to_fix>` envelope and inject instruction-shaped
+    # content into the LLM context.
+    r"|user_prompt|event_names|project_context|plan_intent|query_results|coverage|items_to_fix"
     r")\b[^>]*>?",
     re.IGNORECASE,
 )
@@ -52,7 +53,7 @@ def _is_invisible(c: str) -> bool:
     return c in _EXTRA_INVISIBLES
 
 
-def _strip_invisible(value: str) -> str:
+def strip_invisible(value: str) -> str:
     return "".join(c for c in value if not _is_invisible(c))
 
 
@@ -62,17 +63,24 @@ def sanitize_user_text(
     *,
     none_placeholder: str = "",
     truncate_marker: str = "",
+    preserve_newlines: bool = False,
+    strip_tags: bool = True,
 ) -> str:
     if not value:
         return none_placeholder
-    cleaned = _strip_invisible(value)
+    cleaned = strip_invisible(value)
     previous = ""
     while previous != cleaned:
         previous = cleaned
         cleaned = _LLM_MARKER_RE.sub("", cleaned)
-        cleaned = _TAG_RE.sub("", cleaned)
-    cleaned = _NEWLINE_RE.sub(" ", cleaned)
-    cleaned = _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
+        if strip_tags:
+            cleaned = _TAG_RE.sub("", cleaned)
+    if preserve_newlines:
+        cleaned = cleaned.replace("\r\n", "\n").replace("\r", "\n").replace("\u2028", "\n").replace("\u2029", "\n")
+        cleaned = "\n".join(_WHITESPACE_RUN_RE.sub(" ", line).strip() for line in cleaned.split("\n")).strip()
+    else:
+        cleaned = _NEWLINE_RE.sub(" ", cleaned)
+        cleaned = _WHITESPACE_RUN_RE.sub(" ", cleaned).strip()
     if not cleaned:
         return none_placeholder
     if len(cleaned) > max_len:
@@ -97,7 +105,7 @@ def strip_llm_framing_markers(value: str | None, max_len: int) -> str:
     short single-line values (names, labels) but destructive to a formatted block like a table."""
     if not value:
         return ""
-    cleaned = _strip_invisible(value)
+    cleaned = strip_invisible(value)
     previous = ""
     while previous != cleaned:
         previous = cleaned
