@@ -35,7 +35,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                runner: [ubuntu-24.04, ubuntu-24.04]
+                runner: [ubuntu-24.04]
         steps:
             # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
             - uses: actions/checkout@v6.1.0

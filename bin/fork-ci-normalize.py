@@ -41,10 +41,35 @@ def target_files() -> list[Path]:
     return workflows + actions
 
 
+INLINE_LIST = re.compile(r"^(?P<head>[^#\n]*?\[)(?P<items>[^\]\n]*)(?P<tail>\].*)$")
+
+
 def rewrite_runners(text: str, rules: list[dict[str, str]]) -> str:
-    for rule in rules:
-        text = re.sub(rule["match"], rule["replace"], text)
-    return text
+    lines = text.split("\n")
+    for index, line in enumerate(lines):
+        updated = line
+        for rule in rules:
+            updated = re.sub(rule["match"], rule["replace"], updated)
+        if updated != line:
+            updated = dedupe_inline_list(updated)
+        lines[index] = updated
+    return "\n".join(lines)
+
+
+def dedupe_inline_list(line: str) -> str:
+    """Drop repeats from an inline list such as `runner: [a, b]`.
+
+    Two upstream runner labels can map to the same GitHub-hosted runner, and actionlint rejects a
+    matrix that lists one value twice.
+    """
+    match = INLINE_LIST.match(line)
+    if match is None:
+        return line
+    items = [item.strip() for item in match.group("items").split(",")]
+    unique = list(dict.fromkeys(items))
+    if len(unique) == len(items):
+        return line
+    return f"{match.group('head')}{', '.join(unique)}{match.group('tail')}"
 
 
 def rewrite_actions(text: str, rules: list[dict[str, Any]]) -> str:
