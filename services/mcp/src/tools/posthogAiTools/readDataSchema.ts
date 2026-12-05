@@ -13,13 +13,14 @@ export const readDataSchemaHandler: ToolBase<typeof schema, string>['handler'] =
     context: Context,
     params: Params
 ) => {
-    const result = await invokeMcpTool(context, 'read_taxonomy', {
-        query: params.query,
-    })
-
-    if (!result.success) {
-        throw new Error(result.content)
-    }
+    const result = await invokeMcpTool(
+        context,
+        'read_taxonomy',
+        {
+            query: params.query,
+        },
+        { idempotent: true }
+    )
 
     return result.content
 }

@@ -8,9 +8,10 @@ import { IconExternal, IconTrash, IconX } from '@posthog/icons'
 import { LemonBanner, LemonButton, LemonMenu, LemonSkeleton } from '@posthog/lemon-ui'
 
 import api from 'lib/api'
+import { useIntegrationManagementRestriction } from 'lib/integrations/integrationPermissions'
 import { integrationsLogic } from 'lib/integrations/integrationsLogic'
 import { IntegrationView } from 'lib/integrations/IntegrationView'
-import { getIntegrationNameFromKind } from 'lib/integrations/utils'
+import { getIntegrationNameFromKind, integrationDisconnectBlockedReason } from 'lib/integrations/utils'
 import { eventUsageLogic } from 'lib/utils/eventUsageLogic'
 import { urls } from 'scenes/urls'
 
@@ -41,6 +42,11 @@ export function IntegrationChoice({
     const { newGoogleCloudKey, openNewIntegrationModal, closeNewIntegrationModal, deleteIntegration } =
         useActions(integrationsLogic)
     const { reportIntegrationConnectClicked } = useActions(eventUsageLogic)
+    // A project member can create an integration, but only a project admin can overwrite one. An
+    // OAuth connect upserts on the provider account id, so a member who picks an account that is
+    // already connected goes through the provider's whole flow and then gets a 403 at the callback.
+    // Setup-modal kinds report the same error inside the modal, so they stay open to members.
+    const integrationManagementRestriction = useIntegrationManagementRestriction()
     const kind = integration
 
     // Identifies this specific picker. Several IntegrationChoice pickers can share a kind (a
@@ -123,6 +129,7 @@ export function IntegrationChoice({
                 label: integrationsOfKind?.length
                     ? `Connect to a different integration for ${kindName}`
                     : `Connect to ${kindName}`,
+                disabledReason: integrationManagementRestriction ?? undefined,
             }
 
     const button = (
@@ -168,6 +175,7 @@ export function IntegrationChoice({
                                       deleteIntegration(integrationKind.id)
                                   },
                                   label: 'Disconnect integration',
+                                  disabledReason: integrationDisconnectBlockedReason(integrationKind),
                                   status: 'danger' as const,
                                   sideIcon: <IconTrash />,
                               }
@@ -187,12 +195,12 @@ export function IntegrationChoice({
     return (
         <>
             {integrationKind ? (
-                <IntegrationView schema={schema} integration={integrationKind} suffix={button} />
+                <IntegrationView schema={schema} integration={integrationKind} suffix={button} hideWebhookReconnect />
             ) : valueIsMissing ? (
                 <div className="flex flex-col gap-2">
                     <LemonBanner type="warning">
-                        The previously selected {kindName} connection (ID: {value}) is no longer available. Pick a
-                        different connection or clear the selection — this connection will fail at runtime otherwise.
+                        The previously selected {kindName} connection (ID: {value}) is no longer available, so this will
+                        fail when it runs. Pick a different connection or clear the selection.
                     </LemonBanner>
                     {button}
                 </div>

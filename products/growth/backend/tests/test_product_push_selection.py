@@ -8,11 +8,13 @@ from parameterized import parameterized
 
 from posthog.models.product_intent.product_intent import ProductIntent
 from posthog.models.project import Project
+from posthog.models.user import ROLE_CHOICES
 from posthog.products import Products
 from posthog.schema_enums import ProductItemCategory
 
 from products.growth.backend.models import ProductPushCampaign
 from products.growth.backend.product_push.cadence import SKIP_RETRY_DAYS
+from products.growth.backend.product_push.role_affinity import ROLE_PRODUCT_AFFINITIES
 from products.growth.backend.product_push.selection import (
     BLESSED_PRODUCT_ORDER,
     FALLBACK_PRODUCT_ORDER,
@@ -55,14 +57,14 @@ class TestSelectNextProduct(BaseTest):
 
     def test_any_intent_excludes_product_without_activation_criterion(self) -> None:
         # web_analytics has no activation criterion — a bare intent row is the usage signal. With
-        # both top products excluded, the walk lands on the next blessed entry (self_driving).
+        # both top products excluded, the walk lands on the next blessed entry (session_replay).
         ProductIntent.objects.create(team=self.team, product_type="product_analytics", activated_at=NOW)
         ProductIntent.objects.create(team=self.team, product_type="web_analytics")
 
         selection = select_next_product(self.organization, NOW)
 
         assert selection is not None
-        assert selection.product_key == "self_driving"
+        assert selection.product_key == "session_replay"
 
     @parameterized.expand(
         [
@@ -163,7 +165,6 @@ class TestSelectNextProduct(BaseTest):
 
         ProductIntent.objects.create(team=self.team, product_type="product_analytics", activated_at=NOW)
         ProductIntent.objects.create(team=self.team, product_type="web_analytics")
-        self._campaign("self_driving", ProductPushCampaign.Status.ADOPTED, ended_at=NOW - timedelta(days=200))
         self._campaign("session_replay", ProductPushCampaign.Status.ADOPTED, ended_at=NOW - timedelta(days=200))
 
         selection = select_next_product(self.organization, NOW)
@@ -196,3 +197,20 @@ class TestPushProductConfig(SimpleTestCase):
             assert path is not None, f"{product_key} has no PUSH_PRODUCT_PATHS entry"
             assert path in catalog, f"{product_key} maps to {path!r}, which is not in the product catalog"
             assert catalog[path] != ProductItemCategory.UNRELEASED, f"{product_key} maps to unreleased {path!r}"
+
+    def test_role_affinities_name_real_roles_and_pushable_products(self) -> None:
+        roles = dict(ROLE_CHOICES)
+        pool = set(FALLBACK_PRODUCT_ORDER)
+        for role, product_keys in ROLE_PRODUCT_AFFINITIES.items():
+            assert role in roles, f"{role!r} is not one of the signup roles"
+            for product_key in product_keys:
+                assert product_key in pool, f"{role!r} favors {product_key}, which is not in FALLBACK_PRODUCT_ORDER"
+
+    def test_a_product_sits_in_one_pool_only(self) -> None:
+        # Self-driving and Inbox are one surface, and the blessed walk excludes what it picks.
+        assert set(BLESSED_PRODUCT_ORDER).isdisjoint(FALLBACK_PRODUCT_ORDER)
+
+    def test_every_fallback_product_is_favored_by_some_role(self) -> None:
+        # A product no role favors is stuck at the base weight, losing every weighted rotation.
+        favored = {product_key for product_keys in ROLE_PRODUCT_AFFINITIES.values() for product_key in product_keys}
+        assert set(FALLBACK_PRODUCT_ORDER) == favored

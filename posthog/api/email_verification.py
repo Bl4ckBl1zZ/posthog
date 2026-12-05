@@ -1,8 +1,9 @@
 import time
 
 import structlog
-from rest_framework import exceptions
+from rest_framework import exceptions, status
 
+from posthog.email import EmailRecipientUndeliverableError, is_email_available
 from posthog.exceptions_capture import capture_exception
 from posthog.helpers.two_factor_session import (
     CODE_MAX_ATTEMPTS,
@@ -10,7 +11,7 @@ from posthog.helpers.two_factor_session import (
     code_based_verification_token_generator,
 )
 from posthog.models.user import User
-from posthog.ph_client import feature_enabled_or_false
+from posthog.ph_client import get_feature_flag_or_none
 from posthog.redis import get_client
 from posthog.tasks.email import send_email_verification_code
 
@@ -22,14 +23,37 @@ EMAIL_CODE_STATE_REDIS_KEY_PREFIX = "email_verification_code_state"
 EMAIL_CODE_ATTEMPTS_REDIS_KEY_PREFIX = "email_verification_code_attempts"
 
 
-def is_email_verification_disabled(user: User) -> bool:
-    # using disabled here so that the default state (if no flag exists) is that verification defaults to ON.
-    return user.organization is not None and feature_enabled_or_false(
-        VERIFICATION_DISABLED_FLAG,
-        str(user.organization.id),
-        groups={"organization": str(user.organization.id)},
-        group_properties={"organization": {"id": str(user.organization.id)}},
+class EmailVerificationCodeUndeliverable(exceptions.APIException):
+    status_code = status.HTTP_400_BAD_REQUEST
+    default_detail = (
+        "We can't send email to this address, so we can't send you a verification code. "
+        "Use a different email address or contact support."
     )
+    default_code = "email_verification_code_undeliverable"
+
+
+def is_email_verification_disabled(user: User) -> bool:
+    # Never raises: a missing flag or a flag failure both read as verification ON, and the
+    # gateway credential projection calls this from cache writes and background tasks.
+    return user.organization is not None and (
+        get_feature_flag_or_none(
+            VERIFICATION_DISABLED_FLAG,
+            str(user.organization.id),
+            groups={"organization": str(user.organization.id)},
+            group_properties={"organization": {"id": str(user.organization.id)}},
+        )
+        is True
+    )
+
+
+def email_verification_pending(user: User) -> bool:
+    """Whether this instance still requires the user to verify their email.
+
+    Mirrors the login gate: a null state is an account from before verification
+    existed, and an instance without email or an organization with verification
+    switched off cannot ask for one.
+    """
+    return user.is_email_verified is False and is_email_available() and not is_email_verification_disabled(user)
 
 
 class EmailVerificationCodeVerifier:
@@ -79,6 +103,11 @@ class EmailVerificationCodeVerifier:
             # Write the state before the send, so a delivered code can always verify.
             get_client().set(self._state_key(user.pk), f"{issued_at}:{target or ''}", ex=CODE_TTL_SECONDS)
             send_email_verification_code(user.pk, code, target)
+        except EmailRecipientUndeliverableError:
+            # The provider refused the address, for example after a hard bounce. Retrying cannot
+            # deliver the code, so the user needs to know now instead of waiting for an email.
+            logger.info("Email verification code refused as undeliverable", user_id=user.pk)
+            raise EmailVerificationCodeUndeliverable()
         except Exception as e:
             logger.exception("Email verification code send failed", user_id=user.pk, error=str(e))
             capture_exception(Exception(f"Email verification code send failed: {e}"))

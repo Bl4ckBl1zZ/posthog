@@ -42,6 +42,17 @@ export const ReminderStatusEnumApi = {
 } as const
 
 /**
+ * * `human` - Human
+ * * `service_account` - Service account
+ */
+export type UserTypeEnumApi = (typeof UserTypeEnumApi)[keyof typeof UserTypeEnumApi]
+
+export const UserTypeEnumApi = {
+    Human: 'human',
+    ServiceAccount: 'service_account',
+} as const
+
+/**
  * * `engineering` - Engineering
  * * `data` - Data
  * * `product` - Product Management
@@ -79,6 +90,11 @@ export interface UserBasicApi {
      * @nullable
      */
     distinct_id?: string | null
+    /** Whether this user is a human or a service account.
+     *
+     * * `human` - Human
+     * * `service_account` - Service account */
+    readonly type: UserTypeEnumApi
     /** @maxLength 150 */
     first_name?: string
     /** @maxLength 150 */
@@ -153,6 +169,7 @@ export interface ReminderApi {
     /** @nullable */
     readonly last_fired_at: string | null
     readonly status: ReminderStatusEnumApi
+    deleted?: boolean
     readonly created_by: UserBasicApi
     readonly created_at: string
     /** @nullable */
@@ -229,6 +246,7 @@ export interface PatchedReminderApi {
     /** @nullable */
     readonly last_fired_at?: string | null
     readonly status?: ReminderStatusEnumApi
+    deleted?: boolean
     readonly created_by?: UserBasicApi
     readonly created_at?: string
     /** @nullable */

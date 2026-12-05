@@ -24,7 +24,7 @@ import {
 } from './editorTypes'
 import { MemoizedNotebookComponentShell } from './NotebookComponentShell'
 import { NotebookMermaidBlock } from './NotebookMermaidBlock'
-import { NotebookBlockNode, NotebookComponentRegistry, NotebookMode } from './types'
+import { NotebookBlockNode, NotebookComponentBlockNode, NotebookComponentRegistry, NotebookMode } from './types'
 
 export function renderNode({
     node,
@@ -45,6 +45,9 @@ export function renderNode({
     setListItemRef,
     setTableCellRef,
     updateNode,
+    onBtw,
+    askAIDisabledReason,
+    copyNode,
     replaceNodeWithNodes,
     deleteNode,
     deleteNodeAndFocusAdjacent,
@@ -95,6 +98,9 @@ export function renderNode({
     setListItemRef: (itemIndex: number, itemId: string | undefined, element: HTMLElement | null) => void
     setTableCellRef: (position: TableCellPosition, element: HTMLElement | null) => void
     updateNode: (nodeId: string, updater: (node: NotebookBlockNode) => NotebookBlockNode | null) => void
+    onBtw?: () => void
+    askAIDisabledReason?: string
+    copyNode?: (node: NotebookComponentBlockNode) => void
     replaceNodeWithNodes: (nodeId: string, replacementNodes: NotebookBlockNode[]) => void
     deleteNode: () => void
     deleteNodeAndFocusAdjacent: () => void
@@ -195,6 +201,9 @@ export function renderNode({
                 rememberComponentPanels={rememberComponentPanels}
                 setBlockRef={setBlockRef}
                 updateNode={updateNode}
+                onBtw={onBtw}
+                askAIDisabledReason={askAIDisabledReason}
+                copyNode={copyNode}
                 deleteNode={deleteNode}
                 deleteSelectedNotebookBlocks={deleteSelectedNotebookBlocks}
                 insertParagraphAfterNode={insertParagraphAfterNode}
@@ -226,6 +235,7 @@ export function renderNode({
                 setBlockRef={setBlockRef}
                 setTableCellRef={setTableCellRef}
                 updateNode={updateNode}
+                deleteNode={deleteNodeAndFocusAdjacent}
                 handleSelectionChange={handleSelectionChange}
                 startTextSelectionPointer={startTextSelectionPointer}
                 restoreSelectionRef={restoreSelectionRef}

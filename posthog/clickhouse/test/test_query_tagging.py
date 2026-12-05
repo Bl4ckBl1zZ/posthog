@@ -2,14 +2,23 @@ import json
 import uuid
 import asyncio
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from posthog.test.base import BaseTest, ClickhouseTestMixin
+from unittest.mock import patch
+
+from django.test import SimpleTestCase
+from django.utils import timezone
 
 from parameterized import parameterized
 from pydantic import ValidationError
 
+from posthog.hogql.cost.fingerprint import fingerprint_query
+from posthog.hogql.cost.read_signature import read_signature
+from posthog.hogql.parser import parse_select
 from posthog.hogql.query import execute_hogql_query
+from posthog.hogql.team_first_prewhere import _events_last_year_cache
 
 from posthog.clickhouse.client import sync_execute
 from posthog.clickhouse.query_tagging import (
@@ -29,12 +38,14 @@ from posthog.clickhouse.query_tagging import (
     get_query_tag_value,
     get_query_tags,
     is_api_key_access_method,
+    is_known_product_tag,
     reset_query_tags,
     tag_contains_user_hogql,
     tag_queries,
     tags_context,
     update_tags,
 )
+from posthog.models.team.team_event_volume import TeamEventVolume
 
 
 def test_create_base_tags():
@@ -95,10 +106,11 @@ def test_set_get():
     assert get_query_tag_value("product") == "api"
 
 
-def test_failure_on_incorrect_type():
+@pytest.mark.parametrize("tags", [{"team_id": "jeden"}, {"ch_user": "alerts_platform_insights"}])
+def test_failure_on_incorrect_type(tags):
     reset_query_tags()
     with pytest.raises(ValidationError):
-        tag_queries(team_id="jeden")
+        tag_queries(**tags)
     assert get_query_tags() == create_base_tags()
 
 
@@ -188,14 +200,14 @@ async def test_async_tasks_have_isolated_tags():
 
     async def task_a():
         # Task A sets its tags first
-        tag_queries(team_id=100, user_id=1)
+        tag_queries(team_id=100, user_id=1, is_scout_experiment=True)
         task_a_set_tags.set()
 
         # Wait for Task B to set its tags
         await task_b_set_tags.wait()
 
         tags = get_query_tags()
-        results["task_a"] = {"team_id": tags.team_id, "user_id": tags.user_id}
+        results["task_a"] = {"team_id": tags.team_id, "user_id": tags.user_id, "private": tags.is_scout_experiment}
 
     async def task_b():
         # Wait for Task A to set its tags first
@@ -206,7 +218,7 @@ async def test_async_tasks_have_isolated_tags():
         task_b_set_tags.set()
 
         tags = get_query_tags()
-        results["task_b"] = {"team_id": tags.team_id, "user_id": tags.user_id}
+        results["task_b"] = {"team_id": tags.team_id, "user_id": tags.user_id, "private": tags.is_scout_experiment}
 
     task_a_handle = asyncio.create_task(task_a())
     task_b_handle = asyncio.create_task(task_b())
@@ -217,9 +229,11 @@ async def test_async_tasks_have_isolated_tags():
     # Each task should see its own values, not contaminated by the other
     assert results["task_a"]["team_id"] == 100
     assert results["task_a"]["user_id"] == 1
+    assert results["task_a"]["private"] is True
 
     assert results["task_b"]["team_id"] == 200
     assert results["task_b"]["user_id"] == 2
+    assert results["task_b"]["private"] is None
 
 
 @pytest.mark.asyncio
@@ -326,6 +340,13 @@ def test_get_caller_source_returns_this_file():
     assert source_line is not None
 
 
+def test_get_caller_source_names_the_caller_of_execute_hogql_query():
+    with patch("posthog.hogql_service.execute.HogQLQueryExecutor") as executor:
+        executor.return_value.execute.side_effect = get_caller_source
+        source: Any = execute_hogql_query("select 1", team=None)
+    assert source[0] == "posthog/clickhouse/test/test_query_tagging.py"
+
+
 def test_get_caller_source_skips_infrastructure():
     for prefix in _SOURCE_SKIP_PREFIXES:
         assert prefix.startswith(_PROJECT_ROOT_PREFIX)
@@ -425,6 +446,49 @@ class TestQueryTaggingSourceInQueryLog(BaseTest, ClickhouseTestMixin):
 
         assert comment["source_file"] == "posthog/clickhouse/test/test_query_tagging.py"
         assert comment["source_line"] > 0
+
+    @parameterized.expand([("computed", False), ("signature_fails", True)])
+    def test_execute_hogql_query_populates_plan_fingerprint_and_read_signature(
+        self, _name: str, signature_fails: bool
+    ) -> None:
+        marker = str(uuid.uuid4())
+        # An explicit LIMIT keeps the executor from adding its default one, so both sides hash the same shape.
+        sql = f"SELECT count() FROM events WHERE event = '{marker}' LIMIT 100"  # noqa: S608
+        reset_query_tags()
+        tag_queries(kind="request", id="test")
+        with patch(
+            "posthog.hogql.query.read_signature",
+            side_effect=RuntimeError("unexpected AST") if signature_fails else read_signature,
+        ):
+            response = execute_hogql_query(sql, team=self.team, query_type="HogQLQuery")
+
+        comment = self._get_log_comment(marker)
+
+        assert response.results == [(0,)]
+        assert comment["plan_fingerprint"] == fingerprint_query(parse_select(sql))
+        if signature_fails:
+            assert not comment.get("read_signature")
+        else:
+            assert comment["read_signature"] == read_signature(parse_select(sql))
+
+    @parameterized.expand([("small_team", True), ("team_without_a_volume_row", False)])
+    def test_execute_hogql_query_tags_the_team_first_prewhere_setting(self, _name: str, expected: bool) -> None:
+        _events_last_year_cache.clear()
+        if expected:
+            TeamEventVolume.objects.unscoped().create(team=self.team, events_last_year=1, computed_at=timezone.now())
+        marker = str(uuid.uuid4())
+        reset_query_tags()
+        tag_queries(kind="request", id="test")
+        response = execute_hogql_query(
+            f"SELECT count() FROM events WHERE event = '{marker}'",  # noqa: S608
+            team=self.team,
+            query_type="HogQLQuery",
+        )
+
+        assert response.results == [(0,)]
+        assert response.clickhouse is not None
+        assert ("move_primary_key_columns_to_end_of_prewhere=0" in response.clickhouse) is expected
+        assert self._get_log_comment(marker)["modifiers"].get("teamFirstPrewhere") is (True if expected else None)
 
     @parameterized.expand([("approved", True), ("not_approved", False)])
     def test_sync_execute_preserves_ai_data_processing_approved_tag(self, _name, approved):
@@ -562,7 +626,7 @@ class TestQueryTaggingSourceInQueryLog(BaseTest, ClickhouseTestMixin):
         assert comment["product"] == Product.ERROR_TRACKING.value
 
 
-class TestAddFallbackQueryTags(BaseTest):
+class TestAddFallbackQueryTags(SimpleTestCase):
     def test_does_not_override_set_product(self):
         tags = QueryTags(product=Product.LOGS, feature=Feature.QUERY, scene="Cohort", query_type="TrendsQuery")
         add_fallback_query_tags(tags)
@@ -590,10 +654,24 @@ class TestAddFallbackQueryTags(BaseTest):
         assert tags.product == Product.PRODUCT_ANALYTICS
         assert tags.feature is None
 
-    def test_missing_capabilities_kind_attributes_to_mcp_analytics(self):
-        tags = QueryTags(query_type="MCPMissingCapabilitiesQuery")
+    @parameterized.expand(
+        [
+            ("MCPDashboardQuery",),
+            ("MCPMissingCapabilitiesQuery",),
+            ("MCPModelBreakdownQuery",),
+            ("MCPProtocolVersionBreakdownQuery",),
+        ]
+    )
+    def test_mcp_analytics_kind_attributes_to_mcp_analytics(self, query_type: str) -> None:
+        tags = QueryTags(query_type=query_type)
         add_fallback_query_tags(tags)
         assert tags.product == Product.MCP_ANALYTICS
+
+    @parameterized.expand([("BookActivityMatrixQuery",), ("BookActivityPeopleQuery",), ("BookActivityFirstsQuery",)])
+    def test_book_activity_kind_attributes_to_customer_analytics(self, query_type: str) -> None:
+        tags = QueryTags(query_type=query_type)
+        add_fallback_query_tags(tags)
+        assert tags.product == Product.CUSTOMER_ANALYTICS
 
     def test_mcp_source_fills_product_only(self):
         tags = QueryTags(source="mcp")
@@ -803,7 +881,6 @@ class TestAddFallbackQueryTags(BaseTest):
         # (see sync_execute); user-facing auth stays online.
         (AccessMethod.PERSONAL_API_KEY, True),
         (AccessMethod.PROJECT_SECRET_API_KEY, True),
-        (AccessMethod.TEAM_SECRET_TOKEN, True),
         (AccessMethod.OAUTH, False),
         (AccessMethod.SHARING_TOKEN, False),
         (AccessMethod.ID_JAG, False),
@@ -813,3 +890,15 @@ class TestAddFallbackQueryTags(BaseTest):
 )
 def test_is_api_key_access_method(access_method, expected):
     assert is_api_key_access_method(access_method) is expected
+
+
+@parameterized.expand(
+    [
+        ("product_enum", Product.LLM_ANALYTICS.value, True),
+        ("product_key_enum", "session_replay", True),
+        ("unknown", "ai_gateway", False),
+        ("empty", "", False),
+    ]
+)
+def test_is_known_product_tag(_name, value, expected):
+    assert is_known_product_tag(value) is expected

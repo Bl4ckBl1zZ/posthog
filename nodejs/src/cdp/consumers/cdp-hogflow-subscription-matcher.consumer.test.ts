@@ -1,13 +1,21 @@
 import '../../../tests/helpers/mocks/consumer.mock'
 
 import { HogFlow } from '~/cdp/schema/hogflow'
+import { KAFKA_CDP_INTERNAL_EVENTS, KAFKA_EVENTS_JSON } from '~/common/config/kafka-topics'
+import { createKafkaConsumer } from '~/common/kafka/consumer'
+import { DependencyUnavailableError } from '~/common/utils/db/error'
 import { parseJSON } from '~/common/utils/json-parse'
 import { logger } from '~/common/utils/logger'
 import * as posthogUtils from '~/common/utils/posthog'
 
+import { createSweepFloorRecord } from '../_tests/fixtures'
 import { HogFunctionInvocationGlobals } from '../types'
 import * as hogExec from '../utils/hog-exec'
-import { CdpHogflowSubscriptionMatcherConsumer } from './cdp-hogflow-subscription-matcher.consumer'
+import {
+    CdpHogflowSubscriptionMatcherConsumer,
+    counterHogflowMatcherEventSkipped,
+} from './cdp-hogflow-subscription-matcher.consumer'
+import { counterParseError } from './metrics'
 
 jest.mock('./cdp-base.consumer', () => {
     return {
@@ -19,7 +27,7 @@ jest.mock('./cdp-base.consumer', () => {
 })
 
 jest.mock('pg', () => {
-    const Pool = jest.fn()
+    const Pool = jest.fn(() => ({ on: jest.fn() }))
     return { Pool }
 })
 
@@ -32,6 +40,7 @@ type MockRow = {
     distinct_id: string | null
     person_id: string | null
     state?: Buffer | null
+    scheduled?: string
 }
 
 const eventBytecode = (eventName: string): any[] => ['_H', 1, 32, eventName, 32, 'event', 1, 1, 11]
@@ -121,20 +130,69 @@ class MatcherUnderTest extends CdpHogflowSubscriptionMatcherConsumer {
     public watcherRows: MockRow[] = []
     // null = every requested row is claimed; an array narrows it to those ids.
     public claimedWatcherIds: string[] | null = null
+    // workflows_hogflowconversiongoal rows, as the main database returns them.
+    public goalRows: {
+        id: string
+        team_id: number
+        hog_flow_id: string
+        goal: any
+        event_names: string[] | null
+        last_live_at: Date
+    }[] = []
+    public goalsReadGate: Promise<void> | null = null
+    public goalsReadQueued = false
+    public failGoalsRead = false
     public wakeRows: MockRow[] = []
     public moveRows: MockRow[] = []
+    public resumeRows: { id: string; status: string; state?: Buffer | null }[] = []
     public updateRowCount = 0
+    public pubSubHandlers: Record<string, (message: any) => void>
 
-    constructor() {
+    constructor(config: Record<string, unknown> = {}) {
+        const pubSubHandlers: Record<string, (message: any) => void> = {}
         // Non-empty URL satisfies the constructor's fail-fast guard; the real Pool (mocked
         // via jest.mock('pg')) is immediately replaced below with a fixture-dispatching fake.
-        super({ CYCLOTRON_NODE_DATABASE_URL: 'postgres://test' } as any, {} as any)
+        super(
+            {
+                CYCLOTRON_NODE_DATABASE_URL: 'postgres://test',
+                ...config,
+            } as any,
+            {
+                pubSub: {
+                    on: (channel: string, handler: (message: any) => void) => (pubSubHandlers[channel] = handler),
+                },
+                postgres: {
+                    query: jest.fn(
+                        async (_target: unknown, config: { text: string; query_timeout?: number }, params: any[]) => {
+                            this.calls.push({ sql: config.text, params })
+                            // As pg does: a query past its timeout rejects, and one queued for a connection has no timeout yet.
+                            await Promise.race([
+                                this.goalsReadGate,
+                                new Promise((_, reject) => {
+                                    if (this.goalsReadGate && config.query_timeout && !this.goalsReadQueued) {
+                                        setTimeout(() => reject(new Error('Query read timeout')), config.query_timeout)
+                                    }
+                                }),
+                            ])
+                            if (this.failGoalsRead) {
+                                throw new Error('goals read failed')
+                            }
+                            const rows = this.goalRows.filter((r) => r.last_live_at > params[0])
+                            return { rows, rowCount: rows.length }
+                        }
+                    ),
+                },
+            } as any
+        )
+        this.pubSubHandlers = pubSubHandlers
         // Wire a fake pool that dispatches queries to predefined fixtures.
         const dispatch = (sql: string, params: any[]): Promise<{ rows: any[]; rowCount: number }> => {
             if (sql === 'BEGIN' || sql === 'COMMIT' || sql === 'ROLLBACK') {
                 return Promise.resolve({ rows: [], rowCount: 0 })
             }
             this.calls.push({ sql, params })
+            // ISO strings, as the hub's Postgres type parsers return timestamps in production.
+            const farFuture = '2100-01-01T00:00:00.000Z'
             if (sql.startsWith('DELETE FROM conversion_watchers')) {
                 // Deleting the row IS the claim, so only rows this DELETE removed may be counted.
                 // `claimedWatcherIds` models another instance having won some of them first.
@@ -143,15 +201,26 @@ class MatcherUnderTest extends CdpHogflowSubscriptionMatcherConsumer {
                     .filter((r) => this.claimedWatcherIds === null || this.claimedWatcherIds.includes(r.id))
                 return Promise.resolve({ rows: claimed, rowCount: claimed.length })
             }
-            // Checked before the parked-job lookup: both select `id, team_id, function_id`.
+            if (sql.includes("'watcher' AS source")) {
+                const rows = [
+                    ...this.watcherRows.map((r) => ({ source: 'watcher', expires_at: farFuture, ...r })),
+                    ...this.findRows.map((r) => ({ source: 'parked', scheduled: farFuture, ...r })),
+                ]
+                return Promise.resolve({ rows, rowCount: rows.length })
+            }
             if (sql.includes('FROM conversion_watchers')) {
-                return Promise.resolve({ rows: this.watcherRows, rowCount: this.watcherRows.length })
+                const rows = this.watcherRows.map((r) => ({ expires_at: farFuture, ...r }))
+                return Promise.resolve({ rows, rowCount: rows.length })
             }
             if (sql.includes('SELECT id, team_id, function_id')) {
-                return Promise.resolve({ rows: this.findRows, rowCount: this.findRows.length })
+                const rows = this.findRows.map((r) => ({ scheduled: farFuture, ...r }))
+                return Promise.resolve({ rows, rowCount: rows.length })
             }
             if (sql.includes('SELECT id, state FROM cyclotron_jobs')) {
                 return Promise.resolve({ rows: this.wakeRows, rowCount: this.wakeRows.length })
+            }
+            if (sql.includes('SELECT id, status, state FROM cyclotron_jobs')) {
+                return Promise.resolve({ rows: this.resumeRows, rowCount: this.resumeRows.length })
             }
             if (sql.includes('SELECT id, team_id, distinct_id, function_id, action_id, state')) {
                 return Promise.resolve({ rows: this.moveRows, rowCount: this.moveRows.length })
@@ -162,7 +231,9 @@ class MatcherUnderTest extends CdpHogflowSubscriptionMatcherConsumer {
             return Promise.resolve({ rows: [], rowCount: 0 })
         }
         ;(this as any).cyclotronPool = {
-            query: jest.fn((sql: string, params: any[]) => dispatch(sql, params)),
+            query: jest.fn((sql: string | { text: string; values: any[] }, params?: any[]) =>
+                typeof sql === 'string' ? dispatch(sql, params ?? []) : dispatch(sql.text, sql.values)
+            ),
             connect: jest.fn(() =>
                 Promise.resolve({
                     query: jest.fn((sql: string, params: any[]) => dispatch(sql, params)),
@@ -170,10 +241,18 @@ class MatcherUnderTest extends CdpHogflowSubscriptionMatcherConsumer {
                 })
             ),
         }
+        ;(this as any).deps = {
+            teamManager: {
+                getTeam: jest.fn().mockResolvedValue({ id: 1, name: 'Test', person_display_name_properties: null }),
+            },
+        }
+        ;(this as any).config = { SITE_URL: 'http://localhost:8000' }
         // Stub hogFlowManager
         ;(this as any).hogFlowManager = {
             getHogFlowsForTeams: jest.fn().mockResolvedValue({}),
             getHogFlowsForTeam: jest.fn().mockResolvedValue([]),
+            getHogFlowsWithWaitOrConversionForTeams: jest.fn().mockResolvedValue({}),
+            getHogFlowIdsWithWaitOrConversionForTeams: jest.fn().mockResolvedValue({}),
         }
         // CdpConsumerBase is mocked out in these tests, so the monitoring service it normally
         // provides is absent. Stub it so the matcher can queue/flush the `conversion` app metric.
@@ -208,22 +287,129 @@ class MatcherUnderTest extends CdpHogflowSubscriptionMatcherConsumer {
         ;(this as any).hogFlowManager.getHogFlowsForTeam.mockImplementation((teamId: number) =>
             Promise.resolve(byTeam[teamId] ?? [])
         )
+        const needed = (flow: HogFlow): boolean =>
+            flow.actions.some((a) => a.type === 'wait_until_condition') ||
+            !!flow.conversion?.filters?.length ||
+            !!flow.conversion?.events?.length
+        const neededByTeam = Object.fromEntries(
+            Object.entries(byTeam).map(([teamId, flows]) => [teamId, flows.filter(needed)])
+        )
+        ;(this as any).hogFlowManager.getHogFlowsWithWaitOrConversionForTeams.mockImplementation((teamIds: number[]) =>
+            Promise.resolve(Object.fromEntries(teamIds.map((teamId) => [teamId, neededByTeam[teamId] ?? []])))
+        )
+        ;(this as any).hogFlowManager.getHogFlowIdsWithWaitOrConversionForTeams.mockImplementation(
+            (teamIds: number[]) =>
+                Promise.resolve(
+                    Object.fromEntries(
+                        teamIds.map((teamId) => [teamId, (neededByTeam[teamId] ?? []).map((flow) => flow.id)])
+                    )
+                )
+        )
     }
 
-    public async runWake(invocationGlobals: HogFunctionInvocationGlobals[]): Promise<void> {
-        await (this as any).wakeMatchingWorkflows(invocationGlobals)
+    public async runWake(invocationGlobals: HogFunctionInvocationGlobals[], source?: string): Promise<void> {
+        const now = new Date()
+        await (this as any).wakeMatchingWorkflows(invocationGlobals, source ?? 'events', () => now, 1)
     }
 
-    // start() arms the watcher sweep and team-refresh intervals, and only stop() clears them. This
-    // suite starts a consumer without a matching stop, and CI runs the whole shard --runInBand, so a
-    // leaked pair keeps firing in that one process for the rest of the run — long after the mocks
-    // they call have been reset.
-    public clearWatcherTimers(): void {
-        clearInterval((this as any).watcherTeamsRefreshTimer)
+    // start() arms the goals refresh interval, and only stop() clears it. CI runs the whole shard --runInBand,
+    // so a leaked one keeps firing for the rest of the run, long after the mocks it calls have been reset.
+    public clearPinnedGoalsTimer(): void {
+        clearInterval((this as any).pinnedGoalsRefreshTimer)
     }
 }
 
 const stateBuffer = (state: any): Buffer => Buffer.from(JSON.stringify({ state }))
+
+const rawEvent = (overrides: Record<string, any>): any => ({
+    value: Buffer.from(
+        JSON.stringify({
+            uuid: 'e-uuid',
+            event: 'wuc_subscribed',
+            team_id: 1,
+            distinct_id: 'user-1',
+            person_id: 'person-uuid-1',
+            timestamp: '2024-01-01 00:00:00.000',
+            properties: '{}',
+            elements_chain: '',
+            ...overrides,
+        })
+    ),
+})
+
+const withTeamIdHeader = (message: any, teamId: number): any => ({
+    ...message,
+    headers: [{ team_id: Buffer.from(String(teamId)) }],
+})
+
+const parseErrorCount = async (error?: string): Promise<number> =>
+    (await counterParseError.get()).values
+        .filter((v) => error === undefined || v.labels.error === error)
+        .reduce((sum, v) => sum + v.value, 0)
+
+const skipCount = async (reason: string): Promise<number> =>
+    (await counterHogflowMatcherEventSkipped.get()).values.find((v) => v.labels.reason === reason)?.value ?? 0
+
+const rawPerson = (overrides: Record<string, any>): any => ({
+    value: Buffer.from(
+        JSON.stringify({
+            id: 'person-uuid-1',
+            team_id: 1,
+            properties: JSON.stringify({ plan: 'enterprise' }),
+            is_deleted: 0,
+            timestamp: '2024-01-01 00:00:00.000',
+            ...overrides,
+        })
+    ),
+})
+
+const rawInternalEvent = (overrides: { team_id?: number; event?: Record<string, any>; person?: any } = {}): any => ({
+    value: Buffer.from(
+        JSON.stringify({
+            team_id: overrides.team_id ?? 1,
+            event: {
+                uuid: 'evt-uuid-1',
+                event: '$insight_alert_firing',
+                distinct_id: 'distinct-1',
+                properties: {},
+                timestamp: '2024-01-01T00:00:00Z',
+                ...overrides.event,
+            },
+            ...(overrides.person !== undefined ? { person: overrides.person } : {}),
+        })
+    ),
+})
+
+const MEMBER_PERSON_ID = '0190b0c4-0000-7000-8000-000000000001'
+
+const rawCohortMembershipChange = (overrides: Record<string, any> = {}): any => ({
+    value: Buffer.from(
+        JSON.stringify({
+            team_id: 1,
+            cohort_id: 42,
+            person_id: MEMBER_PERSON_ID,
+            status: 'entered',
+            last_updated: '2024-01-01 00:00:00.000000',
+            ...overrides,
+        })
+    ),
+})
+
+const cohortMembershipEvent = (): HogFunctionInvocationGlobals =>
+    makeGlobals({
+        event: {
+            ...makeGlobals({}).event,
+            event: '$cohort_membership_changed',
+            distinct_id: '',
+            properties: { cohort_id: 42, status: 'entered' },
+        },
+        person: { id: 'person-uuid-1', properties: {}, name: '', url: '' },
+    })
+
+// person.properties.email == null, which an empty person satisfies.
+const personEmailIsNotSetBytecode = ['_H', 1, 31, 32, 'email', 32, 'properties', 32, 'person', 1, 3, 11]
+
+const invalidTeamIds = [undefined, null, 'abc', 1.5, 3_000_000_000]
 
 describe('CdpHogflowSubscriptionMatcherConsumer', () => {
     let matcher: MatcherUnderTest
@@ -233,7 +419,149 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
     })
 
     afterEach(() => {
-        matcher.clearWatcherTimers()
+        matcher.clearPinnedGoalsTimer()
+    })
+
+    describe('consumer wiring', () => {
+        it('reads internal events from the cluster the wakes are produced to, not the events cluster', () => {
+            const createConsumer = jest.mocked(createKafkaConsumer)
+            createConsumer.mockClear()
+            new CdpHogflowSubscriptionMatcherConsumer(
+                {
+                    CYCLOTRON_NODE_DATABASE_URL: 'postgres://test',
+                    CDP_INTERNAL_EVENTS_CONSUMER_METADATA_BROKER_LIST: 'cyclotron:9092',
+                } as any,
+                { pubSub: { on: jest.fn() } } as any
+            )
+            const byTopic = Object.fromEntries(
+                createConsumer.mock.calls.map(([config, rdKafka]) => [config.topic, rdKafka])
+            )
+            expect(byTopic[KAFKA_CDP_INTERNAL_EVENTS]).toMatchObject({ 'metadata.broker.list': 'cyclotron:9092' })
+            expect(byTopic[KAFKA_EVENTS_JSON]?.['metadata.broker.list']).toBeUndefined()
+        })
+
+        it.each([
+            { name: 'admits a team with live watchers until a goals read succeeds', watchersReadable: true },
+            { name: 'starts on flows alone when the watchers cannot be read either', watchersReadable: false },
+        ])('when the goals cannot be read at start, $name', async ({ watchersReadable }) => {
+            jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+            try {
+                const connect = jest.fn().mockResolvedValue(undefined)
+                ;(matcher as any).kafkaConsumer = { connect }
+                matcher.failGoalsRead = true
+                // Team 7's only goal flow is paused, so only its watcher shows it can still convert.
+                matcher.watcherRows = [{ id: 'watcher-7', team_id: 7 } as any]
+                if (!watchersReadable) {
+                    const pool = (matcher as any).cyclotronPool
+                    const query = pool.query
+                    pool.query = jest.fn((sql: any, params?: any[]) =>
+                        (typeof sql === 'string' ? sql : sql.text).includes('conversion_watchers')
+                            ? Promise.reject(new Error('cyclotron down'))
+                            : query(sql, params)
+                    )
+                }
+                const parsed = async (): Promise<number> =>
+                    (await matcher._parseKafkaBatch([rawEvent({ team_id: 7, event: 'wuc_cancelled' })])).length
+
+                await matcher.start()
+                expect(connect).toHaveBeenCalled()
+                expect(await parsed()).toBe(watchersReadable ? 1 : 0)
+
+                // Once a read succeeds, the goals alone decide, and team 7 has none.
+                matcher.failGoalsRead = false
+                await jest.advanceTimersByTimeAsync(30_000)
+                expect(await parsed()).toBe(0)
+            } finally {
+                matcher.clearPinnedGoalsTimer()
+                jest.useRealTimers()
+            }
+        })
+
+        it.each(['', 'realtime_only_events_json'])(
+            'creates the realtime-only events consumer only when its topic is configured (%j)',
+            (topic) => {
+                const createConsumer = jest.mocked(createKafkaConsumer)
+                createConsumer.mockClear()
+                new CdpHogflowSubscriptionMatcherConsumer(
+                    {
+                        CYCLOTRON_NODE_DATABASE_URL: 'postgres://test',
+                        CDP_HOGFLOW_SUBSCRIPTION_MATCHER_REALTIME_ONLY_EVENTS_TOPIC: topic,
+                    } as any,
+                    { pubSub: { on: jest.fn() } } as any
+                )
+                const realtimeOnlyTopics = createConsumer.mock.calls
+                    .filter(
+                        ([config]) =>
+                            config.groupId === 'cdp-hogflow-subscription-matcher-realtime-only-events-consumer'
+                    )
+                    .map(([config]) => config.topic)
+                expect(realtimeOnlyTopics).toEqual(topic ? [topic] : [])
+            }
+        )
+
+        it.each([
+            { waitEventBatch: 'first', woken: true },
+            { waitEventBatch: 'second', woken: false },
+        ])(
+            'judges a held wait event by its own arrival when the wait times out between batches (wait event in the $waitEventBatch batch)',
+            async ({ waitEventBatch, woken }) => {
+                const firstArrival = Date.parse('2026-11-17T12:00:00Z')
+                const coalescing = new MatcherUnderTest({
+                    CDP_HOGFLOW_SUBSCRIPTION_MATCHER_EVENTS_COALESCE_MS: 60_000,
+                    CONSUMER_MAX_BACKGROUND_TASKS: 2,
+                })
+                coalescing.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }) })
+                coalescing.findRows = [
+                    {
+                        id: 'job-1',
+                        team_id: 1,
+                        function_id: 'flow-1',
+                        action_id: 'wait_node',
+                        distinct_id: 'user-1',
+                        person_id: null,
+                        scheduled: new Date(firstArrival + 200).toISOString(),
+                    },
+                ]
+                coalescing.wakeRows = [
+                    { ...coalescing.findRows[0], state: stateBuffer({ currentAction: { id: 'wait_node' } }) },
+                ]
+                coalescing.updateRowCount = 1
+                const handleBatch = (coalescing as any).eventsBatchHandler('test')
+                const eventFor = (batch: string): any =>
+                    rawEvent({ event: batch === waitEventBatch ? 'wuc_subscribed' : 'random_event' })
+
+                let clock = firstArrival
+                const now = jest.spyOn(Date, 'now').mockImplementation(() => clock)
+                try {
+                    const first = await handleBatch([eventFor('first')])
+                    clock = firstArrival + 400
+                    const second = await handleBatch([eventFor('second')])
+                    await Promise.all([first.backgroundTask, second.backgroundTask])
+                } finally {
+                    now.mockRestore()
+                }
+
+                expect(coalescing.calls.some((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))).toBe(woken)
+            }
+        )
+
+        it('looks up the events of consecutive events batches in one query when coalescing is on', async () => {
+            const coalescing = new MatcherUnderTest({
+                CDP_HOGFLOW_SUBSCRIPTION_MATCHER_EVENTS_COALESCE_MS: 60_000,
+                CONSUMER_MAX_BACKGROUND_TASKS: 2,
+            })
+            coalescing.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }) })
+            const handleBatch = (coalescing as any).eventsBatchHandler('test')
+
+            const results = [
+                await handleBatch([rawEvent({ distinct_id: 'user-1', uuid: 'e1' })]),
+                await handleBatch([rawEvent({ distinct_id: 'user-2', uuid: 'e2' })]),
+            ]
+            await Promise.all(results.map((r: { backgroundTask: Promise<void> }) => r.backgroundTask))
+
+            const lookups = coalescing.calls.filter((c) => c.sql.includes('FROM cyclotron_jobs'))
+            expect(lookups.map((c) => c.params[1])).toEqual([['user-1', 'user-2']])
+        })
     })
 
     describe('wakeMatchingWorkflows', () => {
@@ -419,6 +747,41 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             expect(newState.state.conversionMatched).toBeUndefined()
         })
 
+        it.each([
+            ['only the event that started the run', ['event-uuid'], undefined],
+            ['the event that started the run, then a later one', ['event-uuid', 'later-uuid'], 'later-uuid'],
+            [
+                'the event that started the run twice, then a later one',
+                ['event-uuid', 'event-uuid', 'later-uuid'],
+                'later-uuid',
+            ],
+        ])('a batch with %s wakes the job on the first event that did not start the run', async (_, uuids, wokenBy) => {
+            matcher.findRows = [
+                {
+                    id: 'job-1',
+                    team_id: 1,
+                    function_id: 'flow-1',
+                    action_id: 'wait_node',
+                    distinct_id: 'user-1',
+                    person_id: null,
+                },
+            ]
+            matcher.wakeRows = [
+                {
+                    ...matcher.findRows[0],
+                    state: stateBuffer({ event: { uuid: 'event-uuid' }, currentAction: { id: 'wait_node' } }),
+                },
+            ]
+            matcher.updateRowCount = 1
+            matcher.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1' }) })
+
+            await matcher.runWake(uuids.map((uuid) => makeGlobals({ event: { ...makeGlobals({}).event, uuid } })))
+
+            const update = matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))
+            const woken = update && (parseJSON(update.params[1][0].toString('utf-8')) as any)
+            expect(woken?.state.currentAction.eventMatchedEventUuid).toBe(wokenBy)
+        })
+
         it('logs the hogflow id alongside the action id when wait-step bytecode evaluation throws', async () => {
             const errorSpy = jest.spyOn(logger, 'error').mockReturnValue(undefined as any)
             const execSpy = jest.spyOn(hogExec, 'execHog').mockRejectedValue(new Error('boom'))
@@ -521,7 +884,6 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
                     id: 'flow-1',
                     exit_condition: 'exit_on_conversion',
                     conversion: {
-                        window_minutes: null,
                         filters: {},
                         bytecode: [],
                         events: [
@@ -578,50 +940,83 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             expect(update!.params[0]).toEqual(['job-batch'])
         })
 
-        it('sets conversionMatched and wakes the job when an exit_on_conversion goal fires', async () => {
-            const flow = makeHogFlow({
-                id: 'flow-1',
-                exit_condition: 'exit_on_conversion',
-                conversion: {
-                    events: [
-                        {
-                            filters: {
-                                bytecode: eventBytecode('wuc_cancelled'),
-                                events: [{ id: 'wuc_cancelled', name: 'wuc_cancelled', type: 'events', order: 0 }],
+        it.each([
+            [true, 1],
+            [false, 2],
+        ])(
+            'sets conversionMatched and wakes the job when an exit_on_conversion goal fires (combined lookup %s)',
+            async (combined, lookupCount) => {
+                matcher = new MatcherUnderTest({ CDP_HOGFLOW_SUBSCRIPTION_MATCHER_COMBINED_LOOKUP: combined })
+                const flow = makeHogFlow({
+                    id: 'flow-1',
+                    exit_condition: 'exit_on_conversion',
+                    conversion: {
+                        events: [
+                            {
+                                filters: {
+                                    bytecode: eventBytecode('wuc_cancelled'),
+                                    events: [{ id: 'wuc_cancelled', name: 'wuc_cancelled', type: 'events', order: 0 }],
+                                },
                             },
-                        },
-                    ],
-                } as any,
-            } as any)
-            matcher.findRows = [
-                {
-                    id: 'job-c',
-                    team_id: 1,
-                    function_id: 'flow-1',
-                    action_id: 'wait_node',
-                    distinct_id: 'user-1',
-                    person_id: null,
-                },
-            ]
-            matcher.wakeRows = [
-                {
-                    ...matcher.findRows[0],
-                    state: stateBuffer({ currentAction: { id: 'wait_node' }, flowVersion: 1 }),
-                },
-            ]
-            matcher.updateRowCount = 1
-            matcher.setHogFlows({ 'flow-1': flow })
+                        ],
+                    } as any,
+                } as any)
+                matcher.findRows = [
+                    {
+                        id: 'job-c',
+                        team_id: 1,
+                        function_id: 'flow-1',
+                        action_id: 'wait_node',
+                        distinct_id: 'user-1',
+                        person_id: null,
+                    },
+                ]
+                matcher.wakeRows = [
+                    {
+                        ...matcher.findRows[0],
+                        state: stateBuffer({ currentAction: { id: 'wait_node' }, flowVersion: 1 }),
+                    },
+                ]
+                matcher.updateRowCount = 1
+                matcher.watcherRows = [
+                    {
+                        id: 'watcher-c',
+                        team_id: 1,
+                        function_id: 'flow-1',
+                        run_id: 'run-c',
+                        parent_run_id: null,
+                        distinct_id: 'user-1',
+                        person_id: null,
+                        flow_version: 1,
+                        goal: { events: [eventBytecode('wuc_cancelled')] },
+                        created_at: new Date('2026-11-01T09:15:00Z'),
+                    } as any,
+                ]
+                matcher.setHogFlows({ 'flow-1': flow })
 
-            await matcher.runWake([makeGlobals({ event: { ...makeGlobals({}).event, event: 'wuc_cancelled' } })])
+                await matcher.runWake([makeGlobals({ event: { ...makeGlobals({}).event, event: 'wuc_cancelled' } })])
 
-            // exit_on_conversion wakes the job: a `SET scheduled = NOW()` UPDATE is issued.
-            const wake = matcher.calls.find(
-                (c) => c.sql.startsWith('UPDATE cyclotron_jobs') && c.sql.includes('SET scheduled = NOW()')
-            )
-            expect(wake).not.toBeUndefined()
-            const newState = parseJSON(wake!.params[1][0].toString('utf-8')) as any
-            expect(newState.state.conversionMatched).toBe(true)
-        })
+                // exit_on_conversion wakes the job: a `SET scheduled = NOW()` UPDATE is issued.
+                const wake = matcher.calls.find(
+                    (c) => c.sql.startsWith('UPDATE cyclotron_jobs') && c.sql.includes('SET scheduled = NOW()')
+                )
+                expect(wake).not.toBeUndefined()
+                const newState = parseJSON(wake!.params[1][0].toString('utf-8')) as any
+                expect(newState.state.conversionMatched).toBe(true)
+                // The same event also counts the run's conversion through its watcher, from one lookup when combined.
+                expect(matcher.queueAppMetricMock).toHaveBeenCalledWith(
+                    expect.objectContaining({ metric_name: 'conversion', app_source_id: 'flow-1' }),
+                    'hog_flow'
+                )
+                const lookups = matcher.calls.filter(
+                    (c) =>
+                        c.sql.startsWith('SELECT') &&
+                        (c.sql.includes('FROM conversion_watchers') ||
+                            c.sql.includes("status = 'available' AND scheduled >"))
+                )
+                expect(lookups).toHaveLength(lookupCount)
+            }
+        )
 
         it('does not wake on a conversion match when the workflow does not exit on conversion', async () => {
             // A conversion goal on an `exit_only_at_end` workflow is measurement-only: the conversion
@@ -746,25 +1141,47 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             expect(update).toBeUndefined()
         })
 
-        it('does not wake when neither step filter nor conversion matches', async () => {
-            matcher.findRows = [
-                {
-                    id: 'job-1',
-                    team_id: 1,
-                    function_id: 'flow-1',
-                    action_id: 'wait_node',
-                    distinct_id: 'user-1',
-                    person_id: null,
-                },
-            ]
-            matcher.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1' }) })
+        it.each([
+            { case: 'plain filters', lookedUp: false },
+            { case: 'a goal that draws a random number', randomGoal: true, lookedUp: true },
+            { case: 'a check over its time budget', overBudget: true, lookedUp: true },
+        ])(
+            'does not wake when neither step filter nor conversion matches ($case)',
+            async ({ randomGoal, overBudget, lookedUp }) => {
+                matcher.findRows = [
+                    {
+                        id: 'job-1',
+                        team_id: 1,
+                        function_id: 'flow-1',
+                        action_id: 'wait_node',
+                        distinct_id: 'user-1',
+                        person_id: null,
+                    },
+                ]
+                const randomEvent = ['_H', 1, 32, 'randomFloat', 32, 'never', 11]
+                matcher.setHogFlows({
+                    'flow-1': makeHogFlow({
+                        id: 'flow-1',
+                        ...(randomGoal ? { conversion: { events: [{ filters: { bytecode: randomEvent } }] } } : {}),
+                    } as any),
+                })
+                const clock = jest.spyOn(performance, 'now')
+                // Each clock read costs 30ms, so the budget runs out partway through the one event.
+                let now = 0
+                clock.mockImplementation(() => (overBudget ? (now += 30) : 0))
 
-            // Event name doesn't match wuc_subscribed (waiter event) nor any conversion
-            await matcher.runWake([makeGlobals({ event: { ...makeGlobals({}).event, event: 'unrelated_event' } })])
+                // Event name doesn't match wuc_subscribed (waiter event) nor any conversion
+                await matcher.runWake([makeGlobals({ event: { ...makeGlobals({}).event, event: 'unrelated_event' } })])
+                clock.mockRestore()
 
-            const update = matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))
-            expect(update).toBeUndefined()
-        })
+                const lookup = matcher.calls.find(
+                    (c) => c.sql.includes('FROM cyclotron_jobs') && c.sql.startsWith('SELECT')
+                )
+                expect(lookup !== undefined).toBe(lookedUp)
+                const update = matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))
+                expect(update).toBeUndefined()
+            }
+        )
 
         it('does not wake on an empty "events to wait for" entry (always-true bytecode)', async () => {
             // An events entry that references no events compiles to always-true bytecode and would
@@ -1060,90 +1477,131 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
     })
 
     describe('_parseKafkaBatch', () => {
-        const rawMessage = (overrides: Record<string, any>): any => ({
-            value: Buffer.from(
-                JSON.stringify({
-                    uuid: 'e-uuid',
-                    event: 'wuc_subscribed',
-                    team_id: 1,
-                    distinct_id: 'user-1',
-                    person_id: 'person-uuid-1',
-                    timestamp: '2024-01-01 00:00:00.000',
-                    properties: '{}',
-                    elements_chain: '',
-                    ...overrides,
-                })
-            ),
-        })
-
         beforeEach(() => {
-            ;(matcher as any).deps = {
-                teamManager: {
-                    getTeam: jest.fn().mockResolvedValue({ id: 1, name: 'Test', person_display_name_properties: null }),
-                },
-            }
-            ;(matcher as any).config = { SITE_URL: 'http://localhost:8000' }
             // Team 1 has an actionable (wait_until_condition) flow so events reach conversion.
             matcher.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }) })
         })
 
-        it('keeps events with a distinct_id but no person_id, drops events with neither', async () => {
-            // A job can be parked by distinct_id alone (the lookup has a (team_id, distinct_id)
-            // branch), so an event carrying only a distinct_id must still flow into matching.
-            const result = await (matcher as any)._parseKafkaBatch([
-                rawMessage({ person_id: '', distinct_id: 'only-distinct' }),
-                rawMessage({ person_id: '', distinct_id: '' }),
-                rawMessage({ person_id: 'person-uuid-1', distinct_id: 'user-1' }),
-            ])
+        const teamIdSources = [
+            { source: 'the body', withSource: (message: any): any => message },
+            { source: 'the team id header', withSource: (message: any): any => withTeamIdHeader(message, 1) },
+        ]
 
-            const distinctIds = result.map((g: HogFunctionInvocationGlobals) => g.event.distinct_id).sort()
-            expect(distinctIds).toEqual(['only-distinct', 'user-1'])
+        it.each(teamIdSources)(
+            'keeps events with a distinct_id but no person_id, drops events with neither (team id from $source)',
+            async ({ withSource }) => {
+                // A job can be parked by distinct_id alone (the lookup has a (team_id, distinct_id)
+                // branch), so an event carrying only a distinct_id must still flow into matching.
+                const result = await (matcher as any)._parseKafkaBatch(
+                    [
+                        rawEvent({ person_id: '', distinct_id: 'only-distinct' }),
+                        rawEvent({ person_id: '', distinct_id: '' }),
+                        rawEvent({ person_id: 'person-uuid-1', distinct_id: 'user-1' }),
+                    ].map(withSource)
+                )
 
-            // The distinct-only event has no resolved person, which downstream indexing handles.
-            const distinctOnly = result.find(
-                (g: HogFunctionInvocationGlobals) => g.event.distinct_id === 'only-distinct'
-            )!
-            expect(distinctOnly.person).toBeUndefined()
-        })
+                const distinctIds = result.map((g: HogFunctionInvocationGlobals) => g.event.distinct_id).sort()
+                expect(distinctIds).toEqual(['only-distinct', 'user-1'])
 
-        it('skips events whose team has no actionable flow before paying for getTeam + conversion', async () => {
-            // Team 2 has no wait_until_condition step and no event conversion goal, so its events
-            // must be dropped via the in-memory cache without ever calling getTeam or converting.
-            const getTeam = (matcher as any).deps.teamManager.getTeam
+                // The distinct-only event has no resolved person, which downstream indexing handles.
+                const distinctOnly = result.find(
+                    (g: HogFunctionInvocationGlobals) => g.event.distinct_id === 'only-distinct'
+                )!
+                expect(distinctOnly.person).toBeUndefined()
+            }
+        )
 
-            const result = await (matcher as any)._parseKafkaBatch([
-                rawMessage({ team_id: 2, distinct_id: 'user-2' }),
-                rawMessage({ team_id: 1, distinct_id: 'user-1' }),
-            ])
+        it.each([false, true])(
+            'skips events whose team has no actionable flow before paying for getTeam + conversion (load only needed: %s)',
+            async (loadOnlyNeeded) => {
+                ;(matcher as any).config.CDP_SUBSCRIPTION_MATCHER_LOAD_ONLY_NEEDED = loadOnlyNeeded
+                matcher.setHogFlows({
+                    'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }),
+                    'flow-2': makeHogFlow({ id: 'flow-2', team_id: 2, waitUntil: false }),
+                })
+                // Team 2 has no wait_until_condition step and no event conversion goal, so its events
+                // must be dropped via the in-memory cache without ever calling getTeam or converting.
+                const getTeam = (matcher as any).deps.teamManager.getTeam
+                const noActionableFlowBefore = await skipCount('no_actionable_flow')
+
+                const result = await (matcher as any)._parseKafkaBatch([
+                    rawEvent({ team_id: 2, distinct_id: 'user-2' }),
+                    rawEvent({ team_id: 1, distinct_id: 'user-1' }),
+                    rawEvent({ team_id: 2, distinct_id: 'user-3' }),
+                    rawEvent({ team_id: 1, distinct_id: 'user-4' }),
+                ])
+
+                expect(result.map((g: HogFunctionInvocationGlobals) => g.project.id)).toEqual([1, 1])
+                expect(getTeam).toHaveBeenCalledTimes(1)
+                expect(getTeam).toHaveBeenCalledWith(1)
+                expect(await skipCount('no_actionable_flow')).toBe(noActionableFlowBefore + 2)
+            }
+        )
+
+        it.each(teamIdSources)(
+            'drops a captured $cohort_membership_changed event, so a client cannot fake a cohort join (team id from $source)',
+            async ({ withSource }) => {
+                const result = await (matcher as any)._parseKafkaBatch(
+                    [rawEvent({ event: '$cohort_membership_changed' }), rawEvent({})].map(withSource)
+                )
+
+                expect(result.map((g: HogFunctionInvocationGlobals) => g.event.event)).toEqual(['wuc_subscribed'])
+            }
+        )
+
+        it('leaves the body unread when the team id header names a team with no actionable flow', async () => {
+            const parseErrorsBefore = await parseErrorCount()
+            const noActionableFlowBefore = await skipCount('no_actionable_flow')
+            const unreadable = withTeamIdHeader({ value: Buffer.from('{') }, 2)
+
+            const result = await (matcher as any)._parseKafkaBatch([unreadable, rawEvent({})])
 
             expect(result.map((g: HogFunctionInvocationGlobals) => g.project.id)).toEqual([1])
-            // getTeam is only reached for the actionable team, never for team 2.
-            expect(getTeam).toHaveBeenCalledTimes(1)
-            expect(getTeam).toHaveBeenCalledWith(1)
+            expect(await parseErrorCount()).toBe(parseErrorsBefore)
+            expect(await skipCount('no_actionable_flow')).toBe(noActionableFlowBefore + 1)
+        })
+
+        it('skips an event whose body names a different team than its header', async () => {
+            const mismatchesBefore = await parseErrorCount('team_id_header_mismatch')
+            const mismatched = withTeamIdHeader(rawEvent({ team_id: 2 }), 1)
+
+            const result = await (matcher as any)._parseKafkaBatch([mismatched])
+
+            expect(result).toEqual([])
+            expect(await parseErrorCount('team_id_header_mismatch')).toBe(mismatchesBefore + 1)
+        })
+    })
+
+    describe('_parseCohortMembershipBatch', () => {
+        beforeEach(() => {
+            matcher.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }) })
+        })
+
+        it('maps a join to a $cohort_membership_changed event keyed on person_id, and skips backfills and control records', async () => {
+            const parseErrors = async (): Promise<number> =>
+                (await counterParseError.get()).values.reduce((sum, v) => sum + v.value, 0)
+            const parseErrorsBefore = await parseErrors()
+
+            const result = await (matcher as any)._parseCohortMembershipBatch([
+                rawCohortMembershipChange({ origin: 'seed' }),
+                { value: Buffer.from(JSON.stringify(createSweepFloorRecord({ cohort_id: 42 }))) },
+                rawCohortMembershipChange(),
+            ])
+
+            expect(await parseErrors()).toBe(parseErrorsBefore)
+            expect(result).toHaveLength(1)
+            const globals = result[0] as HogFunctionInvocationGlobals
+            expect(globals.event).toMatchObject({
+                event: '$cohort_membership_changed',
+                distinct_id: '',
+                properties: { cohort_id: 42, status: 'entered' },
+            })
+            expect(globals.person?.id).toBe(MEMBER_PERSON_ID)
         })
     })
 
     describe('_parsePersonBatch', () => {
-        const rawPerson = (overrides: Record<string, any>): any => ({
-            value: Buffer.from(
-                JSON.stringify({
-                    id: 'person-uuid-1',
-                    team_id: 1,
-                    properties: JSON.stringify({ plan: 'enterprise' }),
-                    is_deleted: 0,
-                    timestamp: '2024-01-01 00:00:00.000',
-                    ...overrides,
-                })
-            ),
-        })
-
         beforeEach(() => {
-            ;(matcher as any).deps = {
-                teamManager: {
-                    getTeam: jest.fn().mockResolvedValue({ id: 1, name: 'Test', person_display_name_properties: null }),
-                },
-            }
-            ;(matcher as any).config = { SITE_URL: 'http://localhost:8000' }
             matcher.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }) })
         })
 
@@ -1187,32 +1645,7 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
     })
 
     describe('_parseInternalEventsBatch', () => {
-        const rawInternalEvent = (
-            overrides: { team_id?: number; event?: Record<string, any>; person?: any } = {}
-        ): any => ({
-            value: Buffer.from(
-                JSON.stringify({
-                    team_id: overrides.team_id ?? 1,
-                    event: {
-                        uuid: 'evt-uuid-1',
-                        event: '$insight_alert_firing',
-                        distinct_id: 'distinct-1',
-                        properties: {},
-                        timestamp: '2024-01-01T00:00:00Z',
-                        ...overrides.event,
-                    },
-                    ...(overrides.person !== undefined ? { person: overrides.person } : {}),
-                })
-            ),
-        })
-
         beforeEach(() => {
-            ;(matcher as any).deps = {
-                teamManager: {
-                    getTeam: jest.fn().mockResolvedValue({ id: 1, name: 'Test', person_display_name_properties: null }),
-                },
-            }
-            ;(matcher as any).config = { SITE_URL: 'http://localhost:8000' }
             matcher.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }) })
         })
 
@@ -1244,17 +1677,159 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
 
             expect(result).toEqual([])
         })
+    })
 
-        it('drops a malformed message (schema parse failure) without throwing', async () => {
-            const result = await (matcher as any)._parseInternalEventsBatch([
-                { value: Buffer.from(JSON.stringify({ team_id: 1 })) }, // missing required `event`
-                rawInternalEvent(),
-            ])
+    describe('message and lookup failures', () => {
+        const invalidTeamIdParseErrors = async (): Promise<number> =>
+            (await counterParseError.get()).values.find((v) => v.labels.error === 'invalid_team_id')?.value ?? 0
+        const invalidTeamIdSkips = async (): Promise<number> =>
+            (await counterHogflowMatcherEventSkipped.get()).values.find((v) => v.labels.reason === 'invalid_team_id')
+                ?.value ?? 0
 
-            // The bad message is dropped; the valid one still parses.
-            expect(result).toHaveLength(1)
-            expect((result[0] as HogFunctionInvocationGlobals).event.event).toBe('$insight_alert_firing')
+        beforeEach(() => {
+            matcher.setHogFlows({ 'flow-1': makeHogFlow({ id: 'flow-1', team_id: 1 }) })
+            // Postgres rejects a team id outside int4 on every read. The valid messages here all use team 1.
+            // The mock rejects every other team id.
+            const getHogFlowsForTeam = (matcher as any).hogFlowManager.getHogFlowsForTeam
+            const flowsForTeam = getHogFlowsForTeam.getMockImplementation()
+            getHogFlowsForTeam.mockImplementation((teamId: unknown) =>
+                teamId === 1 ? flowsForTeam(teamId) : Promise.reject(new Error('invalid input syntax for type integer'))
+            )
         })
+
+        it.each([
+            ...invalidTeamIds.flatMap((teamId) => [
+                {
+                    name: `an event with team_id ${teamId}`,
+                    parse: '_parseKafkaBatch',
+                    bad: rawEvent({ team_id: teamId }),
+                    good: rawEvent({}),
+                    expectedInvalidTeamIdSkips: 1,
+                },
+                {
+                    name: `a person with team_id ${teamId}`,
+                    parse: '_parsePersonBatch',
+                    bad: rawPerson({ team_id: teamId }),
+                    good: rawPerson({}),
+                    expectedInvalidTeamIdSkips: 1,
+                },
+            ]),
+            // The schema already rejects a missing, null or string team_id.
+            ...invalidTeamIds
+                .filter((teamId) => typeof teamId === 'number')
+                .flatMap((teamId) => [
+                    {
+                        name: `an internal event with team_id ${teamId}`,
+                        parse: '_parseInternalEventsBatch',
+                        bad: rawInternalEvent({ team_id: teamId }),
+                        good: rawInternalEvent(),
+                        expectedInvalidTeamIdSkips: 1,
+                    },
+                    {
+                        name: `a cohort membership change with team_id ${teamId}`,
+                        parse: '_parseCohortMembershipBatch',
+                        bad: rawCohortMembershipChange({ team_id: teamId }),
+                        good: rawCohortMembershipChange(),
+                        expectedInvalidTeamIdSkips: 1,
+                    },
+                ]),
+            {
+                name: 'an event that is not JSON',
+                parse: '_parseKafkaBatch',
+                bad: { value: Buffer.from('not json') },
+                good: rawEvent({}),
+                expectedInvalidTeamIdSkips: 0,
+            },
+            {
+                name: 'an event whose properties are not JSON',
+                parse: '_parseKafkaBatch',
+                bad: rawEvent({ properties: 'not json' }),
+                good: rawEvent({}),
+                expectedInvalidTeamIdSkips: 0,
+            },
+            {
+                name: 'a person whose properties are not JSON',
+                parse: '_parsePersonBatch',
+                bad: rawPerson({ properties: 'not json' }),
+                good: rawPerson({}),
+                expectedInvalidTeamIdSkips: 0,
+            },
+            {
+                name: 'an internal event without its required event',
+                parse: '_parseInternalEventsBatch',
+                bad: { value: Buffer.from(JSON.stringify({ team_id: 1 })) },
+                good: rawInternalEvent(),
+                expectedInvalidTeamIdSkips: 0,
+            },
+        ])('skips $name and keeps the rest of the batch', async ({ parse, bad, good, expectedInvalidTeamIdSkips }) => {
+            const parseErrorsBefore = await invalidTeamIdParseErrors()
+            const skipsBefore = await invalidTeamIdSkips()
+
+            const result = await (matcher as any)[parse]([bad, good])
+
+            expect(result).toHaveLength(1)
+            expect(await invalidTeamIdParseErrors()).toBe(parseErrorsBefore)
+            expect(await invalidTeamIdSkips()).toBe(skipsBefore + expectedInvalidTeamIdSkips)
+        })
+
+        const streams = [
+            { stream: 'events', consumer: 'kafkaConsumer', message: rawEvent({}) },
+            { stream: 'realtime-only events', consumer: 'realtimeOnlyEventsKafkaConsumer', message: rawEvent({}) },
+            { stream: 'person', consumer: 'personKafkaConsumer', message: rawPerson({}) },
+            { stream: 'internal events', consumer: 'internalEventsKafkaConsumer', message: rawInternalEvent() },
+            {
+                stream: 'cohort membership',
+                consumer: 'cohortMembershipKafkaConsumer',
+                message: rawCohortMembershipChange(),
+            },
+        ]
+        const lookupFailures = [
+            {
+                lookup: 'the team lookup hits a retriable Postgres error',
+                fail: (m: MatcherUnderTest): Error => {
+                    const error = new DependencyUnavailableError(
+                        'connection reset',
+                        'Postgres',
+                        new Error('ECONNRESET')
+                    )
+                    ;(m as any).deps.teamManager.getTeam.mockRejectedValueOnce(error)
+                    return error
+                },
+            },
+            {
+                // handlePostgresError does not mark a statement timeout as retriable.
+                lookup: 'the hog flow lookup hits a statement timeout',
+                fail: (m: MatcherUnderTest): Error => {
+                    const error = new Error('canceling statement due to statement timeout')
+                    ;(m as any).hogFlowManager.getHogFlowsForTeam.mockRejectedValueOnce(error)
+                    return error
+                },
+            },
+        ]
+
+        it.each(streams.flatMap((s) => lookupFailures.map((f) => ({ ...s, ...f }))))(
+            'fails the $stream batch when $lookup, and processes the event when the batch is read again',
+            async ({ consumer, message, fail }) => {
+                const connect = jest.fn().mockResolvedValue(undefined)
+                ;(matcher as any)[consumer] = { connect }
+                await matcher.start()
+                const handleBatch = connect.mock.calls[0][0]
+                const processBatch = jest.spyOn(matcher, 'processBatch')
+                const error = fail(matcher)
+
+                // The consumer stores a batch's offsets only after its handler resolves. A rejection
+                // leaves them uncommitted. The pod then reads the batch again after it restarts.
+                await expect(handleBatch([message])).rejects.toBe(error)
+                expect(processBatch).not.toHaveBeenCalled()
+
+                const { backgroundTask } = await handleBatch([message])
+                await backgroundTask
+                expect(processBatch.mock.calls[0].slice(0, 2)).toEqual([
+                    [expect.objectContaining({ project: expect.objectContaining({ id: 1 }) })],
+                    expect.any(String),
+                ])
+            }
+        )
     })
 
     describe('_parsePersonDistinctIdBatch', () => {
@@ -1281,11 +1856,13 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             expect(result).toEqual([{ teamId: 1, distinctId: 'anon-did', newPersonId: 'survivor-uuid', version: 0 }])
         })
 
-        it('drops deletions, missing-id, versionless and malformed messages', () => {
+        it('drops deletions, missing-id, versionless, invalid-team and malformed messages', () => {
             const result = (matcher as any)._parsePersonDistinctIdBatch([
                 rawMove({ is_deleted: 1 }), // distinct_id being deleted
                 rawMove({ person_id: '' }), // no person to point at
                 rawMove({ version: null }), // no version to order against
+                // The move lookups send team_id to int4 columns, which reject these on every read.
+                ...invalidTeamIds.map((teamId) => rawMove({ team_id: teamId })),
                 { value: Buffer.from('not json') }, // malformed
                 rawMove(),
             ])
@@ -1417,6 +1994,8 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             // Not attributed as a merge re-key: counterHogflowRekeyWake measures whether waking on a merge
             // is wasted churn, so a first-mapping fill must stay out of that ratio.
             expect(newState.state.currentAction?.rekeyWake).toBeUndefined()
+            // Flagged as a matcher wake instead, which is what keeps the poll-only counter off it.
+            expect(newState.state.currentAction?.anchorWake).toBe(true)
         })
 
         it('scopes a first mapping to jobs with no anchor, leaving anchored waits alone', async () => {
@@ -1508,18 +2087,261 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             person_id: null,
             flow_version: 1,
             goal: { events: [eventBytecode('wuc_cancelled')] },
+            created_at: new Date('2026-11-01T09:15:00Z'),
             ...overrides,
         })
 
         const cancelledEvent = (): HogFunctionInvocationGlobals =>
             makeGlobals({ event: { ...makeGlobals({}).event, event: 'wuc_cancelled' } })
 
+        beforeEach(() => {
+            // A flow change on team 1, so every event of team 1 is looked up.
+            matcher.pubSubHandlers['reload-hog-flows']({ teamId: 1 })
+        })
+
+        const goalFlow = (teamId: number, conversion?: any): HogFlow =>
+            makeHogFlow({
+                id: `goal-flow-${teamId}`,
+                team_id: teamId,
+                waitUntil: false,
+                conversion: conversion ?? {
+                    events: [
+                        {
+                            filters: {
+                                bytecode: eventBytecode('wuc_cancelled'),
+                                events: [{ id: 'wuc_cancelled', name: 'wuc_cancelled', type: 'events', order: 0 }],
+                            },
+                        },
+                    ],
+                },
+            })
+
+        describe('looking up only events that could meet a goal a workflow has had live', () => {
+            const minutes = (n: number): number => n * 60 * 1000
+            let nextGoalId = 0
+            const pinnedGoal = (
+                functionId: string,
+                eventName: string,
+                liveMinutesAgo = 30,
+                eventNames: string[] | null = [eventName]
+            ): any => ({
+                id: `goal-${nextGoalId++}`,
+                team_id: 1,
+                hog_flow_id: functionId,
+                goal: { events: [eventBytecode(eventName)] },
+                event_names: eventNames,
+                last_live_at: new Date(Date.now() - minutes(liveMinutesAgo)),
+            })
+            const eventNamed = (event: string): HogFunctionInvocationGlobals =>
+                makeGlobals({ event: { ...makeGlobals({}).event, event } })
+            const watcherLookup = (m: MatcherUnderTest): QueryCall | undefined =>
+                m.calls.find((c) => c.sql.includes('FROM conversion_watchers') && !c.sql.startsWith('DELETE'))
+            const lookedUpPairs = [[1], ['user-1'], [1], ['person-uuid-1']]
+            const matcherWithGoals = async (goals: any[], flows: HogFlow[]): Promise<MatcherUnderTest> => {
+                const gated = new MatcherUnderTest()
+                gated.goalRows = goals
+                gated.setHogFlows(Object.fromEntries(flows.map((flow) => [flow.id, flow])))
+                await (gated as any).refreshPinnedGoals()
+                return gated
+            }
+            const wake = async (gated: MatcherUnderTest, eventName: string): Promise<unknown> => {
+                gated.calls = []
+                await gated.runWake([eventNamed(eventName)])
+                return watcherLookup(gated)?.params.slice(0, 4) ?? null
+            }
+
+            it.each([
+                {
+                    // The flow now converts on wuc_cancelled; a run enrolled before the edit still waits for wuc_upgraded.
+                    name: 'an event that meets a goal only an earlier version of the flow had',
+                    goals: [pinnedGoal('goal-flow-1', 'wuc_upgraded')],
+                    flows: [goalFlow(1)],
+                    eventName: 'wuc_upgraded',
+                    lookedUp: true,
+                },
+                {
+                    name: "an event that meets the flow's current goal before the goals have it",
+                    goals: [],
+                    flows: [goalFlow(1)],
+                    eventName: 'wuc_cancelled',
+                    lookedUp: true,
+                },
+                {
+                    name: 'the goal of a paused flow the cache does not hold',
+                    goals: [pinnedGoal('paused-flow', 'wuc_upgraded')],
+                    flows: [],
+                    eventName: 'wuc_upgraded',
+                    lookedUp: true,
+                },
+                {
+                    name: 'nothing for a goal whose event names leave the event out, without running it',
+                    goals: [pinnedGoal('paused-flow', 'wuc_other', 30, ['wuc_upgraded'])],
+                    flows: [],
+                    eventName: 'wuc_other',
+                    lookedUp: false,
+                },
+                {
+                    name: 'a goal with no event names, which can match any event',
+                    goals: [pinnedGoal('paused-flow', 'wuc_other', 30, null)],
+                    flows: [],
+                    eventName: 'wuc_other',
+                    lookedUp: true,
+                },
+                {
+                    name: 'nothing for a goal last live before the longest conversion window',
+                    goals: [pinnedGoal('paused-flow', 'wuc_upgraded', 366 * 24 * 60)],
+                    flows: [goalFlow(1)],
+                    eventName: 'wuc_upgraded',
+                    lookedUp: false,
+                },
+                {
+                    name: 'nothing for an event no goal meets',
+                    goals: [pinnedGoal('goal-flow-1', 'wuc_upgraded'), pinnedGoal('paused-flow', 'wuc_paid')],
+                    flows: [goalFlow(1)],
+                    eventName: 'wuc_other',
+                    lookedUp: false,
+                },
+            ])('looks up watchers for $name', async ({ goals, flows, eventName, lookedUp }) => {
+                const gated = await matcherWithGoals(goals, flows)
+
+                expect(await wake(gated, eventName)).toEqual(lookedUp ? lookedUpPairs : null)
+            })
+
+            it.each([
+                { name: 'still within 2 minutes', at: 1, lookedUp: true },
+                { name: 'past 2 minutes', at: 3, lookedUp: false },
+            ])(
+                'after a flow change, looks up every event of the team on reads that start $name of it',
+                async ({ at, lookedUp }) => {
+                    const gated = await matcherWithGoals([pinnedGoal('goal-flow-1', 'wuc_upgraded')], [goalFlow(1)])
+
+                    gated.pubSubHandlers['reload-hog-flows']({ teamId: 1 })
+                    await (gated as any).refreshPinnedGoals()
+                    expect(await wake(gated, 'wuc_other')).toEqual(lookedUpPairs)
+
+                    const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + minutes(at))
+                    try {
+                        await (gated as any).refreshPinnedGoals()
+                        expect(await wake(gated, 'wuc_other')).toEqual(lookedUp ? lookedUpPairs : null)
+                    } finally {
+                        clock.mockRestore()
+                    }
+                }
+            )
+
+            it('picks up new goals and drops a deleted flow on the next read', async () => {
+                const kept = pinnedGoal('goal-flow-1', 'wuc_upgraded', 120)
+                const gated = await matcherWithGoals([kept, pinnedGoal('deleted-flow', 'wuc_paid', 120)], [goalFlow(1)])
+
+                gated.goalRows = [kept, pinnedGoal('goal-flow-1', 'wuc_trial', 0)]
+                await (gated as any).refreshPinnedGoals()
+
+                expect(await wake(gated, 'wuc_trial')).toEqual(lookedUpPairs)
+                expect(await wake(gated, 'wuc_paid')).toBeNull()
+            })
+
+            it.each([
+                { name: 'never succeeded', firstReadFails: true, ageMinutes: 0, lookedUp: true },
+                { name: 'failed for a few minutes', firstReadFails: false, ageMinutes: 3, lookedUp: false },
+                { name: 'failed for longer than 5 minutes', firstReadFails: false, ageMinutes: 6, lookedUp: true },
+            ])('when reading the goals $name', async ({ firstReadFails, ageMinutes, lookedUp }) => {
+                const gated = new MatcherUnderTest()
+                gated.goalRows = [pinnedGoal('goal-flow-1', 'wuc_upgraded')]
+                gated.setHogFlows({ 'goal-flow-1': goalFlow(1) })
+                gated.failGoalsRead = firstReadFails
+                await (gated as any).refreshPinnedGoals()
+                gated.failGoalsRead = true
+
+                const now = Date.now()
+                const clock = jest.spyOn(Date, 'now').mockReturnValue(now + minutes(ageMinutes))
+                try {
+                    await (gated as any).refreshPinnedGoals()
+                    expect(await wake(gated, 'wuc_other')).toEqual(lookedUp ? lookedUpPairs : null)
+                } finally {
+                    clock.mockRestore()
+                }
+            })
+
+            it('looks up every event of a team with more goals than the cap', async () => {
+                const goals = Array.from({ length: 501 }, (_, i) => pinnedGoal('goal-flow-1', `wuc_goal_${i}`))
+                const gated = await matcherWithGoals(goals, [goalFlow(1)])
+
+                expect(await wake(gated, 'wuc_other')).toEqual(lookedUpPairs)
+                // Its goals are not held in memory.
+                expect((gated as any).pinnedGoalsByTeam.size).toBe(0)
+            })
+
+            it.each([
+                { name: 'that times out', queued: false, readsAfter: 2 },
+                { name: 'still waiting for a connection', queued: true, readsAfter: 1 },
+            ])(
+                'lets the tick finish on a goals read $name, with at most one read open',
+                async ({ queued, readsAfter }) => {
+                    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] })
+                    try {
+                        const gated = new MatcherUnderTest()
+                        gated.goalsReadGate = new Promise(() => {})
+                        gated.goalsReadQueued = queued
+                        const tick = (gated as any).refreshPinnedGoals()
+                        const overlappingTick = (gated as any).refreshPinnedGoals()
+                        const reads = (): number =>
+                            gated.calls.filter((c) => c.sql.includes('workflows_hogflowconversiongoal')).length
+                        expect(reads()).toBe(1)
+
+                        await jest.advanceTimersByTimeAsync(20_000)
+                        await Promise.all([tick, overlappingTick])
+
+                        const nextTick = (gated as any).refreshPinnedGoals()
+                        await jest.advanceTimersByTimeAsync(20_000)
+                        await nextTick
+                        expect(reads()).toBe(readsAfter)
+                    } finally {
+                        jest.useRealTimers()
+                    }
+                }
+            )
+        })
+
+        it.each([
+            { goalEventBatch: 'first', counted: true },
+            { goalEventBatch: 'second', counted: false },
+        ])(
+            'judges a held goal event by its own arrival when the goal expires between batches (goal event in the $goalEventBatch batch)',
+            async ({ goalEventBatch, counted }) => {
+                const firstArrival = Date.parse('2026-11-17T12:00:00Z')
+                const coalescing = new MatcherUnderTest({
+                    CDP_HOGFLOW_SUBSCRIPTION_MATCHER_EVENTS_COALESCE_MS: 60_000,
+                    CONSUMER_MAX_BACKGROUND_TASKS: 2,
+                })
+                coalescing.pubSubHandlers['reload-hog-flows']({ teamId: 1 })
+                coalescing.watcherRows = [watcher({ expires_at: new Date(firstArrival + 200).toISOString() })]
+                const handleBatch = (coalescing as any).eventsBatchHandler('test')
+                const eventFor = (batch: string): any =>
+                    rawEvent({ event: batch === goalEventBatch ? 'wuc_cancelled' : 'wuc_subscribed' })
+
+                let clock = firstArrival
+                const now = jest.spyOn(Date, 'now').mockImplementation(() => clock)
+                try {
+                    const first = await handleBatch([eventFor('first')])
+                    clock = firstArrival + 400
+                    const second = await handleBatch([eventFor('second')])
+                    await Promise.all([first.backgroundTask, second.backgroundTask])
+                } finally {
+                    now.mockRestore()
+                }
+
+                const lookup = coalescing.calls.find((c) => c.sql.includes('FROM conversion_watchers'))
+                expect(lookup?.params[4]).toEqual(new Date(firstArrival))
+                expect(coalescing.calls.some((c) => c.sql.startsWith('DELETE FROM conversion_watchers'))).toBe(counted)
+            }
+        )
+
         it('counts a claimed watcher and emits the conversion event with its run id', async () => {
             matcher.watcherRows = [watcher()]
 
             await matcher.runWake([cancelledEvent()])
 
-            expect(matcher.queueAppMetricMock).toHaveBeenCalledTimes(1)
+            expect(matcher.queueAppMetricMock).toHaveBeenCalledTimes(2)
             expect(matcher.queueAppMetricMock).toHaveBeenCalledWith(
                 expect.objectContaining({
                     team_id: 1,
@@ -1530,6 +2352,17 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
                 }),
                 'hog_flow'
             )
+            const byStart = matcher.queueAppMetricMock.mock.calls
+                .map(([metric]) => metric)
+                .find((metric) => metric.metric_name === 'conversion_by_start')
+            expect(byStart).toMatchObject({
+                team_id: 1,
+                app_source_id: 'flow-1',
+                instance_id: 'flow-1',
+                count: 1,
+                app_source_version: { id: 'flow-1', version: 1 },
+            })
+            expect(byStart.timestamp.toUTC().toISO()).toEqual('2026-11-01T09:15:00.000Z')
             expect(matcher.queueConversionEventMock).toHaveBeenCalledWith(
                 expect.objectContaining({
                     event: '$workflows_conversion',
@@ -1553,7 +2386,7 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
 
             await matcher.runWake([cancelledEvent()])
 
-            expect(matcher.queueAppMetricMock).toHaveBeenCalledTimes(1)
+            expect(matcher.queueAppMetricMock).toHaveBeenCalledTimes(2)
             expect(matcher.queueConversionEventMock).toHaveBeenCalledWith(
                 expect.objectContaining({ properties: expect.objectContaining({ $workflow_run_id: 'run-2' }) })
             )
@@ -1568,6 +2401,10 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
 
             expect(matcher.queueAppMetricMock).toHaveBeenCalledWith(
                 expect.objectContaining({ app_source_id: 'batch-1', metric_name: 'conversion' }),
+                'hog_flow'
+            )
+            expect(matcher.queueAppMetricMock).toHaveBeenCalledWith(
+                expect.objectContaining({ app_source_id: 'batch-1', metric_name: 'conversion_by_start' }),
                 'hog_flow'
             )
         })
@@ -1590,11 +2427,46 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
                 }),
             ])
 
-            expect(matcher.queueAppMetricMock).toHaveBeenCalledTimes(1)
+            expect(matcher.queueAppMetricMock).toHaveBeenCalledTimes(2)
             // No billable event: a person-triggered run has no distinct_id, and a person-property
             // change carries none, so there is nothing to attribute a capture event to. The metric
             // counts, but anything reading conversions off the event stream misses these.
             expect(matcher.queueConversionEventMock).not.toHaveBeenCalled()
+        })
+
+        it('counts only event goals from a cohort membership change, and attributes them to the run', async () => {
+            // A membership change has no person properties, so a negative person filter such as "email is
+            // not set" would match the empty person, in a property goal or inside an event goal.
+            matcher.watcherRows = [
+                watcher({
+                    person_id: 'person-uuid-1',
+                    goal: { events: [eventBytecode('$cohort_membership_changed')] },
+                }),
+                watcher({
+                    id: 'watcher-2',
+                    run_id: 'run-2',
+                    person_id: 'person-uuid-1',
+                    goal: { properties: ['_H', 1, 29] },
+                }),
+                watcher({
+                    id: 'watcher-3',
+                    run_id: 'run-3',
+                    person_id: 'person-uuid-1',
+                    goal: { events: [personEmailIsNotSetBytecode] },
+                }),
+            ]
+
+            await matcher.runWake([cohortMembershipEvent()], 'cohort_membership')
+
+            const claim = matcher.calls.find((c) => c.sql.startsWith('DELETE FROM conversion_watchers'))
+            expect(claim?.params).toEqual([['watcher-1']])
+            // The change has no distinct_id, so the conversion event takes the run's.
+            expect(matcher.queueConversionEventMock).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    distinct_id: 'user-1',
+                    properties: expect.objectContaining({ $workflow_run_id: 'run-1' }),
+                })
+            )
         })
 
         it('does not count a watcher whose goal does not match', async () => {
@@ -1641,6 +2513,7 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             name: string
             config: Record<string, any>
             event: () => HogFunctionInvocationGlobals
+            source?: string
             woken: boolean
         }
 
@@ -1743,6 +2616,54 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
                 event: unrelatedEvent,
                 woken: false,
             },
+            // ---- cohort membership changes ----
+            {
+                name: 'cohort join entry + cohort membership change',
+                config: {
+                    events: [
+                        {
+                            filters: {
+                                bytecode: eventBytecode('$cohort_membership_changed'),
+                                events: [{ id: '$cohort_membership_changed' }],
+                            },
+                        },
+                    ],
+                },
+                event: cohortMembershipEvent,
+                source: 'cohort_membership',
+                woken: true,
+            },
+            {
+                // The change has no person properties, so a negative person filter would match it.
+                name: 'person property condition + cohort membership change',
+                config: {
+                    condition: {
+                        filters: {
+                            bytecode: ALWAYS_TRUE,
+                            properties: [{ key: 'email', type: 'person', operator: 'is_not_set' }],
+                        },
+                    },
+                },
+                event: cohortMembershipEvent,
+                source: 'cohort_membership',
+                woken: false,
+            },
+            {
+                name: 'event entry that reads the person + cohort membership change',
+                config: {
+                    events: [
+                        {
+                            filters: {
+                                bytecode: personEmailIsNotSetBytecode,
+                                events: [{ id: '$cohort_membership_changed' }],
+                            },
+                        },
+                    ],
+                },
+                event: cohortMembershipEvent,
+                source: 'cohort_membership',
+                woken: false,
+            },
         ]
 
         // Follow-live contract: a parked job carries no copy of its wait condition - the matcher
@@ -1803,7 +2724,7 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             expect(matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))).toBeDefined()
         })
 
-        it.each(cases)('$name -> woken: $woken', async ({ config, event, woken }) => {
+        it.each(cases)('$name -> woken: $woken', async ({ config, event, source, woken }) => {
             matcher.findRows = [
                 {
                     id: 'job-1',
@@ -1811,7 +2732,7 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
                     function_id: 'flow-1',
                     action_id: 'wait_node',
                     distinct_id: 'user-1',
-                    person_id: null,
+                    person_id: 'person-uuid-1',
                 },
             ]
             // Wire the wake path so that IF the job is woken, an UPDATE is produced.
@@ -1838,7 +2759,7 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
                 } as any),
             })
 
-            await matcher.runWake([event()])
+            await matcher.runWake([event()], source)
 
             const update = matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))
             if (woken) {
@@ -1846,6 +2767,229 @@ describe('CdpHogflowSubscriptionMatcherConsumer', () => {
             } else {
                 expect(update).toBeUndefined()
             }
+        })
+    })
+
+    describe('person wakes the matcher cannot decide', () => {
+        // event.properties.plan == 'growth' - reads the event, which a person wake does not carry.
+        const READS_EVENT_FILTERS = {
+            bytecode: ['_H', 1, 32, 'growth', 32, 'plan', 32, 'properties', 1, 2, 11],
+            properties: [{ key: 'plan', type: 'event', value: 'growth', operator: 'exact' }],
+        }
+        const READS_PERSON_FILTERS = {
+            bytecode: personPropertyBytecode('plan', 'growth'),
+            properties: [{ key: 'plan', type: 'person', value: 'growth', operator: 'exact' }],
+        }
+        const READS_EVENT_AND_PERSON_FILTERS = {
+            bytecode: READS_EVENT_FILTERS.bytecode,
+            properties: [...READS_EVENT_FILTERS.properties, ...READS_PERSON_FILTERS.properties],
+        }
+        // variables.tier == 'gold'
+        const READS_VARIABLE_FILTERS = {
+            bytecode: ['_H', 1, 32, 'gold', 32, 'tier', 32, 'variables', 1, 2, 11],
+            properties: [{ key: 'tier', type: 'workflow_variable', value: 'gold', operator: 'exact' }],
+        }
+
+        const parkOn = (filters: Record<string, any>): void => {
+            matcher.findRows = [
+                {
+                    id: 'job-1',
+                    team_id: 1,
+                    function_id: 'flow-1',
+                    action_id: 'wait_node',
+                    distinct_id: null,
+                    person_id: 'person-uuid-1',
+                },
+            ]
+            matcher.wakeRows = [{ ...matcher.findRows[0], state: stateBuffer({ currentAction: { id: 'wait_node' } }) }]
+            matcher.updateRowCount = 1
+            matcher.setHogFlows({
+                'flow-1': makeHogFlow({
+                    id: 'flow-1',
+                    actions: [
+                        {
+                            id: 'trigger_node',
+                            name: 'Trigger',
+                            type: 'trigger',
+                            config: { type: 'event', filters: {} },
+                        },
+                        {
+                            id: 'wait_node',
+                            name: 'Wait',
+                            type: 'wait_until_condition',
+                            config: { max_wait_duration: '5m', condition: { filters } },
+                        },
+                        { id: 'exit_node', name: 'Exit', type: 'exit', config: {} },
+                    ],
+                } as any),
+            })
+        }
+
+        const personWake = (): HogFunctionInvocationGlobals =>
+            makeGlobals({
+                event: { ...makeGlobals({}).event, event: '$person_updated', distinct_id: '', properties: {} },
+                person: { id: 'person-uuid-1', properties: { plan: 'growth' }, name: '', url: '' },
+            })
+
+        it('wakes a wait whose condition reads the person and the event, and leaves the decision to the worker', async () => {
+            // The synthetic person event carries no properties, so evaluating here would read the
+            // condition as false and strand the wait until its ceiling.
+            parkOn(READS_EVENT_AND_PERSON_FILTERS)
+
+            await matcher.runWake([personWake()], 'person')
+
+            const update = matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))
+            expect(update).toBeDefined()
+            const written = parseJSON(update!.params[1][0].toString('utf-8'))
+            expect(written.state.currentAction.recheckWake).toBe(true)
+            // Not a forced match: eventMatched would advance the run without evaluating the condition.
+            expect(written.state.currentAction.eventMatched).toBeUndefined()
+        })
+
+        it('wakes a wait whose condition selects an event and reads the person', async () => {
+            // The synthetic person event never matches the selector, so only the worker can decide.
+            parkOn({
+                ...READS_PERSON_FILTERS,
+                events: [{ id: 'signed_up', name: 'signed_up', type: 'events', order: 0 }],
+            })
+
+            await matcher.runWake([personWake()], 'person')
+
+            const update = matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))
+            expect(update).toBeDefined()
+            const written = parseJSON(update!.params[1][0].toString('utf-8'))
+            expect(written.state.currentAction.recheckWake).toBe(true)
+        })
+
+        it('still decides a person-only condition itself', async () => {
+            // The matcher holds the person, so it evaluates and tags a real match.
+            parkOn(READS_PERSON_FILTERS)
+
+            await matcher.runWake([personWake()], 'person')
+
+            const update = matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))
+            expect(update).toBeDefined()
+            const written = parseJSON(update!.params[1][0].toString('utf-8'))
+            expect(written.state.currentAction.eventMatched).toBe(true)
+            expect(written.state.currentAction.recheckWake).toBeUndefined()
+        })
+
+        it.each([
+            ['the event', READS_EVENT_FILTERS],
+            ['a workflow variable', READS_VARIABLE_FILTERS],
+            ['an action', { bytecode: READS_EVENT_FILTERS.bytecode, actions: [{ id: 7, type: 'actions', order: 0 }] }],
+        ])('does not wake a wait whose condition reads only %s on a person change', async (_, filters) => {
+            // Nothing in the condition can change with the person, so a wake would only re-park.
+            parkOn(filters)
+
+            await matcher.runWake([personWake()], 'person')
+
+            expect(matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))).toBeUndefined()
+        })
+
+        it('does not wake on the events stream, where the real event is present', async () => {
+            parkOn(READS_EVENT_FILTERS)
+
+            await matcher.runWake([
+                makeGlobals({ event: { ...makeGlobals({}).event, properties: { plan: 'starter' } } }),
+            ])
+
+            expect(matcher.calls.find((c) => c.sql.startsWith('UPDATE cyclotron_jobs'))).toBeUndefined()
+        })
+    })
+
+    describe('step resumes', () => {
+        const jobId = 'b1f0c2d4-0000-4000-8000-000000000001'
+        const originKey = `${jobId}:task_node:3`
+        const rawResume = (properties: Record<string, any>, team_id = 2): any => ({
+            value: Buffer.from(
+                JSON.stringify({
+                    team_id,
+                    event: {
+                        uuid: 'evt-uuid-resume',
+                        event: '$workflow_step_resume',
+                        distinct_id: `team_${team_id}`,
+                        properties,
+                        timestamp: '2024-01-01T00:00:00Z',
+                    },
+                })
+            ),
+        })
+        const parkedState = (key = originKey): Buffer =>
+            stateBuffer({
+                actionStepCount: 3,
+                currentAction: {
+                    id: 'task_node',
+                    startedAtTimestamp: 1,
+                    awaitingResume: { key, deadlineAt: 'x', dispatch: {} },
+                },
+            })
+        const resume = { origin_key: originKey, status: 'completed', result: { final_message: 'done' } }
+        const resumeUpdate = () =>
+            matcher.calls.find(
+                (c) => c.sql.startsWith('UPDATE cyclotron_jobs') && c.sql.includes('SET scheduled = NOW(), state')
+            )
+        const writtenState = (): any => parseJSON(resumeUpdate()!.params[1][0].toString('utf-8'))
+
+        it('routes a resume out of the events stream even for a team with no wait steps', () => {
+            const other = { value: Buffer.from(JSON.stringify({ team_id: 2, event: { event: 'other' } })) }
+
+            const { resumes, rest } = matcher._splitStepResumes([rawResume(resume), other])
+
+            expect(resumes).toEqual([{ ...resume, jobId, actionId: 'task_node' }])
+            expect(rest).toEqual([other])
+        })
+
+        it.each([
+            'nope',
+            'not-a-uuid:task:3',
+            `${jobId}::3`,
+            `${jobId}:task:-1`,
+            `${jobId}:task:3.r0`,
+            `${jobId}:task:NaN`,
+        ])('drops an invalid key: %s', (origin_key) => {
+            const { resumes, rest } = matcher._splitStepResumes([rawResume({ ...resume, origin_key })])
+
+            expect(resumes).toEqual([])
+            expect(rest).toEqual([])
+        })
+
+        it('wakes a parked job and stamps the result on its step', async () => {
+            matcher.resumeRows = [{ id: jobId, status: 'available', state: parkedState() }]
+
+            await matcher.processStepResumes([{ ...resume, status: 'completed', jobId, actionId: 'task_node' }])
+
+            expect(resumeUpdate()!.params[0]).toEqual([jobId])
+            expect(writtenState().state.currentAction.resumeResult).toEqual({
+                key: originKey,
+                status: 'completed',
+                result: { final_message: 'done' },
+            })
+        })
+
+        it.each([
+            ['the job is still running', 'running', parkedState()],
+            ['the job already finished', 'completed', parkedState()],
+            ['the job failed', 'failed', parkedState()],
+            ['the wake belongs to an earlier visit', 'available', parkedState(`${jobId}:task_node:2`)],
+        ])('wakes nothing when %s', async (_, status, state) => {
+            matcher.resumeRows = [{ id: jobId, status, state }]
+
+            await matcher.processStepResumes([{ ...resume, status: 'completed', jobId, actionId: 'task_node' }])
+
+            expect(resumeUpdate()).toBeUndefined()
+        })
+
+        it('applies the current wake when a stale one shares the batch', async () => {
+            matcher.resumeRows = [{ id: jobId, status: 'available', state: parkedState() }]
+            const parsedResume = { ...resume, status: 'completed' as const, jobId, actionId: 'task_node' }
+
+            await matcher.processStepResumes([
+                { ...parsedResume, origin_key: `${jobId}:task_node:2`, status: 'failed' },
+                parsedResume,
+            ])
+
+            expect(writtenState().state.currentAction.resumeResult.key).toBe(originKey)
         })
     })
 })

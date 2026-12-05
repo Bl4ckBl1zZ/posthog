@@ -22,6 +22,11 @@
 :root {
     --text-xxs: 0.625rem;
     --text-xxs--line-height: 0.75rem;
+
+    /* Primary UI text: controls, list rows, chat rows, and container body text. Secondary text stays at --text-xs.
+       Set it on an ancestor to rescale the primary text together. */
+    --text-ui: 0.8125rem;
+    --text-ui--line-height: 1.25rem;
     --text-xs--line-height: 1rem;
     --text-sm--line-height: 1.25rem;
     --animate-spin: spin 1s linear infinite;
@@ -43,6 +48,9 @@
     --quill-z-modal: 50;
     --quill-z-overlay: 50;
     --quill-z-toast: 100;
+
+    /* How long a popover, select or combobox popup takes to open or close. A popup sibling waits this long to show. */
+    --quill-popup-duration: 150ms;
 }
 
 /*
@@ -90,7 +98,6 @@ body.is-desktop .quill-toggle,
 body.is-desktop .quill-accordion__trigger,
 body.is-desktop .quill-checkbox:not(:disabled),
 body.is-desktop .quill-field__label:has(> [data-slot='field']),
-body.is-desktop .quill-item--variant-pressable,
 body.is-desktop .group\/field:has(> [role='checkbox']) .quill-label {
     cursor: default;
 }

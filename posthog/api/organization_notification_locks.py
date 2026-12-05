@@ -18,7 +18,7 @@ from posthog.models.organization_notification_lock import (
     LOCKABLE_NOTIFICATION_SETTINGS,
     OrganizationMemberNotificationLock,
 )
-from posthog.permissions import OrganizationAdminReadPermissions, PostHogFeatureFlagPermission, PremiumFeaturePermission
+from posthog.permissions import OrganizationAdminReadPermissions, PremiumFeaturePermission
 
 from products.notifications.backend.facade.api import (
     NotificationData,
@@ -27,8 +27,6 @@ from products.notifications.backend.facade.api import (
     TargetType,
     create_notification,
 )
-
-ORG_NOTIFICATION_GOVERNANCE_FLAG = "org-notification-governance"
 
 # Bounds one save. Far above what the page can produce, since it renders one control per member
 # and lockable setting.
@@ -116,9 +114,8 @@ def _notify(user: User, organization: Organization, change_count: int) -> None:
 @extend_schema(extensions={"x-product": "core"})
 class OrganizationNotificationLockViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
     scope_object = "INTERNAL"
-    permission_classes = [OrganizationAdminReadPermissions, PremiumFeaturePermission, PostHogFeatureFlagPermission]
-    premium_feature = AvailableFeature.ORGANIZATION_SECURITY_SETTINGS
-    posthog_feature_flag = ORG_NOTIFICATION_GOVERNANCE_FLAG
+    permission_classes = [OrganizationAdminReadPermissions, PremiumFeaturePermission]
+    premium_feature = AvailableFeature.MEMBER_GOVERNANCE
     pagination_class = None
 
     @extend_schema(
@@ -150,7 +147,7 @@ class OrganizationNotificationLockViewSet(TeamAndOrgViewSetMixin, viewsets.ViewS
                         f"User {change['user_id']} is not a member of this organization",
                         code="invalid_input",
                     )
-                if membership.level > actor_level:
+                if membership.effective_level > actor_level:
                     raise PermissionDenied(
                         f"Your organization access level is insufficient to change settings for {membership.user.email}"
                     )
@@ -225,7 +222,7 @@ class OrganizationNotificationLockViewSet(TeamAndOrgViewSetMixin, viewsets.ViewS
         membership = OrganizationMembership.objects.filter(
             user=cast(User, self.request.user), organization_id=self.organization.id
         ).first()
-        return membership.level if membership else OrganizationMembership.Level.MEMBER
+        return membership.effective_level if membership else OrganizationMembership.Level.MEMBER
 
     def _represent_members(self) -> _Members:
         actor_level = self._actor_level()
@@ -244,8 +241,8 @@ class OrganizationNotificationLockViewSet(TeamAndOrgViewSetMixin, viewsets.ViewS
                     "first_name": membership.user.first_name,
                     "last_name": membership.user.last_name,
                     "email": membership.user.email,
-                    "organization_membership_level": membership.level,
-                    "editable": membership.level <= actor_level,
+                    "organization_membership_level": membership.effective_level,
+                    "editable": membership.effective_level <= actor_level,
                     "locks": [_represent_lock(lock) for lock in own],
                 }
             )

@@ -1,5 +1,7 @@
 ---
 name: signals-scout-customer-analytics
+disable-model-invocation: true
+scout-display-name: Customer analytics
 description: >
   Signals scout for PostHog Customer analytics (Accounts). Watches per-account engagement for
   churn-risk shapes — engagement cliffs, dormancy, champion departure — and the expansion
@@ -13,8 +15,12 @@ allowed_tools:
   - emit_report
   - edit_report
 metadata:
+  audience: scout
   owner_team: signals
   scope: customer_analytics
+scout-precheck-query: |
+  SELECT count() AS accounts
+  FROM system.accounts
 ---
 
 # Signals scout: customer analytics (account health)
@@ -41,9 +47,11 @@ You author reports directly via the report channel (`scout-emit-report` / `scout
 
 ## Quick close-out: is there an account roster worth scoring?
 
+A scheduled run can start with a `<precheck_result>` block. Its one row counts the accounts in `system.accounts`, and a run starts only when that count is above zero. When the block is present, skip the empty-roster check. The `products_in_use` check and the join check still apply.
+
 Close out empty (after one scratchpad entry) if any of these hold:
 
-- `customer_analytics` is **not** in the profile's `products_in_use`, or `system.accounts` is empty (`SELECT count() FROM system.accounts` is 0) → `not-in-use:customer_analytics:team{team_id}`.
+- The profile's `surfaces["signals-scout-customer-analytics"]` entry reads `in_use: false`, or `system.accounts` is empty (`SELECT count() FROM system.accounts` is 0) → `not-in-use:customer_analytics:team{team_id}`. Do not close out on `products_in_use`: it lists onboarding, not usage.
 - The roster exists but **doesn't join** to the event stream — your overlap check (Orient) finds ~0 accounts whose `external_id` matches any `$group_N` key → write `pattern:customer_analytics:join-unlinked:team{team_id}` ("1,438 accounts, 0 match any group key — roster is seeded/CRM-sourced and unlinked; no per-account engagement to score"). This is a real, low-severity observation; re-running refreshes the timestamp until the link is wired up.
 
 Re-running with the same key idempotently refreshes the timestamp.
@@ -156,7 +164,7 @@ Write a scratchpad entry whenever you observe something a future run should know
 - `pattern:customer_analytics:fleet-baseline` — _"~600 accounts active in a normal week; fleet WAU steady ~X. Weekend dip is normal."_
 - `watchlist:customer_analytics:account:<external_id>` — _name, active relationship holders, value tier, baseline weekly volume/WAU, cadence, `last_scored` + `next_due`._
 - `baseline:customer_analytics:account:<external_id>` — _the learned normal: weekly event-volume / WAU band (median + MAD), so the next run scores cheaply instead of recomputing._
-- `dedupe:customer_analytics:account:<external_id>` — _a risk already surfaced, with the condition that should re-escalate it (a further drop, or recovery + relapse)._
+- `dedupe:customer_analytics:account:<external_id>` — _a risk already surfaced, with the condition that should re-escalate it (a further drop, or recovery + relapse)._ Set `expires_at` about 30 days past the last read that confirmed the risk: an account that recovered and held that long needs no gate, and a later slide is a new episode.
 - `noise:customer_analytics:account:<external_id>` — _"this account is a known sandbox / migrating off / seasonal — its dips are expected."_
 - `report:customer_analytics:account:<external_id>` — _the `report_id` of a report you filed for a risk on this account, so the next run edits it (`append_evidence` with the fresh window) instead of duplicating._
 - `reviewer:customer_analytics:<area>` — _a resolved owner (bare lowercase GitHub login) for an account segment / CSM-team surface, so reports route to a human faster._
@@ -165,7 +173,7 @@ By run #5 the scratchpad knows the account grain, the join health, the fleet bas
 
 ### Decide
 
-The generic report mechanics — search the inbox first (via the `report:customer_analytics:account:<external_id>` pointer, else an `inbox-reports-list` search on the account's _specific_ name / external_id, not a broad word like `churn`), edit-vs-author, the status rules, reviewer routing, non-idempotent dedup, and the `priority` / `repository` fields — live in the harness prompt and in `authoring-scouts` → `references/report-contract.md`. Do not re-derive them here. This section is only the customer-analytics judgment layered on top:
+The generic report mechanics — search the inbox first (via the `report:customer_analytics:account:<external_id>` pointer, else an `inbox-reports-list` search on the account's _specific_ name / external_id, not a broad word like `churn`), edit-vs-author, the status rules, reviewer routing, the retry and cross-run deduplication rules, and the `priority` / `repository` fields — live in the harness prompt and in `authoring-scouts` → `references/report-contract.md`. Do not re-derive them here. This section is only the customer-analytics judgment layered on top:
 
 - **Edit** when a still-live report already tracks the account — a cliff still deepening, a dormancy still unbroken, a champion still gone. A persistent risk is one report across runs: a new complete week confirming it is ongoing is a re-escalation (`append_evidence` with the fresh volume/WAU numbers), not a fresh report per tick.
 - **Author** when nothing live covers the account. A report-worthy finding shows the account's engagement dropped clearly below its own seasonality-matched baseline (sustained, not a single lumpy week), the **fleet held** over the same window (quantify both — "Acme weekly events 4.2k→1.1k while fleet steady at ~600 active accounts"), the account is **commercially staked** (assigned role or CRM link — name it), and the move isn't one departing user mistaken for an account-wide cliff. Put the account name, `external_id`, the latest-window numbers, the baseline band, WAU, the assigned owner, and the time window in the `evidence`. Attach the account's weekly engagement series via `charts` with the fleet's series alongside (window wide enough to show both baselines) so the cliff-on-steady-fleet shape is verifiable, not just asserted. These are CSM/AE investigations, not code fixes → `actionability=requires_human_input`. Priority: a confirmed sustained cliff or dormancy onset on a staked, high-value account is **P2**; a single-segment/suggestive move, an unstaked account, or an expansion signal is **P3**.

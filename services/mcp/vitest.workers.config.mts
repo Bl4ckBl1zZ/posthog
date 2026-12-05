@@ -1,10 +1,10 @@
-import { cloudflareTest } from '@cloudflare/vitest-pool-workers'
+import { cloudflareTest } from '@cloudflare/vitest-plugin'
 import tsconfigPaths from 'vite-tsconfig-paths'
 import { defineConfig } from 'vitest/config'
 
 import { dispatchHandlers } from './tests/workers/fixtures/handlers'
 
-// vitest-pool-workers runs tests inside the real workerd runtime. Workerd's
+// @cloudflare/vitest-plugin runs tests inside the real workerd runtime. Workerd's
 // fetch can't be patched from the test process, so MSW's setupServer-style
 // global interception doesn't apply here. Miniflare's `outboundService` is
 // invoked from this Node config whenever the worker makes an outbound HTTP
@@ -28,6 +28,9 @@ export default defineConfig({
                     POSTHOG_ANALYTICS_HOST: '',
                     POSTHOG_MCP_APPS_ANALYTICS_BASE_URL: '',
                     POSTHOG_UI_APPS_TOKEN: '',
+                    // The worker ignores X-Forwarded-Host in production. A developer who sets
+                    // this in .env for a tunnel must not change what these tests run.
+                    MCP_TRUST_FORWARDED_HOST: '',
                     // Generic test marker. Code can short-circuit features
                     // that need real network (e.g. context-mill GitHub
                     // fetch in src/resources/index.ts).

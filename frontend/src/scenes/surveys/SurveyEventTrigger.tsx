@@ -22,8 +22,8 @@ import {
 import { AddEventButton } from './AddEventButton'
 import { surveyLogic } from './surveyLogic'
 
-// Only include operators supported by the SDK's property matching system
-// Exclude is_set and is_not_set as they're not supported
+// Only include operators that the survey property matcher supports in every SDK. The SDKs treat any other
+// operator (for example gte, lte, is_set, or is_not_set) as a filter that never matches, so the survey never shows.
 export const SUPPORTED_OPERATORS: PropertyOperator[] = [
     'exact',
     'is_not',
@@ -32,9 +32,7 @@ export const SUPPORTED_OPERATORS: PropertyOperator[] = [
     'regex',
     'not_regex',
     'gt',
-    'gte',
     'lt',
-    'lte',
 ] as PropertyOperator[]
 
 export function convertPropertyFiltersToArray(
@@ -273,7 +271,7 @@ export function SurveyCancelEventTrigger(): JSX.Element {
         <SurveyEventSelector
             conditionField="cancelEvents"
             label="Cancel survey on events"
-            info="Triggers fire when the event is captured in the current user session via a PostHog SDK. Requires posthog-js 1.299+. Web surveys only."
+            info="Triggers fire when the event is captured in the current user session via a PostHog SDK. Requires posthog-js 1.299+ or posthog-ios 3.96+. Not yet supported in React Native, Android, or Flutter."
             emptyTitle={`During your ${delaySeconds} second delay...`}
             emptyDescription="If any of these events fire, the survey is cancelled — useful when the user has already completed the action."
             addButtonText="Add cancel event"

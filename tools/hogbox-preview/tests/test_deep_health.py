@@ -20,6 +20,7 @@ sibling tests.
 
 from __future__ import annotations
 
+import re
 from contextlib import ExitStack
 
 import unittest
@@ -34,13 +35,37 @@ except ImportError:
     HAVE_SDK = False
 
 
+INGESTION_AND_LEADER_STACK = [
+    "etcd",
+    "personhog-etcd-init",
+    "personhog-topics-init",
+    "personhog-router-leader",
+    "personhog-leader",
+    "personhog-writer",
+    "personhog-identity",
+    "personhog-publisher",
+    "personhog-changelog-relay",
+    "ingestion-analytics-processor",
+    "ingestion-heatmaps-processor",
+    "ingestion-clientwarnings-processor",
+    "ingestion-analytics-main-consumer",
+    "ingestion-analytics-historical-consumer",
+    "ingestion-analytics-overflow-consumer",
+    "ingestion-heatmaps-consumer",
+    "ingestion-clientwarnings-consumer",
+    "ingestion-ai",
+]
+
+
 class _RecordingBackend:
     """Duck-typed PreviewBackend. ``exec`` returns a scripted result keyed off
     the command so we can drive the probe down a pass or a fail path without a
     real box."""
 
-    def __init__(self, *, probe_result: ExecResult | None = None):
+    def __init__(self, *, probe_result: ExecResult | None = None, split_ingestion: bool | None = True):
+        self._split_ingestion = split_ingestion
         self.web_port = 8000
+        self.web_url = "https://pen-test.boxes.example.dev"
         self.files: dict[str, str] = {}
         self.execs: list[str] = []
         self.long_runs: list[str] = []
@@ -55,6 +80,10 @@ class _RecordingBackend:
 
     def exec(self, command, *, timeout: int = 120) -> ExecResult:
         self.execs.append(command)
+        if "grep -c" in command and "ingestion-analytics-processor" in command:
+            if self._split_ingestion is None:
+                return ExecResult(2, "", "grep: docker-compose.base.yml: No such file or directory")
+            return ExecResult(0 if self._split_ingestion else 1, "1\n" if self._split_ingestion else "0\n", "")
         # The authed probe script is the one that logs in + hits /api endpoints.
         if "DEEP_HEALTH_OK" in command:
             return self._probe_result or ExecResult(0, "", "")
@@ -85,12 +114,58 @@ class OverridePersonhogParityTest(unittest.TestCase):
         self.assertIn("file: docker-compose.base.yml", override)
         # replica points at the MAIN posthog DB (persons live there single-node).
         self.assertIn("PRIMARY_DATABASE_URL: postgres://posthog:posthog@db:5432/posthog", override)
+        for service in INGESTION_AND_LEADER_STACK:
+            with self.subTest(service=service):
+                self.assertIn(f"\n  {service}:\n", override)
 
     def test_image_tag_flows_into_personhog_images(self):
         # The personhog tag is the part of self.image after the last ':'.
         override = self._override(image="ghcr.io/posthog/posthog:abc123")
         self.assertIn("ghcr.io/posthog/posthog/personhog-replica:abc123", override)
         self.assertIn("ghcr.io/posthog/posthog/personhog-router:abc123", override)
+        self.assertIn("ghcr.io/posthog/posthog/personhog-leader:abc123", override)
+        self.assertIn("ghcr.io/posthog/posthog/ingestion-consumer:abc123", override)
+
+    def test_up_web_starts_ingestion_and_its_leader_stack(self):
+        backend = _RecordingBackend()
+        PostHogPreviewStack(backend).up_web()
+        started = backend.long_runs[-1].split("up -d --no-build ", 1)[1].split()
+        for service in INGESTION_AND_LEADER_STACK:
+            with self.subTest(service=service):
+                self.assertIn(service, started)
+
+    def test_checkout_whose_compose_file_cannot_be_read_fails(self):
+        stack = PostHogPreviewStack(_RecordingBackend(split_ingestion=None))
+        with self.assertRaisesRegex(RuntimeError, "No such file or directory"):
+            stack.write_override()
+
+    def test_checkout_that_predates_the_ingestion_split_is_refused(self):
+        entry_points = {
+            "write_override": lambda stack: stack.write_override(),
+            "write_otel_collector_config": lambda stack: stack.write_otel_collector_config(),
+            "up_web": lambda stack: stack.up_web(),
+        }
+        for name, run in entry_points.items():
+            with self.subTest(entry_point=name):
+                backend = _RecordingBackend(split_ingestion=False)
+                with self.assertRaisesRegex(RuntimeError, "predates the ingestion split.*Merge master"):
+                    run(PostHogPreviewStack(backend))
+                self.assertEqual(backend.long_runs, [])
+
+    def test_collector_scrapes_the_split_ingestion_services(self):
+        backend = _RecordingBackend()
+        stack = PostHogPreviewStack(backend)
+        stack.write_otel_collector_config()
+        collector = backend.files[f"{stack.repo_dir}/{stack.OTEL_COLLECTOR_CONFIG}"]
+        for service in [
+            "ingestion-analytics-processor",
+            "ingestion-heatmaps-processor",
+            "ingestion-clientwarnings-processor",
+            "ingestion-ai",
+        ]:
+            with self.subTest(service=service):
+                self.assertIn(f"targets: ['{service}:6738']", collector)
+        self.assertNotIn("ingestion-general", collector)
 
 
 @unittest.skipUnless(HAVE_SDK, "posthog-hogland SDK not installed")
@@ -140,7 +215,14 @@ class OverrideTemporalParityTest(unittest.TestCase):
         stack = PostHogPreviewStack(backend)
         stack.write_override()
         override = backend.files[f"{stack.repo_dir}/{stack.OVERRIDE}"]
-        self.assertEqual(override.count(f"SECRET_KEY={stack.secret_key}"), 2)
+        self.assertEqual(override.count(f"SECRET_KEY={stack.secret_key}"), 3)
+
+    def test_feature_flags_reads_the_caches_django_writes(self):
+        override = self._override()
+        flags_block = override.split("  feature-flags:", 1)[1].split("  etcd:", 1)[0]
+        self.assertIn(f"FLAGS_REDIS_URL={PostHogPreviewStack.FLAGS_REDIS_URL}", flags_block)
+        self.assertIn("OBJECT_STORAGE_ENDPOINT=http://objectstorage:19000", flags_block)
+        self.assertEqual(override.count(f"FLAGS_REDIS_URL={PostHogPreviewStack.FLAGS_REDIS_URL}"), 4)
 
     def test_worker_pins_the_image(self):
         # dev-full's worker carries `build: .` — an unpinned image turns
@@ -162,7 +244,7 @@ class OverrideTemporalParityTest(unittest.TestCase):
     def test_both_services_force_the_local_warehouse_path(self):
         # A preview runs DEBUG=0, so USE_LOCAL_SETUP has to be forced or every
         # warehouse path reaches for real AWS creds instead of the stack's MinIO.
-        self.assertEqual(self._override().count("USE_LOCAL_SETUP=1"), 2)
+        self.assertEqual(self._override().count("USE_LOCAL_SETUP=1"), 3)
 
     def test_temporal_server_started_with_deps_but_not_the_worker(self):
         # The server must be listening before web schedules; the worker imports
@@ -189,6 +271,17 @@ class OverrideTemporalParityTest(unittest.TestCase):
         script = backend.long_runs[-1]
         self.assertIn("register_temporal_search_attributes", script)
         self.assertIn("WARN", script)  # non-fatal fallthrough, not a bare run
+
+    def test_migrate_applies_the_prs_cyclotron_node_migrations_tolerantly(self):
+        backend = _RecordingBackend()
+        stack = PostHogPreviewStack(backend)
+        stack.write_override()
+        stack.migrate()
+        override = backend.files[f"{stack.repo_dir}/{stack.OVERRIDE}"]
+        migrate_block = re.split(r"\n  \S", override.split("  cyclotron-node-migrate:", 1)[1], maxsplit=1)[0]
+        self.assertIn("./rust/cyclotron-node-migrations:/migrations/cyclotron-node-migrations:ro", migrate_block)
+        script = next(run for run in backend.long_runs if "cyclotron-node-migrate" in run)
+        self.assertIn("WARN", script)
 
     def test_reset_database_recreates_temporal(self):
         # The wiped postgres volume held temporal's DBs, and only temporal's
@@ -243,6 +336,7 @@ class TemplateSyncTest(unittest.TestCase):
     def test_no_seed_bring_up_still_syncs_templates(self):
         backend = MagicMock()
         backend.web_url = "https://preview.example.com"
+        backend.exec.return_value = ExecResult(0, "1\n", "")
         preview = PostHogPreviewStack(backend, seed_demo_data=False)
         events: list[str] = []
         methods = (
@@ -253,6 +347,8 @@ class TemplateSyncTest(unittest.TestCase):
             "migrate",
             "start_cdp_service",
             "sync_hog_function_templates",
+            "sync_feature_flags",
+            "warm_flag_caches",
             "up_web",
             "wait_for_health",
             "deep_health",
@@ -268,6 +364,8 @@ class TemplateSyncTest(unittest.TestCase):
         self.assertLess(events.index("migrate"), events.index("start_cdp_service"))
         self.assertLess(events.index("start_cdp_service"), events.index("sync_hog_function_templates"))
         self.assertLess(events.index("sync_hog_function_templates"), events.index("up_web"))
+        self.assertLess(events.index("sync_feature_flags"), events.index("warm_flag_caches"))
+        self.assertLess(events.index("warm_flag_caches"), events.index("up_web"))
 
     def test_cdp_service_uses_the_published_image_configuration(self):
         backend = _RecordingBackend()

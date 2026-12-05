@@ -1,24 +1,29 @@
 import time
-from collections.abc import Sequence
+import dataclasses
+from collections.abc import Iterable, Sequence
+from datetime import datetime
 from decimal import Decimal
 from enum import StrEnum
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from django.conf import settings
 from django.contrib.postgres.fields import ArrayField
 from django.core.validators import MaxValueValidator, MinValueValidator
 from django.db import models, transaction
+from django.db.models.fields.json import KeyTransform
+from django.db.models.functions import Now
 from django.utils import timezone
 
 import structlog
-from django_deprecate_fields import deprecate_field
 from rest_framework.exceptions import ValidationError
 
+from posthog.dataclasses import frozen
 from posthog.kafka_client.client import ClickhouseProducer
 from posthog.kafka_client.topics import (
     KAFKA_ERROR_TRACKING_FINGERPRINT_ISSUE_STATE,
     KAFKA_ERROR_TRACKING_ISSUE_FINGERPRINT,
 )
+from posthog.migration_helpers import deprecate_field
 from posthog.models.event.util import format_clickhouse_timestamp
 from posthog.models.integration import Integration
 from posthog.models.scoping.root_mixin import TeamScopedRootMixin
@@ -55,6 +60,23 @@ class ErrorTrackingIssueMergeResult(StrEnum):
     STALE_FINGERPRINTS = "stale_fingerprints"
 
 
+@dataclasses.dataclass(frozen=True)
+class ErrorTrackingIssueMergeOutcome:
+    """What a merge did, for the callers that report it.
+
+    `merged_issue_ids` holds the sources that were actually merged: requested sources that
+    already disappeared are dropped by the lock step, so callers must not report the
+    requested list instead.
+    """
+
+    result: ErrorTrackingIssueMergeResult
+    merged_issue_ids: list[UUID] = dataclasses.field(default_factory=list)
+    reopened: bool = False
+    # The target's status as the merge locked it, which a concurrent write may have moved
+    # since the caller loaded the row.
+    previous_status: str | None = None
+
+
 class ErrorTrackingIssue(UUIDTModel):
     class Status(models.TextChoices):
         ARCHIVED = "archived", "Archived"
@@ -63,19 +85,33 @@ class ErrorTrackingIssue(UUIDTModel):
         PENDING_RELEASE = "pending_release", "Pending release"
         SUPPRESSED = "suppressed", "Suppressed"
 
+    class ResolvedUntil(models.TextChoices):
+        NEXT_OCCURRENCE = "next_occurrence", "Next occurrence"
+        NEW_RELEASE = "new_release", "New release"
+
     class Severity(models.TextChoices):
         LOW = "low", "Low"
         MEDIUM = "medium", "Medium"
         HIGH = "high", "High"
         CRITICAL = "critical", "Critical"
 
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
     state_updated_at = models.DateTimeField(null=True, blank=True)
+    last_received_at = models.DateTimeField(null=True, blank=True)
     status = models.TextField(choices=Status, default=Status.ACTIVE, null=False)
     severity = models.TextField(choices=Severity, null=True, default=None)
     name = models.TextField(null=True, blank=True)
     description = models.TextField(null=True, blank=True)
+    # When the issue was last resolved. Has meaning only while the status is resolved.
+    resolved_at = models.DateTimeField(null=True, blank=True)
+    # What reopens the issue while it is resolved. Null while the issue is not resolved, and for issues
+    # resolved before it was recorded, which reopen on the next exception.
+    resolved_until = models.TextField(choices=ResolvedUntil, null=True, blank=True)
+    # The newest release, by creation time, that an exception of this issue came from. An issue resolved until a
+    # new release stays resolved for exceptions from this release or older ones.
+    latest_release_id = models.UUIDField(null=True, blank=True)
+    latest_release_created_at = models.DateTimeField(null=True, blank=True)
 
     objects = ErrorTrackingIssueManager()
 
@@ -86,36 +122,56 @@ class ErrorTrackingIssue(UUIDTModel):
                 fields=["team", "-state_updated_at"],
                 name="et_issue_team_state_idx",
                 condition=models.Q(state_updated_at__isnull=False),
-            )
+            ),
+            models.Index(
+                fields=["team", "-created_at"],
+                name="et_issue_active_created_idx",
+                condition=models.Q(status="active"),
+            ),
         ]
 
     def merge(
         self, issue_ids: Sequence[str | UUID], expected_fingerprint_issue_ids: dict[str, UUID] | None = None
-    ) -> "tuple[ErrorTrackingIssueMergeResult, list[UUID]]":
-        """Merge source issues into this issue.
-
-        Returns the outcome plus the source issue ids that were actually merged:
-        requested sources that already disappeared are dropped by the lock step,
-        so callers must not report the requested list as merged.
-        """
+    ) -> ErrorTrackingIssueMergeOutcome:
+        """Merge source issues into this issue."""
         team_id = self.team_id
         target_issue_id = self.id
         source_issue_ids = _normalize_source_issue_ids(issue_ids=issue_ids, target_issue_id=target_issue_id)
         if not source_issue_ids:
-            return ErrorTrackingIssueMergeResult.NO_SOURCE_ISSUES, []
+            return ErrorTrackingIssueMergeOutcome(ErrorTrackingIssueMergeResult.NO_SOURCE_ISSUES)
 
+        from products.error_tracking.backend.logic.issue_tags.gate import (  # noqa: PLC0415 - logic imports this module
+            issue_tags_enabled,
+        )
+        from products.error_tracking.backend.logic.issue_tags.writer import (  # noqa: PLC0415 - logic imports this module
+            carry_issue_tags_on_merge,
+        )
+
+        # A flag evaluation can make a network call, so it runs before the merge takes its row locks.
+        carry_tags = issue_tags_enabled(team_id)
         with transaction.atomic():
-            existing_source_issue_ids = _lock_merge_issues(
+            locked = _lock_merge_issues(
                 team_id=team_id, target_issue_id=target_issue_id, source_issue_ids=source_issue_ids
             )
-            if existing_source_issue_ids is None:
-                return ErrorTrackingIssueMergeResult.STALE_ISSUES, []
-            if not existing_source_issue_ids:
-                return ErrorTrackingIssueMergeResult.NO_SOURCE_ISSUES, []
+            if locked is None:
+                return ErrorTrackingIssueMergeOutcome(ErrorTrackingIssueMergeResult.STALE_ISSUES)
+            target, locked_sources = locked
+            target_status = target.status
+            if not locked_sources:
+                return ErrorTrackingIssueMergeOutcome(ErrorTrackingIssueMergeResult.NO_SOURCE_ISSUES)
             if expected_fingerprint_issue_ids is not None and not _lock_expected_fingerprint_issue_ids(
                 team_id=team_id, expected_fingerprint_issue_ids=expected_fingerprint_issue_ids
             ):
-                return ErrorTrackingIssueMergeResult.STALE_FINGERPRINTS, []
+                return ErrorTrackingIssueMergeOutcome(ErrorTrackingIssueMergeResult.STALE_FINGERPRINTS)
+
+            existing_source_issue_ids = list(locked_sources)
+            reopened = _target_reopens_on_merge(target=target, sources=locked_sources.values())
+            merged_issues = [target, *locked_sources.values()]
+            latest = _latest_release_on_merge(merged_issues)
+            last_received_at = max(
+                (issue.last_received_at for issue in merged_issues if issue.last_received_at is not None),
+                default=None,
+            )
 
             locked_source_fingerprints = list(
                 ErrorTrackingIssueFingerprintV2.objects.select_for_update()
@@ -133,21 +189,47 @@ class ErrorTrackingIssue(UUIDTModel):
             ErrorTrackingSpikeEvent.objects.filter(team_id=team_id, issue_id__in=existing_source_issue_ids).update(
                 issue_id=target_issue_id
             )
-            # Read source assignees before the delete cascades their assignment rows away
+            # Read source assignees and labels before the delete cascades their rows away
             _adopt_source_assignee_on_merge(
                 team_id=team_id, target_issue_id=target_issue_id, source_issue_ids=existing_source_issue_ids
             )
+            if carry_tags:
+                carry_issue_tags_on_merge(target=self, source_issue_ids=existing_source_issue_ids)
             ErrorTrackingIssue.objects.filter(team_id=team_id, id__in=existing_source_issue_ids).delete()
 
             # Stamp the surviving row so deleting the latest source cannot move the cache watermark backward.
-            ErrorTrackingIssue.objects.filter(team_id=team_id, id=target_issue_id).update(
-                state_updated_at=timezone.now()
-            )
+            target_updates: dict[str, object] = {"state_updated_at": timezone.now()}
+            if last_received_at != target.last_received_at:
+                target_updates["last_received_at"] = last_received_at
+            if reopened:
+                target_updates["status"] = ErrorTrackingIssue.Status.ACTIVE
+                target_updates["resolved_at"] = None
+                target_updates["resolved_until"] = None
+            # Like ingestion, only an active issue moves its latest release, which is the cutoff for a resolve until a
+            # new release. A target that does not end up active keeps its own.
+            ends_active = reopened or target.status == ErrorTrackingIssue.Status.ACTIVE
+            if latest is not None and latest is not target and ends_active:
+                target_updates["latest_release_id"] = latest.latest_release_id
+                target_updates["latest_release_created_at"] = latest.latest_release_created_at
+            ErrorTrackingIssue.objects.filter(team_id=team_id, id=target_issue_id).update(**target_updates)
+            # Sync the in-memory row to the locked truth, so a caller can snapshot the issue for
+            # the reopened notification without reading it back, and never reports a status a
+            # concurrent write moved before the lock.
+            self.status = ErrorTrackingIssue.Status.ACTIVE if reopened else target_status
+            self.last_received_at = last_received_at
+            if reopened:
+                self.resolved_at = None
+                self.resolved_until = None
 
             _sync_error_tracking_issue_changes_on_commit(
                 team_id=team_id, issue_ids=[target_issue_id], overrides=overrides
             )
-            return ErrorTrackingIssueMergeResult.MERGED, existing_source_issue_ids
+            return ErrorTrackingIssueMergeOutcome(
+                ErrorTrackingIssueMergeResult.MERGED,
+                existing_source_issue_ids,
+                reopened,
+                previous_status=target_status,
+            )
 
     def split(self, fingerprints: list[dict]) -> list["ErrorTrackingIssue"]:
         team_id = self.team_id
@@ -190,19 +272,25 @@ class ErrorTrackingExternalReference(UUIDTModel):
         related_name="external_issues",
         related_query_name="external_issue",
     )
-    integration = models.ForeignKey(
-        Integration,
-        on_delete=models.CASCADE,
-    )
+    integration = models.ForeignKey(Integration, on_delete=models.CASCADE, related_name="+")
     # DEPRECATED: provider can be fetched through the integration model
-    provider = deprecate_field(models.TextField(null=False, blank=False))
+    provider = deprecate_field(models.TextField(null=True, blank=False))
     # DEPRECATED: ids should be placed inside the external_context json field
-    external_id = deprecate_field(models.TextField(null=False, blank=False))
+    external_id = deprecate_field(models.TextField(null=True, blank=False))
     external_context = models.JSONField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         db_table = "posthog_errortrackingexternalreference"
+        indexes = [
+            # The Linear status sync looks up a workspace's references by ticket identifier on every
+            # state change in that workspace, also for tickets that no reference links.
+            models.Index(
+                models.F("integration_id"),
+                KeyTransform("id", "external_context"),
+                name="et_extref_integration_ctx_id",
+            ),
+        ]
 
 
 class ErrorTrackingIssueCohort(UUIDTModel):
@@ -211,10 +299,7 @@ class ErrorTrackingIssueCohort(UUIDTModel):
         on_delete=models.CASCADE,
         related_name="cohorts",
     )
-    cohort = models.ForeignKey(
-        "cohorts.Cohort",
-        on_delete=models.CASCADE,
-    )
+    cohort = models.ForeignKey("cohorts.Cohort", on_delete=models.CASCADE, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -225,11 +310,10 @@ class ErrorTrackingIssueCohort(UUIDTModel):
 
 class ErrorTrackingIssueAssignment(UUIDTModel):
     issue = models.OneToOneField(ErrorTrackingIssue, on_delete=models.CASCADE, related_name="assignment")
-    team = models.ForeignKey("posthog.Team", null=True, on_delete=models.CASCADE, db_index=False)
-    user = models.ForeignKey("posthog.User", null=True, on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", null=True, on_delete=models.CASCADE, db_index=False, related_name="+")
+    user = models.ForeignKey("posthog.User", null=True, on_delete=models.CASCADE, related_name="+")
     # DEPRECATED: issues can only be assigned to users or roles
-    user_group = deprecate_field(models.ForeignKey("posthog.UserGroup", null=True, on_delete=models.CASCADE))
-    role = models.ForeignKey("ee.Role", null=True, on_delete=models.CASCADE)
+    role = models.ForeignKey("ee.Role", null=True, on_delete=models.CASCADE, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -240,7 +324,7 @@ class ErrorTrackingIssueAssignment(UUIDTModel):
 
 
 class ErrorTrackingIssueFingerprintV2(UUIDTModel):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     issue = models.ForeignKey(ErrorTrackingIssue, on_delete=models.CASCADE, related_name="fingerprints")
     fingerprint = models.TextField(null=False, blank=False)
     # current version of the id, used to sync with ClickHouse and collapse rows correctly for overrides ClickHouse table
@@ -249,7 +333,15 @@ class ErrorTrackingIssueFingerprintV2(UUIDTModel):
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
-        constraints = [models.UniqueConstraint(fields=["team", "fingerprint"], name="unique_fingerprint_for_team")]
+        constraints = [
+            # The included columns are what the ingestion fingerprint lookup selects, so it
+            # reads the index alone and never fetches from the heap.
+            models.UniqueConstraint(
+                fields=["team", "fingerprint"],
+                include=["id", "issue", "version"],
+                name="unique_fingerprint_for_team_covering",
+            ),
+        ]
         db_table = "posthog_errortrackingissuefingerprintv2"
 
 
@@ -262,24 +354,79 @@ def _normalize_source_issue_ids(*, issue_ids: Sequence[str | UUID], target_issue
     return sorted(source_issue_ids, key=lambda issue_id: issue_id.hex)
 
 
-def _lock_merge_issues(*, team_id: int, target_issue_id: UUID, source_issue_ids: list[UUID]) -> list[UUID] | None:
+@frozen
+class _LockedMergeIssue:
+    status: str
+    resolved_until: str | None
+    latest_release_id: UUID | None
+    latest_release_created_at: datetime | None
+    last_received_at: datetime | None
+
+
+def _lock_merge_issues(
+    *, team_id: int, target_issue_id: UUID, source_issue_ids: list[UUID]
+) -> tuple[_LockedMergeIssue, dict[UUID, _LockedMergeIssue]] | None:
     """Row-lock the target and the sources that still exist, tolerating a partially stale selection.
 
     Returns None when the target issue itself is gone (nothing to merge into). Otherwise returns the
-    subset of source ids that still exist — sources that disappeared before the lock (already merged,
-    deleted, or lost to a concurrent merge) are dropped so the merge proceeds with what remains,
-    instead of rejecting the whole request.
+    target's locked state, and the subset of source ids that still exist mapped to their locked
+    state — sources that disappeared before the lock (already merged, deleted, or lost to a
+    concurrent merge) are dropped so the merge proceeds with what remains, instead of rejecting the
+    whole request. Every state comes from the locked row, so a write that landed between the
+    caller's read and the lock cannot be read as stale.
     """
-    locked_issue_ids = {
-        issue.id
+    locked = {
+        issue.id: _LockedMergeIssue(
+            status=issue.status,
+            resolved_until=issue.resolved_until,
+            latest_release_id=issue.latest_release_id,
+            latest_release_created_at=issue.latest_release_created_at,
+            last_received_at=issue.last_received_at,
+        )
         for issue in ErrorTrackingIssue.objects.select_for_update()
         .filter(team_id=team_id, id__in=[target_issue_id, *source_issue_ids])
         .order_by("id")
     }
-    if target_issue_id not in locked_issue_ids:
+    target = locked.get(target_issue_id)
+    if target is None:
         return None
 
-    return [issue_id for issue_id in source_issue_ids if issue_id in locked_issue_ids]
+    return target, {issue_id: locked[issue_id] for issue_id in source_issue_ids if issue_id in locked}
+
+
+def _target_reopens_on_merge(*, target: _LockedMergeIssue, sources: Iterable[_LockedMergeIssue]) -> bool:
+    """Decide whether the merge target must go back to active.
+
+    An active source carries a recurrence of the error, so a dormant target is not resolved
+    any more. Suppressed targets stay suppressed, which is the same rule ingestion applies
+    when a fingerprint links straight to an existing issue. A target resolved until a new
+    release, with a latest release, also keeps ingestion's release rule: a source seen only in
+    that release or older ones carries no recurrence. A source with no release history reopens
+    it, as an exception without a release would.
+    """
+    if target.status in (ErrorTrackingIssue.Status.ACTIVE, ErrorTrackingIssue.Status.SUPPRESSED):
+        return False
+    active_sources = [source for source in sources if source.status == ErrorTrackingIssue.Status.ACTIVE]
+    if (
+        target.status != ErrorTrackingIssue.Status.RESOLVED
+        or target.resolved_until != ErrorTrackingIssue.ResolvedUntil.NEW_RELEASE
+        or target.latest_release_created_at is None
+    ):
+        return bool(active_sources)
+    return any(
+        source.latest_release_created_at is None or source.latest_release_created_at > target.latest_release_created_at
+        for source in active_sources
+    )
+
+
+def _latest_release_on_merge(issues: Iterable[_LockedMergeIssue]) -> _LockedMergeIssue | None:
+    """The merged issue's latest release is the newest that any of the merged issues was seen in."""
+    with_release = [
+        (issue.latest_release_created_at, issue) for issue in issues if issue.latest_release_created_at is not None
+    ]
+    if not with_release:
+        return None
+    return max(with_release, key=lambda dated: dated[0])[1]
 
 
 def _adopt_source_assignee_on_merge(*, team_id: int, target_issue_id: UUID, source_issue_ids: list[UUID]) -> None:
@@ -323,18 +470,42 @@ def _lock_expected_fingerprint_issue_ids(*, team_id: int, expected_fingerprint_i
 def _sync_error_tracking_issue_changes_on_commit(
     *, team_id: int, issue_ids: list[UUID], overrides: list[ErrorTrackingIssueFingerprintV2]
 ) -> None:
+    """Queue the ClickHouse writes that mirror a committed merge or split.
+
+    Both hooks are robust and swallow their own failure. The Postgres write has already
+    committed when they run, and no caller can repair the sync by retrying: a second merge
+    finds the sources gone and a second split finds the fingerprints moved. So a Kafka
+    outage here must not raise. If it did, it would stop the hooks queued after it, which
+    carry the merge activity entry and the reopened alert, and would turn a merge that did
+    happen into an error for the caller.
+    """
+
     def sync_fingerprint_overrides() -> None:
-        update_error_tracking_issue_fingerprint_overrides(team_id=team_id, overrides=overrides)
+        try:
+            update_error_tracking_issue_fingerprint_overrides(team_id=team_id, overrides=overrides)
+        except Exception:
+            logger.exception(
+                "error_tracking_fingerprint_override_sync_failed",
+                team_id=team_id,
+                issue_ids=[str(issue_id) for issue_id in issue_ids],
+            )
 
     def sync_issues() -> None:
-        sync_issues_to_clickhouse(issue_ids=issue_ids, team_id=team_id)
+        try:
+            sync_issues_to_clickhouse(issue_ids=issue_ids, team_id=team_id)
+        except Exception:
+            logger.exception(
+                "error_tracking_issue_sync_failed",
+                team_id=team_id,
+                issue_ids=[str(issue_id) for issue_id in issue_ids],
+            )
 
-    transaction.on_commit(sync_fingerprint_overrides)
-    transaction.on_commit(sync_issues)
+    transaction.on_commit(sync_fingerprint_overrides, robust=True)
+    transaction.on_commit(sync_issues, robust=True)
 
 
 class ErrorTrackingRelease(UUIDTModel):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     # On upload, users can provide a hash of some key identifiers, e.g. "git repo, commit, branch"
     # or similar, which we guarantee to be unique. If a user doesn't provide a hash_id, we use the
     # id of the model - TODO - should this instead by a hash of the project and version?
@@ -376,7 +547,7 @@ def symbol_set_cleanup_bucket_expression() -> models.Func:
 class ErrorTrackingSymbolSet(UUIDTModel):
     # Derived from the symbol set reference
     ref = models.TextField(null=False, blank=False)
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
     # How we stored this symbol set, and where to look for it
     # These are null if we failed to find a symbol set for a given reference. We store a
@@ -431,11 +602,10 @@ class ErrorTrackingSymbolSet(UUIDTModel):
 
 
 class ErrorTrackingAssignmentRule(UUIDTModel):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
-    user = models.ForeignKey("posthog.User", null=True, on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
+    user = models.ForeignKey("posthog.User", null=True, on_delete=models.CASCADE, related_name="+")
     # DEPRECATED: issues can only be assigned to users or roles
-    user_group = deprecate_field(models.ForeignKey("posthog.UserGroup", null=True, on_delete=models.CASCADE))
-    role = models.ForeignKey("ee.Role", null=True, on_delete=models.CASCADE)
+    role = models.ForeignKey("ee.Role", null=True, on_delete=models.CASCADE, related_name="+")
     order_key = models.IntegerField(null=False, blank=False)
     bytecode = models.JSONField(null=False, blank=False)  # The bytecode of the rule
     filters = models.JSONField(null=False, blank=False)  # The json object describing the filter rule
@@ -458,7 +628,7 @@ class ErrorTrackingAssignmentRule(UUIDTModel):
 
 
 class ErrorTrackingSeverityRule(TeamScopedRootMixin, UUIDTModel):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False, related_name="+")
     filters = models.JSONField(null=False, blank=False)
     bytecode = models.JSONField(null=False, blank=False)
     severity = models.TextField(choices=ErrorTrackingIssue.Severity)
@@ -471,6 +641,53 @@ class ErrorTrackingSeverityRule(TeamScopedRootMixin, UUIDTModel):
         db_table = "posthog_errortrackingseverityrule"
 
 
+def _issue_tag_rule_key() -> str:
+    return f"rule_{uuid4().hex}"
+
+
+class ErrorTrackingIssueTagRule(TeamScopedRootMixin, UUIDModel):
+    """A team's issue tag, and the rule that applies its label.
+
+    A property rule applies the label to a new issue when `bytecode` matches the issue's first event, and to another
+    issue when the daily sweep finds a matching event of the past day. A decision model rule applies it to a new issue
+    when the decision model answers yes to `question` about the issue's first event.
+    """
+
+    class Kind(models.TextChoices):
+        PROPERTY = "property", "Property"
+        DECISION_MODEL = "decision_model", "Decision model"
+
+    # The unique constraint leads with team, so it serves the per-team rules read without a separate team index.
+    team = models.ForeignKey(
+        "posthog.Team", on_delete=models.CASCADE, db_constraint=False, related_name="+", db_index=False
+    )
+    key = models.CharField(max_length=64, default=_issue_tag_rule_key)
+    label = models.CharField(max_length=128)
+    description = models.TextField(blank=True, default="")
+    # A name from contracts.IssueTagColor, which the API validates. Null shows the tag in a color that the frontend picks from its label.
+    color = models.CharField(max_length=16, null=True, blank=True)
+    kind = models.CharField(max_length=32, choices=Kind, default=Kind.PROPERTY, db_default=Kind.PROPERTY)
+    question = models.TextField(blank=True, default="", db_default="")
+    # A decision model rule stores filters that read the properties the decision model reads and that match no
+    # event, with their bytecode. They are for a release without rule kinds, which reads every rule as a property
+    # rule. Code that runs a rule's filters or bytecode must select property rules only.
+    filters = models.JSONField(null=False, blank=False)
+    bytecode = models.JSONField(null=False, blank=False)
+    # Stored on each answer as question_version, so an edit can tell old answers from new ones.
+    version = models.PositiveSmallIntegerField(default=1)
+    # The order of the rules in settings. A rule applies its own label, so the order never decides between rules.
+    order_key = models.IntegerField(null=False, blank=False)
+    disabled_data = models.JSONField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "posthog_errortrackingissuetagrule"
+        constraints = [
+            models.UniqueConstraint(fields=["team", "key"], name="et_issue_tag_rule_team_key_unique"),
+        ]
+
+
 # A custom grouping rule works as follows:
 # - Events are run against the filter code
 # - If an event matches, the fingerprint of the event is set as "custom-rule:<rule_id>"
@@ -480,7 +697,7 @@ class ErrorTrackingSeverityRule(TeamScopedRootMixin, UUIDTModel):
 # This means "custom issues" can still be merged and otherwise handled as you'd expect, just that
 # the set of events that end up in them will be different from the default grouping rules.
 class ErrorTrackingGroupingRule(UUIDTModel):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     bytecode = models.JSONField(null=False, blank=False)  # The bytecode of the rule
     filters = models.JSONField(null=False, blank=False)  # The json object describing the filter rule
     created_at = models.DateTimeField(auto_now_add=True)
@@ -494,10 +711,9 @@ class ErrorTrackingGroupingRule(UUIDTModel):
     # We allow grouping rules to also auto-assign, and if they do, assignment rules are ignored
     # in favour of the assignment of the grouping rule. Notably this differs from assignment rules
     # in so far as we permit all of these to be null
-    user = models.ForeignKey("posthog.User", null=True, on_delete=models.CASCADE)
+    user = models.ForeignKey("posthog.User", null=True, on_delete=models.CASCADE, related_name="+")
     # DEPRECATED: issues can only be assigned to users or roles
-    user_group = deprecate_field(models.ForeignKey("posthog.UserGroup", null=True, on_delete=models.CASCADE))
-    role = models.ForeignKey("ee.Role", null=True, on_delete=models.CASCADE)
+    role = models.ForeignKey("ee.Role", null=True, on_delete=models.CASCADE, related_name="+")
 
     # Users will probably find it convenient to be able to add a short description to grouping rules
     description = models.TextField(null=True)
@@ -515,7 +731,7 @@ class ErrorTrackingGroupingRule(UUIDTModel):
 
 
 class ErrorTrackingSuppressionRule(UUIDTModel):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     filters = models.JSONField(null=False, blank=False)  # The json object describing the filter rule
     bytecode = models.JSONField(null=True, blank=True)
     disabled_data = models.JSONField(null=True, blank=True)
@@ -525,10 +741,22 @@ class ErrorTrackingSuppressionRule(UUIDTModel):
     order_key = models.IntegerField(null=False, blank=False)
     # Fraction of matching events to suppress (1.0 = all, 0.5 = half, etc.)
     sampling_rate = models.FloatField(null=False, default=1.0)
+    # Set only on rows that a built-in filter switch manages. Users cannot edit these rows directly.
+    built_in_key = models.CharField(max_length=64, null=True, blank=True)
+    # Hash of the definition filters behind this row, so the refresh workflow finds rows whose definition changed.
+    built_in_hash = models.CharField(max_length=64, null=True, blank=True)
 
     class Meta:
         indexes = [
             models.Index(fields=["team_id"]),
+        ]
+        constraints = [
+            # built_in_key leads so the cross-team refresh of stale rows can use this index too.
+            models.UniqueConstraint(
+                fields=["built_in_key", "team"],
+                condition=models.Q(built_in_key__isnull=False),
+                name="et_supp_rule_built_in_key_uniq",
+            ),
         ]
         db_table = "posthog_errortrackingsuppressionrule"
 
@@ -546,7 +774,7 @@ class ErrorTrackingBypassRule(UUIDTModel):
     # affect suppression, which runs earlier.
     # db_constraint=False keeps the create lock-free on posthog_team (a hot table); team scoping
     # is enforced at the ORM layer and Cymbal reads by team_id via raw SQL.
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_constraint=False, related_name="+")
     filters = models.JSONField(null=False, blank=False)  # The json object describing the filter rule
     bytecode = models.JSONField(null=True, blank=True)
     disabled_data = models.JSONField(null=True, blank=True)
@@ -576,7 +804,7 @@ class ErrorTrackingAutoCaptureControls(UUIDTModel):
     class Library(models.TextChoices):
         WEB = "web"
 
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     library = models.CharField(max_length=24, choices=Library, null=False, blank=False, default=Library.WEB)
 
     match_type = models.CharField(max_length=24, choices=MatchType, null=False, blank=False, default=MatchType.ALL)
@@ -610,7 +838,7 @@ class ErrorTrackingStackFrame(UUIDTModel):
     raw_id = models.TextField(null=False, blank=False)
     # Raw frames could be resolved into multiple frames after demangling because of compilation process
     part = models.IntegerField(null=False, default=0)
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True)
     symbol_set = models.ForeignKey("ErrorTrackingSymbolSet", on_delete=models.SET_NULL, null=True)
     contents = models.JSONField(null=False, blank=False)
@@ -640,7 +868,7 @@ class ErrorTrackingGroup(UUIDTModel):
         RESOLVED = "resolved", "Resolved"
         PENDING_RELEASE = "pending_release", "Pending release"
 
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     created_at = models.DateTimeField(auto_now_add=True, blank=True)
     fingerprint: ArrayField = ArrayField(models.TextField(null=False, blank=False), null=False, blank=False)
     merged_fingerprints: ArrayField = ArrayField(
@@ -650,12 +878,7 @@ class ErrorTrackingGroup(UUIDTModel):
         default=list,
     )
     status = models.CharField(max_length=40, choices=Status, default=Status.ACTIVE, null=False)
-    assignee = models.ForeignKey(
-        "posthog.User",
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-    )
+    assignee = models.ForeignKey("posthog.User", on_delete=models.SET_NULL, null=True, blank=True, related_name="+")
 
     class Meta:
         db_table = "posthog_errortrackinggroup"
@@ -663,7 +886,7 @@ class ErrorTrackingGroup(UUIDTModel):
 
 # DEPRECATED: Use ErrorTrackingIssueFingerprintV2 instead
 class ErrorTrackingIssueFingerprint(models.Model):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_index=False)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, db_index=False, related_name="+")
     issue = models.ForeignKey(ErrorTrackingGroup, on_delete=models.CASCADE)
     fingerprint = models.TextField(null=False, blank=False)
     # current version of the id, used to sync with ClickHouse and collapse rows correctly for overrides ClickHouse table
@@ -836,17 +1059,20 @@ class ErrorTrackingSettings(models.Model):
         primary_key=True,
         related_name="error_tracking_settings",
     )
+    adaptive_ingestion_enabled = models.BooleanField(default=False, db_default=False)
     project_rate_limit_value = models.IntegerField(null=True, blank=True)
     project_rate_limit_bucket_size_minutes = models.IntegerField(null=True, blank=True)
     per_issue_rate_limit_value = models.IntegerField(null=True, blank=True)
     per_issue_rate_limit_bucket_size_minutes = models.IntegerField(null=True, blank=True)
+    ai_issue_summaries_enabled = models.BooleanField(default=False, db_default=False)
+    auto_resolve_after_days = models.PositiveSmallIntegerField(null=True, blank=True)
 
     class Meta:
         db_table = "posthog_errortrackingsettings"
 
 
 class ErrorTrackingSpikeEvent(UUIDModel):
-    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE)
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+")
     issue = models.ForeignKey(ErrorTrackingIssue, on_delete=models.CASCADE, related_name="spike_events")
     detected_at = models.DateTimeField()
     computed_baseline = models.FloatField()
@@ -910,7 +1136,7 @@ class ErrorTrackingAlert(TeamScopedRootMixin, UUIDTModel):
     enabled = models.BooleanField(default=True)
     triggers = models.JSONField(default=list)  # list of Trigger values
     # Same property-filter shape hog functions store, with the compiled HogQL bytecode
-    # embedded under "bytecode" (see posthog.cdp.filters.compile_filters_bytecode).
+    # embedded under "bytecode" (see products.cdp.backend.filters.compile_filters_bytecode).
     filters = models.JSONField(default=dict, blank=True)
     # Minimum seconds between thread-opening notifications per (alert, issue).
     # Replies into an existing thread are never throttled. 0 disables the throttle.
@@ -958,6 +1184,14 @@ class ErrorTrackingAlertDestination(TeamScopedRootMixin, UUIDTModel):
     integration = models.ForeignKey(Integration, on_delete=models.SET_NULL, related_name="+", null=True, blank=True)
     # Channel-specific delivery settings, e.g. {"channel": "C0123", "channel_name": "#alerts"} for Slack
     config = models.JSONField(default=dict, blank=True)
+    # Delivery outcome record: visibility only, nothing auto-disables a failing
+    # destination (per the alerting RFC that stays an open question).
+    last_delivered_at = models.DateTimeField(null=True, blank=True)
+    last_failure_at = models.DateTimeField(null=True, blank=True)
+    # db_default keeps inserts from pods that predate these columns valid during a
+    # rolling deploy; Django would otherwise drop the database default after backfill.
+    last_error = models.TextField(blank=True, default="", db_default="")
+    consecutive_failures = models.PositiveIntegerField(default=0, db_default=0)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -970,9 +1204,9 @@ class ErrorTrackingAlertThread(TeamScopedRootMixin, UUIDTModel):
 
     Maps an issue to the externally posted notification (e.g. a Slack message) so
     lifecycle updates can be delivered as replies to the original message instead
-    of new fire-and-forget notifications. The unique constraint is the concurrency
-    primitive: concurrent deliveries race on the insert and the loser reuses the
-    winner's thread.
+    of new fire-and-forget notifications. The unique constraint dedupes the row;
+    `pending_notification_id` is the send claim: concurrent deliveries serialize on
+    it so only one posts at a time, and the loser retries into the winner's thread.
     """
 
     team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+", db_constraint=False)
@@ -987,6 +1221,10 @@ class ErrorTrackingAlertThread(TeamScopedRootMixin, UUIDTModel):
     # UUIDs of recently delivered lifecycle notifications (newest last, capped by the
     # delivery activity) so Temporal retries don't duplicate notifications.
     delivered_notification_ids = models.JSONField(default=list, blank=True)
+    # Notification currently posting to this thread, with the claim time so a holder
+    # that died before saving is treated as stale instead of wedging the thread.
+    pending_notification_id = models.CharField(max_length=64, null=True, blank=True)
+    pending_claimed_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -996,4 +1234,159 @@ class ErrorTrackingAlertThread(TeamScopedRootMixin, UUIDTModel):
             models.UniqueConstraint(
                 fields=["alert", "issue", "destination"], name="unique_error_tracking_alert_thread"
             ),
+        ]
+
+
+class ErrorTrackingIssueChange(TeamScopedRootMixin, UUIDModel):
+    """One change to an issue, written in the same transaction as the change itself.
+
+    Rows are an outbox: a dispatcher claims rows where `dispatched_at` is null and
+    fans them out to alerts and automations, so a change that commits is never lost.
+    The row id is also the notification id, so delivery retries stay idempotent per change.
+
+    `snapshot` holds the watched issue fields after the change, so consumers never read
+    the issue row, which can change again or be merged away before dispatch. `data`
+    holds only what the snapshot cannot: its shape depends on `kind` and is defined by
+    the payload types in logic/issue_changes.py.
+    """
+
+    class Kind(models.TextChoices):
+        CREATED = "created", "Created"
+        STATUS_CHANGED = "status_changed", "Status changed"
+        ASSIGNEE_CHANGED = "assignee_changed", "Assignee changed"
+        SEVERITY_CHANGED = "severity_changed", "Severity changed"
+        NAME_CHANGED = "name_changed", "Name changed"
+        MERGED = "merged", "Merged"
+        SPLIT = "split", "Split"
+        # An observation, not a change: nothing on the issue changes. It is here because
+        # spike alerts open notification threads like the changes above.
+        SPIKING = "spiking", "Spiking"
+
+    class ActorType(models.TextChoices):
+        INGESTION = "ingestion", "Ingestion"
+        USER = "user", "User"
+        AUTOMATION = "automation", "Automation"
+
+    # db_constraint=False keeps inserts lock-free on posthog_team (a hot table);
+    # team scoping is enforced at the ORM layer via TeamScopedRootMixin.
+    # idx_et_issue_change_issue leads with team, so the default foreign key index is redundant.
+    team = models.ForeignKey(
+        "posthog.Team", on_delete=models.CASCADE, related_name="+", db_constraint=False, db_index=False
+    )
+    # Not a foreign key: the history of a merged issue must outlive the issue row.
+    issue_id = models.UUIDField()
+    kind = models.TextField(choices=Kind)
+    data = models.JSONField(default=dict, db_default={})
+    snapshot = models.JSONField(default=dict, db_default={})
+    # One id per user action, ingestion transaction or automation run. Rows of one
+    # operation are delivered together, e.g. a resolve and an assign in one request.
+    operation_id = models.UUIDField()
+    bulk = models.BooleanField(default=False, db_default=False)
+    actor_type = models.TextField(choices=ActorType)
+    # Plain ids, not foreign keys: the history must outlive deleted users and automations.
+    actor_user_id = models.IntegerField(null=True, blank=True)
+    actor_automation_id = models.UUIDField(null=True, blank=True)
+    # The change that caused this one, when an automation reacts to an earlier change.
+    causation_id = models.UUIDField(null=True, blank=True)
+    # Length of the automation chain that led here. Dispatch stops chains past a limit.
+    depth = models.PositiveSmallIntegerField(default=0, db_default=0)
+    # Reference to the exception that caused an ingestion change. The event itself stays in ClickHouse.
+    event_uuid = models.UUIDField(null=True, blank=True)
+    event_timestamp = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_default=Now())
+    dispatched_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        db_table = "posthog_errortrackingissuechange"
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(actor_type="ingestion", actor_user_id__isnull=True, actor_automation_id__isnull=True)
+                    | models.Q(actor_type="user", actor_user_id__isnull=False, actor_automation_id__isnull=True)
+                    | models.Q(actor_type="automation", actor_user_id__isnull=True, actor_automation_id__isnull=False)
+                ),
+                name="et_issue_change_actor_matches_type",
+            ),
+        ]
+        indexes = [
+            # Outbox claim. Stays small because rows are dispatched within seconds.
+            models.Index(
+                fields=["created_at"],
+                name="idx_et_issue_change_pending",
+                condition=models.Q(dispatched_at__isnull=True),
+            ),
+            models.Index(fields=["team", "issue_id", "created_at"], name="idx_et_issue_change_issue"),
+            # A team's recent changes, which each platform alert check reads every minute.
+            models.Index(fields=["team", "created_at"], name="idx_et_issue_change_team_time"),
+            # Retention cleanup.
+            models.Index(fields=["created_at"], name="idx_et_issue_change_created"),
+        ]
+
+
+class ErrorTrackingIssueSummary(TeamScopedRootMixin, UUIDModel):
+    """The model-written summary of one issue, written only when the issue is created and never regenerated.
+
+    `input_hash` identifies the inputs the summary was written from. Nothing compares it with current inputs.
+    """
+
+    # db_constraint=False keeps inserts lock-free on posthog_team (a hot table);
+    # team scoping is enforced at the ORM layer via TeamScopedRootMixin.
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+", db_constraint=False)
+    issue = models.OneToOneField(ErrorTrackingIssue, on_delete=models.CASCADE, related_name="summary")
+    content = models.JSONField()
+    input_hash = models.CharField(max_length=64)
+    model = models.CharField(max_length=128)
+    generated_at = models.DateTimeField()
+    # Set to `generated_at` when the summary is written, because nothing checks a stored summary against its inputs.
+    checked_at = models.DateTimeField()
+
+    class Meta:
+        db_table = "posthog_errortrackingissuesummary"
+
+
+class ErrorTrackingIssueTag(TeamScopedRootMixin, UUIDModel):
+    """The answer to one tag question about an issue.
+
+    A row holds only the answer of the highest-ranked tagger that answered, so write it through
+    logic/issue_tags/writer.py. Only a true `value` applies the label. A missing row, a false `value` and a null
+    `value` all mean no label.
+    """
+
+    class Source(models.TextChoices):
+        MANUAL = "manual", "Manual"
+        RULE = "rule", "Rule"
+        JEV = "jev", "Jev"
+
+    # db_constraint=False keeps inserts lock-free on hot tables (posthog_team / posthog_user);
+    # team scoping is enforced at the ORM layer via TeamScopedRootMixin.
+    team = models.ForeignKey("posthog.Team", on_delete=models.CASCADE, related_name="+", db_constraint=False)
+    # The unique constraint leads with issue, so the default foreign key index is redundant.
+    issue = models.ForeignKey(ErrorTrackingIssue, on_delete=models.CASCADE, related_name="tags", db_index=False)
+    key = models.CharField(max_length=64)
+    value = models.BooleanField(null=True)
+    probability = models.FloatField(null=True)
+    source = models.CharField(max_length=32, choices=Source)
+    # The model or rule that made the answer, so a change to it can trigger a re-run.
+    model = models.CharField(max_length=128, null=True)
+    question_version = models.PositiveSmallIntegerField()
+    set_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        related_name="+",
+        null=True,
+        db_constraint=False,
+        db_index=False,
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "posthog_errortrackingissuetag"
+        constraints = [
+            models.UniqueConstraint(fields=["issue", "key"], name="et_issue_tag_issue_key_unique"),
+        ]
+        indexes = [
+            # Serves the SET_NULL update when a user is deleted. Answers from automated taggers have no
+            # person, so the index leaves them out.
+            models.Index(fields=["set_by"], name="et_issue_tag_set_by", condition=models.Q(set_by__isnull=False)),
         ]

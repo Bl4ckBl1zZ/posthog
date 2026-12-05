@@ -3,16 +3,18 @@ from unittest.mock import patch
 
 from django.core.cache import cache
 
+from parameterized import parameterized
 from rest_framework import status
 from slack_sdk.errors import SlackApiError
 
-from posthog.cdp.templates.fixtures import template_slack
-from posthog.cdp.templates.hog_function_template import sync_template_to_db
 from posthog.constants import AvailableFeature
 from posthog.models import Integration, Organization, OrganizationMembership, Team
 
+from products.access_control.backend.facade.testing import set_member_property_access
 from products.access_control.backend.models.access_control import AccessControl
 from products.cdp.backend.models.hog_functions.hog_function import HogFunction
+from products.cdp.backend.templates.fixtures import template_slack
+from products.cdp.backend.templates.hog_function_template import sync_template_to_db
 from products.customer_analytics.backend.logic.event_stream_destination import _NO_MEMBERS_SENTINEL
 from products.customer_analytics.backend.models import EventStream, EventStreamMember, TeamCustomerAnalyticsConfig
 from products.customer_analytics.backend.test.factories import create_account
@@ -55,6 +57,27 @@ class TestEventStreamViewSet(APIBaseTest):
 
     def _filtered_events(self, function: HogFunction) -> list[dict]:
         return (function.filters or {})["events"]
+
+    @parameterized.expand([("create",), ("update",), ("add_account",)])
+    def test_property_restricted_member_cannot_configure_event_stream(self, operation: str) -> None:
+        stream = self._create_stream() if operation != "create" else None
+        set_member_property_access(team=self.team, membership=self.organization_membership, access="restricted")
+
+        if operation == "create":
+            response = self.client.post(self.base_url, self.valid_data)
+        else:
+            assert stream is not None
+            if operation == "update":
+                response = self.client.patch(f"{self.base_url}{stream['id']}/", {"slack_channel_id": "C_UPDATED"})
+            else:
+                account = create_account(team_id=self.team.id, name="Example account", external_id="example-account")
+                response = self.client.post(
+                    f"{self.base_url}{stream['id']}/add_account/", {"account_id": str(account.id)}
+                )
+
+        assert response.status_code == 403, response.json()
+        assert "property access" in response.json()["detail"].lower()
+        assert self.client.get(self.base_url).status_code == 200
 
     def test_create_without_slack_defers_destination_until_channel_is_set(self):
         stream = self._create_stream({"event_names": ["$pageview"]})

@@ -22,14 +22,41 @@ import {
     IconRust,
     IconSwift,
 } from '@posthog/icons'
-import { LemonInputSelect, LemonInputSelectOption, LemonTag } from '@posthog/lemon-ui'
+import { LemonBanner, LemonInputSelect, LemonInputSelectOption, LemonTag } from '@posthog/lemon-ui'
 
 import { dayjs } from 'lib/dayjs'
 import { LemonField } from 'lib/lemon-ui/LemonField'
 
+import { IntegrationType } from '~/types'
+
 import type { GitHubRepoApi } from 'products/integrations/frontend/generated/api.schemas'
 
 import { githubIntegrationLogic } from './githubIntegrationLogic'
+
+/**
+ * The project's GitHub integration for anything that runs on the team's behalf rather than one
+ * person's: scheduled work, and settings a whole project shares.
+ *
+ * Must pick the same one as the backend's `resolve_team_github_integration` (org accounts first,
+ * then oldest; broken installs skipped), or a picker built on this offers repositories the
+ * server-side validation then rejects.
+ */
+export function resolveTeamGitHubIntegration<
+    T extends Pick<IntegrationType, 'id' | 'created_at' | 'errors'> & { config?: any },
+>(integrations: T[]): T | undefined {
+    return integrations
+        .filter(
+            (integration) =>
+                integration.errors !== 'TOKEN_REFRESH_FAILED' && !integration.config?.installation_unavailable_since
+        )
+        .sort(
+            (a, b) =>
+                // Missing account type sorts last, like Postgres NULLS LAST.
+                (a.config?.account?.type ?? '\uffff').localeCompare(b.config?.account?.type ?? '\uffff') ||
+                a.created_at.localeCompare(b.created_at) ||
+                a.id - b.id
+        )[0]
+}
 
 export type GitHubRepositoryPickerProps = {
     integrationId: number
@@ -40,6 +67,10 @@ export type GitHubRepositoryPickerProps = {
      * stored short names working; 'full_name' is for callers matching a webhook delivery's
      * "owner/repo" property, which carries no owner otherwise. */
     valueKey?: 'name' | 'full_name'
+    /** Pick the repository on its own when it is the only option and nothing is selected yet. */
+    selectOnlyOption?: boolean
+    /** The project that owns the integration, when it is not the current project. */
+    projectId?: number
 }
 
 export const GitHubRepositoryPicker = ({
@@ -48,20 +79,35 @@ export const GitHubRepositoryPicker = ({
     integrationId,
     className,
     valueKey,
+    selectOnlyOption = false,
+    projectId,
 }: GitHubRepositoryPickerProps): JSX.Element => {
-    const { options, loading } = useRepositories(integrationId, { valueKey })
+    const { options, loading, failed, retry } = useRepositories(integrationId, { valueKey, projectId })
+    const onlyOption = selectOnlyOption && !loading && options.length === 1 ? options[0].key : null
+
+    useEffect(() => {
+        if (onlyOption && !value) {
+            onChange(onlyOption)
+        }
+    }, [onlyOption, value, onChange])
 
     return (
-        <LemonInputSelect
-            onChange={(val) => onChange?.(val[0] ?? null)}
-            value={value ? [value] : []}
-            mode="single"
-            data-attr="select-github-repository"
-            placeholder="Select a repository..."
-            options={options}
-            loading={loading}
-            className={className}
-        />
+        <div className={className}>
+            {failed && (
+                <LemonBanner type="error" className="mb-2" action={{ children: 'Retry', onClick: retry }}>
+                    Could not load repositories. Try again.
+                </LemonBanner>
+            )}
+            <LemonInputSelect
+                onChange={(val) => onChange?.(val[0] ?? null)}
+                value={value ? [value] : []}
+                mode="single"
+                data-attr="select-github-repository"
+                placeholder="Select a repository..."
+                options={options}
+                loading={loading}
+            />
+        </div>
     )
 }
 
@@ -161,10 +207,10 @@ function RepoOptionLabel({ repo }: { repo: GitHubRepoApi }): JSX.Element {
 
 export function useRepositories(
     integrationId: number,
-    { valueKey = 'name' }: { valueKey?: 'name' | 'full_name' } = {}
-): { options: LemonInputSelectOption[]; loading: boolean } {
-    const logic = githubIntegrationLogic({ id: integrationId })
-    const { repositories, repositoriesLoading } = useValues(logic)
+    { valueKey = 'name', projectId }: { valueKey?: 'name' | 'full_name'; projectId?: number } = {}
+): { options: LemonInputSelectOption[]; loading: boolean; failed: boolean; retry: () => void } {
+    const logic = githubIntegrationLogic({ id: integrationId, projectId })
+    const { repositories, repositoriesLoading, repositoriesFailed } = useValues(logic)
     const { loadRepositories } = useActions(logic)
 
     useEffect(() => {
@@ -176,9 +222,17 @@ export function useRepositories(
             // Most-recently-pushed first so the repo the user is working in floats to the top.
             [...repositories]
                 .sort((a, b) => pushedAtMs(b.pushed_at) - pushedAtMs(a.pushed_at))
-                .map((r) => ({ key: r[valueKey], label: r.full_name, labelComponent: <RepoOptionLabel repo={r} /> })),
+                // A qualified-name key is lowercased because the stored value is. The API lowercases
+                // a repository filter on save, while GitHub reports `full_name` in the owner's
+                // casing. Compared as-is, the stored value matches no option, so LemonInputSelect
+                // shows it as a custom value beside the real repository and drops the rich label.
+                .map((r) => ({
+                    key: valueKey === 'full_name' ? r[valueKey].toLowerCase() : r[valueKey],
+                    label: r.full_name,
+                    labelComponent: <RepoOptionLabel repo={r} />,
+                })),
         [repositories, valueKey]
     )
 
-    return { options, loading: repositoriesLoading }
+    return { options, loading: repositoriesLoading, failed: repositoriesFailed, retry: loadRepositories }
 }

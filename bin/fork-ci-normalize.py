@@ -13,9 +13,9 @@ fork's changes on top. See .github/fork-ci-policy.yml.
 
 from __future__ import annotations
 
-import argparse
 import re
 import sys
+import argparse
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +52,7 @@ def rewrite_actions(text: str, rules: list[dict[str, Any]]) -> str:
         pattern = re.compile(rf"(uses:\s*){re.escape(rule['from'])}@\S+(?:\s+#.*)?$", re.MULTILINE)
         if not pattern.search(text):
             continue
-        text = pattern.sub(lambda m: m.group(1) + rule["to"], text)
+        text = pattern.sub(lambda m, replacement=rule["to"]: m.group(1) + replacement, text)
         drop = rule.get("drop_inputs") or []
         if drop:
             text = drop_step_inputs(text, rule["to"].split("@", 1)[0], drop)
@@ -134,7 +134,7 @@ def restrict_triggers(text: str, keep: list[str]) -> str:
     header, inline = ON_KEY.match(lines[start]).groups()
     if inline.strip() and not inline.strip().startswith("#"):
         # `on: push` / `on: [push, pull_request]` — a shorthand with nothing to keep.
-        return "\n".join(lines[:start] + [f"{header}:", "    workflow_dispatch:"] + lines[end:])
+        return "\n".join([*lines[:start], f"{header}:", "    workflow_dispatch:", *lines[end:]])
 
     body = lines[start + 1 : end]
     kept: list[str] = []
@@ -175,7 +175,7 @@ def restrict_triggers(text: str, keep: list[str]) -> str:
     # Keep the blank line that separated `on:` from the next top-level key.
     if end < len(lines) and not lines[end - 1].strip():
         kept.append("")
-    return "\n".join(lines[:start] + [f"{header}:"] + kept + lines[end:])
+    return "\n".join([*lines[:start], f"{header}:", *kept, *lines[end:]])
 
 
 def normalize(path: Path, policy: dict[str, Any]) -> str:
@@ -232,17 +232,19 @@ def main() -> int:
     failures = check_invariants(policy)
 
     for name in changed:
-        print(f"{'pending' if args.check else 'normalized'}: {name}")
+        sys.stdout.write(f"{'pending' if args.check else 'normalized'}: {name}\n")
     for failure in failures:
-        print(f"fork invariant lost: {failure}", file=sys.stderr)
+        sys.stderr.write(f"fork invariant lost: {failure}\n")
 
     if failures:
         return 1
     if args.check and changed:
-        print(f"\n{len(changed)} file(s) drift from .github/fork-ci-policy.yml. Run bin/fork-ci-normalize.py.", file=sys.stderr)
+        sys.stderr.write(
+            f"\n{len(changed)} file(s) drift from .github/fork-ci-policy.yml. Run bin/fork-ci-normalize.py." + "\n"
+        )
         return 1
     if not changed and not args.invariants_only:
-        print("CI policy already applied.")
+        sys.stdout.write("CI policy already applied.\n")
     return 0
 
 

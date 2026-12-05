@@ -1,5 +1,4 @@
-"""Latest per-team test-file counts from the daily census events, read from ``events``
-through the curated handle so team scope stays in one place (the ``llm_spend`` pattern)."""
+"""Latest per-team test-file counts from the daily census events."""
 
 from datetime import datetime
 
@@ -8,22 +7,24 @@ from posthog.hogql import ast
 from products.engineering_analytics.backend.logic._shared import WindowedCount
 from products.engineering_analytics.backend.logic.census import CENSUS_EVENT
 from products.engineering_analytics.backend.logic.queries._curated import CuratedGitHubSource
+from products.engineering_analytics.backend.logic.queries._workflow_filters import UNPAGED_SCAN_LIMIT
 
-_SELECT = """
+_SELECT = f"""
     SELECT
         toString(properties.owner_team) AS owner_team,
         argMax(accurateCastOrNull(properties.test_file_count, 'Int64'), timestamp) AS test_file_count,
         argMaxIf(
             accurateCastOrNull(properties.test_file_count, 'Int64'),
             timestamp,
-            timestamp < {date_from}
+            timestamp < {{date_from}}
         ) AS test_file_count_prior
     FROM events
-    WHERE event = {census_event}
-        AND properties.repository = {repository}
-        AND timestamp >= {scan_from}
-        AND timestamp <= {date_to}
+    WHERE event = {{census_event}}
+        AND properties.repository = {{repository}}
+        AND timestamp >= {{scan_from}}
+        AND timestamp <= {{date_to}}
     GROUP BY owner_team
+    LIMIT {UNPAGED_SCAN_LIMIT}
 """
 
 
@@ -34,7 +35,8 @@ def query_census_counts(
     scan_from: datetime,
     date_to: datetime,
 ) -> dict[str, WindowedCount]:
-    """``owner_team -> test-file counts``; empty when no census ran."""
+    """Test-file counts by owner team: the latest in the scan and the latest before ``date_from``.
+    Empty when no census ran."""
     if not curated.repository:
         return {}
     response = curated.run(

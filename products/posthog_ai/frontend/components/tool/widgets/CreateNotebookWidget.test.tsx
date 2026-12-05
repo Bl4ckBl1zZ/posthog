@@ -1,7 +1,3 @@
-// Side-effect: registers the surface's product data-tool renderers (incl. the notebook keys) into the
-// shared registry. The bare registry no longer knows product keys, so the resolution assertions below need it.
-import './registerDataToolRenderers'
-
 import { lookupToolRenderer, toolRegistry } from 'products/posthog_ai/frontend/api/tools'
 import type { ToolCallMessage } from 'products/posthog_ai/frontend/types/toolTypes'
 
@@ -29,6 +25,8 @@ describe('CreateNotebookWidget', () => {
         'notebook-edit',
         'notebooks-create-markdown',
         'notebooks-get',
+        'notebooks-app-get',
+        'notebooks-app-update',
     ])('resolves %s to the notebook widget', (key) => {
         expect(toolRegistry.lookup(key)?.displayName).toBe('Notebook')
         // The notebook widget is gated on a trusted PostHog-exec origin, so pass `fromPostHogExec`.
@@ -50,6 +48,14 @@ describe('CreateNotebookWidget', () => {
                     short_id: 'aBcDe123',
                     content: { type: 'doc', content: [] },
                     version: 1,
+                },
+            ],
+            ['short_id with empty content', { short_id: 'aBcDe123', content: [] }],
+            [
+                'short_id with node list content',
+                {
+                    short_id: 'aBcDe123',
+                    content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Sample notebook' }] }],
                 },
             ],
             ['notebook_id', { notebook_id: 'aBcDe123' }],

@@ -10,14 +10,17 @@ import { TaxonomicFilterGroupType, TaxonomicFilterLogicProps } from 'lib/compone
 import UniversalFilters from 'lib/components/UniversalFilters/UniversalFilters'
 import { universalFiltersLogic } from 'lib/components/UniversalFilters/universalFiltersLogic'
 import { isUniversalGroupFilterLike } from 'lib/components/UniversalFilters/utils'
+import { useQuillSurface } from 'lib/ui/QuillSurface/quillSurfaceContext'
 
 import { AnyPropertyFilter, PropertyFilterType, PropertyOperator, UniversalFiltersGroup } from '~/types'
+
+import { QuillDropRuleFilterSearchPopover } from './QuillDropRuleFilterSearchPopover'
 
 // Namespace prefix only — the real per-mount key is appended below so that two
 // editors mounted simultaneously (e.g. during fast scene navigation) don't share
 // universalFiltersLogic / taxonomicFilterLogic instances.
 const ROOT_KEY_PREFIX = 'logs-drop-rule'
-const TAXONOMIC_GROUP_TYPES = [
+const LOG_TAXONOMIC_GROUP_TYPES = [
     TaxonomicFilterGroupType.Logs,
     TaxonomicFilterGroupType.LogResourceAttributes,
     TaxonomicFilterGroupType.LogAttributes,
@@ -27,11 +30,14 @@ export const DropRuleFilterEditor = memo(function DropRuleFilterEditor({
     filterGroup,
     onChange,
     logicKey,
+    taxonomicGroupTypes = LOG_TAXONOMIC_GROUP_TYPES,
 }: {
     filterGroup: UniversalFiltersGroup
     onChange: (group: UniversalFiltersGroup) => void
     /** Optional explicit key (e.g. `rule-${id}`); defaults to a per-mount React id. */
     logicKey?: string
+    /** Property vocabulary offered. Defaults to the log one; span rules pass the span groups. */
+    taxonomicGroupTypes?: TaxonomicFilterGroupType[]
 }): JSX.Element {
     const fallback = useId()
     const rootKey = logicKey ?? `${ROOT_KEY_PREFIX}:${fallback}`
@@ -39,21 +45,28 @@ export const DropRuleFilterEditor = memo(function DropRuleFilterEditor({
         <UniversalFilters
             rootKey={rootKey}
             group={filterGroup}
-            taxonomicGroupTypes={TAXONOMIC_GROUP_TYPES}
+            taxonomicGroupTypes={taxonomicGroupTypes}
             onChange={onChange}
         >
             <div className="space-y-2">
-                <DropRuleFilterSearch logicKey={rootKey} />
+                <DropRuleFilterSearch logicKey={rootKey} taxonomicGroupTypes={taxonomicGroupTypes} />
                 <DropRuleAppliedFilters />
             </div>
         </UniversalFilters>
     )
 })
 
-function DropRuleFilterSearch({ logicKey }: { logicKey: string }): JSX.Element {
+function DropRuleFilterSearch({
+    logicKey,
+    taxonomicGroupTypes,
+}: {
+    logicKey: string
+    taxonomicGroupTypes: TaxonomicFilterGroupType[]
+}): JSX.Element {
     const [visible, setVisible] = useState<boolean>(false)
     const { addGroupFilter, setGroupValues } = useActions(universalFiltersLogic)
     const { filterGroup } = useValues(universalFiltersLogic)
+    const quillSurface = useQuillSurface()
 
     const searchInputRef = useRef<HTMLInputElement | null>(null)
     const floatingRef = useRef<HTMLDivElement | null>(null)
@@ -68,7 +81,7 @@ function DropRuleFilterSearch({ logicKey }: { logicKey: string }): JSX.Element {
     const taxonomicFilterLogicProps: TaxonomicFilterLogicProps = useMemo(
         () => ({
             taxonomicFilterLogicKey: logicKey,
-            taxonomicGroupTypes: TAXONOMIC_GROUP_TYPES,
+            taxonomicGroupTypes,
             onChange: (taxonomicGroup, value, item) => {
                 if (item.value === undefined) {
                     addGroupFilter(taxonomicGroup, value, item)
@@ -93,10 +106,24 @@ function DropRuleFilterSearch({ logicKey }: { logicKey: string }): JSX.Element {
             },
             autoSelectItem: true,
         }),
-        [addGroupFilter, setGroupValues, logicKey]
+        [addGroupFilter, setGroupValues, logicKey, taxonomicGroupTypes]
     )
 
     const showDropdown = useCallback(() => setVisible(true), [])
+
+    if (quillSurface) {
+        return (
+            <BindLogic logic={taxonomicFilterLogic} props={taxonomicFilterLogicProps}>
+                <QuillDropRuleFilterSearchPopover
+                    visible={visible}
+                    taxonomicFilterLogicProps={taxonomicFilterLogicProps}
+                    searchInputRef={searchInputRef}
+                    onShow={showDropdown}
+                    onClose={onClose}
+                />
+            </BindLogic>
+        )
+    }
 
     return (
         <BindLogic logic={taxonomicFilterLogic} props={taxonomicFilterLogicProps}>

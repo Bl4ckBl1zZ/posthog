@@ -6,6 +6,10 @@ import { IconPencil, IconPlus } from '@posthog/icons'
 import { LemonButton, LemonInputSelect, LemonTag, LemonTagType, Popover } from '@posthog/lemon-ui'
 
 import { objectTagsLogic } from 'lib/components/ObjectTags/objectTagsLogic'
+import { QuillObjectTags } from 'lib/components/ObjectTags/QuillObjectTags'
+import { LoadTags } from 'lib/components/tagSelectLogic'
+import { TagsInputSelect } from 'lib/components/TagsInputSelect'
+import { useQuillSurface } from 'lib/ui/QuillSurface/quillSurfaceContext'
 import { colorForString } from 'lib/utils/colors'
 
 interface ObjectTagsPropsBase {
@@ -26,12 +30,16 @@ interface ObjectTagsPropsBase {
     onTagClick?: (tag: string) => void
     /** Maximum number of tags to show before showing the rest in a popover. */
     maxVisibleTags?: number
+    /** Adds "more" to the overflow tag count. */
+    showOverflowLabel?: boolean
     /**
      * Let a long tag wrap and shrink rather than overflow its container. For narrow containers like a
      * sidebar column — off by default, since it lowers the min-content width and so shifts how much
      * room surrounding table columns get.
      */
     wrap?: boolean
+    compact?: boolean
+    editorFullWidth?: boolean
 }
 
 export type ObjectTagsProps =
@@ -41,14 +49,16 @@ export type ObjectTagsProps =
           onChange?: never
           onBlur?: never
           tagsAvailable?: never
+          loadTags?: never
       })
     | (ObjectTagsPropsBase & {
           /** Tags CAN be added or removed.*/
           staticOnly?: false
           onChange?: (tags: string[]) => void
           onBlur?: () => void
-          /** List of all tags that already exist. */
-          tagsAvailable?: string[] /** Whether this field should be gated behind a "paywall". */
+          /** Fixed suggestions. Leave out to suggest the project's tags, loaded a page at a time. */
+          tagsAvailable?: string[]
+          loadTags?: LoadTags
       })
 
 const COLOR_OVERRIDES: Record<string, LemonTagType> = {
@@ -64,6 +74,7 @@ export function ObjectTags({
     onBlur,
     saving, // Required unless `staticOnly`
     tagsAvailable,
+    loadTags,
     style = {},
     staticOnly = false,
     className,
@@ -74,12 +85,16 @@ export function ObjectTags({
     inputPlaceholder = 'try "official"',
     onTagClick,
     maxVisibleTags,
+    showOverflowLabel = false,
     wrap = false,
+    compact = false,
+    editorFullWidth = false,
 }: ObjectTagsProps): JSX.Element {
     const objectTagId = useId()
     const logic = objectTagsLogic({ id: objectTagId, onChange })
     const { editingTags } = useValues(logic)
     const { setEditingTags, setTags } = useActions(logic)
+    const quillSurface = useQuillSurface()
 
     /** Displaying nothing is confusing, so in case of empty static tags we use a dash as a placeholder */
     const showPlaceholder = staticOnly && !tags?.length
@@ -93,30 +108,86 @@ export function ObjectTags({
     const visibleTags = maxVisibleTags === undefined ? displayTags : displayTags.slice(0, maxVisibleTags)
     const overflowTags = maxVisibleTags === undefined ? [] : displayTags.slice(maxVisibleTags)
 
+    const stopEditing = (): void => {
+        setEditingTags(false)
+        onBlur?.()
+    }
+
+    if (quillSurface) {
+        return (
+            <QuillObjectTags
+                tags={tags}
+                visibleTags={visibleTags}
+                overflowTags={overflowTags}
+                showPlaceholder={showPlaceholder}
+                hasTags={hasTags}
+                editing={editingTags}
+                canEdit={!staticOnly && !!onChange && saving !== undefined}
+                onStartEditing={() => setEditingTags(true)}
+                onStopEditing={stopEditing}
+                onChange={setTags}
+                saving={saving}
+                tagsAvailable={tagsAvailable}
+                loadTags={loadTags}
+                addLabel={addLabel}
+                editLabel={editLabel}
+                inputPlaceholder={inputPlaceholder}
+                onTagClick={onTagClick}
+                showOverflowTags={showOverflowTags}
+                onShowOverflowTagsChange={setShowOverflowTags}
+                showOverflowLabel={showOverflowLabel}
+                compact={compact}
+                wrap={wrap}
+                editorFullWidth={editorFullWidth}
+                className={className}
+                data-attr={dataAttr}
+            />
+        )
+    }
+
     return (
         <div
             // eslint-disable-next-line react/forbid-dom-props
             style={style}
-            className={clsx(className, 'inline-flex flex-wrap gap-0.5 items-center', wrap && 'min-w-0 max-w-full')}
+            className={clsx(
+                className,
+                'inline-flex gap-0.5 items-center',
+                compact ? 'flex-nowrap min-w-0' : 'flex-wrap',
+                wrap && 'min-w-0 max-w-full',
+                editingTags && editorFullWidth && 'w-full min-w-0'
+            )}
             data-attr={dataAttr}
         >
             {editingTags ? (
-                <LemonInputSelect
-                    mode="multiple"
-                    allowCustomValues
-                    value={tags}
-                    options={tagsAvailable?.map((t) => ({ key: t, label: t }))}
-                    onChange={setTags}
-                    onBlur={() => {
-                        setEditingTags(false)
-                        onBlur?.()
-                    }}
-                    loading={saving}
-                    data-attr="new-tag-input"
-                    placeholder={inputPlaceholder}
-                    autoFocus
-                    popoverClassName="click-outside-block"
-                />
+                tagsAvailable ? (
+                    <LemonInputSelect
+                        mode="multiple"
+                        allowCustomValues
+                        value={tags}
+                        options={tagsAvailable.map((t) => ({ key: t, label: t }))}
+                        onChange={setTags}
+                        onBlur={stopEditing}
+                        loading={saving}
+                        data-attr="new-tag-input"
+                        placeholder={inputPlaceholder}
+                        autoFocus
+                        fullWidth={editorFullWidth}
+                        popoverClassName="click-outside-block"
+                    />
+                ) : (
+                    <TagsInputSelect
+                        value={tags}
+                        onChange={setTags}
+                        onBlur={stopEditing}
+                        saving={saving}
+                        loadTags={loadTags}
+                        data-attr="new-tag-input"
+                        placeholder={inputPlaceholder}
+                        autoFocus
+                        fullWidth={editorFullWidth}
+                        popoverClassName="click-outside-block"
+                    />
+                )
             ) : (
                 <>
                     {showPlaceholder
@@ -127,10 +198,17 @@ export function ObjectTags({
                                       key={index}
                                       type={COLOR_OVERRIDES[tag] || colorForString(tag)}
                                       onClick={onTagClick ? () => onTagClick(tag) : undefined}
-                                      className={wrap ? 'max-w-full' : undefined}
+                                      size={compact ? 'small' : 'medium'}
+                                      className={compact ? 'min-w-0' : wrap ? 'max-w-full' : undefined}
                                       wrap={wrap}
                                   >
-                                      {tag}
+                                      {compact ? (
+                                          <span className="truncate" title={tag}>
+                                              {tag}
+                                          </span>
+                                      ) : (
+                                          tag
+                                      )}
                                   </LemonTag>
                               )
                           })}
@@ -156,6 +234,7 @@ export function ObjectTags({
                                 aria-label={`Show ${overflowTags.length} more ${overflowTags.length === 1 ? 'tag' : 'tags'}`}
                             >
                                 +{overflowTags.length}
+                                {showOverflowLabel ? ' more' : ''}
                             </LemonButton>
                         </Popover>
                     )}
@@ -163,7 +242,9 @@ export function ObjectTags({
                         <span className="inline-flex font-normal">
                             <LemonTag
                                 type="none"
-                                onClick={() => setEditingTags(true)}
+                                onClick={() => {
+                                    setEditingTags(true)
+                                }}
                                 data-attr="button-add-tag"
                                 icon={hasTags ? <IconPencil /> : <IconPlus />}
                                 className="border border-dashed"

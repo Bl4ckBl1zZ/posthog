@@ -1,26 +1,42 @@
 import { MOCK_TEAM_ID } from '~/lib/api.mock'
 
 import { expectLogic } from 'kea-test-utils'
+import posthog from 'posthog-js'
 
 import { lemonToast } from '@posthog/lemon-ui'
+
+import { FEATURE_FLAGS } from 'lib/constants'
+import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 
 import { initKeaTests } from '~/test/init'
 import { AnyPropertyFilter, FilterLogicalOperator, UniversalFiltersGroup } from '~/types'
 
-import { logsAlertsCreate, logsAlertsPartialUpdate } from 'products/logs/frontend/generated/api'
 import {
+    logsAlertsCreate,
+    logsAlertsList,
+    logsAlertsPartialUpdate,
+    logsAlertsSimulateCreate,
+} from 'products/logs/frontend/generated/api'
+import {
+    GroupingModeEnumApi,
     LogsAlertConfigurationApi,
     LogsAlertConfigurationStateEnumApi,
+    LogsAlertGroupingApi,
+    LogsAlertSimulateResponseApi,
 } from 'products/logs/frontend/generated/api.schemas'
 
 import { buildFormDefaults, LogsAlertFormType, logsAlertFormLogic } from '../logsAlertFormLogic'
+import { LogsAlertGroupBy } from '../logsAlertGrouping'
 
 jest.mock('products/logs/frontend/generated/api', () => ({
     logsAlertsCreate: jest.fn(),
     logsAlertsPartialUpdate: jest.fn(),
     logsAlertsList: jest.fn(),
     logsAlertsDestroy: jest.fn(),
+    logsAlertsSimulateCreate: jest.fn(),
 }))
+
+jest.mock('posthog-js')
 
 jest.mock('@posthog/lemon-ui', () => ({
     lemonToast: {
@@ -31,6 +47,8 @@ jest.mock('@posthog/lemon-ui', () => ({
 
 const mockLogsAlertsCreate = logsAlertsCreate as jest.MockedFunction<typeof logsAlertsCreate>
 const mockLogsAlertsPartialUpdate = logsAlertsPartialUpdate as jest.MockedFunction<typeof logsAlertsPartialUpdate>
+const mockLogsAlertsList = logsAlertsList as jest.MockedFunction<typeof logsAlertsList>
+const mockLogsAlertsSimulateCreate = logsAlertsSimulateCreate as jest.MockedFunction<typeof logsAlertsSimulateCreate>
 
 const MOCK_PROJECT_ID = String(MOCK_TEAM_ID)
 
@@ -45,6 +63,7 @@ const MOCK_ALERT: LogsAlertConfigurationApi = {
     evaluation_periods: 2,
     datapoints_to_alarm: 1,
     cooldown_minutes: 10,
+    send_resolved: false,
     state: LogsAlertConfigurationStateEnumApi.NotFiring,
     check_interval_minutes: 5,
     next_check_at: null,
@@ -53,6 +72,8 @@ const MOCK_ALERT: LogsAlertConfigurationApi = {
     consecutive_failures: 0,
     last_error_message: null,
     destination_types: [],
+    platform_owned: false,
+    managed_via: {},
     state_timeline: [],
     first_enabled_at: null,
     created_at: '2024-01-01T00:00:00Z',
@@ -62,6 +83,7 @@ const MOCK_ALERT: LogsAlertConfigurationApi = {
         distinct_id: 'user-distinct-id',
         first_name: 'Test',
         email: 'test@example.com',
+        type: 'human',
         hedgehog_config: null,
     },
     updated_at: null,
@@ -83,7 +105,21 @@ const VALID_FORM_VALUES: LogsAlertFormType = {
     evaluationPeriods: 1,
     datapointsToAlarm: 1,
     cooldownMinutes: 0,
+    sendResolved: false,
     scheduleRestriction: null,
+    groupBy: 'none',
+    maxInstances: 20,
+}
+
+function givenTeamAlerts(alerts: LogsAlertConfigurationApi[]): void {
+    mockLogsAlertsList.mockResolvedValue({ count: alerts.length, next: null, previous: null, results: alerts })
+}
+
+const PLATFORM_ALERT: LogsAlertConfigurationApi = { ...MOCK_ALERT, platform_owned: true }
+
+const GROUPED_BY_SERVICE_ALERT: LogsAlertConfigurationApi = {
+    ...MOCK_ALERT,
+    grouping: { mode: 'by_result_labels', keys: ['service_name'], max_instances: 30 },
 }
 
 describe('logsAlertFormLogic', () => {
@@ -96,6 +132,19 @@ describe('logsAlertFormLogic', () => {
             results: [],
             count: 0,
         })
+    })
+
+    it.each([
+        ['a new alert', null, false],
+        ['an alert the platform owns', { ...MOCK_ALERT, platform_owned: true }, false],
+        ['an alert the logs stack owns', MOCK_ALERT, true],
+    ])('disables the resolve toggle only when the logs stack owns the alert: %s', (_, alert, disabled) => {
+        const logic = logsAlertFormLogic({ alert })
+        logic.mount()
+
+        expect(Boolean(logic.values.sendResolvedDisabledReason)).toBe(disabled)
+
+        logic.unmount()
     })
 
     describe('errors validation', () => {
@@ -445,6 +494,7 @@ describe('logsAlertFormLogic', () => {
                     evaluation_periods: 1,
                     datapoints_to_alarm: 1,
                     cooldown_minutes: 0,
+                    send_resolved: false,
                 })
             )
         })
@@ -487,6 +537,7 @@ describe('logsAlertFormLogic', () => {
             expect(logic.values.alertForm.evaluationPeriods).toBe(MOCK_ALERT.evaluation_periods)
             expect(logic.values.alertForm.datapointsToAlarm).toBe(MOCK_ALERT.datapoints_to_alarm)
             expect(logic.values.alertForm.cooldownMinutes).toBe(MOCK_ALERT.cooldown_minutes)
+            expect(logic.values.alertForm.sendResolved).toBe(false)
         })
 
         it('shows error toast when partial update API throws', async () => {
@@ -498,6 +549,229 @@ describe('logsAlertFormLogic', () => {
             }).toFinishAllListeners()
 
             expect(lemonToast.error).toHaveBeenCalledWith('Permission denied')
+        })
+    })
+
+    describe('grouping', () => {
+        const setGroupingFlag = (enabled: boolean): void => {
+            featureFlagLogic.mount()
+            featureFlagLogic.actions.setFeatureFlags([], { [FEATURE_FLAGS.LOGS_ALERTS_GROUPING]: enabled })
+        }
+
+        beforeEach(() => setGroupingFlag(true))
+
+        it.each<[string, LogsAlertConfigurationApi | null, LogsAlertConfigurationApi[], boolean]>([
+            ['alert the source owns', MOCK_ALERT, [], false],
+            ['alert the source owns in a team that has cut over', MOCK_ALERT, [PLATFORM_ALERT], false],
+            ['alert the platform owns', PLATFORM_ALERT, [], true],
+            ['alert that already groups', GROUPED_BY_SERVICE_ALERT, [], true],
+            ['new alert in a team that has no alerts', null, [], true],
+            ['new alert in a team that has not cut over', null, [MOCK_ALERT], false],
+            ['new alert in a team that has cut over', null, [MOCK_ALERT, PLATFORM_ALERT], true],
+        ])('can group for %s', async (_, alert, teamAlerts, expected) => {
+            givenTeamAlerts(teamAlerts)
+            const logic = logsAlertFormLogic({ alert })
+            logic.mount()
+
+            await expectLogic(logic).toFinishAllListeners()
+
+            expect(logic.values.canGroup).toBe(expected)
+            logic.unmount()
+        })
+
+        it.each<[string, LogsAlertConfigurationApi | null, LogsAlertConfigurationApi[], boolean, LogsAlertGroupBy]>([
+            ['alert the platform owns', PLATFORM_ALERT, [], false, 'none'],
+            ['alert that already groups', GROUPED_BY_SERVICE_ALERT, [], true, 'service'],
+            ['new alert in a team that has cut over', null, [MOCK_ALERT, PLATFORM_ALERT], false, 'none'],
+        ])('with the flag off, can group for %s', async (_, alert, teamAlerts, expected, lockedGroupBy) => {
+            setGroupingFlag(false)
+            givenTeamAlerts(teamAlerts)
+            const logic = logsAlertFormLogic({ alert })
+            logic.mount()
+
+            await expectLogic(logic).toFinishAllListeners()
+
+            expect(logic.values.canGroup).toBe(expected)
+            expect(logic.values.lockedGroupBy).toBe(lockedGroupBy)
+            logic.unmount()
+        })
+
+        it.each<[string, LogsAlertConfigurationApi, string]>([
+            [
+                'an ungrouped alert that is not firing',
+                PLATFORM_ALERT,
+                "Saving resets this alert's state, and it starts tracking each group on its own.",
+            ],
+            [
+                'an ungrouped alert that is firing',
+                { ...PLATFORM_ALERT, state: LogsAlertConfigurationStateEnumApi.Firing },
+                "Saving resets this alert's state, and it starts tracking each group on its own. The alert is firing now, so its open notification won't get a resolve message.",
+            ],
+            [
+                'a grouped alert',
+                GROUPED_BY_SERVICE_ALERT,
+                "Saving resets every group this alert tracks. Groups that are firing now won't get a resolve message for their open notifications.",
+            ],
+        ])('describes regrouping %s', (_, alert, expected) => {
+            const logic = logsAlertFormLogic({ alert })
+            logic.mount()
+
+            expect(logic.values.regroupConfirmation).toBe(expected)
+            logic.unmount()
+        })
+
+        it('leaves grouping out of the payload when the alert cannot group', async () => {
+            mockLogsAlertsPartialUpdate.mockResolvedValue(MOCK_ALERT)
+            const logic = logsAlertFormLogic({ alert: MOCK_ALERT })
+            logic.mount()
+
+            await expectLogic(logic, () => {
+                logic.actions.setAlertFormValues(VALID_FORM_VALUES)
+                logic.actions.submitAlertForm()
+            }).toFinishAllListeners()
+
+            expect(mockLogsAlertsPartialUpdate.mock.calls[0][2]).not.toHaveProperty('grouping')
+            logic.unmount()
+        })
+
+        it('creates a grouped alert with the default group limit in a cut-over team', async () => {
+            givenTeamAlerts([PLATFORM_ALERT])
+            mockLogsAlertsCreate.mockResolvedValue(MOCK_CREATED_ALERT)
+            const logic = logsAlertFormLogic({ alert: null })
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+
+            await expectLogic(logic, () => {
+                logic.actions.setAlertFormValues(VALID_FORM_VALUES)
+                logic.actions.setGroupBy('service_and_severity')
+                logic.actions.submitAlertForm()
+            }).toFinishAllListeners()
+
+            expect(logic.values.isRegroupConfirmationOpen).toBe(false)
+            expect(mockLogsAlertsCreate.mock.calls[0][1]).toMatchObject({
+                grouping: { mode: 'by_result_labels', keys: ['service_name', 'severity_text'], max_instances: 20 },
+            })
+            expect(posthog.capture).toHaveBeenCalledWith('logs alert grouping changed', {
+                group_by: 'service_and_severity',
+                previous_group_by: 'none',
+                is_editing: false,
+            })
+            logic.unmount()
+        })
+
+        it('asks before regrouping a platform alert and saves once confirmed', async () => {
+            mockLogsAlertsPartialUpdate.mockResolvedValue(PLATFORM_ALERT)
+            const logic = logsAlertFormLogic({ alert: PLATFORM_ALERT })
+            logic.mount()
+            await expectLogic(logic).toFinishAllListeners()
+
+            await expectLogic(logic, () => {
+                logic.actions.setGroupBy('service')
+                logic.actions.submitAlertForm()
+            }).toFinishAllListeners()
+
+            expect(logic.values.isRegroupConfirmationOpen).toBe(true)
+            expect(mockLogsAlertsPartialUpdate).not.toHaveBeenCalled()
+
+            await expectLogic(logic, () => {
+                logic.actions.confirmRegroup()
+            }).toFinishAllListeners()
+
+            expect(mockLogsAlertsPartialUpdate).toHaveBeenCalledWith(
+                MOCK_PROJECT_ID,
+                PLATFORM_ALERT.id,
+                expect.objectContaining({
+                    grouping: { mode: 'by_result_labels', keys: ['service_name'], max_instances: 20 },
+                })
+            )
+            expect(posthog.capture).toHaveBeenCalledWith('logs alert regroup confirmed', {
+                group_by: 'service',
+                previous_group_by: 'none',
+            })
+            logic.unmount()
+        })
+
+        it.each<[string, LogsAlertConfigurationApi, Partial<LogsAlertFormType>, LogsAlertGroupingApi | undefined]>([
+            [
+                'a new group limit',
+                GROUPED_BY_SERVICE_ALERT,
+                { maxInstances: 50 },
+                { mode: GroupingModeEnumApi.ByResultLabels, keys: ['service_name'], max_instances: 50 },
+            ],
+            [
+                'a rename, keeping the stored key order',
+                {
+                    ...MOCK_ALERT,
+                    grouping: {
+                        mode: GroupingModeEnumApi.ByResultLabels,
+                        keys: ['severity_text', 'service_name'],
+                        max_instances: 30,
+                    },
+                },
+                { name: 'Renamed' },
+                {
+                    mode: GroupingModeEnumApi.ByResultLabels,
+                    keys: ['severity_text', 'service_name'],
+                    max_instances: 30,
+                },
+            ],
+            [
+                'a rename of an alert grouped by keys the form cannot show',
+                {
+                    ...MOCK_ALERT,
+                    grouping: {
+                        mode: GroupingModeEnumApi.ByResultLabels,
+                        keys: ['service_name', 'http_route'],
+                        max_instances: 30,
+                    },
+                },
+                { name: 'Renamed' },
+                undefined,
+            ],
+        ])('saves %s without regrouping', async (_, alert, change, expectedGrouping) => {
+            mockLogsAlertsPartialUpdate.mockResolvedValue(alert)
+            const logic = logsAlertFormLogic({ alert })
+            logic.mount()
+
+            await expectLogic(logic, () => {
+                logic.actions.setAlertFormValues(change)
+                logic.actions.submitAlertForm()
+            }).toFinishAllListeners()
+
+            expect(logic.values.isRegroupConfirmationOpen).toBe(false)
+            expect(mockLogsAlertsPartialUpdate.mock.calls[0][2]?.grouping).toEqual(expectedGrouping)
+            logic.unmount()
+        })
+
+        it.each([NaN, 0, 101, 2.5])('blocks a save with a group limit of %s', async (maxInstances) => {
+            const logic = logsAlertFormLogic({ alert: GROUPED_BY_SERVICE_ALERT })
+            logic.mount()
+
+            await expectLogic(logic, () => {
+                logic.actions.setAlertFormValue('maxInstances', maxInstances)
+                logic.actions.submitAlertForm()
+            }).toFinishAllListeners()
+
+            expect(logic.values.alertFormValidationErrors.maxInstances).toBe('Enter a whole number from 1 to 100.')
+            expect(mockLogsAlertsPartialUpdate).not.toHaveBeenCalled()
+            logic.unmount()
+        })
+
+        it.each<[LogsAlertGroupBy, boolean]>([
+            ['service', false],
+            ['none', true],
+        ])('simulates an alert grouped by %s: %s', async (groupBy, simulates) => {
+            mockLogsAlertsSimulateCreate.mockResolvedValue({} as LogsAlertSimulateResponseApi)
+            const logic = logsAlertFormLogic({ alert: GROUPED_BY_SERVICE_ALERT })
+            logic.mount()
+
+            await expectLogic(logic, () => {
+                logic.actions.setGroupBy(groupBy)
+                logic.actions.simulateAlert()
+            }).toFinishAllListeners()
+
+            expect(mockLogsAlertsSimulateCreate).toHaveBeenCalledTimes(simulates ? 1 : 0)
+            logic.unmount()
         })
     })
 
@@ -536,6 +810,8 @@ describe('logsAlertFormLogic', () => {
                 evaluationPeriods: 1,
                 datapointsToAlarm: 1,
                 cooldownMinutes: 0,
+                groupBy: 'none',
+                maxInstances: 20,
             })
 
             logic.unmount()

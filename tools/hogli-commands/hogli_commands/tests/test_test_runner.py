@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import io
+import contextlib
 from pathlib import Path
 
 import pytest
@@ -10,6 +12,7 @@ from unittest.mock import MagicMock, patch
 import click
 from click.testing import CliRunner
 from hogli.cli import cli
+from hogli.manifest import REPO_ROOT
 from hogli_commands.test_runner import (
     _batch_find_rs_cfg_test,
     _detect_all,
@@ -21,6 +24,8 @@ from hogli_commands.test_runner import (
     _resolve_to_repo_relative,
     _run_changed,
     _run_grouped,
+    _run_watch,
+    _warn_if_dev_stack_is_down,
     detect_test_type,
 )
 from parameterized import parameterized
@@ -53,16 +58,37 @@ class TestDetectTestType:
         assert config.command == expected_command
         assert "REDIS_URL" in config.env
 
+    @parameterized.expand(
+        [
+            ("services/stripe-mock/tests/test_endpoints.py", "services/stripe-mock", "tests/test_endpoints.py"),
+            (
+                "services/stripe-mock/tests/test_endpoints.py::test_x",
+                "services/stripe-mock",
+                "tests/test_endpoints.py::test_x",
+            ),
+            ("services/stripe-mock/tests", "services/stripe-mock", "tests"),
+        ]
+    )
+    def test_standalone_uv_project_runs_in_its_own_environment(self, path: str, project: str, target: str) -> None:
+        config = detect_test_type(path)
+        assert config.command == [
+            "uv",
+            "run",
+            "--project",
+            ".",
+            "--all-groups",
+            "--all-extras",
+            "pytest",
+            "-s",
+            target,
+        ]
+        assert config.cwd == REPO_ROOT / project
+        assert config.env == {"UV_PROJECT_ENVIRONMENT": ""}
+
     def test_python_with_node_id(self) -> None:
         config = detect_test_type("posthog/api/test/test_user.py::TestUserAPI::test_retrieve")
         assert config.test_type == "python"
         assert config.command == ["pytest", "-s", "posthog/api/test/test_user.py::TestUserAPI::test_retrieve"]
-
-    def test_python_eval_uses_special_config(self) -> None:
-        config = detect_test_type("ee/hogai/eval/eval_router.py")
-        assert config.test_type == "python-eval"
-        assert config.command == ["pytest", "-c", "ee/hogai/eval/pytest.ini", "-s", "ee/hogai/eval/eval_router.py"]
-        assert "REDIS_URL" in config.env
 
     # -- Jest tests: these hit real package.json files on disk --
 
@@ -81,6 +107,7 @@ class TestDetectTestType:
         [
             "products/ai_observability/frontend/utils.test.ts",
             "products/llm_analytics/frontend/scenes/Trace.test.tsx",
+            "common/esbuilder/entryStylesheets.test.ts",
         ]
     )
     def test_product_frontend_jest_routes_to_frontend(self, file_path: str) -> None:
@@ -100,12 +127,51 @@ class TestDetectTestType:
                 "products/desktop/packages/ui",
                 "src/shell/logCapture.test.ts",
             ),
+            (
+                "packages/agent/packages/agent/src/utils/gateway.test.ts",
+                "packages/agent/packages/agent",
+                "src/utils/gateway.test.ts",
+            ),
         ]
     )
     def test_desktop_test_file_routes_to_package_vitest(self, file_path: str, pkg_dir: str, rel: str) -> None:
         config = detect_test_type(file_path)
         assert config.test_type == "vitest"
         assert config.command == ["pnpm", "--dir", pkg_dir, "exec", "vitest", "run", rel]
+
+    @parameterized.expand(
+        [
+            ("services/mcp/tests/unit/SessionManager.test.ts", ["tests/unit/SessionManager.test.ts"]),
+            (
+                "services/mcp/tests/hono/analytics.test.ts",
+                ["--config", "vitest.hono.config.mts", "tests/hono/analytics.test.ts"],
+            ),
+            (
+                "services/mcp/tests/tools/actions.integration.test.ts",
+                ["--config", "vitest.integration.config.mts", "tests/tools/actions.integration.test.ts"],
+            ),
+            ("services/mcp/tests", ["tests"]),
+            ("services/mcp/tests/hono", ["--config", "vitest.hono.config.mts", "tests/hono"]),
+        ]
+    )
+    def test_mcp_routes_to_vitest_with_the_suite_config(self, path: str, args: list[str]) -> None:
+        config = detect_test_type(path)
+        assert config.test_type == "vitest"
+        assert config.command == ["pnpm", "--dir", "services/mcp", "exec", "vitest", "run", *args]
+
+    @parameterized.expand(
+        [
+            ("hog/src/core/paths.test.ts", ["./src/core/paths.test.ts"]),
+            ("hog/release/release.test.ts", ["./release/release.test.ts"]),
+            ("hog/src/core/paths.test.ts::resolves", ["./src/core/paths.test.ts", "-t", "resolves"]),
+            ("hog/src", ["./src"]),
+            ("hog", []),
+        ]
+    )
+    def test_bun_package_routes_to_its_bun_test_script(self, path: str, args: list[str]) -> None:
+        config = detect_test_type(path)
+        assert config.test_type == "bun"
+        assert config.command == ["pnpm", "--filter=hog", "run", "unit", *args]
 
     def test_desktop_node_id_adds_test_name_filter(self) -> None:
         config = detect_test_type("products/desktop/packages/core/src/archive/archiveListView.test.ts::renders rows")
@@ -134,6 +200,8 @@ class TestDetectTestType:
             ),
             ("products/desktop", ["pnpm", "--dir", "products/desktop", "test"]),
             ("products/desktop/packages", ["pnpm", "--dir", "products/desktop", "test"]),
+            ("packages/agent", ["pnpm", "--dir", "packages/agent", "test"]),
+            ("packages/agent/packages", ["pnpm", "--dir", "packages/agent", "test"]),
         ]
     )
     def test_desktop_directories_route_to_vitest_or_turbo(self, dir_path: str, expected_command: list[str]) -> None:
@@ -289,17 +357,14 @@ class TestDetectTestType:
         assert config.test_type == "playwright"
         assert config.command == ["pnpm", "exec", "playwright", "test", "playwright/e2e"]
 
-    # -- Product directory (Turbo) tests --
+    # -- Product directory tests --
 
-    def test_product_root_uses_turbo(self) -> None:
-        config = detect_test_type("products/alerts")
-        assert config.test_type == "turbo"
-        assert config.command == ["pnpm", "turbo", "run", "backend:test", "--filter=@posthog/products-alerts"]
-
-    def test_product_root_trailing_slash_uses_turbo(self) -> None:
-        config = detect_test_type("products/alerts/")
-        assert config.test_type == "turbo"
-        assert config.command == ["pnpm", "turbo", "run", "backend:test", "--filter=@posthog/products-alerts"]
+    @parameterized.expand([("products/alerts",), ("products/alerts/",)])
+    def test_product_root_runs_the_ci_command_from_the_product_folder(self, dir_path: str) -> None:
+        config = detect_test_type(dir_path)
+        assert config.test_type == "product"
+        assert config.command == ["pytest", "-c", "../../pytest.ini", "--rootdir", "../..", "-v", "--tb=short", "."]
+        assert config.cwd == _get_repo_root() / "products" / "alerts"
 
     def test_product_subdirectory_uses_pytest(self) -> None:
         config = detect_test_type("products/error_tracking/backend/test")
@@ -351,12 +416,32 @@ class TestResolveToRepoRelative:
             assert result == "posthog/test_foo.py::TestBar"
 
 
+@pytest.fixture
+def source_tree(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for rel in (
+        "posthog/api/comments.py",
+        "posthog/api/test/test_comments.py",
+        "frontend/src/scenes/dashboard/DashboardHeader.tsx",
+        "frontend/src/scenes/dashboard/DashboardHeader.test.tsx",
+        "livestream/events/filter.go",
+        "livestream/events/filter_test.go",
+        "tools/hogli-commands/hogli_commands/test_runner.py",
+        "tools/hogli-commands/hogli_commands/tests/test_test_runner.py",
+    ):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).touch()
+    for rel in ("rust/capture/src/api.rs", "rust/capture/src/v1/util.rs"):
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text("#[cfg(test)]\nmod tests {}\n")
+    monkeypatch.setattr("hogli_commands.test_runner.REPO_ROOT", tmp_path)
+
+
 class TestIsTestFile:
     @parameterized.expand(
         [
             ("posthog/api/test/test_user.py", True),
-            ("ee/hogai/eval/eval_router.py", True),
-            ("ee/hogai/eval_router.py", False),
+            ("products/posthog_ai/evals/sql/eval_sql.py", False),
+            ("products/posthog_ai/eval_harness/test/test_discovery.py", True),
             ("posthog/eval_something.py", False),
             ("ee/hogai/router.py", False),
             ("posthog/models/team.py", False),
@@ -379,6 +464,7 @@ class TestIsTestFile:
             ("rust/capture/src/v1/util.rs",),
         ]
     )
+    @pytest.mark.usefixtures("source_tree")
     def test_rs_inline_cfg_test_detected_with_batch(self, path: str) -> None:
         rs_cfg_test = _batch_find_rs_cfg_test("rust/capture/src")
         assert _is_test_file(path, rs_cfg_test=rs_cfg_test)
@@ -402,6 +488,7 @@ class TestGetChangedFiles:
         assert _get_changed_files() == ["tools/hogli-commands/hogli_commands/test_runner.py"]
 
 
+@pytest.mark.usefixtures("source_tree")
 class TestFindTestFilesForSource:
     @parameterized.expand(
         [
@@ -467,6 +554,7 @@ class TestRunChanged:
 
     @patch("hogli_commands.test_runner._run")
     @patch("hogli_commands.test_runner._get_changed_files")
+    @pytest.mark.usefixtures("source_tree")
     def test_discovers_tests_for_changed_source_files(self, mock_changed, mock_run) -> None:
         mock_changed.return_value = ["posthog/api/comments.py"]
         _run_changed([])
@@ -488,6 +576,17 @@ class TestRunChanged:
         command = mock_run.call_args[0][0]
         assert command.count("posthog/api/test/test_comments.py") == 1
 
+    @patch("hogli_commands.test_runner._run")
+    @patch("hogli_commands.test_runner._get_changed_files")
+    def test_skip_playwright_leaves_out_specs(self, mock_changed, mock_run) -> None:
+        mock_changed.return_value = ["playwright/e2e/dashboards.spec.ts", "posthog/api/test/test_user.py"]
+        _run_changed([], skip_playwright=True)
+
+        commands = [call[0][0] for call in mock_run.call_args_list]
+        assert len(commands) == 1
+        assert commands[0][0] == "pytest"
+        assert "playwright/e2e/dashboards.spec.ts" not in commands[0]
+
     @patch("hogli_commands.test_runner._get_changed_files")
     def test_no_changed_files_exits(self, mock_changed) -> None:
         mock_changed.return_value = ["posthog/api/views.py"]
@@ -508,15 +607,31 @@ class TestRunGrouped:
             [
                 "posthog/api/test/test_user.py",
                 "frontend/src/scenes/dashboard/Dashboard.test.tsx",
+                "services/stripe-mock/tests/test_endpoints.py",
+                "services/stripe-mock/tests/test_pagination.py",
+                "hog/src/core/paths.test.ts",
+                "hog/release/release.test.ts",
             ]
         )
         _run_grouped(detected, [])
-        assert mock_run.call_count == 2
-        commands = [call[0][0] for call in mock_run.call_args_list]
-        python_cmd = next(c for c in commands if c[0] == "pytest")
-        jest_cmd = next(c for c in commands if c[0] == "pnpm")
-        assert "posthog/api/test/test_user.py" in python_cmd
+        assert mock_run.call_count == 4
+        runs = [(call[0][0], call[1].get("cwd")) for call in mock_run.call_args_list]
+        python_cmd = next(c for c, _ in runs if c[0] == "pytest")
+        jest_cmd = next(c for c, _ in runs if "jest" in c)
+        uv_cmd, uv_cwd = next((c, cwd) for c, cwd in runs if c[0] == "uv")
+        bun_cmd = next(c for c, _ in runs if "--filter=hog" in c)
+        assert python_cmd[-1] == "posthog/api/test/test_user.py"
         assert "frontend/src/scenes/dashboard/Dashboard.test.tsx" in jest_cmd
+        assert uv_cmd[-2:] == ["tests/test_endpoints.py", "tests/test_pagination.py"]
+        assert uv_cwd == REPO_ROOT / "services/stripe-mock"
+        assert bun_cmd == [
+            "pnpm",
+            "--filter=hog",
+            "run",
+            "unit",
+            "./src/core/paths.test.ts",
+            "./release/release.test.ts",
+        ]
 
     @patch("hogli_commands.test_runner._run")
     def test_passes_extra_args(self, mock_run) -> None:
@@ -545,9 +660,82 @@ class TestRunGrouped:
         assert "nodejs/tests/cdp/cdp-api.test.ts" in nodejs_cmd
 
 
+class TestProductFolderRun:
+    @patch("hogli_commands.test_runner._run")
+    def test_product_with_python_and_typescript_tests_runs_both(self, mock_run: MagicMock, monkeypatch) -> None:
+        monkeypatch.delenv("POSTHOG_TASK_RUN_ID", raising=False)
+
+        result = runner.invoke(cli, ["test", "products/alerts", "-k", "test_funnel"])
+
+        assert result.exit_code == 0, result.output
+        pytest_call, jest_call = mock_run.call_args_list
+        assert pytest_call.args[0][:3] == ["pytest", "-c", "../../pytest.ini"]
+        assert pytest_call.args[0][-2:] == ["-k", "test_funnel"]
+        assert pytest_call.kwargs["cwd"] == REPO_ROOT / "products" / "alerts"
+        assert jest_call.args[0][:4] == ["pnpm", "--filter=@posthog/frontend", "exec", "jest"]
+        jest_files = jest_call.args[0][4:]
+        assert jest_files and all(f.startswith("products/alerts/") and ".test.ts" in f for f in jest_files)
+
+    @patch("hogli_commands.test_runner._run")
+    def test_product_with_only_typescript_tests_runs_jest_alone(self, mock_run: MagicMock) -> None:
+        result = runner.invoke(cli, ["test", "products/persons"])
+
+        assert result.exit_code == 0, result.output
+        (jest_call,) = mock_run.call_args_list
+        assert jest_call.args[0][:4] == ["pnpm", "--filter=@posthog/frontend", "exec", "jest"]
+
+    @patch("hogli_commands.test_runner._run", side_effect=[SystemExit(1), None])
+    def test_failing_pytest_still_runs_jest_and_fails_the_command(self, mock_run: MagicMock, monkeypatch) -> None:
+        monkeypatch.delenv("POSTHOG_TASK_RUN_ID", raising=False)
+
+        result = runner.invoke(cli, ["test", "products/alerts"])
+
+        assert result.exit_code == 1
+        assert [call.args[0][0] for call in mock_run.call_args_list] == ["pytest", "pnpm"]
+
+    @patch("hogli_commands.test_runner._run")
+    def test_product_with_go_tests_runs_each_go_package_once(self, mock_run: MagicMock, monkeypatch) -> None:
+        monkeypatch.delenv("POSTHOG_TASK_RUN_ID", raising=False)
+
+        result = runner.invoke(cli, ["test", "products/tasks"])
+
+        assert result.exit_code == 0, result.output
+        assert mock_run.call_args_list[0].args[0][0] == "pytest"
+        go_calls = [call for call in mock_run.call_args_list if call.args[0][0] == "go"]
+        go_commands = [tuple(call.args[0]) for call in go_calls]
+        assert ("go", "test", "./internal/app/...") in go_commands
+        assert len(go_commands) == len(set(go_commands))
+        assert {call.kwargs["cwd"] for call in go_calls} == {REPO_ROOT / "products/tasks/services/egress-proxy"}
+
+    @parameterized.expand([("run", [], "pytest"), ("watch", ["--watch"], "nodemon")])
+    @patch("hogli_commands.test_runner._run")
+    def test_product_setup_script_runs_before_the_tests(
+        self, _name: str, flags: list[str], test_runner: str, mock_run: MagicMock
+    ) -> None:
+        with patch.dict("os.environ", clear=False) as environ:
+            environ.pop("POSTHOG_TASK_RUN_ID", None)
+            result = runner.invoke(cli, ["test", "products/canvas", *flags])
+
+        assert result.exit_code == 0, result.output
+        setup_call, test_call = mock_run.call_args_list[:2]
+        assert setup_call.args[0] == ["pnpm", "run", "prebackend:test"]
+        assert setup_call.kwargs["cwd"] == REPO_ROOT / "products" / "canvas"
+        assert test_call.args[0][0] == test_runner
+
+    @patch("hogli_commands.test_runner._run")
+    def test_watch_runs_from_the_product_folder_and_watches_the_repo(self, mock_run: MagicMock) -> None:
+        _run_watch("products/alerts", [])
+
+        command = mock_run.call_args[0][0]
+        assert mock_run.call_args[1]["cwd"] == REPO_ROOT / "products" / "alerts"
+        assert command[:3] == ["nodemon", "-w", str(REPO_ROOT / "posthog")]
+        assert "pytest -c ../../pytest.ini --rootdir ../.. -v --tb=short ." in command[-1]
+
+
 class TestCliPassthrough:
     @patch("hogli_commands.test_runner._run")
-    def test_hogli_test_passes_unknown_options_to_runner(self, mock_run: MagicMock) -> None:
+    def test_hogli_test_passes_unknown_options_to_runner(self, mock_run: MagicMock, monkeypatch) -> None:
+        monkeypatch.delenv("POSTHOG_TASK_RUN_ID", raising=False)
         result = runner.invoke(
             cli,
             [
@@ -580,6 +768,7 @@ class TestScopedRunHints:
         "command, extra_args, env, expected",
         [
             (["pytest", "-s", "a.py"], [], {"POSTHOG_TASK_RUN_ID": "run-1"}, ["pytest", "-q", "a.py"]),
+            (["pytest", "-v", "."], [], {"POSTHOG_TASK_RUN_ID": "run-1"}, ["pytest", "-q", "."]),
             (["pytest", "-s", "a.py"], [], {}, ["pytest", "-s", "a.py"]),
             (
                 ["pytest", "-s", "a.py"],
@@ -624,3 +813,30 @@ class TestScopedRunHints:
         _hint_scoped_run("posthog/api/test")
 
         assert ("hogli test --changed" in capsys.readouterr().out) is hinted
+
+    @parameterized.expand(
+        [
+            ("database_down_on_a_baked_image_warns", ["pytest", "a.py"], True, True, False, True),
+            ("seeded_database_ready_is_quiet", ["pytest", "a.py"], True, True, True, False),
+            ("outside_a_sandbox_is_quiet", ["pytest", "a.py"], False, True, False, False),
+            ("unbaked_image_is_quiet", ["pytest", "a.py"], True, False, False, False),
+            ("non_pytest_runner_is_quiet", ["pnpm", "exec", "jest", "a.test.ts"], True, True, False, False),
+        ],
+    )
+    def test_a_down_dev_stack_is_only_reported_where_the_advice_applies(
+        self, _name: str, command, in_sandbox, baked_image, database_ready, warned
+    ):
+        stdout = io.StringIO()
+        with pytest.MonkeyPatch.context() as monkeypatch, contextlib.redirect_stdout(stdout):
+            if in_sandbox:
+                monkeypatch.setenv("POSTHOG_TASK_RUN_ID", "run-1")
+            else:
+                monkeypatch.delenv("POSTHOG_TASK_RUN_ID", raising=False)
+            monkeypatch.setattr("hogli_commands.test_runner._seeded_test_database_ready", lambda: database_ready)
+            monkeypatch.setattr(
+                "hogli_commands.test_runner._DEV_STACK_BAKE_MANIFEST", MagicMock(exists=lambda: baked_image)
+            )
+
+            _warn_if_dev_stack_is_down(command)
+
+        assert ("bootstrap-dev-stack" in stdout.getvalue()) is warned

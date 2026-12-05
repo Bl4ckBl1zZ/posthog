@@ -1,5 +1,7 @@
 ---
 name: auditing-warehouse-view-health
+metadata:
+  audience: customer
 description: >
   Audit the health of a PostHog project's materialized views (saved queries) — find every failed materialization and
   flag unused or stale materialized views that cost storage and compute. Use when the user asks "which of my views are
@@ -27,13 +29,14 @@ relevant team rather than diagnosing here.
 
 ## Available tools
 
-| Tool                                         | Purpose                                                             |
-| -------------------------------------------- | ------------------------------------------------------------------- |
-| `data-warehouse-data-health-issues-retrieve` | One-shot: all failed/degraded items across the whole pipeline       |
-| `view-list`                                  | All saved queries / materialized views with status and latest_error |
-| `view-run-history`                           | Run history for a specific materialized view                        |
+| Tool                                         | Purpose                                                              |
+| -------------------------------------------- | -------------------------------------------------------------------- |
+| `data-warehouse-data-health-issues-retrieve` | One-shot: all failed/degraded items across the whole pipeline        |
+| `view-list`                                  | All saved queries / materialized views with status and latest_error  |
+| `view-run-history`                           | Run history for a specific materialized view                         |
+| `warehouse-suggestions-list`                 | PostHog's open deprecate / materialize / certify suggestions, if any |
 
-Filter the `data-health-issues` results to the `materialized_view` type for this audit. Use `view-list` when you need
+Filter the `data-warehouse-data-health-issues-retrieve` results to the `materialized_view` type for this audit. Use `view-list` when you need
 more than the active-failure summary (non-failing views, materialization flags, last-queried info) and
 `view-run-history` to see the run trail for a specific view.
 
@@ -58,6 +61,10 @@ Note the data-health endpoint only reports _active failures_. For views it doesn
 - Non-materialized views with errors (only materialized views are reported)
 - Materialized views that are healthy but unused (costing compute every run) — see Step 4
 
+`data-warehouse-data-health-issues-retrieve` needs read access to sources, views, batch exports and transformations.
+If the token lacks one of those, use `health-issues-list` (needs `health_issue:read`) with `status=active` and `kind=materialized_view_failure`
+instead. That check runs once a day, so a view that failed in the last hours may be missing.
+
 ## Workflow
 
 ### Step 1 — One-shot pull
@@ -71,6 +78,9 @@ If there are no view issues, tell the user their materialized views are healthy 
 Materialized view failures are usually independent of sources — a view failure is a HogQL or data issue in the view
 itself (syntax error, missing table reference, type mismatch). For each failing view, surface the `error` and point
 at the offending query. Use `view-run-history` if the user wants the failure trail.
+
+An `error` that starts with `Not published:` is not a query problem. The view's data quality checks failed and the
+refresh was held back. Hand off to `debugging-failed-data-quality-checks`.
 
 ### Step 3 — Present the audit
 
@@ -87,6 +97,18 @@ Both are HogQL issues in the view definitions — independent of your sources. W
 ```
 
 ### Step 4 — Go beyond active failures (when asked)
+
+**Start from PostHog's suggestions** if the `warehouse-suggestions-*` tools are available. Call
+`warehouse-suggestions-list` with `status=proposed`. PostHog computes these from read usage:
+
+- A `deprecate` suggestion names a materialized view that nobody reads. Accepting it marks the view deprecated in the
+  data catalog. The view keeps refreshing, so it still costs compute. To stop that cost, unmaterialize the view with
+  `view-unmaterialize`, after the user confirms.
+- A `materialize` suggestion names a view that is read often enough that materializing it saves compute. Accepting it
+  turns on materialization with the proposed refresh mode and interval.
+
+Present them before any hand audit. Follow the `reviewing-warehouse-suggestions` skill to explain, change, accept or
+dismiss them.
 
 **Unused materialized views:**
 Call `view-list`. Materialized views cost storage and compute every run. If any are marked materialized but haven't

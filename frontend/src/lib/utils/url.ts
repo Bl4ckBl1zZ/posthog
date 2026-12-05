@@ -137,16 +137,14 @@ export function stripHTTP(url: string): string {
 export function isDomain(url: string | URL): boolean {
     try {
         const parsedUrl = typeof url === 'string' ? new URL(url) : url
-        if (parsedUrl.protocol.includes('http') && (!parsedUrl.pathname || parsedUrl.pathname === '/')) {
-            return true
-        }
-        if (!parsedUrl.pathname.replace(/^\/\//, '').includes('/')) {
-            return true
-        }
+        // Trailing slashes do not make a path, but everything else does, including the `//host`
+        // path that a doubled protocol such as `https://https://example.com` parses into.
+        // The match is start-anchored, because an end-anchored one retries at every slash and
+        // takes quadratic time on a long run of slashes.
+        return parsedUrl.pathname === '' || /^\/+$/.test(parsedUrl.pathname)
     } catch {
         return false
     }
-    return false
 }
 
 export function isURL(input: any): boolean {
@@ -214,6 +212,15 @@ export function parseGithubRepoURL(url: string): Record<string, string> {
     return { user, repo, type, path }
 }
 
+function pathOf(url: URL): string | null {
+    // Dot-segment removal can turn '/.//evil.com' into the pathname '//evil.com', which a browser
+    // then loads as a protocol-relative URL on another origin.
+    if (url.pathname.startsWith('//')) {
+        return null
+    }
+    return url.pathname + url.search + url.hash
+}
+
 function resolveSameOriginPath(candidate: string, location: Location): string | null {
     // Protocol-relative URLs (e.g., //evil.com/test) are not allowed
     if (candidate.startsWith('//')) {
@@ -229,7 +236,7 @@ function resolveSameOriginPath(candidate: string, location: Location): string | 
             if (url.origin !== location.origin) {
                 return null
             }
-            return url.pathname + url.search + url.hash
+            return pathOf(url)
         } catch {
             return null
         }
@@ -239,7 +246,7 @@ function resolveSameOriginPath(candidate: string, location: Location): string | 
     try {
         const url = new URL(candidate)
         if ((url.protocol === 'http:' || url.protocol === 'https:') && url.origin === location.origin) {
-            return url.pathname + url.search + url.hash
+            return pathOf(url)
         }
         return null
     } catch {

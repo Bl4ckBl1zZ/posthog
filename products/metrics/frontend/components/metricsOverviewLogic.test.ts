@@ -1,9 +1,18 @@
+import { MOCK_TEAM_ID } from 'lib/api.mock'
+
 import { expectLogic } from 'kea-test-utils'
+
+import {
+    claimLogoutScopedStorage,
+    clearLogoutScopedStorage,
+    readLogoutScoped,
+    writeLogoutScoped,
+} from 'lib/utils/logoutScopedStorage'
 
 import { initKeaTests } from '~/test/init'
 import { AccessControlLevel, AccessControlResourceType, AppContext } from '~/types'
 
-import { metricsOverviewRetrieve, metricsValuesRetrieve } from '../generated/api'
+import { metricsNamesRetrieve, metricsOverviewRetrieve } from '../generated/api'
 import type { _MetricsOverviewResponseApi } from '../generated/api.schemas'
 import { metricsSceneLogic } from '../metricsSceneLogic'
 import { metricNamePickerLogic } from './metricNamePickerLogic'
@@ -14,12 +23,11 @@ jest.mock('../generated/api', () => ({
     metricsAttributeValuesRetrieve: jest.fn(),
     metricsAttributesRetrieve: jest.fn(),
     metricsCharacterizeCreate: jest.fn(),
-    metricsExplainCreate: jest.fn(),
     metricsHasMetricsRetrieve: jest.fn(),
     metricsOverviewRetrieve: jest.fn(),
     metricsQueryCreate: jest.fn(),
     metricsSamplesCreate: jest.fn(),
-    metricsValuesRetrieve: jest.fn(),
+    metricsNamesRetrieve: jest.fn(),
 }))
 
 const OVERVIEW_FIXTURE: _MetricsOverviewResponseApi = {
@@ -48,11 +56,12 @@ describe('metricsOverviewLogic', () => {
         jest.mocked(metricsOverviewRetrieve).mockReset()
         jest.mocked(metricsOverviewRetrieve).mockResolvedValue(OVERVIEW_FIXTURE as any)
         // The name picker mounts alongside the viewer logic and loads on mount.
-        jest.mocked(metricsValuesRetrieve).mockResolvedValue({ results: [] } as any)
+        jest.mocked(metricsNamesRetrieve).mockResolvedValue({ results: [] } as any)
     })
 
     afterEach(() => {
         logic?.unmount()
+        window.localStorage.clear()
     })
 
     it('loads the overview on mount', async () => {
@@ -64,6 +73,59 @@ describe('metricsOverviewLogic', () => {
         })
     })
 
+    it.each([
+        ['shows the last overview of the same team', MOCK_TEAM_ID, OVERVIEW_FIXTURE],
+        ['hides the last overview of another team', MOCK_TEAM_ID + 1, null],
+    ])('%s while the first load runs', async (_name, storedTeamId, expected) => {
+        writeLogoutScoped(`metrics-overview:${storedTeamId}`, OVERVIEW_FIXTURE)
+        jest.mocked(metricsOverviewRetrieve).mockReturnValue(new Promise(() => {}))
+        logic = metricsOverviewLogic()
+        logic.mount()
+
+        await expectLogic(logic).toMatchValues({ overview: null, overviewLoading: true, shownOverview: expected })
+    })
+
+    it('stores a loaded overview for the next visit until logout', async () => {
+        logic = metricsOverviewLogic()
+        logic.mount()
+        await expectLogic(logic).toDispatchActions(['loadOverviewSuccess'])
+
+        expect(readLogoutScoped(`metrics-overview:${MOCK_TEAM_ID}`)).toEqual(OVERVIEW_FIXTURE)
+
+        window.localStorage.setItem('unrelated-key', 'kept')
+        clearLogoutScopedStorage()
+        expect(readLogoutScoped(`metrics-overview:${MOCK_TEAM_ID}`)).toBeNull()
+        expect(window.localStorage.getItem('unrelated-key')).toEqual('kept')
+    })
+
+    it('drops the stored overview when a different user loads, and keeps it for the same user', () => {
+        claimLogoutScopedStorage('user-a')
+        writeLogoutScoped(`metrics-overview:${MOCK_TEAM_ID}`, OVERVIEW_FIXTURE)
+
+        claimLogoutScopedStorage('user-a')
+        expect(readLogoutScoped(`metrics-overview:${MOCK_TEAM_ID}`)).toEqual(OVERVIEW_FIXTURE)
+
+        claimLogoutScopedStorage('user-b')
+        expect(readLogoutScoped(`metrics-overview:${MOCK_TEAM_ID}`)).toBeNull()
+    })
+
+    it('flags a failed load and clears the flag when a retry succeeds', async () => {
+        jest.mocked(metricsOverviewRetrieve).mockRejectedValueOnce(new Error('network down'))
+        logic = metricsOverviewLogic()
+        logic.mount()
+
+        await expectLogic(logic).toDispatchActions(['loadOverviewFailure']).toMatchValues({
+            overview: null,
+            overviewLoadFailed: true,
+        })
+
+        await expectLogic(logic, () => {
+            logic.actions.loadOverview()
+        })
+            .toDispatchActions(['loadOverviewSuccess'])
+            .toMatchValues({ overview: OVERVIEW_FIXTURE, overviewLoadFailed: false })
+    })
+
     // The row click is the overview -> viewer handoff. Asserting the chip alone is not
     // enough: the viewer drops filter values it cannot send, so a chip can render while
     // the query goes out unfiltered. These assert `queryFilters` — what actually reaches
@@ -72,7 +134,7 @@ describe('metricsOverviewLogic', () => {
         ['a named service', 'api', { key: 'service_name', op: 'eq', value: 'api' }, ['api']],
         ['the unknown service', '', { key: 'service_name', op: 'regex', value: '^$' }, ['']],
     ])(
-        'viewService sends a service filter for %s, scopes the picker, and switches tab',
+        'viewService sends a service filter for %s, scopes the picker, and opens the viewer',
         async (_name, serviceName, expected, pickerServices) => {
             logic = metricsOverviewLogic()
             logic.mount()
@@ -86,8 +148,8 @@ describe('metricsOverviewLogic', () => {
 
             expect(metricsSceneLogic.values.activeTab).toBe('viewer')
             expect(metricsViewerLogic.values.queryFilters).toEqual([expected])
-            // The landing promise: the viewer the user arrives at offers only the
-            // metrics that service reports, not every metric in the project.
+            // The viewer's metric picker offers only the metrics that this service
+            // reports, not every metric in the project.
             expect(metricNamePickerLogic.values.services).toEqual(pickerServices)
         }
     )

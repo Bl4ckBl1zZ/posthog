@@ -6,9 +6,7 @@ written from web requests, webhook Celery tasks, and management commands alike. 
 connection's commit, and it must be dropped when that connection rolls back.
 """
 
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -31,7 +29,7 @@ from posthog.models.activity_logging.activity_log import (
 from posthog.models.signals import model_activity_signal, mutable_receiver
 from posthog.models.team import Team
 
-from products.stamphog.backend.models import StamphogRepoConfig
+from products.stamphog.backend.models import StamphogProjectSettings, StamphogRepoConfig
 
 if TYPE_CHECKING:
     from posthog.models.user import User
@@ -41,27 +39,6 @@ logger = structlog.get_logger(__name__)
 # The fields a webhook disable changes on a repo config. A caller reads them from the writer
 # before the update, so the logged change list carries the real previous values.
 DISABLED_FIELDS = ("enabled", "digest_enabled")
-
-# Set while a caller creates repo configs in bulk and logs them itself. Per task, not per process,
-# so one request cannot silence another's audit rows.
-_created_activity_suppressed: ContextVar[bool] = ContextVar("stamphog_created_activity_suppressed", default=False)
-
-
-@contextmanager
-def suppress_created_activity() -> Iterator[None]:
-    """Stop the receiver writing one row per create inside this block.
-
-    The installation sync creates a row per repository, and one installation can expose thousands of
-    them. Each receiver call is a Team lookup, an insert and an internal event, in the request. The
-    caller logs the batch itself instead. Updates still log per row: an adoption is rare and its diff
-    is what a reader wants. A ContextVar, not `mute_selected_signals()`, because that flag is
-    process-wide and would silence every other request the process serves at that moment.
-    """
-    token = _created_activity_suppressed.set(True)
-    try:
-        yield
-    finally:
-        _created_activity_suppressed.reset(token)
 
 
 def _organization_id_for_team(team_id: int) -> UUID | None:
@@ -101,25 +78,18 @@ def _log_after_product_commit(write_row: Callable[[], None], *, write_db: str, *
         _guarded()
 
 
-@mutable_receiver(model_activity_signal, sender=StamphogRepoConfig)
-def handle_stamphog_repo_config_change(
-    sender: type[StamphogRepoConfig],
+def _log_change(
+    instance: StamphogRepoConfig | StamphogProjectSettings,
+    *,
     scope: AuditableScope,
-    before_update: StamphogRepoConfig | None,
-    after_update: StamphogRepoConfig | None,
+    before_update: StamphogRepoConfig | StamphogProjectSettings | None,
+    after_update: StamphogRepoConfig | StamphogProjectSettings | None,
     activity: str,
     user: "User | None",
-    was_impersonated: bool = False,
-    **kwargs: Any,
+    was_impersonated: bool,
+    name: str,
+    detail_type: str | None = None,
 ) -> None:
-    instance = after_update or before_update
-    if instance is None:
-        return
-
-    if activity == "created" and _created_activity_suppressed.get():
-        # The caller writes these rows in one batch. See suppress_created_activity.
-        return
-
     # The receiver runs inside save(). An error here must not escape: the caller's post-save work
     # (superseding in-flight runs on a disable) would be skipped for a row that is already written.
     try:
@@ -130,16 +100,10 @@ def handle_stamphog_repo_config_change(
             # log_activity drops an update that moved nothing, so the organization lookup is wasted.
             return
 
-        detail = Detail(
-            changes=changes,
-            name=instance.repository,
-            # A row created by the API carries no installation until a sync binds it, so the
-            # describer must not call it connected.
-            type="connected" if instance.installation_id else "placeholder",
-        )
+        detail = Detail(changes=changes, name=name, type=detail_type)
         team_id = instance.team_id
         item_id = instance.id
-        write_db = router.db_for_write(StamphogRepoConfig)
+        write_db = router.db_for_write(type(instance))
 
         def _write_row() -> None:
             log_activity(
@@ -160,6 +124,61 @@ def handle_stamphog_repo_config_change(
         capture_exception(e)
         if settings.TEST:
             raise
+
+
+@mutable_receiver(model_activity_signal, sender=StamphogRepoConfig)
+def handle_stamphog_repo_config_change(
+    sender: type[StamphogRepoConfig],
+    scope: AuditableScope,
+    before_update: StamphogRepoConfig | None,
+    after_update: StamphogRepoConfig | None,
+    activity: str,
+    user: "User | None",
+    was_impersonated: bool = False,
+    **kwargs: Any,
+) -> None:
+    instance = after_update or before_update
+    if instance is None:
+        return
+    _log_change(
+        instance,
+        scope=scope,
+        before_update=before_update,
+        after_update=after_update,
+        activity=activity,
+        user=user,
+        was_impersonated=was_impersonated,
+        name=instance.repository,
+        # A row created by the API carries no installation until a sync binds it, so the
+        # describer must not call it connected.
+        detail_type="connected" if instance.installation_id else "placeholder",
+    )
+
+
+@mutable_receiver(model_activity_signal, sender=StamphogProjectSettings)
+def handle_stamphog_project_settings_change(
+    sender: type[StamphogProjectSettings],
+    scope: AuditableScope,
+    before_update: StamphogProjectSettings | None,
+    after_update: StamphogProjectSettings | None,
+    activity: str,
+    user: "User | None",
+    was_impersonated: bool = False,
+    **kwargs: Any,
+) -> None:
+    instance = after_update or before_update
+    if instance is None:
+        return
+    _log_change(
+        instance,
+        scope=scope,
+        before_update=before_update,
+        after_update=after_update,
+        activity=activity,
+        user=user,
+        was_impersonated=was_impersonated,
+        name="Project settings",
+    )
 
 
 def log_repo_config_bulk_update(
@@ -235,51 +254,6 @@ def installation_webhook_trigger(*, delivery_id: str, action: str, installation_
         job_id=delivery_id,
         payload={"action": action, "installation_id": installation_id},
     )
-
-
-def log_repo_configs_created(
-    team_id: int,
-    rows: list[dict[str, Any]],
-    *,
-    user: "User | None" = None,
-    was_impersonated: bool = False,
-    trigger: Trigger | None = None,
-) -> None:
-    """Log the repo configs one pass connected, in a single batch.
-
-    Pairs with `suppress_created_activity`: the caller silences the per-row receiver and calls this
-    once. `notify=False` drops the internal-event fan-out, because one event per connected repo
-    would put thousands of messages on the topic for a single click. The rows themselves still
-    reach the activity feed. A webhook caller passes `user=None` and a `trigger` naming the
-    delivery, so the batch reads as a system row a reader can trace back to one GitHub event.
-    """
-    if not rows:
-        return
-
-    write_db = router.db_for_write(StamphogRepoConfig)
-
-    def _write_rows() -> None:
-        organization_id = _organization_id_for_team(team_id)
-        bulk_log_activity(
-            [
-                LogActivityEntry(
-                    organization_id=organization_id,
-                    team_id=team_id,
-                    user=user,
-                    item_id=row["id"],
-                    scope="StamphogRepoConfig",
-                    activity="created",
-                    # The sync binds the installation as it creates the row, so it is connected.
-                    detail=Detail(name=row["repository"], type="connected", trigger=trigger),
-                    was_impersonated=was_impersonated,
-                )
-                for row in rows
-            ],
-            using=write_db,
-            notify=False,
-        )
-
-    _log_after_product_commit(_write_rows, write_db=write_db, team_id=team_id)
 
 
 def log_repo_configs_disabled_by_webhook(

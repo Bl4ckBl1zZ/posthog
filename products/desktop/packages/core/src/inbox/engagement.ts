@@ -62,6 +62,7 @@ export interface BuildBulkActionEventsInput {
   bulkSize?: number;
   /** Dismissal category, only meaningful for `dismiss`. */
   dismissalReason?: string;
+  dismissalNote?: string;
 }
 
 /**
@@ -76,7 +77,14 @@ export interface BuildBulkActionEventsInput {
 export function buildBulkActionEvents(
   input: BuildBulkActionEventsInput,
 ): InboxReportActionProperties[] {
-  const { reports, actionType, surface, triageId, dismissalReason } = input;
+  const {
+    reports,
+    actionType,
+    surface,
+    triageId,
+    dismissalReason,
+    dismissalNote,
+  } = input;
   const bulkSize = input.bulkSize ?? reports.length;
   const isBulk = bulkSize > 1;
   return reports.map((report) => ({
@@ -93,6 +101,9 @@ export function buildBulkActionEvents(
     ...(triageId ? { triage_id: triageId } : {}),
     ...(actionType === "dismiss" && dismissalReason
       ? { dismissal_reason: dismissalReason }
+      : {}),
+    ...(actionType === "dismiss" && dismissalNote
+      ? { dismissal_note: dismissalNote }
       : {}),
   }));
 }
@@ -111,6 +122,8 @@ interface DesktopInboxViewedFilterState extends InboxViewedFilterStateBase {
   reportStateFilter: readonly string[];
   /** Default report-state selection, used to detect a non-default filter. */
   defaultReportStateFilter: readonly string[];
+  sortField: string;
+  sortDirection: "asc" | "desc";
 }
 
 interface MobileInboxViewedFilterState extends InboxViewedFilterStateBase {
@@ -233,7 +246,13 @@ export function buildInboxViewedProperties(
       actionabilityCounts.requires_human_input,
     actionability_not_actionable_count: actionabilityCounts.not_actionable,
     actionability_unknown_count: actionabilityCounts.unknown,
-    ...(filters.surface === "desktop" ? { scope: filters.scope } : {}),
+    ...(filters.surface === "desktop"
+      ? {
+          scope: filters.scope,
+          sort_field: filters.sortField,
+          sort_direction: filters.sortDirection,
+        }
+      : {}),
     ...(tabCounts
       ? {
           pulls_tab_count: tabCounts.pulls,

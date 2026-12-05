@@ -48,13 +48,20 @@ _MAX_NOTE_CHARS = 200
 # POST API with no format constraint, and these values land in a prompt where a newline could
 # fake extra list entries. Anything else renders as "unrecorded".
 _REPO_SHAPE_RE = re.compile(r"^[^/\s]+/[^/\s]+$")
-_MAX_REPO_CHARS = 140
+MAX_REPOSITORY_NAME_LENGTH = 140
 
 # `content` is compact JSON written by pydantic's model_dump_json, so a wrong_repo dismissal
 # always contains this exact substring (values with quotes are escaped, so a note can only
 # false-positive into the scan, where the typed parse below re-checks the reason). Also used by the
 # report-persist guard (`_reviewer_selection_written_since`) to detect a mid-run correction.
 WRONG_REPO_CONTENT_NEEDLE = f'"reason":"{DISMISSAL_REASON_WRONG_REPO}"'
+
+# The reason a scout's `edit_report` correction records on the repo_selection artefact it writes,
+# with the matching needle. Only that write path sets this reason, and the row is attributed to the
+# scout's task, so it carries a null `created_by`: the persist guard cannot recognize the correction
+# by attribution and matches the content instead.
+SCOUT_REPOSITORY_REASON = "Repository set by a scout through edit_report."
+SCOUT_REPOSITORY_CONTENT_NEEDLE = f'"reason":"{SCOUT_REPOSITORY_REASON}"'
 
 
 @frozen
@@ -168,7 +175,7 @@ def sanitized_repository(value: str | None) -> str | None:
     entries or a fabricated section.
     """
     cleaned = (value or "").strip().lower()
-    if not cleaned or len(cleaned) > _MAX_REPO_CHARS or not _REPO_SHAPE_RE.match(cleaned):
+    if not cleaned or len(cleaned) > MAX_REPOSITORY_NAME_LENGTH or not _REPO_SHAPE_RE.match(cleaned):
         return None
     return cleaned
 

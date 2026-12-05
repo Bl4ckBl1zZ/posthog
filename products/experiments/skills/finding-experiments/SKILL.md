@@ -1,5 +1,7 @@
 ---
 name: finding-experiments
+metadata:
+  audience: customer
 description: Resolves a PostHog experiment reference from natural language to a concrete experiment ID by browsing `experiment-list` (not feature-flag tools), with disambiguation when multiple experiments match. Use when the user names or quotes an experiment ("split test demo", "the File engagement boost experiment", "onboarding retention test", "landing page hero experiment", "pricing experiment"), describes it loosely ("the signup experiment", "my pricing test", "the one with the new checkout"), uses a relative reference ("latest", "most recent", "the one I created yesterday"), filters by status (running, draft, paused, exposure frozen, stopped, archived), or otherwise refers to an experiment by anything other than its concrete ID.
 ---
 
@@ -10,7 +12,7 @@ This skill resolves natural language references to concrete experiment IDs.
 
 ## How to find an experiment
 
-Use the **experiment-list** tool from the Posthog-local MCP server.
+Use the `posthog:experiment-list` tool.
 
 IMPORTANT: Do NOT use `feature-flag-get-all` or any feature flag tool to find
 experiments. Use the dedicated experiment list tool: `experiment-list`.
@@ -22,7 +24,13 @@ experiment matching the user's reference:
 - **By name**: scan the `name` field for matches
 - **By recency**: results are ordered newest first by default
 - **By status**: match the `status` field (draft, running, paused, exposure_frozen, stopped)
-- **By flag key**: match the `feature_flag_key` field
+- **By flag key**: skip the list and call `experiment-get-by-flag-key` with the key. It returns the
+  full experiment, or `found: false` with a `reason`. `no_flag` and `no_experiment` mean the key is
+  free, so this is also the existence check to run before `experiment-create`. `ambiguous` means
+  several experiments share the flag and none is the single live one: show the `candidates` and
+  pick one with `experiment-get` rather than creating another.
+- **By partial flag key**: call `experiment-list` with `search` set to the fragment. `search` matches
+  substrings of the experiment name and the flag key, ignoring case.
 
 ## After finding matches
 
@@ -54,4 +62,4 @@ Agent:
 ## Related skills
 
 - **`managing-experiment-lifecycle`** — act on the experiment once you've resolved its ID
-- **`diagnosing-experiment-results`** — investigate the experiment you found
+- **`diagnosing-experiment-health`** — investigate the experiment you found

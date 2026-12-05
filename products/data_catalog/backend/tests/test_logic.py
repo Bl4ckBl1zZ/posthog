@@ -12,7 +12,12 @@ from products.access_control.backend.models.access_control import AccessControl
 from products.data_catalog.backend.facade.enums import CreatedSource, MetricStatus
 from products.data_catalog.backend.logic import metrics
 from products.data_catalog.backend.logic.drift import compute_drift
-from products.data_catalog.backend.logic.exceptions import MetricDrifted, SourceInsightUnavailable
+from products.data_catalog.backend.logic.exceptions import (
+    MetricChanged,
+    MetricDrifted,
+    MetricNameTaken,
+    SourceInsightUnavailable,
+)
 from products.data_catalog.backend.logic.metrics import (
     approve_metric,
     approved_metric_names_for_team,
@@ -23,10 +28,12 @@ from products.data_catalog.backend.logic.metrics import (
 )
 from products.data_catalog.backend.logic.validation import MAX_DESCRIPTION_LENGTH, validate_metric_definition
 from products.data_catalog.backend.models import Metric
+from products.data_modeling.backend.facade.models import DataWarehouseSavedQuery
 from products.product_analytics.backend.facade.models import Insight
 
 _HOGQL_A = {"kind": "HogQLQuery", "query": "select count() from events"}
 _HOGQL_B = {"kind": "HogQLQuery", "query": "select count() from persons"}
+_FILTERS_SQL = "select count() from events where {filters}"
 
 
 class TestMetricUpsert(BaseTest):
@@ -41,25 +48,33 @@ class TestMetricUpsert(BaseTest):
 
     def test_same_name_refines_not_duplicates(self) -> None:
         first = self._upsert("mrr", description="v1")
-        second = self._upsert("mrr", description="v2")
+        second = self._upsert("mrr", description="v2", overwrite=True)
         assert first.id == second.id
         assert Metric.objects.for_team(self.team.id).count() == 1
         assert Metric.objects.for_team(self.team.id).get().description == "v2"
 
-    def test_refine_leaves_unspecified_fields_untouched(self) -> None:
+    @parameterized.expand(
+        [
+            ("source_omitted", {}, (CreatedSource.AI_GENERATED, "claude", "counts events")),
+            ("user_takes_over", {"created_source": CreatedSource.USER}, (CreatedSource.USER, "", "")),
+        ]
+    )
+    def test_refine_keeps_omitted_fields_except_ai_provenance_when_a_user_takes_over(
+        self, _name: str, overrides: dict, expected_provenance: tuple
+    ) -> None:
         self._upsert(
             "mrr",
             created_source=CreatedSource.AI_GENERATED,
             ai_model="claude",
+            reasoning="counts events",
             definition={"kind": "HogQLQuery", "query": "select count() from events"},
         )
-        refined = self._upsert("mrr", description="v2")
+        refined = self._upsert("mrr", description="v2", overwrite=True, **overrides)
         assert refined.description == "v2"
         assert refined.definition is not None
         assert refined.definition["kind"] == "HogQLQuery"
         assert refined.referenced_table_names == ["events"]
-        assert refined.created_source == CreatedSource.AI_GENERATED
-        assert refined.ai_model == "claude"
+        assert (refined.created_source, refined.ai_model, refined.reasoning) == expected_provenance
 
     def test_upsert_after_delete_creates_fresh_metric(self) -> None:
         metric = self._upsert("mrr", definition=_HOGQL_A)
@@ -83,9 +98,10 @@ class TestMetricUpsert(BaseTest):
             self._upsert("arr", description="x" * (MAX_DESCRIPTION_LENGTH + 1))
         assert "description" in ctx.exception.detail
 
-    def test_concurrent_create_retries_to_single_row(self) -> None:
+    @parameterized.expand([("overwrite", True), ("no_overwrite", False)])
+    def test_concurrent_create_retries_to_single_row(self, _name: str, overwrite: bool) -> None:
         # Simulate the race: the pre-check misses, create hits the unique constraint (IntegrityError),
-        # and the retry finds and refines the row the other writer created. Guards the except branch.
+        # and the retry finds the row the other writer created. Guards the except branch.
         winner = self._upsert("mrr", description="winner")
 
         mock_qs = MagicMock()
@@ -93,9 +109,13 @@ class TestMetricUpsert(BaseTest):
         mock_qs.create.side_effect = IntegrityError("duplicate key")
 
         with patch.object(metrics.Metric.objects, "for_team", return_value=mock_qs):
-            result = self._upsert("mrr", description="racer")
+            if overwrite:
+                result = self._upsert("mrr", description="racer", overwrite=True)
+                assert result.id == winner.id
+            else:
+                with self.assertRaises(MetricNameTaken):
+                    self._upsert("mrr", description="racer", overwrite=False)
 
-        assert result.id == winner.id
         assert Metric.objects.for_team(self.team.id).count() == 1
 
 
@@ -164,7 +184,7 @@ class TestValidateMetricDefinition(BaseTest):
             (
                 "cte_excluded",
                 "with monthly as (select count() as c from events) select c from monthly join persons on 1 = 1",
-                ["events", "persons"],
+                ["events", "persons", "raw_persons"],
             ),
             (
                 "cte_shadowing_real_table",
@@ -172,9 +192,14 @@ class TestValidateMetricDefinition(BaseTest):
                 ["events"],
             ),
             (
+                "table_function_still_reaches_the_denied_table_filter",
+                "select count() from numbers(10) join events on 1",
+                ["events", "numbers"],
+            ),
+            (
                 "join_constraint_subquery",
                 "select count() from persons join groups on persons.id in (select person_id from events)",
-                ["events", "groups", "persons"],
+                ["events", "groups", "persons", "raw_groups", "raw_person_distinct_id_overrides", "raw_persons"],
             ),
         ]
     )
@@ -182,9 +207,55 @@ class TestValidateMetricDefinition(BaseTest):
         _, tables = validate_metric_definition({"kind": "HogQLQuery", "query": query}, self.team, self.user)
         assert tables == expected
 
-    def test_insight_viz_node_is_unwrapped(self) -> None:
+    @parameterized.expand(
+        [
+            (
+                "test_account_filter",
+                _FILTERS_SQL,
+                {"dateRange": {"date_from": "-30d"}, "filterTestAccounts": True},
+                ["events"],
+            ),
+            (
+                "view_read_only_through_a_property_filter",
+                _FILTERS_SQL,
+                {
+                    "dateRange": {"date_from": "-30d"},
+                    "properties": [{"type": "hogql", "key": "1 in (select 1 from signups_view)"}],
+                },
+                ["events", "signups_view"],
+            ),
+            (
+                "person_filter_adds_the_person_tables_its_join_reads",
+                _FILTERS_SQL,
+                {
+                    "dateRange": {"date_from": "-30d"},
+                    "properties": [{"type": "hogql", "key": "pdi.person.properties.plan = 'pro'"}],
+                },
+                ["events", "raw_person_distinct_ids", "raw_persons"],
+            ),
+            (
+                "saved_view_keeps_its_name_and_the_tables_it_reads",
+                "select {filters.interval('day')} as grain, count() from signups_view",
+                {"interval": "week"},
+                ["events", "signups_view"],
+            ),
+        ]
+    )
+    def test_filters_definition_keeps_its_window_and_reads_its_tables(
+        self, _name: str, query: str, filters: dict, expected_tables: list[str]
+    ) -> None:
+        DataWarehouseSavedQuery.objects.create(
+            team=self.team, name="signups_view", query={"kind": "HogQLQuery", "query": "select event from events"}
+        )
+        definition = {"kind": "HogQLQuery", "query": query, "filters": filters}
+        canonical, tables = validate_metric_definition(definition, self.team, self.user)
+        assert canonical["filters"] == filters
+        assert tables == expected_tables
+
+    @parameterized.expand([("InsightVizNode",), ("DataVisualizationNode",)])
+    def test_insight_wrapper_is_unwrapped(self, wrapper_kind: str) -> None:
         canonical, _ = validate_metric_definition(
-            {"kind": "InsightVizNode", "source": {"kind": "HogQLQuery", "query": "select 1"}},
+            {"kind": wrapper_kind, "source": {"kind": "HogQLQuery", "query": "select 1"}},
             self.team,
             self.user,
         )
@@ -204,10 +275,23 @@ class TestValidateMetricDefinition(BaseTest):
             ("unsupported_kind", {"kind": "RetentionQuery"}),
             ("raw_connection", {"kind": "HogQLQuery", "query": "select 1", "connectionId": "abc"}),
             ("raw_query", {"kind": "HogQLQuery", "query": "select 1", "sendRawQuery": True}),
+            ("filters_without_date_range", {"kind": "HogQLQuery", "query": _FILTERS_SQL}),
+            (
+                "filters_over_a_table_with_no_timestamp",
+                {
+                    "kind": "HogQLQuery",
+                    "query": "select count() from numbers(10) where {filters}",
+                    "filters": {"dateRange": {"date_from": "-7d"}},
+                },
+            ),
             ("bad_sql", {"kind": "HogQLQuery", "query": "not valid sql !!!"}),
             ("no_kind", {"query": "select 1"}),
             ("markdown_empty", {"kind": "MarkdownDefinition", "markdown": "   "}),
             ("markdown_smuggled_query", {"kind": "MarkdownDefinition", "markdown": "x", "query": "select 1"}),
+            (
+                "value_read_as_a_bare_field",
+                {"kind": "HogQLQuery", "query": "select threshold", "values": {"threshold": 10}},
+            ),
         ]
     )
     def test_rejects_invalid_definitions(self, _name: str, definition: dict) -> None:
@@ -219,8 +303,14 @@ class TestCreateFromInsight(BaseTest):
     def _insight(self, query: dict | None = None) -> Insight:
         return Insight.objects.create(team=self.team, created_by=self.user, query=query or _HOGQL_A)
 
-    def test_snapshots_query_and_is_not_drifted(self) -> None:
-        insight = self._insight()
+    @parameterized.expand(
+        [
+            ("bare_hogql", _HOGQL_A),
+            ("sql_insight", {"kind": "DataVisualizationNode", "source": _HOGQL_A}),
+        ]
+    )
+    def test_snapshots_query_and_is_not_drifted(self, _name: str, insight_query: dict) -> None:
+        insight = self._insight(insight_query)
         metric = upsert_metric(
             team=self.team, user=self.user, name="mrr", description="d", source_insight_short_id=insight.short_id
         )
@@ -229,6 +319,22 @@ class TestCreateFromInsight(BaseTest):
         assert metric.source_insight_short_id == insight.short_id
         assert metric.source_insight_query_hash
         assert compute_drift([metric])[metric.id] is False
+
+    @parameterized.expand([("bare_hogql", False), ("sql_insight", True)])
+    def test_insight_without_a_date_range_snapshots_all_time(self, _name: str, wrapped: bool) -> None:
+        hogql = {"kind": "HogQLQuery", "query": _FILTERS_SQL, "filters": {"filterTestAccounts": True}}
+        insight = self._insight({"kind": "DataVisualizationNode", "source": hogql} if wrapped else hogql)
+        expected_filters = {"filterTestAccounts": True, "dateRange": {"date_from": "all"}}
+
+        metric = upsert_metric(
+            team=self.team, user=self.user, name="mrr", description="d", source_insight_short_id=insight.short_id
+        )
+        assert metric.definition is not None
+        assert metric.definition["filters"] == expected_filters
+
+        refreshed = refresh_metric_from_insight(metric, self.user)
+        assert refreshed.definition is not None
+        assert refreshed.definition["filters"] == expected_filters
 
     def test_definition_and_source_are_mutually_exclusive(self) -> None:
         insight = self._insight()
@@ -323,6 +429,22 @@ class TestApproveMetric(BaseTest):
 
         with self.assertRaises(MetricDrifted):
             approve_metric(stale, self.user)
+
+    def test_approve_keeps_a_metric_proposed_when_it_changed_since_the_expected_version(self) -> None:
+        metric = upsert_metric(team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_A)
+        reviewed_at = metric.updated_at
+        update_metric(metric, team=self.team, user=self.user, definition=_HOGQL_B)
+
+        with self.assertRaises(MetricChanged):
+            approve_metric(metric, self.user, expected_updated_at=reviewed_at)
+
+        metric.refresh_from_db()
+        assert metric.status == MetricStatus.PROPOSED
+
+    def test_approve_accepts_the_expected_version(self) -> None:
+        metric = upsert_metric(team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_A)
+        approved = approve_metric(metric, self.user, expected_updated_at=metric.updated_at)
+        assert approved.status == MetricStatus.APPROVED
 
 
 class TestBulkRenameRace(BaseTest):
@@ -419,14 +541,18 @@ class TestUpdateResetsApproval(BaseTest):
     def test_refine_definition_resets_approval(self) -> None:
         metric = upsert_metric(team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_A)
         approve_metric(metric, self.user)
-        refined = upsert_metric(team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_B)
+        refined = upsert_metric(
+            team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_B, overwrite=True
+        )
         assert refined.status == MetricStatus.PROPOSED
         assert refined.approved_by_id is None
 
     def test_refine_cosmetic_change_keeps_approval(self) -> None:
         metric = upsert_metric(team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_A)
         approve_metric(metric, self.user)
-        refined = upsert_metric(team=self.team, user=self.user, name="mrr", description="d", display_name="MRR")
+        refined = upsert_metric(
+            team=self.team, user=self.user, name="mrr", description="d", display_name="MRR", overwrite=True
+        )
         assert refined.status == MetricStatus.APPROVED
 
     def test_refine_description_change_resets_approval(self) -> None:
@@ -434,7 +560,9 @@ class TestUpdateResetsApproval(BaseTest):
         # definition-less metric means, so its approval must not carry over.
         metric = upsert_metric(team=self.team, user=self.user, name="mrr", description="d")
         approve_metric(metric, self.user)
-        refined = upsert_metric(team=self.team, user=self.user, name="mrr", description="a different meaning")
+        refined = upsert_metric(
+            team=self.team, user=self.user, name="mrr", description="a different meaning", overwrite=True
+        )
         assert refined.status == MetricStatus.PROPOSED
         assert refined.approved_by_id is None
 
@@ -509,7 +637,9 @@ class TestUpdateInsightLink(BaseTest):
         if path == "update":
             edited = update_metric(metric, team=self.team, user=self.user, definition=_HOGQL_B)
         else:
-            edited = upsert_metric(team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_B)
+            edited = upsert_metric(
+                team=self.team, user=self.user, name="mrr", description="d", definition=_HOGQL_B, overwrite=True
+            )
 
         assert edited.source_insight_short_id is None
         assert edited.source_insight_query_hash is None

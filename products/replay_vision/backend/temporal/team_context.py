@@ -5,7 +5,6 @@ sanitized (control chars stripped, backticks replaced, whitespace collapsed, len
 before it is stored.
 """
 
-import re
 from collections import Counter
 from collections.abc import Mapping
 from functools import cache
@@ -13,9 +12,9 @@ from typing import Any
 
 from posthog.llm.semantic_enrichment import get_team_business_context
 from posthog.models import Team
-from posthog.settings import EE_AVAILABLE
 
-from products.event_definitions.backend.models import effective_project_id_expr
+from products.event_definitions.backend.facade import api as event_definitions_facade
+from products.replay_vision.backend.core.prompt_text import sanitize_prompt_text
 
 # CoreMemory.text is model-capped at 10k chars; cap lower since the preamble is resent on every scan step.
 _MAX_PRODUCT_CONTEXT_LEN = 4000
@@ -23,9 +22,6 @@ _MAX_EVENT_DESCRIPTIONS = 50
 _MAX_EVENT_DESCRIPTION_LEN = 500
 # Bound the name list sent to Postgres when a session emits a pathological number of distinct events.
 _MAX_LOOKUP_NAMES = 300
-
-# \x0a (newline) is excluded so `keep_newlines` callers can preserve line structure.
-_CONTROL_CHARS_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
 
 
 @cache
@@ -37,22 +33,9 @@ def _core_event_names() -> frozenset[str]:
     return frozenset(CORE_FILTER_DEFINITIONS_BY_GROUP["events"])
 
 
-def _sanitize(text: str, max_len: int, *, keep_newlines: bool = False) -> str:
-    # Backticks become apostrophes because the preamble fences these values as inline code.
-    stripped = _CONTROL_CHARS_RE.sub(" ", text).replace("`", "'")
-    if keep_newlines:
-        lines = [" ".join(line.split()) for line in stripped.split("\n")]
-        cleaned = "\n".join(line for line in lines if line)
-    else:
-        cleaned = " ".join(stripped.split())
-    if len(cleaned) > max_len:
-        cleaned = cleaned[:max_len] + "…"
-    return cleaned
-
-
 def sanitize_product_context(text: str) -> str:
     # Core memory is one fact per line; keep the newlines so the model sees a list, not a wall of text.
-    return _sanitize(text, _MAX_PRODUCT_CONTEXT_LEN, keep_newlines=True)
+    return sanitize_prompt_text(text, _MAX_PRODUCT_CONTEXT_LEN, keep_newlines=True)
 
 
 def fetch_product_context(team: Team) -> str:
@@ -84,7 +67,7 @@ def select_event_descriptions(custom_names: list[str], found: Mapping[str, str |
     """Sanitize and cap the looked-up descriptions, preserving the frequency order of `custom_names`."""
     described: dict[str, str] = {}
     for name in custom_names:
-        if sanitized := _sanitize(found.get(name) or "", _MAX_EVENT_DESCRIPTION_LEN):
+        if sanitized := sanitize_prompt_text(found.get(name) or "", _MAX_EVENT_DESCRIPTION_LEN):
             described[name] = sanitized
             if len(described) >= _MAX_EVENT_DESCRIPTIONS:
                 break
@@ -92,24 +75,7 @@ def select_event_descriptions(custom_names: list[str], found: Mapping[str, str |
 
 
 def fetch_event_descriptions(team: Team, columns: list[str], rows: list[list[Any]]) -> dict[str, str]:
-    """Customer-written descriptions for this session's custom events, keyed by name, most frequent first.
-
-    Descriptions only exist on the enterprise EventDefinition model, so this is a no-op on OSS builds.
-    """
-    if not EE_AVAILABLE:
-        return {}
-    from ee.models.event_definition import EnterpriseEventDefinition  # noqa: PLC0415 — absent from OSS builds
-
+    """Customer-written descriptions for this session's custom events, keyed by name, most frequent first."""
     custom_names = session_custom_event_names(columns, rows)
-    found = dict(
-        EnterpriseEventDefinition.objects.alias(effective_project_id=effective_project_id_expr())
-        .filter(
-            # Definitions are project-scoped with a team-scoped legacy fallback; mirrors posthog/api/event_definition.py.
-            effective_project_id=team.project_id,
-            name__in=custom_names,
-        )
-        .exclude(description__isnull=True)
-        .exclude(description="")
-        .values_list("name", "description")
-    )
+    found = event_definitions_facade.get_event_descriptions(project_id=team.project_id, names=custom_names)
     return select_event_descriptions(custom_names, found)

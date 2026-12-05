@@ -1,4 +1,7 @@
-import { OnboardingComponentsContext, createInstallation } from 'scenes/onboarding/shared/OnboardingDocsContentWrapper'
+import {
+    OnboardingComponentsContext,
+    createInstallation,
+} from 'scenes/settings/environment/OnboardingDocsContentWrapper'
 
 import { getFlutterSteps as getFlutterStepsPA } from '../product-analytics/flutter'
 import { StepDefinition } from '../steps'
@@ -52,7 +55,7 @@ export const getFlutterSteps = (ctx: OnboardingComponentsContext): StepDefinitio
                         | --- | --- |
                         | \`captureFlutterErrors\` | Captures Flutter framework errors (\`FlutterError.onError\`) |
                         | \`capturePlatformDispatcherErrors\` | Captures Dart runtime errors (\`PlatformDispatcher.onError\`). Web not supported. |
-                        | \`captureIsolateErrors\` | Captures errors from main isolate. Web not supported. |
+                        | \`captureIsolateErrors\` | Captures errors from the isolate where PostHog is set up. Spawn background isolates paused and call \`isolate.addPostHogErrorListener()\` before resuming them to capture their errors. Web not supported. |
                         | \`captureNativeExceptions\` | Captures native exceptions. Android (Java/Kotlin) and Apple platforms (iOS, macOS, tvOS). |
                         | \`captureSilentFlutterErrors\` | Captures Flutter errors that are marked as silent. Default: false. |
                     `}
@@ -155,9 +158,98 @@ export const getFlutterSteps = (ctx: OnboardingComponentsContext): StepDefinitio
                 {dedent`
                     Before proceeding, let's make sure exception events are being captured and sent to PostHog. You should see events appear in the activity feed.
 
-                    [Check for exceptions in PostHog](https://app.posthog.com/activity/explore)
+                    [Check for exceptions in PostHog](https://app.posthog.com/activity/events)
                 `}
             </Markdown>
+        ),
+    }
+
+    const uploadSymbolsStep: StepDefinition = {
+        title: 'Upload Dart debug symbols',
+        badge: 'optional',
+        content: (
+            <>
+                <Markdown>
+                    {dedent`
+                        Flutter writes Dart debug symbols for release builds when you pass \`--split-debug-info\`. Upload the symbols for each build you ship so PostHog can show Dart function names and line numbers for Android and iOS exceptions. Add \`--obfuscate\` to the build command if you obfuscate your app.
+                    `}
+                </Markdown>
+                <CodeBlock
+                    blocks={[
+                        {
+                            language: 'bash',
+                            file: 'Android',
+                            code: dedent`
+                              flutter build apk --release \\
+                                --split-debug-info=build/posthog-symbols/android
+                            `,
+                        },
+                        {
+                            language: 'bash',
+                            file: 'iOS',
+                            code: dedent`
+                              flutter build ipa --release \\
+                                --split-debug-info=build/posthog-symbols/ios
+                            `,
+                        },
+                    ]}
+                />
+                <Markdown>
+                    {dedent`
+                        Upload each build's \`.symbols\` files with [hog](https://posthog.com/docs/cli), PostHog's CLI. Run these commands from your app's root directory, and keep each build's symbols in its own directory.
+
+                        On your machine, log in with \`hog auth login\`. In GitHub Actions, GitLab.com, and Depot CI, run \`hog ci setup --scope error_tracking:write\` once in your repository, and the job uploads with its OIDC token. In other CI providers, set \`HOG_PERSONAL_API_KEY\` to a personal API key with the \`error_tracking:write\` scope, and \`HOG_PROJECT_ID\` to your project ID.
+                    `}
+                </Markdown>
+                <CodeBlock
+                    blocks={[
+                        {
+                            language: 'bash',
+                            file: 'Android',
+                            code: dedent`
+                              hog error-tracking upload build/posthog-symbols/android
+                            `,
+                        },
+                        {
+                            language: 'bash',
+                            file: 'iOS',
+                            code: dedent`
+                              hog error-tracking upload build/posthog-symbols/ios
+                            `,
+                        },
+                    ]}
+                />
+                <Markdown>
+                    {dedent`
+                        To show [source code context](https://posthog.com/docs/error-tracking/stack-traces), use this command instead of the symbol-only upload. It uploads source files with the symbols:
+                    `}
+                </Markdown>
+                <CodeBlock
+                    blocks={[
+                        {
+                            language: 'bash',
+                            file: 'Android',
+                            code: dedent`
+                              hog error-tracking upload build/posthog-symbols/android \\
+                                --include-source
+                            `,
+                        },
+                        {
+                            language: 'bash',
+                            file: 'iOS',
+                            code: dedent`
+                              hog error-tracking upload build/posthog-symbols/ios \\
+                                --include-source
+                            `,
+                        },
+                    ]}
+                />
+                <Markdown>
+                    {dedent`
+                        \`--include-source\` bundles every source file the debug info names. Run the upload on the build machine while your app source is available. Review your source files before uploading them. See [hog's error tracking guide](https://github.com/PostHog/posthog/blob/master/hog/README.md#error-tracking) for more options.
+                    `}
+                </Markdown>
+            </>
         ),
     }
 
@@ -167,23 +259,25 @@ export const getFlutterSteps = (ctx: OnboardingComponentsContext): StepDefinitio
         content: (
             <Markdown>
                 {dedent`
-                      We currently don't support the following features:
+                    We currently don't support the following features:
 
-                      - No de-obfuscating stacktraces from obfuscated builds ([\\--obfuscate](https://docs.flutter.dev/deployment/obfuscate) and [\\--split-debug-info](https://docs.flutter.dev/deployment/obfuscate)) for Dart code
-                      - No [Source code context](https://posthog.com/docs/error-tracking/stack-traces) associated with an exception (native Android Java/Kotlin errors and Flutter web only)
-                      - No native C/C++ exception capture on Android (Java/Kotlin only)
-                      - No background isolate error capture
+                    - Restoring obfuscated Dart exception class names
+                    - Capturing native C/C++ exceptions on Android (Java/Kotlin only)
 
-                      For symbolicated stack traces on native platforms, see the [Flutter debug symbols guide](https://posthog.com/docs/error-tracking/upload-source-maps/flutter).
-
-                      These features will be added in future releases. We recommend you stay 
-                      up to date with the latest version of the PostHog Flutter SDK.
-                  `}
+                    For symbolicated native Android and iOS stack traces, see the [Flutter debug symbols guide](https://posthog.com/docs/error-tracking/upload-source-maps/flutter). \`posthog_flutter\` 6.x uses posthog-ios 4.x through Swift Package Manager, and its upload script uses hog from posthog-ios 4.2.4. If Xcode resolved an older 4.x version, update the posthog-ios package.
+                `}
             </Markdown>
         ),
     }
 
-    return [...installSteps, exceptionAutocaptureStep, manualCaptureStep, verifyStep, futureFeaturesStep]
+    return [
+        ...installSteps,
+        exceptionAutocaptureStep,
+        manualCaptureStep,
+        verifyStep,
+        uploadSymbolsStep,
+        futureFeaturesStep,
+    ]
 }
 
 export const FlutterInstallation = createInstallation(getFlutterSteps)

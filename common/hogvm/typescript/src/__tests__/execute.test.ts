@@ -1,9 +1,10 @@
 import RE2 from 're2'
 
 import { exec, execAsync, execSync } from '../execute'
+import { newHogCallable, newHogClosure } from '../objects'
 import { Operation as op } from '../operation'
-import { BytecodeEntry } from '../types'
-import { UncaughtHogVMException } from '../utils'
+import { BytecodeEntry, VMState } from '../types'
+import { HogVMException, UncaughtHogVMException } from '../utils'
 
 export function delay(ms: number): Promise<void> {
     return new Promise((resolve) => {
@@ -18,6 +19,71 @@ const tuple = (array: any[]): any[] => {
 }
 
 describe('hogvm execute', () => {
+    describe('error kinds', () => {
+        // The CDP decides what to do with a failed filter from this field, so each throw site has
+        // to say whether the bytecode did not fit the runtime, the data did not fit the code, or a
+        // limit was hit. Message text is not part of the contract.
+        const kindOf = (bytecode: any[], options = {}): string => {
+            try {
+                execSync(bytecode, options)
+            } catch (error) {
+                expect(error).toBeInstanceOf(HogVMException)
+                return error.kind
+            }
+            throw new Error('expected the program to throw')
+        }
+
+        test('contract: the bytecode asks for something the runtime does not have', () => {
+            // A filter reading a query-only field, saved before the compiler checked globals.
+            expect(kindOf(['_H', 1, op.STRING, '$virt_is_bot', op.GET_GLOBAL, 1])).toBe('contract')
+            // A ClickHouse aggregate that never existed in Hog.
+            expect(kindOf(['_H', 1, op.INTEGER, 1, op.CALL_GLOBAL, 'countDistinctIf', 1])).toBe('contract')
+            // Two-argument dateAdd, valid HogQL, three arguments in the VM.
+            expect(kindOf(['_H', 1, op.INTEGER, 1, op.INTEGER, 1, op.CALL_GLOBAL, 'dateAdd', 2])).toBe('contract')
+            // An opcode this VM does not know.
+            expect(kindOf(['_H', 1, 999])).toBe('contract')
+            // A host that gave the VM no regex engine. The same program fails on every event, unlike a
+            // pattern the engine rejects.
+            expect(kindOf(['_H', 1, op.STRING, 'a', op.STRING, 'b', op.CALL_GLOBAL, 'match', 2])).toBe('contract')
+            // A host that gave the VM no crypto module: the same, a capability the runtime lacks.
+            expect(kindOf(['_H', 1, op.STRING, 'a', op.CALL_GLOBAL, 'sha256Hex', 1])).toBe('contract')
+        })
+
+        test('data: the code ran and the value did not fit it', () => {
+            // A standard-library function refusing its argument.
+            expect(
+                kindOf(['_H', 1, op.STRING, 'bogus', op.INTEGER, 1, op.INTEGER, 1, op.CALL_GLOBAL, 'dateDiff', 3])
+            ).toBe('data')
+            // `throw Error('boom')` in user code.
+            expect(kindOf(['_H', 1, op.STRING, 'boom', op.CALL_GLOBAL, 'Error', 1, op.THROW])).toBe('data')
+            // A number where the library expects a string: the engine's TypeError depends on the event.
+            expect(kindOf(['_H', 1, op.STRING, ',', op.INTEGER, 42, op.CALL_GLOBAL, 'splitByString', 2])).toBe('data')
+            // `'admin' in properties.roles` on an event without roles: `in` meets null.
+            expect(kindOf(['_H', 1, op.NULL, op.STRING, 'admin', op.IN])).toBe('data')
+            // An index of 0 that came from a value, so the compiler could not refuse it.
+            expect(kindOf(['_H', 1, op.STRING, 'a', op.ARRAY, 1, op.INTEGER, 0, op.GET_PROPERTY])).toBe('data')
+        })
+
+        test('limit: the program hit a resource ceiling', () => {
+            expect(kindOf(['_H', 1, op.STRING, 'a string that is longer than the limit'], { memoryLimit: 8 })).toBe(
+                'limit'
+            )
+        })
+
+        test('a raw JavaScript error from the standard library is a data error with its cause attached', () => {
+            // dateDiff throws a plain Error for its unit; the VM wraps it so the caller sees a Hog error.
+            let thrown: any
+            try {
+                execSync(['_H', 1, op.STRING, 'bogus', op.INTEGER, 1, op.INTEGER, 1, op.CALL_GLOBAL, 'dateDiff', 3])
+            } catch (error) {
+                thrown = error
+            }
+            expect(thrown).toBeInstanceOf(HogVMException)
+            expect(thrown.message).toContain('Unsupported unit for dateDiff')
+            expect(thrown.cause).toBeInstanceOf(Error)
+        })
+    })
+
     test('execution results', async () => {
         const globals = { properties: { foo: 'bar', nullValue: null } }
         const options = {
@@ -120,6 +186,7 @@ describe('hogvm execute', () => {
                         const match = new RegExp(regex).exec(value)
                         return match?.[1] ?? match?.[0] ?? ''
                     },
+                    match: (regex: string, value: string): boolean => new RE2(regex).test(value),
                 },
             },
         }
@@ -178,43 +245,96 @@ describe('hogvm execute', () => {
         ).toThrow('Function lower requires at most 1 arguments')
     })
 
-    test('null coercion in ordering comparisons - preserved behavior', () => {
-        // This test documents the current typescript hogvm behavior where null is coerced to 0 in ordering comparisons.
-        // HogVM in python/rust does not share this behavior.
-        // It is preserved for backward compatibility - users depend on it.
-        // See: https://github.com/PostHog/posthog/pull/45328
+    test.each<[string, unknown[], unknown]>([
+        ['round', [1.2345, 2], 1],
+        ['floor', [1.9, 1], 1],
+        ['toString', [123, 'UTC'], '123'],
+        ['now', ['UTC'], expect.objectContaining({ __hogDateTime__: true, zone: 'UTC' })],
+        ['position', ['abc', 'b', 1], 2],
+        ['positionCaseInsensitive', ['abc', 'B', 1], 2],
+        [
+            'dateTrunc',
+            ['day', { __hogDateTime__: true, dt: 3600, zone: 'UTC' }, 'UTC'],
+            { __hogDateTime__: true, dt: 0, zone: 'UTC' },
+        ],
+        [
+            'toStartOfDay',
+            [{ __hogDateTime__: true, dt: 3600, zone: 'UTC' }, 'UTC'],
+            { __hogDateTime__: true, dt: 0, zone: 'UTC' },
+        ],
+        [
+            'toStartOfWeek',
+            [{ __hogDateTime__: true, dt: 345600, zone: 'UTC' }, 1],
+            { __hogDateTime__: true, dt: 345600, zone: 'UTC' },
+        ],
+        [
+            'arraySort',
+            [
+                [2, 1],
+                [20, 10],
+            ],
+            [1, 2],
+        ],
+        [
+            'arrayReverseSort',
+            [
+                [2, 1],
+                [20, 10],
+            ],
+            [2, 1],
+        ],
+        ['JSONHas', ['{}'], true],
+    ])('%s accepts HogQL arguments through direct and indirect calls', (name, args, expected) => {
+        const bytecode: (string | number)[] = ['_H', 1]
+        const globals: Record<string, unknown> = {}
+        for (const [index, arg] of args.entries()) {
+            globals[`arg${index}`] = arg
+            bytecode.push(op.STRING, `arg${index}`, op.GET_GLOBAL, 1)
+        }
+        expect(execSync([...bytecode, op.CALL_GLOBAL, name, args.length], { globals })).toEqual(expected)
+        expect(
+            execSync([...bytecode, op.STRING, name, op.GET_GLOBAL, 1, op.CALL_LOCAL, args.length], { globals })
+        ).toEqual(expected)
+    })
+
+    test('an ordering comparison with a null operand is false', () => {
+        // SQL semantics, shared with the Python and Rust VMs. JavaScript would read null as 0, which
+        // made `missing <= 18` match every person without the property.
         const options = {}
+        for (const operation of [op.LT, op.LT_EQ, op.GT, op.GT_EQ]) {
+            for (const value of [-1, 0, 1]) {
+                expect(execSync(['_h', op.NULL, op.INTEGER, value, operation], options)).toBe(false)
+                expect(execSync(['_h', op.INTEGER, value, op.NULL, operation], options)).toBe(false)
+            }
+            expect(execSync(['_h', op.NULL, op.NULL, operation], options)).toBe(false)
+        }
+        // Equality keeps its meaning.
+        expect(execSync(['_h', op.NULL, op.NULL, op.EQ], options)).toBe(true)
+        expect(execSync(['_h', op.NULL, op.INTEGER, 0, op.EQ], options)).toBe(false)
+        expect(execSync(['_h', op.NULL, op.INTEGER, 0, op.NOT_EQ], options)).toBe(true)
+    })
 
-        // null is coerced to 0 in JavaScript comparisons
-        // 0 <= null is true (null coerces to 0, 0 <= 0)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 0, op.LT_EQ], options)).toBe(true)
-        // 0 >= null is true (null coerces to 0, 0 >= 0)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 0, op.GT_EQ], options)).toBe(true)
-        // 0 < null is false (null coerces to 0, 0 < 0 is false)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 0, op.LT], options)).toBe(false)
-        // 0 > null is false (null coerces to 0, 0 > 0 is false)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 0, op.GT], options)).toBe(false)
-
-        // 1 < null is false (null coerces to 0, 1 < 0 is false)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 1, op.LT], options)).toBe(false)
-        // 1 <= null is false (null coerces to 0, 1 <= 0 is false)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 1, op.LT_EQ], options)).toBe(false)
-        // 1 > null is true (null coerces to 0, 1 > 0 is true)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 1, op.GT], options)).toBe(true)
-        // 1 >= null is true (null coerces to 0, 1 >= 0 is true)
-        expect(execSync(['_h', op.NULL, op.INTEGER, 1, op.GT_EQ], options)).toBe(true)
-
-        // -1 < null is true (null coerces to 0, -1 < 0 is true)
-        expect(execSync(['_h', op.NULL, op.INTEGER, -1, op.LT], options)).toBe(true)
-        // -1 > null is false (null coerces to 0, -1 > 0 is false)
-        expect(execSync(['_h', op.NULL, op.INTEGER, -1, op.GT], options)).toBe(false)
-
-        // Reverse order: null < 0 is false (null coerces to 0, 0 < 0 is false)
-        expect(execSync(['_h', op.INTEGER, 0, op.NULL, op.LT], options)).toBe(false)
-        // Reverse order: null < 1 is true (null coerces to 0, 0 < 1 is true)
-        expect(execSync(['_h', op.INTEGER, 1, op.NULL, op.LT], options)).toBe(true)
-        // Reverse order: null > 1 is false (null coerces to 0, 0 > 1 is false)
-        expect(execSync(['_h', op.INTEGER, 1, op.NULL, op.GT], options)).toBe(false)
+    test('comparing today against an unparseable date is no match, not an error', () => {
+        // A null guard written before the comparison does not save it: AND evaluates every operand
+        // before combining them, so the comparison runs for a person without the property.
+        const compare = (value: string, operation: number) => [
+            '_h',
+            op.STRING,
+            value,
+            op.CALL_GLOBAL,
+            'toDate',
+            1,
+            op.CALL_GLOBAL,
+            'today',
+            0,
+            operation,
+        ]
+        for (const operation of [op.LT_EQ, op.GT_EQ]) {
+            expect(execSync(compare('', operation), {})).toBe(false)
+            expect(execSync(compare('nonsense', operation), {})).toBe(false)
+        }
+        // The shape people actually write, and the one the guard does not save.
+        expect(execSync(['_h', op.FALSE, ...compare('', op.GT_EQ).slice(1), op.AND, 2], {})).toBe(false)
     })
 
     test('async limits', async () => {
@@ -388,6 +508,73 @@ describe('hogvm execute', () => {
         await expect(execAsync(bytecode)).rejects.toThrow(
             'Memory limit of 67108864 bytes exceeded. Tried to allocate 67155164 bytes.'
         )
+    })
+
+    const billionRange = ['_H', 1, op.INTEGER, 0, op.INTEGER, 1_000_000_000, op.CALL_GLOBAL, 'range', 2, op.RETURN]
+
+    test.each([
+        ['range(0, 1000000000)', billionRange, {}],
+        [
+            '(range)(0, 1000000000)',
+            [
+                '_H',
+                1,
+                op.INTEGER,
+                0,
+                op.INTEGER,
+                1_000_000_000,
+                op.STRING,
+                'range',
+                op.GET_GLOBAL,
+                1,
+                op.CALL_LOCAL,
+                2,
+                op.RETURN,
+            ],
+            {},
+        ],
+        ['range(0, 1000000000) with the memory limit off', billionRange, { memoryLimit: 0 }],
+        [
+            'range(0, 200) after a retained string',
+            [
+                '_H',
+                1,
+                op.STRING,
+                'x'.repeat(1000),
+                op.INTEGER,
+                0,
+                op.INTEGER,
+                200,
+                op.CALL_GLOBAL,
+                'range',
+                2,
+                op.RETURN,
+                op.POP,
+            ],
+            { memoryLimit: 2048 },
+        ],
+        [
+            "range('000…0', 10) of long strings",
+            ['_H', 1, op.STRING, '0'.repeat(100), op.INTEGER, 10, op.CALL_GLOBAL, 'range', 2, op.RETURN],
+            { memoryLimit: 1000 },
+        ],
+    ])('%s is refused before the array is built', (_name, bytecode, options) => {
+        // A real oversized range stops the process with a fatal V8 error, so the spy fails every allocation.
+        const arrayFrom = jest.spyOn(Array, 'from').mockImplementation(() => {
+            throw new Error('Allocated range')
+        })
+        let error: unknown
+        try {
+            execSync(bytecode, options)
+        } catch (e) {
+            error = e
+        } finally {
+            arrayFrom.mockRestore()
+        }
+        expect(error).toMatchObject({
+            kind: 'limit',
+            message: expect.stringMatching(/^Memory limit of \d+ bytes exceeded/),
+        })
     })
 
     test('should execute user-defined stringify function correctly', async () => {
@@ -2058,6 +2245,170 @@ describe('hogvm execute', () => {
         )
     })
 
+    test.each<[string, string]>([
+        [
+            'single try block',
+            '["_H", 1, 52, "helper", 0, 0, 24, 50, 7, 32, "ok", 38, 51, 39, 14, 36, 0, 32, "type", 45, 32, "caught", 38, 39, 2, 35, 49, 35, 35, 31, 38, 53, 0, 36, 0, 54, 0, 35, 32, "real error", 2, "Error", 1, 49, 35]',
+        ],
+        [
+            'nested try blocks',
+            '["_H", 1, 52, "helper", 0, 0, 49, 50, 29, 50, 7, 32, "ok", 38, 51, 39, 17, 36, 0, 32, "type", 45, 36, 0, 32, "inner", 38, 35, 39, 2, 35, 49, 35, 35, 51, 39, 17, 36, 0, 32, "type", 45, 36, 0, 32, "outer", 38, 35, 39, 2, 35, 49, 35, 35, 31, 38, 53, 0, 36, 0, 54, 0, 35, 32, "real error", 2, "Error", 1, 49, 35]',
+        ],
+    ])('returning from inside %s unwinds stale try frames on saved bytecode', (_name, rawBytecode) => {
+        expect(() => execSync(JSON.parse(rawBytecode))).toThrow(new UncaughtHogVMException('Error', 'real error', null))
+    })
+
+    test.each<[string, string, string]>([
+        [
+            'callee returning inside try',
+            '["_H", 1, 52, "helper", 0, 0, 24, 50, 7, 32, "ok", 38, 51, 39, 14, 36, 0, 32, "type", 45, 32, "helper-caught", 38, 39, 2, 35, 49, 35, 35, 31, 38, 53, 0, 50, 15, 36, 0, 54, 0, 35, 32, "caller error", 2, "Error", 1, 49, 51, 39, 17, 36, 1, 32, "type", 45, 36, 1, 32, "message", 45, 38, 39, 2, 35, 49, 35, 35, 35]',
+            'caller error',
+        ],
+        [
+            'callee without try',
+            '["_H", 1, 52, "helper", 0, 0, 3, 32, "ok", 38, 53, 0, 50, 15, 36, 0, 54, 0, 35, 32, "caller error", 2, "Error", 1, 49, 51, 39, 17, 36, 1, 32, "type", 45, 36, 1, 32, "message", 45, 38, 39, 2, 35, 49, 35, 35, 35]',
+            'caller error',
+        ],
+        [
+            'nested callee returning inside try',
+            '["_H", 1, 52, "inner", 0, 0, 24, 50, 7, 32, "inner", 38, 51, 39, 14, 36, 0, 32, "type", 45, 32, "inner-caught", 38, 39, 2, 35, 49, 35, 35, 31, 38, 53, 0, 52, "outer", 0, 1, 35, 50, 15, 55, 0, 54, 0, 35, 32, "outer error", 2, "Error", 1, 49, 51, 39, 17, 36, 0, 32, "type", 45, 36, 0, 32, "message", 45, 38, 39, 2, 35, 49, 35, 35, 31, 38, 53, 1, true, 0, 36, 1, 54, 0, 38, 35, 57]',
+            'outer error',
+        ],
+    ])('preserves enclosing caller try block after %s', (_name, rawBytecode, expectedMessage) => {
+        expect(execSync(JSON.parse(rawBytecode))).toEqual(expectedMessage)
+    })
+
+    test('async suspend and resume in a sibling function at the same depth surfaces thrown errors', () => {
+        const siblingSendAfterTryReturnBytecode = JSON.parse(
+            '["_H", 1, 52, "helper", 0, 0, 24, 50, 7, 32, "ok", 38, 51, 39, 14, 36, 0, 32, "type", 45, 32, "caught", 38, 39, 2, 35, 49, 35, 35, 31, 38, 53, 0, 52, "send", 1, 0, 36, 36, 0, 2, "asyncFetch", 1, 33, 400, 36, 1, 32, "status", 45, 14, 40, 14, 32, "Request failed: ", 36, 1, 32, "status", 45, 2, "concat", 2, 2, "Error", 1, 49, 36, 1, 32, "status", 45, 38, 35, 53, 0, 36, 0, 54, 0, 36, 2, 36, 1, 54, 1, 38, 35, 35, 35]'
+        )
+        const options = { asyncFunctions: { asyncFetch: async () => null } }
+        const suspended = exec(siblingSendAfterTryReturnBytecode, options)
+        expect(suspended.finished).toBe(false)
+        expect(suspended.asyncFunctionName).toBe('asyncFetch')
+
+        const roundTripped = JSON.parse(JSON.stringify(suspended.state!))
+        roundTripped.stack.push({ status: 403 })
+        const resumed = exec(roundTripped, options)
+        expect(resumed.finished).toBe(false)
+        expect(resumed.error).toEqual(new UncaughtHogVMException('Error', 'Request failed: 403', null))
+    })
+
+    test('resuming a pre-fix VM state discards stale throwStack entries from returned frames', () => {
+        const preFixHelperWithThreeLocalsSnapshot = JSON.parse(
+            '{"bytecodes":{"root":{"bytecode":["_H",1,52,"helper",0,0,33,33,1,33,2,33,3,50,7,32,"ok",38,51,39,14,36,3,32,"type",45,32,"caught",38,39,2,35,49,35,35,31,38,35,35,35,53,0,36,0,54,0,36,1,2,"asyncFetch",1,33,400,36,2,32,"status",45,14,40,14,32,"Request failed: ",36,2,32,"status",45,2,"concat",2,2,"Error",1,49,36,2,32,"status",45,38,35,35,35]}},"stack":[{"__hogClosure__":true,"callable":{"__hogCallable__":"local","name":"helper","chunk":"root","argCount":0,"upvalueCount":0,"ip":7},"upvalues":[]},"ok"],"upvalues":[],"callStack":[{"ip":51,"chunk":"root","stackStart":0,"argCount":0,"closure":{"__hogClosure__":true,"callable":{"__hogCallable__":"local","name":"","chunk":"root","argCount":0,"upvalueCount":0,"ip":1},"upvalues":[]}}],"throwStack":[{"callStackLen":2,"stackLen":4,"catchIp":21}],"declaredFunctions":{},"ops":12,"asyncSteps":1,"syncDuration":0,"maxMemUsed":486}'
+        )
+        preFixHelperWithThreeLocalsSnapshot.stack.push({ status: 403 })
+
+        const resumed = exec(preFixHelperWithThreeLocalsSnapshot, { asyncFunctions: { asyncFetch: async () => null } })
+        expect(resumed.finished).toBe(false)
+        expect(resumed.error).toEqual(new UncaughtHogVMException('Error', 'Request failed: 403', null))
+    })
+
+    test('resuming suspended state preserves active try frames at the current call depth', () => {
+        const activeTryAroundAsyncFetchBytecode = JSON.parse(
+            '["_H", 1, 52, "run", 0, 0, 62, 50, 37, 32, "https://api.example.com", 2, "asyncFetch", 1, 33, 400, 36, 0, 32, "status", 45, 14, 40, 14, 32, "Request failed: ", 36, 0, 32, "status", 45, 2, "concat", 2, 2, "Error", 1, 49, 32, "ok", 38, 35, 51, 39, 22, 36, 0, 32, "type", 45, 32, "caught: ", 36, 0, 32, "message", 45, 2, "concat", 2, 38, 39, 2, 35, 49, 35, 35, 31, 38, 53, 0, 36, 0, 54, 0, 38, 35]'
+        )
+        const options = { asyncFunctions: { asyncFetch: async () => null } }
+        const suspended = exec(activeTryAroundAsyncFetchBytecode, options)
+        expect(suspended.finished).toBe(false)
+        expect(suspended.asyncFunctionName).toBe('asyncFetch')
+
+        const roundTripped = JSON.parse(JSON.stringify(suspended.state!))
+        roundTripped.stack.push({ status: 403 })
+        const resumed = exec(roundTripped, options)
+        expect(resumed.finished).toBe(true)
+        expect(resumed.error).toBeUndefined()
+        expect(resumed.result).toEqual('caught: Request failed: 403')
+    })
+
+    test('subsequent repl submission after top-level return inside try surfaces thrown errors', () => {
+        const firstSubmissionBytecode = JSON.parse(
+            '["_H", 1, 50, 7, 32, "ok", 38, 51, 39, 14, 36, 0, 32, "type", 45, 32, "caught", 38, 39, 2, 35, 49, 35, 35]'
+        )
+        const first = exec(firstSubmissionBytecode, { repl: true })
+        expect(first.finished).toBe(true)
+        expect(first.result).toEqual('ok')
+
+        const nextIp = firstSubmissionBytecode.length
+        const nextBytecode = [
+            ...firstSubmissionBytecode,
+            op.STRING,
+            'second error',
+            op.CALL_GLOBAL,
+            'Error',
+            1,
+            op.THROW,
+        ]
+        const secondState: VMState = {
+            ...first.state!,
+            bytecodes: { root: { bytecode: nextBytecode } },
+            callStack: [
+                {
+                    ip: nextIp,
+                    chunk: 'root',
+                    stackStart: 0,
+                    argCount: 0,
+                    closure: newHogClosure(
+                        newHogCallable('local', {
+                            name: '',
+                            argCount: 0,
+                            upvalueCount: 0,
+                            ip: nextIp,
+                            chunk: 'root',
+                        })
+                    ),
+                },
+            ],
+        }
+
+        const second = exec(secondState, { repl: true })
+        expect(second.finished).toBe(false)
+        expect(second.error).toEqual(new UncaughtHogVMException('Error', 'second error', null))
+    })
+
+    test('implicit return at end of imported chunk unwinds stale try frames', () => {
+        const bytecodes: Record<string, BytecodeEntry> = {
+            root: {
+                bytecode: [
+                    '_H',
+                    1,
+                    op.STRING,
+                    'helper',
+                    op.CALL_GLOBAL,
+                    'import',
+                    1,
+                    op.POP,
+                    op.STRING,
+                    'real error',
+                    op.CALL_GLOBAL,
+                    'Error',
+                    1,
+                    op.THROW,
+                ],
+            },
+            helper: {
+                bytecode: [
+                    '_H',
+                    1,
+                    op.STRING,
+                    'local',
+                    op.TRY,
+                    5,
+                    op.STRING,
+                    'ok',
+                    op.JUMP,
+                    4,
+                    op.POP,
+                    op.STRING,
+                    'caught',
+                    op.RETURN,
+                ],
+            },
+        }
+        expect(() => execSync({ bytecodes })).toThrow(new UncaughtHogVMException('Error', 'real error', null))
+    })
+
     test('returns serialized state', () => {
         const bytecode = [
             '_h',
@@ -2249,6 +2600,77 @@ describe('hogvm execute', () => {
                 maxMemUsed: 526,
             },
         })
+    })
+
+    test.each([
+        ['a property name', 'push', 'Invalid upvalue in VM state'],
+        ['a negative index', -1, 'Invalid upvalue in VM state'],
+        ['an index past the stack', 0, 'Invalid upvalue location: 0'],
+    ])('refuses a VM state whose open upvalue location is %s', (_, location, error) => {
+        const bytecode = ['_H', 1, op.GET_UPVALUE, 0, op.RETURN]
+        const closure = {
+            __hogClosure__: true,
+            callable: { __hogCallable__: 'local', name: '', argCount: 0, upvalueCount: 1, ip: 2, chunk: 'root' },
+            upvalues: [1],
+        }
+        const state: any = {
+            bytecodes: { root: { bytecode } },
+            stack: [],
+            upvalues: [{ __hogUpValue__: true, id: 1, location, closed: false, value: null }],
+            callStack: [{ ip: 2, chunk: 'root', stackStart: 0, argCount: 0, closure }],
+            throwStack: [],
+            declaredFunctions: {},
+            ops: 0,
+            asyncSteps: 0,
+            syncDuration: 0,
+            maxMemUsed: 0,
+        }
+
+        const run = (): void => {
+            const result = exec(state)
+            if (result.error) {
+                throw result.error
+            }
+        }
+        expect(run).toThrow(error)
+    })
+
+    test.each([
+        ['a frame stackStart', { callStack: [{ stackStart: '' }] }],
+        ['a frame ip', { callStack: [{ ip: 'length' }] }],
+        ['a throw frame stackLen', { throwStack: [{ callStackLen: 0, stackLen: 'splice', catchIp: 0 }] }],
+        [
+            'an upvalue id',
+            { upvalues: [{ __hogUpValue__: true, id: '__proto__', location: 0, closed: true, value: 1 }] },
+        ],
+    ])('refuses a VM state with a non-integer %s', (_, override: Record<string, any>) => {
+        const frame = {
+            ip: 2,
+            chunk: 'root',
+            stackStart: 0,
+            argCount: 0,
+            closure: {
+                __hogClosure__: true,
+                callable: { __hogCallable__: 'local', name: '', argCount: 0, upvalueCount: 0, ip: 2, chunk: 'root' },
+                upvalues: [],
+            },
+        }
+        const state: any = {
+            bytecodes: { root: { bytecode: ['_H', 1, op.GET_LOCAL, '', op.RETURN] } },
+            stack: [],
+            upvalues: [],
+            callStack: [frame],
+            throwStack: [],
+            declaredFunctions: {},
+            ops: 0,
+            asyncSteps: 0,
+            syncDuration: 0,
+            maxMemUsed: 0,
+            ...override,
+            ...(override.callStack ? { callStack: [{ ...frame, ...override.callStack[0] }] } : {}),
+        }
+
+        expect(() => exec(state)).toThrow('Invalid call frame in VM state')
     })
 
     test('can serialize/unserialize upvalues', () => {

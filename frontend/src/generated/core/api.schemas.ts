@@ -7,6 +7,119 @@
  * PostHog API - core
  * OpenAPI spec version: 1.0.0
  */
+export interface ConnectedAppApi {
+    /** The OAuth application ID */
+    id: string
+    /** The application name */
+    name: string
+    /**
+     * URL to the application's logo
+     * @nullable
+     */
+    logo_uri: string | null
+    /** Scopes granted to this application */
+    scopes: string[]
+    /** When the user first authorized this application */
+    authorized_at: string
+    /** Whether this application has been verified by PostHog */
+    is_verified: boolean
+    /** Whether this is a first-party PostHog application */
+    is_first_party: boolean
+    /** Whether the user must choose to keep or disconnect this application, because it set up one of the user's organizations and PostHog has not verified it */
+    requires_access_confirmation: boolean
+    /** Whether the application registered itself, through dynamic client registration or a client ID metadata document. MCP clients connect this way; applications PostHog registers do not. */
+    is_self_registered: boolean
+}
+
+export interface DeviceApprovalApi {
+    /**
+     * The code the device shows, as the person typed it. Case and dashes don't matter.
+     * @maxLength 20
+     */
+    user_code: string
+    /** The project the token is scoped to. */
+    project_id: number
+    /** The requested scopes the person kept. Leave it out to grant every requested scope. It must include every scope in `required_scopes`, and nothing outside the requested scopes. */
+    scopes?: string[]
+}
+
+/**
+ * * `authorized` - Authorized
+ * * `denied` - Denied
+ */
+export type DeviceDecisionEnumApi = (typeof DeviceDecisionEnumApi)[keyof typeof DeviceDecisionEnumApi]
+
+export const DeviceDecisionEnumApi = {
+    Authorized: 'authorized',
+    Denied: 'denied',
+} as const
+
+export interface DeviceDecisionApi {
+    /** The device grant's status after the decision.
+     *
+     * * `authorized` - Authorized
+     * * `denied` - Denied */
+    status: DeviceDecisionEnumApi
+}
+
+export interface DeviceUserCodeApi {
+    /**
+     * The code the device shows, as the person typed it. Case and dashes don't matter.
+     * @maxLength 20
+     */
+    user_code: string
+}
+
+export interface GrantedScopesApi {
+    /**
+     * The project these scopes work in. Null when the connection is not limited to projects.
+     * @nullable
+     */
+    project_id: number | null
+    /**
+     * The organization these scopes work in, for a connection limited to organizations. Null when the connection is not limited to organizations.
+     * @nullable
+     */
+    organization_id: string | null
+    /** The scopes granted in the project. */
+    scopes: string[]
+}
+
+export interface DeviceGrantDetailsApi {
+    /** The code, in the form the device shows it. */
+    user_code: string
+    /** The client that started the device grant. */
+    client_id: string
+    /** The client's display name. */
+    client_name: string
+    /**
+     * The client's logo, if it declared one.
+     * @nullable
+     */
+    logo_uri: string | null
+    /** Whether PostHog has verified the client. */
+    is_verified: boolean
+    /** The scopes the token will carry if the person approves. */
+    scopes: string[]
+    /** The requested scopes the person can't leave out: the client's required scopes, the scopes the client marked as required when it started the grant, such as the new scopes of a step-up, and identity scopes such as `openid`. */
+    required_scopes: string[]
+    /** The scopes the person already gave this client, per project. A step-up in a project asks for these plus new ones. */
+    granted_scopes: GrantedScopesApi[]
+    /** When the code expires. */
+    expires_at: string
+}
+
+/**
+ * * `human` - Human
+ * * `service_account` - Service account
+ */
+export type UserTypeEnumApi = (typeof UserTypeEnumApi)[keyof typeof UserTypeEnumApi]
+
+export const UserTypeEnumApi = {
+    Human: 'human',
+    ServiceAccount: 'service_account',
+} as const
+
 /**
  * * `engineering` - Engineering
  * * `data` - Data
@@ -51,6 +164,11 @@ export interface UserBasicApi {
      * @nullable
      */
     distinct_id?: string | null
+    /** Whether this user is a human or a service account.
+     *
+     * * `human` - Human
+     * * `service_account` - Service account */
+    readonly type: UserTypeEnumApi
     /** @maxLength 150 */
     first_name?: string
     /** @maxLength 150 */
@@ -236,6 +354,7 @@ export const DomainScopeEnumApi = {
 
 /**
  * * `saml` - Saml
+ * * `oidc` - Oidc
  * * `scim` - Scim
  * * `xaa` - Xaa
  */
@@ -243,6 +362,7 @@ export type ConfigScopeEnumApi = (typeof ConfigScopeEnumApi)[keyof typeof Config
 
 export const ConfigScopeEnumApi = {
     Saml: 'saml',
+    Oidc: 'oidc',
     Scim: 'scim',
     Xaa: 'xaa',
 } as const
@@ -262,6 +382,7 @@ export interface IdentityProviderConfigApi {
     /** Feature configured by this identity provider configuration.
      *
      * * `saml` - Saml
+     * * `oidc` - Oidc
      * * `scim` - Scim
      * * `xaa` - Xaa */
     config_scope?: ConfigScopeEnumApi | BlankEnumApi | null
@@ -271,6 +392,22 @@ export interface IdentityProviderConfigApi {
     readonly updated_at: string
     /** Whether SAML is fully configured on this config. */
     readonly has_saml: boolean
+    /** Whether OIDC has an issuer, client ID, and client secret. */
+    readonly has_oidc: boolean
+    /** Whether an encrypted OIDC client secret is saved. */
+    readonly has_oidc_client_secret: boolean
+    /** HTTPS issuer URL. Must exactly match the issuer in the OIDC discovery document. */
+    oidc_issuer_url?: string
+    /**
+     * Client ID of the organization's OIDC application.
+     * @maxLength 512
+     */
+    oidc_client_id?: string
+    /**
+     * OIDC client secret. Omit to keep the saved secret. Set to an empty string to remove it. Never returned in responses.
+     * @maxLength 4096
+     */
+    oidc_client_secret?: string
     /** Stable UUID sent as SAML RelayState to route authentication responses to this IdP configuration. */
     readonly saml_relay_state: string
     /**
@@ -320,6 +457,11 @@ export interface IdentityProviderConfigApi {
      * @items.maxLength 256
      */
     id_jag_allowed_clients?: string[]
+    /**
+     * Name of the OAuth application that registered this ID-JAG issuer through enterprise-managed auth setup, or null when the issuer was entered by hand.
+     * @nullable
+     */
+    readonly id_jag_registered_by_application_name: string | null
 }
 
 export interface PaginatedIdentityProviderConfigListApi {
@@ -346,6 +488,7 @@ export interface PatchedIdentityProviderConfigApi {
     /** Feature configured by this identity provider configuration.
      *
      * * `saml` - Saml
+     * * `oidc` - Oidc
      * * `scim` - Scim
      * * `xaa` - Xaa */
     config_scope?: ConfigScopeEnumApi | BlankEnumApi | null
@@ -355,6 +498,22 @@ export interface PatchedIdentityProviderConfigApi {
     readonly updated_at?: string
     /** Whether SAML is fully configured on this config. */
     readonly has_saml?: boolean
+    /** Whether OIDC has an issuer, client ID, and client secret. */
+    readonly has_oidc?: boolean
+    /** Whether an encrypted OIDC client secret is saved. */
+    readonly has_oidc_client_secret?: boolean
+    /** HTTPS issuer URL. Must exactly match the issuer in the OIDC discovery document. */
+    oidc_issuer_url?: string
+    /**
+     * Client ID of the organization's OIDC application.
+     * @maxLength 512
+     */
+    oidc_client_id?: string
+    /**
+     * OIDC client secret. Omit to keep the saved secret. Set to an empty string to remove it. Never returned in responses.
+     * @maxLength 4096
+     */
+    oidc_client_secret?: string
     /** Stable UUID sent as SAML RelayState to route authentication responses to this IdP configuration. */
     readonly saml_relay_state?: string
     /**
@@ -404,6 +563,11 @@ export interface PatchedIdentityProviderConfigApi {
      * @items.maxLength 256
      */
     id_jag_allowed_clients?: string[]
+    /**
+     * Name of the OAuth application that registered this ID-JAG issuer through enterprise-managed auth setup, or null when the issuer was entered by hand.
+     * @nullable
+     */
+    readonly id_jag_registered_by_application_name?: string | null
 }
 
 export interface SCIMTokenResponseApi {
@@ -434,13 +598,19 @@ export interface OrganizationInviteApi {
     /** @maxLength 30 */
     first_name?: string
     readonly emailing_attempt_made: boolean
+    /** True when the email provider reported the target address as suppressed at send time. */
+    readonly email_suppressed: boolean
     level?: OrganizationMembershipLevelEnumApi
     /** Check if invite is older than INVITE_DAYS_VALIDITY days. */
     readonly is_expired: boolean
     readonly created_by: UserBasicApi
     readonly created_at: string
     readonly updated_at: string
-    /** @nullable */
+    /**
+     * Optional personal message in the invite email.
+     * @maxLength 1000
+     * @nullable
+     */
     message?: string | null
     /** List of team IDs and corresponding access levels to private projects. */
     private_project_access?: unknown
@@ -473,6 +643,9 @@ export interface OrganizationInviteDelegateApi {
 }
 
 /**
+ * * `approval_requested` - approval_requested
+ * * `approval_resolved` - approval_resolved
+ * * `data_catalog_weekly_digest` - data_catalog_weekly_digest
  * * `discussions_mentioned` - discussions_mentioned
  * * `error_tracking_issue_assigned` - error_tracking_issue_assigned
  * * `error_tracking_weekly_digest_project_enabled` - error_tracking_weekly_digest_project_enabled
@@ -487,6 +660,9 @@ export interface OrganizationInviteDelegateApi {
 export type SettingEnumApi = (typeof SettingEnumApi)[keyof typeof SettingEnumApi]
 
 export const SettingEnumApi = {
+    ApprovalRequested: 'approval_requested',
+    ApprovalResolved: 'approval_resolved',
+    DataCatalogWeeklyDigest: 'data_catalog_weekly_digest',
     DiscussionsMentioned: 'discussions_mentioned',
     ErrorTrackingIssueAssigned: 'error_tracking_issue_assigned',
     ErrorTrackingWeeklyDigestProjectEnabled: 'error_tracking_weekly_digest_project_enabled',
@@ -502,6 +678,9 @@ export const SettingEnumApi = {
 export interface OrganizationNotificationLockApi {
     /** Notification setting this rule enforces.
      *
+     * * `approval_requested` - approval_requested
+     * * `approval_resolved` - approval_resolved
+     * * `data_catalog_weekly_digest` - data_catalog_weekly_digest
      * * `discussions_mentioned` - discussions_mentioned
      * * `error_tracking_issue_assigned` - error_tracking_issue_assigned
      * * `error_tracking_weekly_digest_project_enabled` - error_tracking_weekly_digest_project_enabled
@@ -543,6 +722,9 @@ export interface OrganizationNotificationLockChangeApi {
     user_id: number
     /** Notification setting to lock or unlock.
      *
+     * * `approval_requested` - approval_requested
+     * * `approval_resolved` - approval_resolved
+     * * `data_catalog_weekly_digest` - data_catalog_weekly_digest
      * * `discussions_mentioned` - discussions_mentioned
      * * `error_tracking_issue_assigned` - error_tracking_issue_assigned
      * * `error_tracking_weekly_digest_project_enabled` - error_tracking_weekly_digest_project_enabled
@@ -572,6 +754,123 @@ export interface OrganizationNotificationLockBulkUpdateApi {
 }
 
 /**
+ * * `not_a_partner` - Not a provisioning partner
+ * * `in_review` - In review
+ * * `waiting_for_staff` - Waiting for PostHog staff
+ * * `changes_requested` - Changes requested
+ * * `declined` - Declined
+ * * `on` - On
+ * * `off` - Off
+ * * `blocked` - Blocked
+ */
+export type PartnerProvisioningStatusEnumApi =
+    (typeof PartnerProvisioningStatusEnumApi)[keyof typeof PartnerProvisioningStatusEnumApi]
+
+export const PartnerProvisioningStatusEnumApi = {
+    NotAPartner: 'not_a_partner',
+    InReview: 'in_review',
+    WaitingForStaff: 'waiting_for_staff',
+    ChangesRequested: 'changes_requested',
+    Declined: 'declined',
+    On: 'on',
+    Off: 'off',
+    Blocked: 'blocked',
+} as const
+
+/**
+ * * `pending` - Pending
+ * * `accepted` - Accepted
+ * * `declined` - Declined
+ * * `changes_requested` - Changes requested
+ * * `rejected` - Blocked
+ * * `needs_human` - Needs staff review
+ */
+export type ProvisioningReviewStatusEnumApi =
+    (typeof ProvisioningReviewStatusEnumApi)[keyof typeof ProvisioningReviewStatusEnumApi]
+
+export const ProvisioningReviewStatusEnumApi = {
+    Pending: 'pending',
+    Accepted: 'accepted',
+    Declined: 'declined',
+    ChangesRequested: 'changes_requested',
+    Rejected: 'rejected',
+    NeedsHuman: 'needs_human',
+} as const
+
+/**
+ * * `registered` - Registered
+ * * `automated_review` - Automated review
+ * * `staff_decision` - PostHog staff decision
+ * * `staff_message` - Message from PostHog staff
+ * * `partner_note` - Note from the partner
+ */
+export type PartnerReviewEventKindEnumApi =
+    (typeof PartnerReviewEventKindEnumApi)[keyof typeof PartnerReviewEventKindEnumApi]
+
+export const PartnerReviewEventKindEnumApi = {
+    Registered: 'registered',
+    AutomatedReview: 'automated_review',
+    StaffDecision: 'staff_decision',
+    StaffMessage: 'staff_message',
+    PartnerNote: 'partner_note',
+} as const
+
+export interface PartnerReviewEventApi {
+    /** When it happened. */
+    readonly at: string
+    /** registered: the app registered for provisioning. automated_review: the automated review decided. staff_decision: PostHog staff decided. staff_message: PostHog staff changed their message. partner_note: an admin of the app's organization sent a note.
+     *
+     * * `registered` - Registered
+     * * `automated_review` - Automated review
+     * * `staff_decision` - PostHog staff decision
+     * * `staff_message` - Message from PostHog staff
+     * * `partner_note` - Note from the partner */
+    readonly kind: PartnerReviewEventKindEnumApi
+    /** The review status the event left. Null for registrations and notes.
+     *
+     * * `pending` - Pending
+     * * `accepted` - Accepted
+     * * `declined` - Declined
+     * * `changes_requested` - Changes requested
+     * * `rejected` - Blocked
+     * * `needs_human` - Needs staff review */
+    readonly status: ProvisioningReviewStatusEnumApi | null
+    /** What PostHog staff wrote to the app's owners, or the text of the note. Empty when there is none. */
+    readonly message: string
+    /** The email of the admin who sent a note. Empty for every other event. */
+    readonly author: string
+}
+
+/**
+ * The review an app went through to become a provisioning partner, as its owners see it.
+ *
+ * The verdict's internal reason and the evidence stay with PostHog staff: they describe what the
+ * review checks, which would teach an abusive app what to fake.
+ */
+export interface PartnerReviewApi {
+    /** pending: the automated review is running. needs_human: PostHog staff decide next. accepted: the app may provision. changes_requested: PostHog staff asked for changes or more information, so send a review note. declined: not approved, and a review note asks for another review. rejected: provisioning is blocked, and only PostHog staff can lift it.
+     *
+     * * `pending` - Pending
+     * * `accepted` - Accepted
+     * * `declined` - Declined
+     * * `changes_requested` - Changes requested
+     * * `rejected` - Blocked
+     * * `needs_human` - Needs staff review */
+    readonly status: ProvisioningReviewStatusEnumApi
+    /** When the app registered for provisioning. */
+    readonly opened_at: string
+    /**
+     * When the current decision was made. Null while pending.
+     * @nullable
+     */
+    readonly decided_at: string | null
+    /** What PostHog staff wrote to the app's owners about the decision. Empty when they wrote nothing, or wrote it while the app was linked to another organization. */
+    readonly partner_message: string
+    /** What happened on the review, oldest first: decisions, messages from PostHog staff, and notes. */
+    readonly timeline: readonly PartnerReviewEventApi[]
+}
+
+/**
  * Serializer for organization-scoped OAuth applications (read-only).
  */
 export interface OrganizationOAuthApplicationApi {
@@ -583,6 +882,20 @@ export interface OrganizationOAuthApplicationApi {
     readonly redirect_uris_list: readonly string[]
     /** True if this application has been verified by PostHog */
     is_verified?: boolean
+    /** True when the app registered itself from a client ID metadata document (CIMD). */
+    readonly is_cimd_client: boolean
+    /** Whether the app can create accounts and provision resources through the agentic provisioning API. in_review and waiting_for_staff mean its review has not finished.
+     *
+     * * `not_a_partner` - Not a provisioning partner
+     * * `in_review` - In review
+     * * `waiting_for_staff` - Waiting for PostHog staff
+     * * `changes_requested` - Changes requested
+     * * `declined` - Declined
+     * * `on` - On
+     * * `off` - Off
+     * * `blocked` - Blocked */
+    readonly provisioning_status: PartnerProvisioningStatusEnumApi
+    readonly provisioning_review: PartnerReviewApi | null
     readonly created: string
     readonly updated: string
 }
@@ -594,6 +907,116 @@ export interface PaginatedOrganizationOAuthApplicationListApi {
     /** @nullable */
     previous?: string | null
     results: OrganizationOAuthApplicationApi[]
+}
+
+/**
+ * * `none` - Public client, PKCE only
+ * * `client_secret_post` - Client secret
+ * * `private_key_jwt` - Signs with a private key
+ */
+export type PartnerAuthenticationEnumApi =
+    (typeof PartnerAuthenticationEnumApi)[keyof typeof PartnerAuthenticationEnumApi]
+
+export const PartnerAuthenticationEnumApi = {
+    None: 'none',
+    ClientSecretPost: 'client_secret_post',
+    PrivateKeyJwt: 'private_key_jwt',
+} as const
+
+/**
+ * * `this_organization` - Linked to this organization
+ * * `other_region` - Linked to an organization in another region
+ * * `not_linked` - Not linked
+ */
+export type OrganizationLinkStateEnumApi =
+    (typeof OrganizationLinkStateEnumApi)[keyof typeof OrganizationLinkStateEnumApi]
+
+export const OrganizationLinkStateEnumApi = {
+    ThisOrganization: 'this_organization',
+    OtherRegion: 'other_region',
+    NotLinked: 'not_linked',
+} as const
+
+export interface RegisteredPartnerDetailsApi {
+    /** The app's name, as of its last metadata refresh. */
+    readonly client_name: string
+    /** The homepage in the document saved when the review opened. Empty when it had none. */
+    readonly client_uri: string
+    /** The app's logo, as of its last metadata refresh. */
+    readonly logo_uri: string
+    /** The terms of service in the document saved when the review opened. Empty when it had none. */
+    readonly tos_uri: string
+    /** The privacy policy in the document saved when the review opened. Empty when it had none. */
+    readonly policy_uri: string
+    /** Contact emails in the document saved when the review opened. */
+    readonly contacts: readonly string[]
+    /** Where PostHog sends people after they sign in, as of the last metadata refresh. */
+    readonly redirect_uris: readonly string[]
+    /** Where the app publishes the public keys it signs with. Empty for a public client. */
+    readonly jwks_uri: string
+    /** How the app authenticates: none (public client), client_secret_post, or private_key_jwt.
+     *
+     * * `none` - Public client, PKCE only
+     * * `client_secret_post` - Client secret
+     * * `private_key_jwt` - Signs with a private key */
+    readonly authentication: PartnerAuthenticationEnumApi
+    /** Every scope the app can ask people to grant. */
+    readonly scopes: readonly string[]
+    /** Whether the scopes are PostHog's default set, because the app names no scopes or asks for @default. */
+    readonly uses_default_scopes: boolean
+    /** Whether PostHog refuses the app's provisioning requests because it has no private key to sign them with. */
+    readonly needs_signing_key: boolean
+    /** Whether the app can create PostHog accounts once provisioning is on. */
+    readonly can_create_accounts: boolean
+    /** Whether the app can create projects and resources once provisioning is on. */
+    readonly can_provision_resources: boolean
+    /** Whether a verification token links the app to this organization, to one in another region, or to none.
+     *
+     * * `this_organization` - Linked to this organization
+     * * `other_region` - Linked to an organization in another region
+     * * `not_linked` - Not linked */
+    readonly organization_link: OrganizationLinkStateEnumApi
+    /** The metadata document saved when the review opened, as formatted JSON. Empty when PostHog kept none. */
+    readonly metadata_document: string
+}
+
+/**
+ * One application, with what PostHog read from its metadata document.
+ */
+export interface OrganizationOAuthApplicationDetailApi {
+    readonly id: string
+    /** @maxLength 255 */
+    name?: string
+    /** @maxLength 2048 */
+    client_id?: string
+    readonly redirect_uris_list: readonly string[]
+    /** True if this application has been verified by PostHog */
+    is_verified?: boolean
+    /** True when the app registered itself from a client ID metadata document (CIMD). */
+    readonly is_cimd_client: boolean
+    /** Whether the app can create accounts and provision resources through the agentic provisioning API. in_review and waiting_for_staff mean its review has not finished.
+     *
+     * * `not_a_partner` - Not a provisioning partner
+     * * `in_review` - In review
+     * * `waiting_for_staff` - Waiting for PostHog staff
+     * * `changes_requested` - Changes requested
+     * * `declined` - Declined
+     * * `on` - On
+     * * `off` - Off
+     * * `blocked` - Blocked */
+    readonly provisioning_status: PartnerProvisioningStatusEnumApi
+    readonly provisioning_review: PartnerReviewApi | null
+    readonly created: string
+    readonly updated: string
+    readonly registration: RegisteredPartnerDetailsApi
+}
+
+export interface PartnerReviewNoteApi {
+    /**
+     * What PostHog staff should know about the application: what it does, why it provisions, and what changed since the last decision. Sending a note on a declined review, or one that asked for changes, asks for another review.
+     * @maxLength 4000
+     */
+    note: string
 }
 
 /**
@@ -632,23 +1055,16 @@ export interface PaginatedProjectBackwardCompatBasicListApi {
     results: ProjectBackwardCompatBasicApi[]
 }
 
-export type ProjectBackwardCompatApiGroupTypesItem = { [key: string]: unknown }
-
-export type ProjectBackwardCompatApiDefaultModifiers = { [key: string]: unknown }
-
-export type ProjectBackwardCompatApiProductIntentsItem = {
-    product_type?: string
-    created_at?: string
-    /** @nullable */
-    onboarding_completed_at?: string | null
-    updated_at?: string
-}
-
-export type ProjectBackwardCompatApiManagedViewsets = { [key: string]: boolean }
+/**
+ * Settings for Conversations. Must be a JSON object or null.
+ * @nullable
+ */
+export type ProjectCreateRequestApiConversationsSettings = { [key: string]: unknown } | null
 
 /**
  * * `30d` - 30 Days
  * * `90d` - 90 Days
+ * * `6m` - 6 Months
  * * `1y` - 1 Year
  * * `5y` - 5 Years
  */
@@ -658,6 +1074,7 @@ export type SessionRecordingRetentionPeriodEnumApi =
 export const SessionRecordingRetentionPeriodEnumApi = {
     '30d': '30d',
     '90d': '90d',
+    '6m': '6m',
     '1y': '1y',
     '5y': '5y',
 } as const
@@ -684,146 +1101,6 @@ export const BusinessModelEnumApi = {
     B2b: 'b2b',
     B2c: 'b2c',
     Other: 'other',
-} as const
-
-/**
- * * `ingest_first_event` - ingest_first_event
- * * `set_up_reverse_proxy` - set_up_reverse_proxy
- * * `create_first_insight` - create_first_insight
- * * `create_first_dashboard` - create_first_dashboard
- * * `track_custom_events` - track_custom_events
- * * `define_actions` - define_actions
- * * `set_up_cohorts` - set_up_cohorts
- * * `explore_trends_insight` - explore_trends_insight
- * * `create_funnel` - create_funnel
- * * `explore_retention_insight` - explore_retention_insight
- * * `explore_paths_insight` - explore_paths_insight
- * * `explore_stickiness_insight` - explore_stickiness_insight
- * * `explore_lifecycle_insight` - explore_lifecycle_insight
- * * `add_authorized_domain` - add_authorized_domain
- * * `set_up_web_vitals` - set_up_web_vitals
- * * `review_web_analytics_dashboard` - review_web_analytics_dashboard
- * * `filter_web_analytics` - filter_web_analytics
- * * `set_up_web_analytics_conversion_goals` - set_up_web_analytics_conversion_goals
- * * `visit_web_vitals_dashboard` - visit_web_vitals_dashboard
- * * `setup_session_recordings` - setup_session_recordings
- * * `watch_session_recording` - watch_session_recording
- * * `configure_recording_settings` - configure_recording_settings
- * * `create_recording_playlist` - create_recording_playlist
- * * `enable_console_logs` - enable_console_logs
- * * `create_feature_flag` - create_feature_flag
- * * `implement_flag_in_code` - implement_flag_in_code
- * * `update_feature_flag_release_conditions` - update_feature_flag_release_conditions
- * * `create_multivariate_flag` - create_multivariate_flag
- * * `set_up_flag_payloads` - set_up_flag_payloads
- * * `set_up_flag_evaluation_runtimes` - set_up_flag_evaluation_runtimes
- * * `create_experiment` - create_experiment
- * * `implement_experiment_variants` - implement_experiment_variants
- * * `launch_experiment` - launch_experiment
- * * `review_experiment_results` - review_experiment_results
- * * `create_survey` - create_survey
- * * `launch_survey` - launch_survey
- * * `collect_survey_responses` - collect_survey_responses
- * * `connect_source` - connect_source
- * * `run_first_query` - run_first_query
- * * `join_external_data` - join_external_data
- * * `create_saved_view` - create_saved_view
- * * `enable_error_tracking` - enable_error_tracking
- * * `upload_source_maps` - upload_source_maps
- * * `view_first_error` - view_first_error
- * * `resolve_first_error` - resolve_first_error
- * * `ingest_first_llm_event` - ingest_first_llm_event
- * * `view_first_trace` - view_first_trace
- * * `track_costs` - track_costs
- * * `set_up_llm_evaluation` - set_up_llm_evaluation
- * * `run_ai_playground` - run_ai_playground
- * * `enable_log_capture` - enable_log_capture
- * * `view_first_logs` - view_first_logs
- * * `create_first_workflow` - create_first_workflow
- * * `set_up_first_workflow_channel` - set_up_first_workflow_channel
- * * `configure_workflow_trigger` - configure_workflow_trigger
- * * `add_workflow_action` - add_workflow_action
- * * `launch_workflow` - launch_workflow
- * * `create_first_endpoint` - create_first_endpoint
- * * `configure_endpoint` - configure_endpoint
- * * `test_endpoint` - test_endpoint
- * * `create_early_access_feature` - create_early_access_feature
- * * `update_feature_stage` - update_feature_stage
- * * `use_posthog_ai` - use_posthog_ai
- * * `use_posthog_code` - use_posthog_code
- * * `use_posthog_mcp` - use_posthog_mcp
- * * `use_posthog_in_slack` - use_posthog_in_slack
- */
-export type AvailableSetupTaskIdsEnumApi =
-    (typeof AvailableSetupTaskIdsEnumApi)[keyof typeof AvailableSetupTaskIdsEnumApi]
-
-export const AvailableSetupTaskIdsEnumApi = {
-    IngestFirstEvent: 'ingest_first_event',
-    SetUpReverseProxy: 'set_up_reverse_proxy',
-    CreateFirstInsight: 'create_first_insight',
-    CreateFirstDashboard: 'create_first_dashboard',
-    TrackCustomEvents: 'track_custom_events',
-    DefineActions: 'define_actions',
-    SetUpCohorts: 'set_up_cohorts',
-    ExploreTrendsInsight: 'explore_trends_insight',
-    CreateFunnel: 'create_funnel',
-    ExploreRetentionInsight: 'explore_retention_insight',
-    ExplorePathsInsight: 'explore_paths_insight',
-    ExploreStickinessInsight: 'explore_stickiness_insight',
-    ExploreLifecycleInsight: 'explore_lifecycle_insight',
-    AddAuthorizedDomain: 'add_authorized_domain',
-    SetUpWebVitals: 'set_up_web_vitals',
-    ReviewWebAnalyticsDashboard: 'review_web_analytics_dashboard',
-    FilterWebAnalytics: 'filter_web_analytics',
-    SetUpWebAnalyticsConversionGoals: 'set_up_web_analytics_conversion_goals',
-    VisitWebVitalsDashboard: 'visit_web_vitals_dashboard',
-    SetupSessionRecordings: 'setup_session_recordings',
-    WatchSessionRecording: 'watch_session_recording',
-    ConfigureRecordingSettings: 'configure_recording_settings',
-    CreateRecordingPlaylist: 'create_recording_playlist',
-    EnableConsoleLogs: 'enable_console_logs',
-    CreateFeatureFlag: 'create_feature_flag',
-    ImplementFlagInCode: 'implement_flag_in_code',
-    UpdateFeatureFlagReleaseConditions: 'update_feature_flag_release_conditions',
-    CreateMultivariateFlag: 'create_multivariate_flag',
-    SetUpFlagPayloads: 'set_up_flag_payloads',
-    SetUpFlagEvaluationRuntimes: 'set_up_flag_evaluation_runtimes',
-    CreateExperiment: 'create_experiment',
-    ImplementExperimentVariants: 'implement_experiment_variants',
-    LaunchExperiment: 'launch_experiment',
-    ReviewExperimentResults: 'review_experiment_results',
-    CreateSurvey: 'create_survey',
-    LaunchSurvey: 'launch_survey',
-    CollectSurveyResponses: 'collect_survey_responses',
-    ConnectSource: 'connect_source',
-    RunFirstQuery: 'run_first_query',
-    JoinExternalData: 'join_external_data',
-    CreateSavedView: 'create_saved_view',
-    EnableErrorTracking: 'enable_error_tracking',
-    UploadSourceMaps: 'upload_source_maps',
-    ViewFirstError: 'view_first_error',
-    ResolveFirstError: 'resolve_first_error',
-    IngestFirstLlmEvent: 'ingest_first_llm_event',
-    ViewFirstTrace: 'view_first_trace',
-    TrackCosts: 'track_costs',
-    SetUpLlmEvaluation: 'set_up_llm_evaluation',
-    RunAiPlayground: 'run_ai_playground',
-    EnableLogCapture: 'enable_log_capture',
-    ViewFirstLogs: 'view_first_logs',
-    CreateFirstWorkflow: 'create_first_workflow',
-    SetUpFirstWorkflowChannel: 'set_up_first_workflow_channel',
-    ConfigureWorkflowTrigger: 'configure_workflow_trigger',
-    AddWorkflowAction: 'add_workflow_action',
-    LaunchWorkflow: 'launch_workflow',
-    CreateFirstEndpoint: 'create_first_endpoint',
-    ConfigureEndpoint: 'configure_endpoint',
-    TestEndpoint: 'test_endpoint',
-    CreateEarlyAccessFeature: 'create_early_access_feature',
-    UpdateFeatureStage: 'update_feature_stage',
-    UsePosthogAi: 'use_posthog_ai',
-    UsePosthogCode: 'use_posthog_code',
-    UsePosthogMcp: 'use_posthog_mcp',
-    UsePosthogInSlack: 'use_posthog_in_slack',
 } as const
 
 /**
@@ -1444,6 +1721,7 @@ export const PropertyOperatorApi = {
     In: 'in',
     NotIn: 'not_in',
     IsCleanedPathExact: 'is_cleaned_path_exact',
+    IsCleanedPathNotExact: 'is_cleaned_path_not_exact',
     FlagEvaluatesTo: 'flag_evaluates_to',
     SemverEq: 'semver_eq',
     SemverNeq: 'semver_neq',
@@ -1477,6 +1755,10 @@ export interface PersonPropertyFilterApi {
 }
 
 export interface CohortPropertyFilterApi {
+    /** Set by the feature flag API when the cohort is deleted or does not exist. */
+    cohort_deleted?: boolean | null
+    /** Set by the feature flag API when the cohort does not exist, so it cannot be restored. */
+    cohort_missing?: boolean | null
     cohort_name?: string | null
     key?: 'id'
     label?: string | null
@@ -1568,6 +1850,8 @@ export interface MarketingAnalyticsEventConversionGoalApi {
         | null
     response?: MarketingAnalyticsEventConversionGoalApiResponse
     schema_map: MarketingAnalyticsEventConversionGoalApiSchemaMap
+    /** When true, Google Ads recommendations judge campaigns by this goal's conversions instead of the conversions Google Ads reports. Conversions from every marked goal are added together, so marking two goals the same person completes counts that person twice. Defaults to false. */
+    use_in_recommendations?: boolean | null
     /** version of the node, used for schema migrations */
     version?: number | null
 }
@@ -1619,6 +1903,8 @@ export interface MarketingAnalyticsActionConversionGoalApi {
         | null
     response?: MarketingAnalyticsActionConversionGoalApiResponse
     schema_map: MarketingAnalyticsActionConversionGoalApiSchemaMap
+    /** When true, Google Ads recommendations judge campaigns by this goal's conversions instead of the conversions Google Ads reports. Conversions from every marked goal are added together, so marking two goals the same person completes counts that person twice. Defaults to false. */
+    use_in_recommendations?: boolean | null
     /** version of the node, used for schema migrations */
     version?: number | null
 }
@@ -1675,6 +1961,8 @@ export interface MarketingAnalyticsWarehouseConversionGoalApi {
     schema_map: MarketingAnalyticsWarehouseConversionGoalApiSchemaMap
     table_name: string
     timestamp_field: string
+    /** When true, Google Ads recommendations judge campaigns by this goal's conversions instead of the conversions Google Ads reports. Conversions from every marked goal are added together, so marking two goals the same person completes counts that person twice. Defaults to false. */
+    use_in_recommendations?: boolean | null
     /** version of the node, used for schema migrations */
     version?: number | null
 }
@@ -1756,12 +2044,49 @@ export interface TeamMarketingAnalyticsConfigApi {
      * * `time_decay` - Time Decay
      * * `position_based` - Position Based */
     attribution_mode?: AttributionModeEnumApi
+    /** Whether marketing analytics drops traffic matching the project's test-account filters. Off by default. */
+    filter_test_accounts?: boolean
     /** Manual campaign name aliases, keyed by integration type then by canonical campaign name, with the list of names that should be folded into it. Applied before automatic matching. */
     campaign_name_mappings?: MarketingAnalyticsCampaignNameMappingsApi
     /** Custom UTM source values to fold into an integration, keyed by integration type. A UTM source can only belong to one integration. */
     custom_source_mappings?: MarketingAnalyticsCustomSourceMappingsApi
     /** Which field to match campaigns on per integration type, campaign_name or campaign_id. Manual mappings in campaign_name_mappings still take precedence. */
     campaign_field_preferences?: MarketingAnalyticsCampaignFieldPreferencesApi
+}
+
+/**
+ * * `custom_property` - Custom property
+ * * `relationship` - Relationship
+ * * `account_field` - Account field
+ */
+export type AccountPropertyPinKindEnumApi =
+    (typeof AccountPropertyPinKindEnumApi)[keyof typeof AccountPropertyPinKindEnumApi]
+
+export const AccountPropertyPinKindEnumApi = {
+    CustomProperty: 'custom_property',
+    Relationship: 'relationship',
+    AccountField: 'account_field',
+} as const
+
+export interface TeamCustomerAnalyticsPinnedAccountPropertyApi {
+    /** Type of this default pinned account property: a custom property, a relationship, or a built-in account field.
+     *
+     * * `custom_property` - Custom property
+     * * `relationship` - Relationship
+     * * `account_field` - Account field */
+    kind: AccountPropertyPinKindEnumApi
+    /**
+     * Project-scoped custom property or relationship definition UUID. For an account_field pin, the account field name, such as stripe_customer_id.
+     * @maxLength 64
+     */
+    id: string
+}
+
+export interface TeamCustomerAnalyticsRoleDefaultPinnedPropertiesApi {
+    /** Organization role whose members inherit these properties. */
+    role_id: string
+    /** Ordered account properties shown to members of this role. */
+    pinned_properties: TeamCustomerAnalyticsPinnedAccountPropertyApi[]
 }
 
 export interface TeamCustomerAnalyticsConfigApi {
@@ -1780,6 +2105,10 @@ export interface TeamCustomerAnalyticsConfigApi {
      * @nullable
      */
     account_group_type_index?: number | null
+    /** Ordered account properties shown until a user saves a personal pinned-property selection. Pass an empty list to show no properties by default. */
+    default_pinned_properties?: TeamCustomerAnalyticsPinnedAccountPropertyApi[]
+    /** Default pinned account properties per organization role. A user who has not saved a personal selection sees the merged defaults of every role they belong to, ordered by role name, instead of default_pinned_properties. Replaces every role's defaults on write. */
+    role_default_pinned_properties?: TeamCustomerAnalyticsRoleDefaultPinnedPropertiesApi[]
 }
 
 /**
@@ -1796,6 +2125,29 @@ export const EmailTrackingConsentModeEnumApi = {
     OptIn: 'opt_in',
 } as const
 
+export interface EmailUtmParamsApi {
+    /**
+     * Default utm_source. Supports Liquid variables.
+     * @maxLength 500
+     */
+    utm_source?: string
+    /**
+     * Default utm_medium. Supports Liquid variables.
+     * @maxLength 500
+     */
+    utm_medium?: string
+    /**
+     * Default utm_campaign. Empty uses the broadcast or workflow name. Supports Liquid variables.
+     * @maxLength 500
+     */
+    utm_campaign?: string
+    /**
+     * Default utm_content. Empty uses the email step name. Supports Liquid variables.
+     * @maxLength 500
+     */
+    utm_content?: string
+}
+
 export interface TeamWorkflowsConfigApi {
     /** When enabled, workflows engagement activity (email sends, opens, clicks, bounces, spam reports, unsubscribes) is captured as standard PostHog events ($workflows_email_*) alongside the existing workflow metrics. */
     capture_workflows_engagement_events?: boolean
@@ -1805,11 +2157,91 @@ export interface TeamWorkflowsConfigApi {
      * * `opt_out` - Opt Out
      * * `opt_in` - Opt In */
     email_tracking_consent_mode?: EmailTrackingConsentModeEnumApi
+    /** Whether new email steps and broadcasts start with UTM tags on their links. Each email can still change it. Existing emails change only through apply_utm_defaults. */
+    email_utm_tags_enabled?: boolean
+    /** Default UTM values that new email steps and broadcasts copy. An empty value keeps the built-in default for that tag. */
+    email_utm_params?: EmailUtmParamsApi
+    /** Whether tracked links in emails this project sends get a ph_workflow_run parameter with the send's run ID. When the landing page runs posthog-js, the parameter links each click to the session it starts. Links with click tracking turned off never get it. On by default. */
+    email_workflow_run_link_tag_enabled?: boolean
+    /**
+     * How many AI tasks one workflow can create in a rolling 24 hours. Null uses the default of 100; zero pauses task creation for every workflow in the project. Support raises the limit above 500.
+     * @minimum 0
+     * @nullable
+     */
+    workflow_task_rate_limit_per_day?: number | null
+    /**
+     * How many AI tasks all workflows in the project can create together in a rolling 24 hours. Null uses the default of 500; zero pauses task creation for the project. Support raises the limit above 2500.
+     * @minimum 0
+     * @nullable
+     */
+    workflow_task_team_rate_limit_per_day?: number | null
+    /**
+     * How many Replay Vision scans one workflow can request in a rolling 24 hours. Null uses the default of 100; zero pauses scans for every workflow in the project. Support raises the limit above 500.
+     * @minimum 0
+     * @nullable
+     */
+    replay_vision_scan_rate_limit_per_day?: number | null
+    /**
+     * How many Replay Vision scans all workflows in the project request together in a rolling 24 hours. Null uses the default of 500; zero pauses scans for the project. Support raises the limit above 2500.
+     * @minimum 0
+     * @nullable
+     */
+    replay_vision_scan_team_rate_limit_per_day?: number | null
+    /**
+     * ID of the verified email integration that new broadcasts and workflow email steps use as their sender. Null means no default. Set automatically when the project's first email sender is verified, and cleared when that integration is deleted.
+     * @nullable
+     */
+    default_email_integration_id?: number | null
+    /**
+     * Most marketing messages one person can get in the window, across all workflows. Set this together with marketing_frequency_cap_window_days. Set both to null to turn the cap off.
+     * @minimum 1
+     * @maximum 1000
+     * @nullable
+     */
+    marketing_frequency_cap_max_messages?: number | null
+    /**
+     * Length of the rolling frequency cap window in days. Set this together with marketing_frequency_cap_max_messages. Set both to null to turn the cap off.
+     * @minimum 1
+     * @maximum 30
+     * @nullable
+     */
+    marketing_frequency_cap_window_days?: number | null
+    /**
+     * How many hours a marketing message over the frequency cap waits for a free slot before it is skipped. Null skips it right away.
+     * @minimum 1
+     * @maximum 168
+     * @nullable
+     */
+    marketing_frequency_cap_hold_hours?: number | null
 }
 
 export interface TeamFeatureFlagPolicyConfigApi {
     /** When enabled, a new feature flag needs at least one tag, and a tagged flag cannot lose its last one. A create that declares it comes from a survey, experiment, early access feature, product tour, or web experiment is exempt, because those forms have no tag input. The caller sets that declaration, so a flag can still be created without a tag. */
     require_tags?: boolean
+    /**
+     * Domains to block from /flags requests, up to 100. A domain also covers its subdomains. It is compared with Origin, or with Referer when Origin names no domain.
+     * @maxItems 1000
+     * @items.maxLength 2000
+     */
+    blocked_hosts?: string[]
+    /**
+     * IP addresses or CIDR ranges to block from /flags requests, up to 100. The widest ranges are /8 for IPv4 and /16 for IPv6.
+     * @maxItems 1000
+     * @items.maxLength 2000
+     */
+    blocked_ips?: string[]
+    /**
+     * Domains allowed to make /flags requests, up to 100. When not empty, pages whose domain is not listed or is hidden get no flags. Requests without Origin or Referer, such as from server-side and mobile SDKs, are not checked. Same rules as blocked_hosts, but shared hosts such as vercel.app are rejected. A blocked domain wins.
+     * @maxItems 1000
+     * @items.maxLength 2000
+     */
+    allowed_hosts?: string[]
+    /**
+     * IP addresses or CIDR ranges allowed to make /flags requests, up to 100. When not empty, all other callers get no flags, even browsers on allowed domains. Add IPv6 addresses too, as callers may connect over IPv6. Behind a proxy, such as the managed reverse proxy, the proxy's address is checked. Same entry rules as blocked_ips. A blocked address wins.
+     * @maxItems 1000
+     * @items.maxLength 2000
+     */
+    allowed_ips?: string[]
 }
 
 /**
@@ -1832,15 +2264,1046 @@ export const CookielessServerHashModeEnumApi = {
  * This shape is a superset of TeamSerializer's, so a request rewritten from /api/environments/
  * onto /api/projects/ never loses a field.
  */
-export interface ProjectBackwardCompatApi {
-    readonly id: number
-    readonly organization: string
+export interface ProjectCreateRequestApi {
     /**
      * Project name. Must be unique within the organization (case-insensitive). If omitted on creation, a unique default name is generated.
      * @minLength 1
      * @maxLength 200
      */
     name?: string
+    /**
+     * Short description of what the project is about. This is helpful to give our AI agents context about your project.
+     * @maxLength 1000
+     * @nullable
+     */
+    product_description?: string | null
+    /**
+     * Labels applied to this project. Names are trimmed and lowercased, and sending this field replaces the project's existing tags.
+     * @items.maxLength 255
+     */
+    tags?: string[]
+    /** @items.maxLength 200 */
+    app_urls?: (string | null)[]
+    /** When true, PostHog drops the IP address from every ingested event. */
+    anonymize_ips?: boolean
+    completed_snippet_onboarding?: boolean
+    /** Filter groups that identify internal/test traffic to be excluded from insights. */
+    test_account_filters?: unknown
+    /**
+     * When true, new insights default to excluding internal/test users.
+     * @nullable
+     */
+    test_account_filters_default_checked?: boolean | null
+    /** Regex rewrite rules that collapse dynamic path segments (e.g. user IDs) before displaying URLs in paths. */
+    path_cleaning_filters?: unknown
+    is_demo?: boolean
+    /** IANA timezone used for date-based filters and reporting (e.g. `America/Los_Angeles`).
+     *
+     * * `Africa/Abidjan` - Africa/Abidjan
+     * * `Africa/Accra` - Africa/Accra
+     * * `Africa/Addis_Ababa` - Africa/Addis_Ababa
+     * * `Africa/Algiers` - Africa/Algiers
+     * * `Africa/Asmara` - Africa/Asmara
+     * * `Africa/Asmera` - Africa/Asmera
+     * * `Africa/Bamako` - Africa/Bamako
+     * * `Africa/Bangui` - Africa/Bangui
+     * * `Africa/Banjul` - Africa/Banjul
+     * * `Africa/Bissau` - Africa/Bissau
+     * * `Africa/Blantyre` - Africa/Blantyre
+     * * `Africa/Brazzaville` - Africa/Brazzaville
+     * * `Africa/Bujumbura` - Africa/Bujumbura
+     * * `Africa/Cairo` - Africa/Cairo
+     * * `Africa/Casablanca` - Africa/Casablanca
+     * * `Africa/Ceuta` - Africa/Ceuta
+     * * `Africa/Conakry` - Africa/Conakry
+     * * `Africa/Dakar` - Africa/Dakar
+     * * `Africa/Dar_es_Salaam` - Africa/Dar_es_Salaam
+     * * `Africa/Djibouti` - Africa/Djibouti
+     * * `Africa/Douala` - Africa/Douala
+     * * `Africa/El_Aaiun` - Africa/El_Aaiun
+     * * `Africa/Freetown` - Africa/Freetown
+     * * `Africa/Gaborone` - Africa/Gaborone
+     * * `Africa/Harare` - Africa/Harare
+     * * `Africa/Johannesburg` - Africa/Johannesburg
+     * * `Africa/Juba` - Africa/Juba
+     * * `Africa/Kampala` - Africa/Kampala
+     * * `Africa/Khartoum` - Africa/Khartoum
+     * * `Africa/Kigali` - Africa/Kigali
+     * * `Africa/Kinshasa` - Africa/Kinshasa
+     * * `Africa/Lagos` - Africa/Lagos
+     * * `Africa/Libreville` - Africa/Libreville
+     * * `Africa/Lome` - Africa/Lome
+     * * `Africa/Luanda` - Africa/Luanda
+     * * `Africa/Lubumbashi` - Africa/Lubumbashi
+     * * `Africa/Lusaka` - Africa/Lusaka
+     * * `Africa/Malabo` - Africa/Malabo
+     * * `Africa/Maputo` - Africa/Maputo
+     * * `Africa/Maseru` - Africa/Maseru
+     * * `Africa/Mbabane` - Africa/Mbabane
+     * * `Africa/Mogadishu` - Africa/Mogadishu
+     * * `Africa/Monrovia` - Africa/Monrovia
+     * * `Africa/Nairobi` - Africa/Nairobi
+     * * `Africa/Ndjamena` - Africa/Ndjamena
+     * * `Africa/Niamey` - Africa/Niamey
+     * * `Africa/Nouakchott` - Africa/Nouakchott
+     * * `Africa/Ouagadougou` - Africa/Ouagadougou
+     * * `Africa/Porto-Novo` - Africa/Porto-Novo
+     * * `Africa/Sao_Tome` - Africa/Sao_Tome
+     * * `Africa/Timbuktu` - Africa/Timbuktu
+     * * `Africa/Tripoli` - Africa/Tripoli
+     * * `Africa/Tunis` - Africa/Tunis
+     * * `Africa/Windhoek` - Africa/Windhoek
+     * * `America/Adak` - America/Adak
+     * * `America/Anchorage` - America/Anchorage
+     * * `America/Anguilla` - America/Anguilla
+     * * `America/Antigua` - America/Antigua
+     * * `America/Araguaina` - America/Araguaina
+     * * `America/Argentina/Buenos_Aires` - America/Argentina/Buenos_Aires
+     * * `America/Argentina/Catamarca` - America/Argentina/Catamarca
+     * * `America/Argentina/ComodRivadavia` - America/Argentina/ComodRivadavia
+     * * `America/Argentina/Cordoba` - America/Argentina/Cordoba
+     * * `America/Argentina/Jujuy` - America/Argentina/Jujuy
+     * * `America/Argentina/La_Rioja` - America/Argentina/La_Rioja
+     * * `America/Argentina/Mendoza` - America/Argentina/Mendoza
+     * * `America/Argentina/Rio_Gallegos` - America/Argentina/Rio_Gallegos
+     * * `America/Argentina/Salta` - America/Argentina/Salta
+     * * `America/Argentina/San_Juan` - America/Argentina/San_Juan
+     * * `America/Argentina/San_Luis` - America/Argentina/San_Luis
+     * * `America/Argentina/Tucuman` - America/Argentina/Tucuman
+     * * `America/Argentina/Ushuaia` - America/Argentina/Ushuaia
+     * * `America/Aruba` - America/Aruba
+     * * `America/Asuncion` - America/Asuncion
+     * * `America/Atikokan` - America/Atikokan
+     * * `America/Atka` - America/Atka
+     * * `America/Bahia` - America/Bahia
+     * * `America/Bahia_Banderas` - America/Bahia_Banderas
+     * * `America/Barbados` - America/Barbados
+     * * `America/Belem` - America/Belem
+     * * `America/Belize` - America/Belize
+     * * `America/Blanc-Sablon` - America/Blanc-Sablon
+     * * `America/Boa_Vista` - America/Boa_Vista
+     * * `America/Bogota` - America/Bogota
+     * * `America/Boise` - America/Boise
+     * * `America/Buenos_Aires` - America/Buenos_Aires
+     * * `America/Cambridge_Bay` - America/Cambridge_Bay
+     * * `America/Campo_Grande` - America/Campo_Grande
+     * * `America/Cancun` - America/Cancun
+     * * `America/Caracas` - America/Caracas
+     * * `America/Catamarca` - America/Catamarca
+     * * `America/Cayenne` - America/Cayenne
+     * * `America/Cayman` - America/Cayman
+     * * `America/Chicago` - America/Chicago
+     * * `America/Chihuahua` - America/Chihuahua
+     * * `America/Ciudad_Juarez` - America/Ciudad_Juarez
+     * * `America/Coral_Harbour` - America/Coral_Harbour
+     * * `America/Cordoba` - America/Cordoba
+     * * `America/Costa_Rica` - America/Costa_Rica
+     * * `America/Coyhaique` - America/Coyhaique
+     * * `America/Creston` - America/Creston
+     * * `America/Cuiaba` - America/Cuiaba
+     * * `America/Curacao` - America/Curacao
+     * * `America/Danmarkshavn` - America/Danmarkshavn
+     * * `America/Dawson` - America/Dawson
+     * * `America/Dawson_Creek` - America/Dawson_Creek
+     * * `America/Denver` - America/Denver
+     * * `America/Detroit` - America/Detroit
+     * * `America/Dominica` - America/Dominica
+     * * `America/Edmonton` - America/Edmonton
+     * * `America/Eirunepe` - America/Eirunepe
+     * * `America/El_Salvador` - America/El_Salvador
+     * * `America/Ensenada` - America/Ensenada
+     * * `America/Fort_Nelson` - America/Fort_Nelson
+     * * `America/Fort_Wayne` - America/Fort_Wayne
+     * * `America/Fortaleza` - America/Fortaleza
+     * * `America/Glace_Bay` - America/Glace_Bay
+     * * `America/Godthab` - America/Godthab
+     * * `America/Goose_Bay` - America/Goose_Bay
+     * * `America/Grand_Turk` - America/Grand_Turk
+     * * `America/Grenada` - America/Grenada
+     * * `America/Guadeloupe` - America/Guadeloupe
+     * * `America/Guatemala` - America/Guatemala
+     * * `America/Guayaquil` - America/Guayaquil
+     * * `America/Guyana` - America/Guyana
+     * * `America/Halifax` - America/Halifax
+     * * `America/Havana` - America/Havana
+     * * `America/Hermosillo` - America/Hermosillo
+     * * `America/Indiana/Indianapolis` - America/Indiana/Indianapolis
+     * * `America/Indiana/Knox` - America/Indiana/Knox
+     * * `America/Indiana/Marengo` - America/Indiana/Marengo
+     * * `America/Indiana/Petersburg` - America/Indiana/Petersburg
+     * * `America/Indiana/Tell_City` - America/Indiana/Tell_City
+     * * `America/Indiana/Vevay` - America/Indiana/Vevay
+     * * `America/Indiana/Vincennes` - America/Indiana/Vincennes
+     * * `America/Indiana/Winamac` - America/Indiana/Winamac
+     * * `America/Indianapolis` - America/Indianapolis
+     * * `America/Inuvik` - America/Inuvik
+     * * `America/Iqaluit` - America/Iqaluit
+     * * `America/Jamaica` - America/Jamaica
+     * * `America/Jujuy` - America/Jujuy
+     * * `America/Juneau` - America/Juneau
+     * * `America/Kentucky/Louisville` - America/Kentucky/Louisville
+     * * `America/Kentucky/Monticello` - America/Kentucky/Monticello
+     * * `America/Knox_IN` - America/Knox_IN
+     * * `America/Kralendijk` - America/Kralendijk
+     * * `America/La_Paz` - America/La_Paz
+     * * `America/Lima` - America/Lima
+     * * `America/Los_Angeles` - America/Los_Angeles
+     * * `America/Louisville` - America/Louisville
+     * * `America/Lower_Princes` - America/Lower_Princes
+     * * `America/Maceio` - America/Maceio
+     * * `America/Managua` - America/Managua
+     * * `America/Manaus` - America/Manaus
+     * * `America/Marigot` - America/Marigot
+     * * `America/Martinique` - America/Martinique
+     * * `America/Matamoros` - America/Matamoros
+     * * `America/Mazatlan` - America/Mazatlan
+     * * `America/Mendoza` - America/Mendoza
+     * * `America/Menominee` - America/Menominee
+     * * `America/Merida` - America/Merida
+     * * `America/Metlakatla` - America/Metlakatla
+     * * `America/Mexico_City` - America/Mexico_City
+     * * `America/Miquelon` - America/Miquelon
+     * * `America/Moncton` - America/Moncton
+     * * `America/Monterrey` - America/Monterrey
+     * * `America/Montevideo` - America/Montevideo
+     * * `America/Montreal` - America/Montreal
+     * * `America/Montserrat` - America/Montserrat
+     * * `America/Nassau` - America/Nassau
+     * * `America/New_York` - America/New_York
+     * * `America/Nipigon` - America/Nipigon
+     * * `America/Nome` - America/Nome
+     * * `America/Noronha` - America/Noronha
+     * * `America/North_Dakota/Beulah` - America/North_Dakota/Beulah
+     * * `America/North_Dakota/Center` - America/North_Dakota/Center
+     * * `America/North_Dakota/New_Salem` - America/North_Dakota/New_Salem
+     * * `America/Nuuk` - America/Nuuk
+     * * `America/Ojinaga` - America/Ojinaga
+     * * `America/Panama` - America/Panama
+     * * `America/Pangnirtung` - America/Pangnirtung
+     * * `America/Paramaribo` - America/Paramaribo
+     * * `America/Phoenix` - America/Phoenix
+     * * `America/Port-au-Prince` - America/Port-au-Prince
+     * * `America/Port_of_Spain` - America/Port_of_Spain
+     * * `America/Porto_Acre` - America/Porto_Acre
+     * * `America/Porto_Velho` - America/Porto_Velho
+     * * `America/Puerto_Rico` - America/Puerto_Rico
+     * * `America/Punta_Arenas` - America/Punta_Arenas
+     * * `America/Rainy_River` - America/Rainy_River
+     * * `America/Rankin_Inlet` - America/Rankin_Inlet
+     * * `America/Recife` - America/Recife
+     * * `America/Regina` - America/Regina
+     * * `America/Resolute` - America/Resolute
+     * * `America/Rio_Branco` - America/Rio_Branco
+     * * `America/Rosario` - America/Rosario
+     * * `America/Santa_Isabel` - America/Santa_Isabel
+     * * `America/Santarem` - America/Santarem
+     * * `America/Santiago` - America/Santiago
+     * * `America/Santo_Domingo` - America/Santo_Domingo
+     * * `America/Sao_Paulo` - America/Sao_Paulo
+     * * `America/Scoresbysund` - America/Scoresbysund
+     * * `America/Shiprock` - America/Shiprock
+     * * `America/Sitka` - America/Sitka
+     * * `America/St_Barthelemy` - America/St_Barthelemy
+     * * `America/St_Johns` - America/St_Johns
+     * * `America/St_Kitts` - America/St_Kitts
+     * * `America/St_Lucia` - America/St_Lucia
+     * * `America/St_Thomas` - America/St_Thomas
+     * * `America/St_Vincent` - America/St_Vincent
+     * * `America/Swift_Current` - America/Swift_Current
+     * * `America/Tegucigalpa` - America/Tegucigalpa
+     * * `America/Thule` - America/Thule
+     * * `America/Thunder_Bay` - America/Thunder_Bay
+     * * `America/Tijuana` - America/Tijuana
+     * * `America/Toronto` - America/Toronto
+     * * `America/Tortola` - America/Tortola
+     * * `America/Vancouver` - America/Vancouver
+     * * `America/Virgin` - America/Virgin
+     * * `America/Whitehorse` - America/Whitehorse
+     * * `America/Winnipeg` - America/Winnipeg
+     * * `America/Yakutat` - America/Yakutat
+     * * `America/Yellowknife` - America/Yellowknife
+     * * `Antarctica/Casey` - Antarctica/Casey
+     * * `Antarctica/Davis` - Antarctica/Davis
+     * * `Antarctica/DumontDUrville` - Antarctica/DumontDUrville
+     * * `Antarctica/Macquarie` - Antarctica/Macquarie
+     * * `Antarctica/Mawson` - Antarctica/Mawson
+     * * `Antarctica/McMurdo` - Antarctica/McMurdo
+     * * `Antarctica/Palmer` - Antarctica/Palmer
+     * * `Antarctica/Rothera` - Antarctica/Rothera
+     * * `Antarctica/South_Pole` - Antarctica/South_Pole
+     * * `Antarctica/Syowa` - Antarctica/Syowa
+     * * `Antarctica/Troll` - Antarctica/Troll
+     * * `Antarctica/Vostok` - Antarctica/Vostok
+     * * `Arctic/Longyearbyen` - Arctic/Longyearbyen
+     * * `Asia/Aden` - Asia/Aden
+     * * `Asia/Almaty` - Asia/Almaty
+     * * `Asia/Amman` - Asia/Amman
+     * * `Asia/Anadyr` - Asia/Anadyr
+     * * `Asia/Aqtau` - Asia/Aqtau
+     * * `Asia/Aqtobe` - Asia/Aqtobe
+     * * `Asia/Ashgabat` - Asia/Ashgabat
+     * * `Asia/Ashkhabad` - Asia/Ashkhabad
+     * * `Asia/Atyrau` - Asia/Atyrau
+     * * `Asia/Baghdad` - Asia/Baghdad
+     * * `Asia/Bahrain` - Asia/Bahrain
+     * * `Asia/Baku` - Asia/Baku
+     * * `Asia/Bangkok` - Asia/Bangkok
+     * * `Asia/Barnaul` - Asia/Barnaul
+     * * `Asia/Beirut` - Asia/Beirut
+     * * `Asia/Bishkek` - Asia/Bishkek
+     * * `Asia/Brunei` - Asia/Brunei
+     * * `Asia/Calcutta` - Asia/Calcutta
+     * * `Asia/Chita` - Asia/Chita
+     * * `Asia/Choibalsan` - Asia/Choibalsan
+     * * `Asia/Chongqing` - Asia/Chongqing
+     * * `Asia/Chungking` - Asia/Chungking
+     * * `Asia/Colombo` - Asia/Colombo
+     * * `Asia/Dacca` - Asia/Dacca
+     * * `Asia/Damascus` - Asia/Damascus
+     * * `Asia/Dhaka` - Asia/Dhaka
+     * * `Asia/Dili` - Asia/Dili
+     * * `Asia/Dubai` - Asia/Dubai
+     * * `Asia/Dushanbe` - Asia/Dushanbe
+     * * `Asia/Famagusta` - Asia/Famagusta
+     * * `Asia/Gaza` - Asia/Gaza
+     * * `Asia/Harbin` - Asia/Harbin
+     * * `Asia/Hebron` - Asia/Hebron
+     * * `Asia/Ho_Chi_Minh` - Asia/Ho_Chi_Minh
+     * * `Asia/Hong_Kong` - Asia/Hong_Kong
+     * * `Asia/Hovd` - Asia/Hovd
+     * * `Asia/Irkutsk` - Asia/Irkutsk
+     * * `Asia/Istanbul` - Asia/Istanbul
+     * * `Asia/Jakarta` - Asia/Jakarta
+     * * `Asia/Jayapura` - Asia/Jayapura
+     * * `Asia/Jerusalem` - Asia/Jerusalem
+     * * `Asia/Kabul` - Asia/Kabul
+     * * `Asia/Kamchatka` - Asia/Kamchatka
+     * * `Asia/Karachi` - Asia/Karachi
+     * * `Asia/Kashgar` - Asia/Kashgar
+     * * `Asia/Kathmandu` - Asia/Kathmandu
+     * * `Asia/Katmandu` - Asia/Katmandu
+     * * `Asia/Khandyga` - Asia/Khandyga
+     * * `Asia/Kolkata` - Asia/Kolkata
+     * * `Asia/Krasnoyarsk` - Asia/Krasnoyarsk
+     * * `Asia/Kuala_Lumpur` - Asia/Kuala_Lumpur
+     * * `Asia/Kuching` - Asia/Kuching
+     * * `Asia/Kuwait` - Asia/Kuwait
+     * * `Asia/Macao` - Asia/Macao
+     * * `Asia/Macau` - Asia/Macau
+     * * `Asia/Magadan` - Asia/Magadan
+     * * `Asia/Makassar` - Asia/Makassar
+     * * `Asia/Manila` - Asia/Manila
+     * * `Asia/Muscat` - Asia/Muscat
+     * * `Asia/Nicosia` - Asia/Nicosia
+     * * `Asia/Novokuznetsk` - Asia/Novokuznetsk
+     * * `Asia/Novosibirsk` - Asia/Novosibirsk
+     * * `Asia/Omsk` - Asia/Omsk
+     * * `Asia/Oral` - Asia/Oral
+     * * `Asia/Phnom_Penh` - Asia/Phnom_Penh
+     * * `Asia/Pontianak` - Asia/Pontianak
+     * * `Asia/Pyongyang` - Asia/Pyongyang
+     * * `Asia/Qatar` - Asia/Qatar
+     * * `Asia/Qostanay` - Asia/Qostanay
+     * * `Asia/Qyzylorda` - Asia/Qyzylorda
+     * * `Asia/Rangoon` - Asia/Rangoon
+     * * `Asia/Riyadh` - Asia/Riyadh
+     * * `Asia/Saigon` - Asia/Saigon
+     * * `Asia/Sakhalin` - Asia/Sakhalin
+     * * `Asia/Samarkand` - Asia/Samarkand
+     * * `Asia/Seoul` - Asia/Seoul
+     * * `Asia/Shanghai` - Asia/Shanghai
+     * * `Asia/Singapore` - Asia/Singapore
+     * * `Asia/Srednekolymsk` - Asia/Srednekolymsk
+     * * `Asia/Taipei` - Asia/Taipei
+     * * `Asia/Tashkent` - Asia/Tashkent
+     * * `Asia/Tbilisi` - Asia/Tbilisi
+     * * `Asia/Tehran` - Asia/Tehran
+     * * `Asia/Tel_Aviv` - Asia/Tel_Aviv
+     * * `Asia/Thimbu` - Asia/Thimbu
+     * * `Asia/Thimphu` - Asia/Thimphu
+     * * `Asia/Tokyo` - Asia/Tokyo
+     * * `Asia/Tomsk` - Asia/Tomsk
+     * * `Asia/Ujung_Pandang` - Asia/Ujung_Pandang
+     * * `Asia/Ulaanbaatar` - Asia/Ulaanbaatar
+     * * `Asia/Ulan_Bator` - Asia/Ulan_Bator
+     * * `Asia/Urumqi` - Asia/Urumqi
+     * * `Asia/Ust-Nera` - Asia/Ust-Nera
+     * * `Asia/Vientiane` - Asia/Vientiane
+     * * `Asia/Vladivostok` - Asia/Vladivostok
+     * * `Asia/Yakutsk` - Asia/Yakutsk
+     * * `Asia/Yangon` - Asia/Yangon
+     * * `Asia/Yekaterinburg` - Asia/Yekaterinburg
+     * * `Asia/Yerevan` - Asia/Yerevan
+     * * `Atlantic/Azores` - Atlantic/Azores
+     * * `Atlantic/Bermuda` - Atlantic/Bermuda
+     * * `Atlantic/Canary` - Atlantic/Canary
+     * * `Atlantic/Cape_Verde` - Atlantic/Cape_Verde
+     * * `Atlantic/Faeroe` - Atlantic/Faeroe
+     * * `Atlantic/Faroe` - Atlantic/Faroe
+     * * `Atlantic/Jan_Mayen` - Atlantic/Jan_Mayen
+     * * `Atlantic/Madeira` - Atlantic/Madeira
+     * * `Atlantic/Reykjavik` - Atlantic/Reykjavik
+     * * `Atlantic/South_Georgia` - Atlantic/South_Georgia
+     * * `Atlantic/St_Helena` - Atlantic/St_Helena
+     * * `Atlantic/Stanley` - Atlantic/Stanley
+     * * `Australia/ACT` - Australia/ACT
+     * * `Australia/Adelaide` - Australia/Adelaide
+     * * `Australia/Brisbane` - Australia/Brisbane
+     * * `Australia/Broken_Hill` - Australia/Broken_Hill
+     * * `Australia/Canberra` - Australia/Canberra
+     * * `Australia/Currie` - Australia/Currie
+     * * `Australia/Darwin` - Australia/Darwin
+     * * `Australia/Eucla` - Australia/Eucla
+     * * `Australia/Hobart` - Australia/Hobart
+     * * `Australia/LHI` - Australia/LHI
+     * * `Australia/Lindeman` - Australia/Lindeman
+     * * `Australia/Lord_Howe` - Australia/Lord_Howe
+     * * `Australia/Melbourne` - Australia/Melbourne
+     * * `Australia/NSW` - Australia/NSW
+     * * `Australia/North` - Australia/North
+     * * `Australia/Perth` - Australia/Perth
+     * * `Australia/Queensland` - Australia/Queensland
+     * * `Australia/South` - Australia/South
+     * * `Australia/Sydney` - Australia/Sydney
+     * * `Australia/Tasmania` - Australia/Tasmania
+     * * `Australia/Victoria` - Australia/Victoria
+     * * `Australia/West` - Australia/West
+     * * `Australia/Yancowinna` - Australia/Yancowinna
+     * * `Brazil/Acre` - Brazil/Acre
+     * * `Brazil/DeNoronha` - Brazil/DeNoronha
+     * * `Brazil/East` - Brazil/East
+     * * `Brazil/West` - Brazil/West
+     * * `CET` - CET
+     * * `CST6CDT` - CST6CDT
+     * * `Canada/Atlantic` - Canada/Atlantic
+     * * `Canada/Central` - Canada/Central
+     * * `Canada/Eastern` - Canada/Eastern
+     * * `Canada/Mountain` - Canada/Mountain
+     * * `Canada/Newfoundland` - Canada/Newfoundland
+     * * `Canada/Pacific` - Canada/Pacific
+     * * `Canada/Saskatchewan` - Canada/Saskatchewan
+     * * `Canada/Yukon` - Canada/Yukon
+     * * `Chile/Continental` - Chile/Continental
+     * * `Chile/EasterIsland` - Chile/EasterIsland
+     * * `Cuba` - Cuba
+     * * `EET` - EET
+     * * `EST` - EST
+     * * `EST5EDT` - EST5EDT
+     * * `Egypt` - Egypt
+     * * `Eire` - Eire
+     * * `Etc/GMT` - Etc/GMT
+     * * `Etc/GMT+0` - Etc/GMT+0
+     * * `Etc/GMT+1` - Etc/GMT+1
+     * * `Etc/GMT+10` - Etc/GMT+10
+     * * `Etc/GMT+11` - Etc/GMT+11
+     * * `Etc/GMT+12` - Etc/GMT+12
+     * * `Etc/GMT+2` - Etc/GMT+2
+     * * `Etc/GMT+3` - Etc/GMT+3
+     * * `Etc/GMT+4` - Etc/GMT+4
+     * * `Etc/GMT+5` - Etc/GMT+5
+     * * `Etc/GMT+6` - Etc/GMT+6
+     * * `Etc/GMT+7` - Etc/GMT+7
+     * * `Etc/GMT+8` - Etc/GMT+8
+     * * `Etc/GMT+9` - Etc/GMT+9
+     * * `Etc/GMT-0` - Etc/GMT-0
+     * * `Etc/GMT-1` - Etc/GMT-1
+     * * `Etc/GMT-10` - Etc/GMT-10
+     * * `Etc/GMT-11` - Etc/GMT-11
+     * * `Etc/GMT-12` - Etc/GMT-12
+     * * `Etc/GMT-13` - Etc/GMT-13
+     * * `Etc/GMT-14` - Etc/GMT-14
+     * * `Etc/GMT-2` - Etc/GMT-2
+     * * `Etc/GMT-3` - Etc/GMT-3
+     * * `Etc/GMT-4` - Etc/GMT-4
+     * * `Etc/GMT-5` - Etc/GMT-5
+     * * `Etc/GMT-6` - Etc/GMT-6
+     * * `Etc/GMT-7` - Etc/GMT-7
+     * * `Etc/GMT-8` - Etc/GMT-8
+     * * `Etc/GMT-9` - Etc/GMT-9
+     * * `Etc/GMT0` - Etc/GMT0
+     * * `Etc/Greenwich` - Etc/Greenwich
+     * * `Etc/UCT` - Etc/UCT
+     * * `Etc/UTC` - Etc/UTC
+     * * `Etc/Universal` - Etc/Universal
+     * * `Etc/Zulu` - Etc/Zulu
+     * * `Europe/Amsterdam` - Europe/Amsterdam
+     * * `Europe/Andorra` - Europe/Andorra
+     * * `Europe/Astrakhan` - Europe/Astrakhan
+     * * `Europe/Athens` - Europe/Athens
+     * * `Europe/Belfast` - Europe/Belfast
+     * * `Europe/Belgrade` - Europe/Belgrade
+     * * `Europe/Berlin` - Europe/Berlin
+     * * `Europe/Bratislava` - Europe/Bratislava
+     * * `Europe/Brussels` - Europe/Brussels
+     * * `Europe/Bucharest` - Europe/Bucharest
+     * * `Europe/Budapest` - Europe/Budapest
+     * * `Europe/Busingen` - Europe/Busingen
+     * * `Europe/Chisinau` - Europe/Chisinau
+     * * `Europe/Copenhagen` - Europe/Copenhagen
+     * * `Europe/Dublin` - Europe/Dublin
+     * * `Europe/Gibraltar` - Europe/Gibraltar
+     * * `Europe/Guernsey` - Europe/Guernsey
+     * * `Europe/Helsinki` - Europe/Helsinki
+     * * `Europe/Isle_of_Man` - Europe/Isle_of_Man
+     * * `Europe/Istanbul` - Europe/Istanbul
+     * * `Europe/Jersey` - Europe/Jersey
+     * * `Europe/Kaliningrad` - Europe/Kaliningrad
+     * * `Europe/Kiev` - Europe/Kiev
+     * * `Europe/Kirov` - Europe/Kirov
+     * * `Europe/Kyiv` - Europe/Kyiv
+     * * `Europe/Lisbon` - Europe/Lisbon
+     * * `Europe/Ljubljana` - Europe/Ljubljana
+     * * `Europe/London` - Europe/London
+     * * `Europe/Luxembourg` - Europe/Luxembourg
+     * * `Europe/Madrid` - Europe/Madrid
+     * * `Europe/Malta` - Europe/Malta
+     * * `Europe/Mariehamn` - Europe/Mariehamn
+     * * `Europe/Minsk` - Europe/Minsk
+     * * `Europe/Monaco` - Europe/Monaco
+     * * `Europe/Moscow` - Europe/Moscow
+     * * `Europe/Nicosia` - Europe/Nicosia
+     * * `Europe/Oslo` - Europe/Oslo
+     * * `Europe/Paris` - Europe/Paris
+     * * `Europe/Podgorica` - Europe/Podgorica
+     * * `Europe/Prague` - Europe/Prague
+     * * `Europe/Riga` - Europe/Riga
+     * * `Europe/Rome` - Europe/Rome
+     * * `Europe/Samara` - Europe/Samara
+     * * `Europe/San_Marino` - Europe/San_Marino
+     * * `Europe/Sarajevo` - Europe/Sarajevo
+     * * `Europe/Saratov` - Europe/Saratov
+     * * `Europe/Simferopol` - Europe/Simferopol
+     * * `Europe/Skopje` - Europe/Skopje
+     * * `Europe/Sofia` - Europe/Sofia
+     * * `Europe/Stockholm` - Europe/Stockholm
+     * * `Europe/Tallinn` - Europe/Tallinn
+     * * `Europe/Tirane` - Europe/Tirane
+     * * `Europe/Tiraspol` - Europe/Tiraspol
+     * * `Europe/Ulyanovsk` - Europe/Ulyanovsk
+     * * `Europe/Uzhgorod` - Europe/Uzhgorod
+     * * `Europe/Vaduz` - Europe/Vaduz
+     * * `Europe/Vatican` - Europe/Vatican
+     * * `Europe/Vienna` - Europe/Vienna
+     * * `Europe/Vilnius` - Europe/Vilnius
+     * * `Europe/Volgograd` - Europe/Volgograd
+     * * `Europe/Warsaw` - Europe/Warsaw
+     * * `Europe/Zagreb` - Europe/Zagreb
+     * * `Europe/Zaporozhye` - Europe/Zaporozhye
+     * * `Europe/Zurich` - Europe/Zurich
+     * * `GB` - GB
+     * * `GB-Eire` - GB-Eire
+     * * `GMT` - GMT
+     * * `GMT+0` - GMT+0
+     * * `GMT-0` - GMT-0
+     * * `GMT0` - GMT0
+     * * `Greenwich` - Greenwich
+     * * `HST` - HST
+     * * `Hongkong` - Hongkong
+     * * `Iceland` - Iceland
+     * * `Indian/Antananarivo` - Indian/Antananarivo
+     * * `Indian/Chagos` - Indian/Chagos
+     * * `Indian/Christmas` - Indian/Christmas
+     * * `Indian/Cocos` - Indian/Cocos
+     * * `Indian/Comoro` - Indian/Comoro
+     * * `Indian/Kerguelen` - Indian/Kerguelen
+     * * `Indian/Mahe` - Indian/Mahe
+     * * `Indian/Maldives` - Indian/Maldives
+     * * `Indian/Mauritius` - Indian/Mauritius
+     * * `Indian/Mayotte` - Indian/Mayotte
+     * * `Indian/Reunion` - Indian/Reunion
+     * * `Iran` - Iran
+     * * `Israel` - Israel
+     * * `Jamaica` - Jamaica
+     * * `Japan` - Japan
+     * * `Kwajalein` - Kwajalein
+     * * `Libya` - Libya
+     * * `MET` - MET
+     * * `MST` - MST
+     * * `MST7MDT` - MST7MDT
+     * * `Mexico/BajaNorte` - Mexico/BajaNorte
+     * * `Mexico/BajaSur` - Mexico/BajaSur
+     * * `Mexico/General` - Mexico/General
+     * * `NZ` - NZ
+     * * `NZ-CHAT` - NZ-CHAT
+     * * `Navajo` - Navajo
+     * * `PRC` - PRC
+     * * `PST8PDT` - PST8PDT
+     * * `Pacific/Apia` - Pacific/Apia
+     * * `Pacific/Auckland` - Pacific/Auckland
+     * * `Pacific/Bougainville` - Pacific/Bougainville
+     * * `Pacific/Chatham` - Pacific/Chatham
+     * * `Pacific/Chuuk` - Pacific/Chuuk
+     * * `Pacific/Easter` - Pacific/Easter
+     * * `Pacific/Efate` - Pacific/Efate
+     * * `Pacific/Enderbury` - Pacific/Enderbury
+     * * `Pacific/Fakaofo` - Pacific/Fakaofo
+     * * `Pacific/Fiji` - Pacific/Fiji
+     * * `Pacific/Funafuti` - Pacific/Funafuti
+     * * `Pacific/Galapagos` - Pacific/Galapagos
+     * * `Pacific/Gambier` - Pacific/Gambier
+     * * `Pacific/Guadalcanal` - Pacific/Guadalcanal
+     * * `Pacific/Guam` - Pacific/Guam
+     * * `Pacific/Honolulu` - Pacific/Honolulu
+     * * `Pacific/Johnston` - Pacific/Johnston
+     * * `Pacific/Kanton` - Pacific/Kanton
+     * * `Pacific/Kiritimati` - Pacific/Kiritimati
+     * * `Pacific/Kosrae` - Pacific/Kosrae
+     * * `Pacific/Kwajalein` - Pacific/Kwajalein
+     * * `Pacific/Majuro` - Pacific/Majuro
+     * * `Pacific/Marquesas` - Pacific/Marquesas
+     * * `Pacific/Midway` - Pacific/Midway
+     * * `Pacific/Nauru` - Pacific/Nauru
+     * * `Pacific/Niue` - Pacific/Niue
+     * * `Pacific/Norfolk` - Pacific/Norfolk
+     * * `Pacific/Noumea` - Pacific/Noumea
+     * * `Pacific/Pago_Pago` - Pacific/Pago_Pago
+     * * `Pacific/Palau` - Pacific/Palau
+     * * `Pacific/Pitcairn` - Pacific/Pitcairn
+     * * `Pacific/Pohnpei` - Pacific/Pohnpei
+     * * `Pacific/Ponape` - Pacific/Ponape
+     * * `Pacific/Port_Moresby` - Pacific/Port_Moresby
+     * * `Pacific/Rarotonga` - Pacific/Rarotonga
+     * * `Pacific/Saipan` - Pacific/Saipan
+     * * `Pacific/Samoa` - Pacific/Samoa
+     * * `Pacific/Tahiti` - Pacific/Tahiti
+     * * `Pacific/Tarawa` - Pacific/Tarawa
+     * * `Pacific/Tongatapu` - Pacific/Tongatapu
+     * * `Pacific/Truk` - Pacific/Truk
+     * * `Pacific/Wake` - Pacific/Wake
+     * * `Pacific/Wallis` - Pacific/Wallis
+     * * `Pacific/Yap` - Pacific/Yap
+     * * `Poland` - Poland
+     * * `Portugal` - Portugal
+     * * `ROC` - ROC
+     * * `ROK` - ROK
+     * * `Singapore` - Singapore
+     * * `Turkey` - Turkey
+     * * `UCT` - UCT
+     * * `US/Alaska` - US/Alaska
+     * * `US/Aleutian` - US/Aleutian
+     * * `US/Arizona` - US/Arizona
+     * * `US/Central` - US/Central
+     * * `US/East-Indiana` - US/East-Indiana
+     * * `US/Eastern` - US/Eastern
+     * * `US/Hawaii` - US/Hawaii
+     * * `US/Indiana-Starke` - US/Indiana-Starke
+     * * `US/Michigan` - US/Michigan
+     * * `US/Mountain` - US/Mountain
+     * * `US/Pacific` - US/Pacific
+     * * `US/Samoa` - US/Samoa
+     * * `UTC` - UTC
+     * * `Universal` - Universal
+     * * `W-SU` - W-SU
+     * * `WET` - WET
+     * * `Zulu` - Zulu */
+    timezone?: string
+    /** Element attributes that posthog-js should capture as action identifiers (e.g. `['data-attr']`). */
+    data_attributes?: unknown
+    /**
+     * Ordered list of person properties used to render a human-friendly display name in the UI.
+     * @nullable
+     * @items.maxLength 400
+     */
+    person_display_name_properties?: string[] | null
+    /**
+     * Disables posthog-js autocapture (clicks, page views) when true.
+     * @nullable
+     */
+    autocapture_opt_out?: boolean | null
+    /**
+     * Enables automatic capture of JavaScript exceptions via the SDK.
+     * @nullable
+     */
+    autocapture_exceptions_opt_in?: boolean | null
+    /**
+     * Enables automatic capture of Core Web Vitals performance metrics.
+     * @nullable
+     */
+    autocapture_web_vitals_opt_in?: boolean | null
+    autocapture_web_vitals_allowed_metrics?: unknown
+    autocapture_exceptions_errors_to_ignore?: unknown
+    /**
+     * Enables capturing browser console logs alongside session replays.
+     * @nullable
+     */
+    capture_console_log_opt_in?: boolean | null
+    /**
+     * Enables capturing performance timing and network requests.
+     * @nullable
+     */
+    capture_performance_opt_in?: boolean | null
+    /** Enables session replay recording for this project. */
+    session_recording_opt_in?: boolean
+    /**
+     * Fraction of sessions to record, as a decimal string between `0.00` and `1.00` (e.g. `0.1` = 10%).
+     * @nullable
+     * @pattern ^-?\d{0,1}(?:\.\d{0,2})?$
+     */
+    session_recording_sample_rate?: string | null
+    /**
+     * Skip saving sessions shorter than this many milliseconds.
+     * @minimum 0
+     * @maximum 30000
+     * @nullable
+     */
+    session_recording_minimum_duration_milliseconds?: number | null
+    session_recording_linked_flag?: unknown
+    session_recording_network_payload_capture_config?: unknown
+    session_recording_masking_config?: unknown
+    /** @nullable */
+    session_recording_url_trigger_config?: unknown[] | null
+    /** @nullable */
+    session_recording_url_blocklist_config?: unknown[] | null
+    /** @nullable */
+    session_recording_event_trigger_config?: (string | null)[] | null
+    /**
+     * @maxLength 24
+     * @nullable
+     */
+    session_recording_trigger_match_type_config?: string | null
+    /** V2 trigger groups configuration for session recording. If present, takes precedence over legacy trigger fields. */
+    session_recording_trigger_groups?: unknown
+    /** How long to keep new session recordings. Availability depends on plan.
+     *
+     * * `30d` - 30 Days
+     * * `90d` - 90 Days
+     * * `6m` - 6 Months
+     * * `1y` - 1 Year
+     * * `5y` - 5 Years */
+    session_recording_retention_period?: SessionRecordingRetentionPeriodEnumApi
+    session_replay_config?: unknown
+    survey_config?: unknown
+    access_control?: boolean
+    /** First day of the week for date range filters. 0 = Sunday, 1 = Monday.
+     *
+     * * `0` - Sunday
+     * * `1` - Monday */
+    week_start_day?: WeekStartDayEnumApi | null
+    /**
+     * ID of the dashboard shown as the project's default landing dashboard.
+     * @nullable
+     */
+    primary_dashboard?: number | null
+    /** @nullable */
+    live_events_columns?: string[] | null
+    /**
+     * Origins permitted to record session replays and heatmaps. Empty list allows all origins.
+     * @nullable
+     * @items.maxLength 200
+     */
+    recording_domains?: (string | null)[] | null
+    /** @nullable */
+    inject_web_apps?: boolean | null
+    extra_settings?: unknown
+    modifiers?: unknown
+    has_completed_onboarding_for?: unknown
+    /**
+     * Enables displaying surveys via posthog-js on allowed origins.
+     * @nullable
+     */
+    surveys_opt_in?: boolean | null
+    /**
+     * Enables heatmap recording on pages that host posthog-js.
+     * @nullable
+     */
+    heatmaps_opt_in?: boolean | null
+    /**
+     * Default value for the `persist` option on newly created feature flags.
+     * @nullable
+     */
+    flags_persistence_default?: boolean | null
+    /** @nullable */
+    receive_org_level_activity_logs?: boolean | null
+    /** Whether this project serves B2B or B2C customers. Used to optimize default UI layouts.
+     *
+     * * `b2b` - B2B
+     * * `b2c` - B2C
+     * * `other` - Other */
+    business_model?: BusinessModelEnumApi | BlankEnumApi | null
+    /**
+     * Enables the customer conversations / live chat product for this project.
+     * @nullable
+     */
+    conversations_enabled?: boolean | null
+    /**
+     * Settings for Conversations. Must be a JSON object or null.
+     * @nullable
+     */
+    conversations_settings?: ProjectCreateRequestApiConversationsSettings
+    logs_settings?: unknown
+    /** @nullable */
+    proactive_tasks_enabled?: boolean | null
+    revenue_analytics_config?: TeamRevenueAnalyticsConfigApi
+    marketing_analytics_config?: TeamMarketingAnalyticsConfigApi
+    customer_analytics_config?: TeamCustomerAnalyticsConfigApi
+    workflows_config?: TeamWorkflowsConfigApi
+    /** A list sent replaces the saved one. Omitted fields are kept. */
+    feature_flag_policy_config?: TeamFeatureFlagPolicyConfigApi
+    base_currency?: BaseCurrencyEnumApi
+    /**
+     * Enables capturing clicks that had no effect (rage-click detection).
+     * @nullable
+     */
+    capture_dead_clicks?: boolean | null
+    cookieless_server_hash_mode?: CookielessServerHashModeEnumApi | null
+    /** @nullable */
+    human_friendly_comparison_periods?: boolean | null
+    /** @nullable */
+    feature_flag_confirmation_enabled?: boolean | null
+    /** @nullable */
+    feature_flag_confirmation_message?: string | null
+    /**
+     * Whether to automatically apply default evaluation contexts to new feature flags
+     * @nullable
+     */
+    default_evaluation_contexts_enabled?: boolean | null
+    /**
+     * Whether to require at least one evaluation context tag when creating new feature flags
+     * @nullable
+     */
+    require_evaluation_contexts?: boolean | null
+    /**
+     * @minimum -2147483648
+     * @maximum 2147483647
+     * @nullable
+     */
+    default_data_theme?: number | null
+    onboarding_tasks?: unknown
+    /** @nullable */
+    web_analytics_pre_aggregated_tables_enabled?: boolean | null
+}
+
+export type ProjectBackwardCompatApiGroupTypesItem = { [key: string]: unknown }
+
+export type ProjectBackwardCompatApiDefaultModifiers = { [key: string]: unknown }
+
+export type ProjectBackwardCompatApiProductIntentsItem = {
+    product_type?: string
+    created_at?: string
+    /** @nullable */
+    onboarding_completed_at?: string | null
+    updated_at?: string
+}
+
+/**
+ * Settings for Conversations. Must be a JSON object or null.
+ * @nullable
+ */
+export type ProjectBackwardCompatApiConversationsSettings = { [key: string]: unknown } | null
+
+export type ProjectBackwardCompatApiManagedViewsets = { [key: string]: boolean }
+
+/**
+ * * `ingest_first_event` - ingest_first_event
+ * * `set_up_reverse_proxy` - set_up_reverse_proxy
+ * * `create_first_insight` - create_first_insight
+ * * `create_first_dashboard` - create_first_dashboard
+ * * `track_custom_events` - track_custom_events
+ * * `define_actions` - define_actions
+ * * `set_up_cohorts` - set_up_cohorts
+ * * `explore_trends_insight` - explore_trends_insight
+ * * `create_funnel` - create_funnel
+ * * `explore_retention_insight` - explore_retention_insight
+ * * `explore_paths_insight` - explore_paths_insight
+ * * `explore_stickiness_insight` - explore_stickiness_insight
+ * * `explore_lifecycle_insight` - explore_lifecycle_insight
+ * * `add_authorized_domain` - add_authorized_domain
+ * * `set_up_web_vitals` - set_up_web_vitals
+ * * `review_web_analytics_dashboard` - review_web_analytics_dashboard
+ * * `filter_web_analytics` - filter_web_analytics
+ * * `set_up_web_analytics_conversion_goals` - set_up_web_analytics_conversion_goals
+ * * `visit_web_vitals_dashboard` - visit_web_vitals_dashboard
+ * * `setup_session_recordings` - setup_session_recordings
+ * * `watch_session_recording` - watch_session_recording
+ * * `configure_recording_settings` - configure_recording_settings
+ * * `create_recording_playlist` - create_recording_playlist
+ * * `enable_console_logs` - enable_console_logs
+ * * `create_feature_flag` - create_feature_flag
+ * * `implement_flag_in_code` - implement_flag_in_code
+ * * `update_feature_flag_release_conditions` - update_feature_flag_release_conditions
+ * * `create_multivariate_flag` - create_multivariate_flag
+ * * `set_up_flag_payloads` - set_up_flag_payloads
+ * * `set_up_flag_evaluation_runtimes` - set_up_flag_evaluation_runtimes
+ * * `create_experiment` - create_experiment
+ * * `implement_experiment_variants` - implement_experiment_variants
+ * * `launch_experiment` - launch_experiment
+ * * `review_experiment_results` - review_experiment_results
+ * * `create_survey` - create_survey
+ * * `launch_survey` - launch_survey
+ * * `collect_survey_responses` - collect_survey_responses
+ * * `connect_source` - connect_source
+ * * `run_first_query` - run_first_query
+ * * `join_external_data` - join_external_data
+ * * `create_saved_view` - create_saved_view
+ * * `enable_error_tracking` - enable_error_tracking
+ * * `upload_source_maps` - upload_source_maps
+ * * `view_first_error` - view_first_error
+ * * `resolve_first_error` - resolve_first_error
+ * * `ingest_first_llm_event` - ingest_first_llm_event
+ * * `view_first_trace` - view_first_trace
+ * * `track_costs` - track_costs
+ * * `set_up_llm_evaluation` - set_up_llm_evaluation
+ * * `run_ai_playground` - run_ai_playground
+ * * `enable_log_capture` - enable_log_capture
+ * * `view_first_logs` - view_first_logs
+ * * `create_first_workflow` - create_first_workflow
+ * * `set_up_first_workflow_channel` - set_up_first_workflow_channel
+ * * `configure_workflow_trigger` - configure_workflow_trigger
+ * * `add_workflow_action` - add_workflow_action
+ * * `launch_workflow` - launch_workflow
+ * * `create_first_endpoint` - create_first_endpoint
+ * * `configure_endpoint` - configure_endpoint
+ * * `test_endpoint` - test_endpoint
+ * * `create_early_access_feature` - create_early_access_feature
+ * * `update_feature_stage` - update_feature_stage
+ * * `use_posthog_ai` - use_posthog_ai
+ * * `use_posthog_mcp` - use_posthog_mcp
+ * * `use_posthog_in_slack` - use_posthog_in_slack
+ */
+export type AvailableSetupTaskIdsEnumApi =
+    (typeof AvailableSetupTaskIdsEnumApi)[keyof typeof AvailableSetupTaskIdsEnumApi]
+
+export const AvailableSetupTaskIdsEnumApi = {
+    IngestFirstEvent: 'ingest_first_event',
+    SetUpReverseProxy: 'set_up_reverse_proxy',
+    CreateFirstInsight: 'create_first_insight',
+    CreateFirstDashboard: 'create_first_dashboard',
+    TrackCustomEvents: 'track_custom_events',
+    DefineActions: 'define_actions',
+    SetUpCohorts: 'set_up_cohorts',
+    ExploreTrendsInsight: 'explore_trends_insight',
+    CreateFunnel: 'create_funnel',
+    ExploreRetentionInsight: 'explore_retention_insight',
+    ExplorePathsInsight: 'explore_paths_insight',
+    ExploreStickinessInsight: 'explore_stickiness_insight',
+    ExploreLifecycleInsight: 'explore_lifecycle_insight',
+    AddAuthorizedDomain: 'add_authorized_domain',
+    SetUpWebVitals: 'set_up_web_vitals',
+    ReviewWebAnalyticsDashboard: 'review_web_analytics_dashboard',
+    FilterWebAnalytics: 'filter_web_analytics',
+    SetUpWebAnalyticsConversionGoals: 'set_up_web_analytics_conversion_goals',
+    VisitWebVitalsDashboard: 'visit_web_vitals_dashboard',
+    SetupSessionRecordings: 'setup_session_recordings',
+    WatchSessionRecording: 'watch_session_recording',
+    ConfigureRecordingSettings: 'configure_recording_settings',
+    CreateRecordingPlaylist: 'create_recording_playlist',
+    EnableConsoleLogs: 'enable_console_logs',
+    CreateFeatureFlag: 'create_feature_flag',
+    ImplementFlagInCode: 'implement_flag_in_code',
+    UpdateFeatureFlagReleaseConditions: 'update_feature_flag_release_conditions',
+    CreateMultivariateFlag: 'create_multivariate_flag',
+    SetUpFlagPayloads: 'set_up_flag_payloads',
+    SetUpFlagEvaluationRuntimes: 'set_up_flag_evaluation_runtimes',
+    CreateExperiment: 'create_experiment',
+    ImplementExperimentVariants: 'implement_experiment_variants',
+    LaunchExperiment: 'launch_experiment',
+    ReviewExperimentResults: 'review_experiment_results',
+    CreateSurvey: 'create_survey',
+    LaunchSurvey: 'launch_survey',
+    CollectSurveyResponses: 'collect_survey_responses',
+    ConnectSource: 'connect_source',
+    RunFirstQuery: 'run_first_query',
+    JoinExternalData: 'join_external_data',
+    CreateSavedView: 'create_saved_view',
+    EnableErrorTracking: 'enable_error_tracking',
+    UploadSourceMaps: 'upload_source_maps',
+    ViewFirstError: 'view_first_error',
+    ResolveFirstError: 'resolve_first_error',
+    IngestFirstLlmEvent: 'ingest_first_llm_event',
+    ViewFirstTrace: 'view_first_trace',
+    TrackCosts: 'track_costs',
+    SetUpLlmEvaluation: 'set_up_llm_evaluation',
+    RunAiPlayground: 'run_ai_playground',
+    EnableLogCapture: 'enable_log_capture',
+    ViewFirstLogs: 'view_first_logs',
+    CreateFirstWorkflow: 'create_first_workflow',
+    SetUpFirstWorkflowChannel: 'set_up_first_workflow_channel',
+    ConfigureWorkflowTrigger: 'configure_workflow_trigger',
+    AddWorkflowAction: 'add_workflow_action',
+    LaunchWorkflow: 'launch_workflow',
+    CreateFirstEndpoint: 'create_first_endpoint',
+    ConfigureEndpoint: 'configure_endpoint',
+    TestEndpoint: 'test_endpoint',
+    CreateEarlyAccessFeature: 'create_early_access_feature',
+    UpdateFeatureStage: 'update_feature_stage',
+    UsePosthogAi: 'use_posthog_ai',
+    UsePosthogMcp: 'use_posthog_mcp',
+    UsePosthogInSlack: 'use_posthog_in_slack',
+} as const
+
+/**
+ * * `off` - Off
+ * * `serving` - Serving
+ */
+export type RealtimeCohortsAccessEnumApi =
+    (typeof RealtimeCohortsAccessEnumApi)[keyof typeof RealtimeCohortsAccessEnumApi]
+
+export const RealtimeCohortsAccessEnumApi = {
+    Off: 'off',
+    Serving: 'serving',
+} as const
+
+export interface TeamRealtimeCohortsApi {
+    /** `serving` when the request's user sees real-time cohorts in this project: whether feature flags can target each cohort, and the control to turn real-time on and off for it. `off` otherwise.
+     *
+     * * `off` - Off
+     * * `serving` - Serving */
+    access: RealtimeCohortsAccessEnumApi
+    /**
+     * How many cohorts in this project have real-time on. Null when `access` is `off`.
+     * @nullable
+     */
+    cohorts_used: number | null
+    /**
+     * How many cohorts in this project the plan allows to have real-time on. Null when `access` is `off`, or when the plan sets no limit.
+     * @nullable
+     */
+    max_cohorts: number | null
+}
+
+/**
+ * * `issue_summaries` - Issue Summaries
+ */
+export type ErrorTrackingAIFeatureEnumApi =
+    (typeof ErrorTrackingAIFeatureEnumApi)[keyof typeof ErrorTrackingAIFeatureEnumApi]
+
+export const ErrorTrackingAIFeatureEnumApi = {
+    IssueSummaries: 'issue_summaries',
+} as const
+
+export type FlagEvaluationsModeEnumApi = (typeof FlagEvaluationsModeEnumApi)[keyof typeof FlagEvaluationsModeEnumApi]
+
+export const FlagEvaluationsModeEnumApi = {
+    Number0: 0,
+    Number1: 1,
+    Number2: 2,
+} as const
+
+/**
+ * A project and its settings, including the settings that live on its passthrough Team.
+ *
+ * This shape is a superset of TeamSerializer's, so a request rewritten from /api/environments/
+ * onto /api/projects/ never loses a field.
+ */
+export interface ProjectBackwardCompatApi {
+    readonly id: number
+    readonly organization: string
+    /**
+     * Whether the project's organization approved AI data processing. AI features need this approval.
+     * @nullable
+     */
+    readonly is_ai_data_processing_approved: boolean | null
+    /**
+     * Project name. Must be unique within the organization (case-insensitive). If omitted on creation, a unique default name is generated.
+     * @minLength 1
+     * @maxLength 200
+     */
+    name?: string
+    /**
+     * ID of an image uploaded to this project, shown as the project's logo. Set to null to show a lettermark instead.
+     * @nullable
+     */
+    logo_media_id?: string | null
     /**
      * Short description of what the project is about. This is helpful to give our AI agents context about your project.
      * @maxLength 1000
@@ -1979,6 +3442,7 @@ export interface ProjectBackwardCompatApi {
      * * `America/Coral_Harbour` - America/Coral_Harbour
      * * `America/Cordoba` - America/Cordoba
      * * `America/Costa_Rica` - America/Costa_Rica
+     * * `America/Coyhaique` - America/Coyhaique
      * * `America/Creston` - America/Creston
      * * `America/Cuiaba` - America/Cuiaba
      * * `America/Curacao` - America/Curacao
@@ -2485,7 +3949,6 @@ export interface ProjectBackwardCompatApi {
      * @items.maxLength 400
      */
     person_display_name_properties?: string[] | null
-    correlation_config?: unknown
     /**
      * Disables posthog-js autocapture (clicks, page views) when true.
      * @nullable
@@ -2544,10 +4007,11 @@ export interface ProjectBackwardCompatApi {
     session_recording_trigger_match_type_config?: string | null
     /** V2 trigger groups configuration for session recording. If present, takes precedence over legacy trigger fields. */
     session_recording_trigger_groups?: unknown
-    /** How long to retain new session recordings. One of `30d`, `90d`, `1y`, or `5y` (availability depends on plan).
+    /** How long to keep new session recordings. Availability depends on plan.
      *
      * * `30d` - 30 Days
      * * `90d` - 90 Days
+     * * `6m` - 6 Months
      * * `1y` - 1 Year
      * * `5y` - 5 Years */
     session_recording_retention_period?: SessionRecordingRetentionPeriodEnumApi
@@ -2564,6 +4028,11 @@ export interface ProjectBackwardCompatApi {
      * @nullable
      */
     primary_dashboard?: number | null
+    /**
+     * ID of the dashboard shown on the product analytics Home tab. Null shows the built-in generic view.
+     * @nullable
+     */
+    home_tab_dashboard?: number | null
     /** @nullable */
     live_events_columns?: string[] | null
     /**
@@ -2595,10 +4064,11 @@ export interface ProjectBackwardCompatApi {
      * @nullable
      */
     flags_persistence_default?: boolean | null
-    /** @nullable */
-    readonly secret_api_token: string | null
-    /** @nullable */
-    readonly secret_api_token_backup: string | null
+    /**
+     * Value this project's heatmap screenshots send as a cookie scoped to your domain, so bot protection can allow them. Only project admins can read it; null for everyone else and when none has been generated.
+     * @nullable
+     */
+    readonly heatmaps_screenshot_secret: string | null
     /** @nullable */
     receive_org_level_activity_logs?: boolean | null
     /** Whether this project serves B2B or B2C customers. Used to optimize default UI layouts.
@@ -2612,7 +4082,11 @@ export interface ProjectBackwardCompatApi {
      * @nullable
      */
     conversations_enabled?: boolean | null
-    conversations_settings?: unknown
+    /**
+     * Settings for Conversations. Must be a JSON object or null.
+     * @nullable
+     */
+    conversations_settings?: ProjectBackwardCompatApiConversationsSettings
     logs_settings?: unknown
     /** @nullable */
     proactive_tasks_enabled?: boolean | null
@@ -2622,6 +4096,11 @@ export interface ProjectBackwardCompatApi {
      * @nullable
      */
     readonly is_pending_deletion: boolean | null
+    /**
+     * When the scheduled project deletion will run.
+     * @nullable
+     */
+    readonly deletion_scheduled_at: string | null
     /** ID of the project this environment belongs to. */
     readonly project_id: number
     /**
@@ -2630,10 +4109,21 @@ export interface ProjectBackwardCompatApi {
      */
     readonly user_access_level: string | null
     readonly managed_viewsets: ProjectBackwardCompatApiManagedViewsets
+    /** Real-time cohorts as the request's user sees them in this project. */
+    readonly realtime_cohorts: TeamRealtimeCohortsApi
+    /** Error tracking AI features available to this project. Its error tracking settings show a switch for each one. Empty when the project has none. */
+    readonly available_error_tracking_ai_features: readonly ErrorTrackingAIFeatureEnumApi[]
+    /** Which table this project's feature flag usage data is read from. PostHog sets it for the whole organization. 0 reads the events table. 1 and 2 read the flag_evaluations table. An organization whose every project reads the native JSON events table reads as 2. */
+    readonly flag_evaluations_mode: FlagEvaluationsModeEnumApi
+    /** Whether this project's events table holds none of its new $feature_flag_called events, so they can only be read from the flag_evaluations table. */
+    readonly flag_calls_only_in_flag_evaluations: boolean
+    /** Host the PostHog SDKs send events to, set as their `api_host` option. It is `https://us.i.posthog.com` on US Cloud, `https://eu.i.posthog.com` on EU Cloud, and the instance URL when self-hosted. */
+    readonly api_host: string
     revenue_analytics_config?: TeamRevenueAnalyticsConfigApi
     marketing_analytics_config?: TeamMarketingAnalyticsConfigApi
     customer_analytics_config?: TeamCustomerAnalyticsConfigApi
     workflows_config?: TeamWorkflowsConfigApi
+    /** A list sent replaces the saved one. Omitted fields are kept. */
     feature_flag_policy_config?: TeamFeatureFlagPolicyConfigApi
     base_currency?: BaseCurrencyEnumApi
     /**
@@ -2667,10 +4157,6 @@ export interface ProjectBackwardCompatApi {
     onboarding_tasks?: unknown
     /** @nullable */
     web_analytics_pre_aggregated_tables_enabled?: boolean | null
-    /** The team's events data retention window in months (plan-derived, synced from billing). When retention enforcement is active for the team, queries do not return events older than this many months. Read-only: this value follows your plan's data retention entitlement, so neither you nor PostHog support can change it unless your organization is on the enterprise plan. Background and discussion: https://github.com/PostHog/posthog/issues/17031 */
-    readonly event_retention_months: number
-    /** Whether events data retention is currently enforced for this team (cohort/flag gated). Read-only: neither you nor PostHog support can turn enforcement off, and the retention window itself only changes with your plan. Background and discussion: https://github.com/PostHog/posthog/issues/17031 */
-    readonly events_retention_enforced: boolean
 }
 
 export type PatchedProjectBackwardCompatApiGroupTypesItem = { [key: string]: unknown }
@@ -2685,6 +4171,12 @@ export type PatchedProjectBackwardCompatApiProductIntentsItem = {
     updated_at?: string
 }
 
+/**
+ * Settings for Conversations. Must be a JSON object or null.
+ * @nullable
+ */
+export type PatchedProjectBackwardCompatApiConversationsSettings = { [key: string]: unknown } | null
+
 export type PatchedProjectBackwardCompatApiManagedViewsets = { [key: string]: boolean }
 
 /**
@@ -2697,11 +4189,21 @@ export interface PatchedProjectBackwardCompatApi {
     readonly id?: number
     readonly organization?: string
     /**
+     * Whether the project's organization approved AI data processing. AI features need this approval.
+     * @nullable
+     */
+    readonly is_ai_data_processing_approved?: boolean | null
+    /**
      * Project name. Must be unique within the organization (case-insensitive). If omitted on creation, a unique default name is generated.
      * @minLength 1
      * @maxLength 200
      */
     name?: string
+    /**
+     * ID of an image uploaded to this project, shown as the project's logo. Set to null to show a lettermark instead.
+     * @nullable
+     */
+    logo_media_id?: string | null
     /**
      * Short description of what the project is about. This is helpful to give our AI agents context about your project.
      * @maxLength 1000
@@ -2840,6 +4342,7 @@ export interface PatchedProjectBackwardCompatApi {
      * * `America/Coral_Harbour` - America/Coral_Harbour
      * * `America/Cordoba` - America/Cordoba
      * * `America/Costa_Rica` - America/Costa_Rica
+     * * `America/Coyhaique` - America/Coyhaique
      * * `America/Creston` - America/Creston
      * * `America/Cuiaba` - America/Cuiaba
      * * `America/Curacao` - America/Curacao
@@ -3346,7 +4849,6 @@ export interface PatchedProjectBackwardCompatApi {
      * @items.maxLength 400
      */
     person_display_name_properties?: string[] | null
-    correlation_config?: unknown
     /**
      * Disables posthog-js autocapture (clicks, page views) when true.
      * @nullable
@@ -3405,10 +4907,11 @@ export interface PatchedProjectBackwardCompatApi {
     session_recording_trigger_match_type_config?: string | null
     /** V2 trigger groups configuration for session recording. If present, takes precedence over legacy trigger fields. */
     session_recording_trigger_groups?: unknown
-    /** How long to retain new session recordings. One of `30d`, `90d`, `1y`, or `5y` (availability depends on plan).
+    /** How long to keep new session recordings. Availability depends on plan.
      *
      * * `30d` - 30 Days
      * * `90d` - 90 Days
+     * * `6m` - 6 Months
      * * `1y` - 1 Year
      * * `5y` - 5 Years */
     session_recording_retention_period?: SessionRecordingRetentionPeriodEnumApi
@@ -3425,6 +4928,11 @@ export interface PatchedProjectBackwardCompatApi {
      * @nullable
      */
     primary_dashboard?: number | null
+    /**
+     * ID of the dashboard shown on the product analytics Home tab. Null shows the built-in generic view.
+     * @nullable
+     */
+    home_tab_dashboard?: number | null
     /** @nullable */
     live_events_columns?: string[] | null
     /**
@@ -3456,10 +4964,11 @@ export interface PatchedProjectBackwardCompatApi {
      * @nullable
      */
     flags_persistence_default?: boolean | null
-    /** @nullable */
-    readonly secret_api_token?: string | null
-    /** @nullable */
-    readonly secret_api_token_backup?: string | null
+    /**
+     * Value this project's heatmap screenshots send as a cookie scoped to your domain, so bot protection can allow them. Only project admins can read it; null for everyone else and when none has been generated.
+     * @nullable
+     */
+    readonly heatmaps_screenshot_secret?: string | null
     /** @nullable */
     receive_org_level_activity_logs?: boolean | null
     /** Whether this project serves B2B or B2C customers. Used to optimize default UI layouts.
@@ -3473,7 +4982,11 @@ export interface PatchedProjectBackwardCompatApi {
      * @nullable
      */
     conversations_enabled?: boolean | null
-    conversations_settings?: unknown
+    /**
+     * Settings for Conversations. Must be a JSON object or null.
+     * @nullable
+     */
+    conversations_settings?: PatchedProjectBackwardCompatApiConversationsSettings
     logs_settings?: unknown
     /** @nullable */
     proactive_tasks_enabled?: boolean | null
@@ -3483,6 +4996,11 @@ export interface PatchedProjectBackwardCompatApi {
      * @nullable
      */
     readonly is_pending_deletion?: boolean | null
+    /**
+     * When the scheduled project deletion will run.
+     * @nullable
+     */
+    readonly deletion_scheduled_at?: string | null
     /** ID of the project this environment belongs to. */
     readonly project_id?: number
     /**
@@ -3491,10 +5009,21 @@ export interface PatchedProjectBackwardCompatApi {
      */
     readonly user_access_level?: string | null
     readonly managed_viewsets?: PatchedProjectBackwardCompatApiManagedViewsets
+    /** Real-time cohorts as the request's user sees them in this project. */
+    readonly realtime_cohorts?: TeamRealtimeCohortsApi
+    /** Error tracking AI features available to this project. Its error tracking settings show a switch for each one. Empty when the project has none. */
+    readonly available_error_tracking_ai_features?: readonly ErrorTrackingAIFeatureEnumApi[]
+    /** Which table this project's feature flag usage data is read from. PostHog sets it for the whole organization. 0 reads the events table. 1 and 2 read the flag_evaluations table. An organization whose every project reads the native JSON events table reads as 2. */
+    readonly flag_evaluations_mode?: FlagEvaluationsModeEnumApi
+    /** Whether this project's events table holds none of its new $feature_flag_called events, so they can only be read from the flag_evaluations table. */
+    readonly flag_calls_only_in_flag_evaluations?: boolean
+    /** Host the PostHog SDKs send events to, set as their `api_host` option. It is `https://us.i.posthog.com` on US Cloud, `https://eu.i.posthog.com` on EU Cloud, and the instance URL when self-hosted. */
+    readonly api_host?: string
     revenue_analytics_config?: TeamRevenueAnalyticsConfigApi
     marketing_analytics_config?: TeamMarketingAnalyticsConfigApi
     customer_analytics_config?: TeamCustomerAnalyticsConfigApi
     workflows_config?: TeamWorkflowsConfigApi
+    /** A list sent replaces the saved one. Omitted fields are kept. */
     feature_flag_policy_config?: TeamFeatureFlagPolicyConfigApi
     base_currency?: BaseCurrencyEnumApi
     /**
@@ -3528,10 +5057,48 @@ export interface PatchedProjectBackwardCompatApi {
     onboarding_tasks?: unknown
     /** @nullable */
     web_analytics_pre_aggregated_tables_enabled?: boolean | null
-    /** The team's events data retention window in months (plan-derived, synced from billing). When retention enforcement is active for the team, queries do not return events older than this many months. Read-only: this value follows your plan's data retention entitlement, so neither you nor PostHog support can change it unless your organization is on the enterprise plan. Background and discussion: https://github.com/PostHog/posthog/issues/17031 */
-    readonly event_retention_months?: number
-    /** Whether events data retention is currently enforced for this team (cohort/flag gated). Read-only: neither you nor PostHog support can turn enforcement off, and the retention window itself only changes with your plan. Background and discussion: https://github.com/PostHog/posthog/issues/17031 */
-    readonly events_retention_enforced?: boolean
+}
+
+/**
+ * The project as the app context serves it, which is where the frontend reads it on page load.
+ *
+ * projectLogic bootstraps `currentProject` from the app context and only calls the API when that
+ * is missing, so a field left out here is invisible to the app until something refetches.
+ */
+export interface ProjectApi {
+    readonly id: number
+    readonly organization_id: string
+    /**
+     * @minLength 1
+     * @maxLength 200
+     */
+    name?: string
+    /**
+     * ID of the uploaded image shown as this project's logo. Null when the project has no logo.
+     * @nullable
+     */
+    readonly logo_media_id: string | null
+    /**
+     * @maxLength 1000
+     * @nullable
+     */
+    product_description?: string | null
+    readonly created_at: string
+    /**
+     * Set to True when project deletion has been initiated. Blocks UI access to this project until the async task completes.
+     * @nullable
+     */
+    readonly is_pending_deletion: boolean | null
+    /**
+     * When the scheduled project deletion will run.
+     * @nullable
+     */
+    readonly deletion_scheduled_at: string | null
+    /**
+     * Labels applied to this project. Names are trimmed and lowercased, and sending this field replaces the project's existing tags.
+     * @items.maxLength 255
+     */
+    tags?: string[]
 }
 
 /**
@@ -3556,6 +5123,7 @@ export const RestrictionTypeEnumApi = {
  * * `session_recordings` - Session Recordings
  * * `errortracking` - Errortracking
  * * `clientwarnings` - Clientwarnings
+ * * `heatmaps` - Heatmaps
  * * `ai` - Ai
  */
 export type IngestionPipelineEnumApi = (typeof IngestionPipelineEnumApi)[keyof typeof IngestionPipelineEnumApi]
@@ -3565,6 +5133,7 @@ export const IngestionPipelineEnumApi = {
     SessionRecordings: 'session_recordings',
     Errortracking: 'errortracking',
     Clientwarnings: 'clientwarnings',
+    Heatmaps: 'heatmaps',
     Ai: 'ai',
 } as const
 
@@ -3587,6 +5156,192 @@ export interface EventIngestionRestrictionApi {
     event_uuids: string[]
     /** Ingestion pipelines the restriction applies to. Filters combine with AND; values within a filter combine with OR. */
     pipelines: IngestionPipelineEnumApi[]
+}
+
+export interface ServiceAccountApi {
+    /** Stable identifier of the service account. */
+    readonly id: string
+    /** Display name of the service account. */
+    readonly name: string
+    /** User identity used for permissions and object attribution. */
+    readonly user: UserBasicApi
+    /** Whether credentials can authenticate as this account. */
+    readonly is_active: boolean
+    /** When the service account was created. */
+    readonly created_at: string
+}
+
+export interface PaginatedServiceAccountListApi {
+    count: number
+    /** @nullable */
+    next?: string | null
+    /** @nullable */
+    previous?: string | null
+    results: ServiceAccountApi[]
+}
+
+export interface ServiceAccountWriteApi {
+    /**
+     * Display name of the service account.
+     * @maxLength 150
+     */
+    name: string
+}
+
+export interface PatchedServiceAccountWriteApi {
+    /**
+     * Display name of the service account.
+     * @maxLength 150
+     */
+    name?: string
+}
+
+export interface ServiceAccountAPIKeyApi {
+    /** Identifier of the API key. */
+    readonly id: string
+    /** Name given to the API key. */
+    readonly label: string
+    /**
+     * Masked hint identifying the key, never its secret.
+     * @nullable
+     */
+    readonly mask_value: string | null
+    /**
+     * What the key is used for.
+     * @nullable
+     */
+    readonly description: string | null
+    /**
+     * When the key was last rotated.
+     * @nullable
+     */
+    readonly last_rolled_at: string | null
+    /** API scopes granted to the key. */
+    readonly scopes: readonly string[]
+    /**
+     * Project IDs the key is restricted to. Empty or null means no project restriction.
+     * @nullable
+     */
+    readonly scoped_teams: readonly number[] | null
+    /**
+     * Organization IDs the key is restricted to. Empty or null means no organization restriction.
+     * @nullable
+     */
+    readonly scoped_organizations: readonly string[] | null
+    /** When the key was created. */
+    readonly created_at: string
+    /**
+     * When the key last authenticated a request.
+     * @nullable
+     */
+    readonly last_used_at: string | null
+    /**
+     * When the key expires. Null means it never expires.
+     * @nullable
+     */
+    readonly expires_at: string | null
+}
+
+export interface ServiceAccountAPIKeyCreateApi {
+    /**
+     * Name given to the API key.
+     * @maxLength 40
+     */
+    label: string
+    /**
+     * What the key is used for.
+     * @maxLength 1000
+     * @nullable
+     */
+    description?: string | null
+    /** API scopes granted to the key. Use '*' for all scopes. */
+    scopes: string[]
+    /** Project IDs to restrict the key to within this organization. Empty means all projects the account can access. */
+    scoped_teams?: number[]
+    /**
+     * When the key stops working. Null means the key never expires.
+     * @nullable
+     */
+    expires_at?: string | null
+}
+
+export interface ServiceAccountAPIKeyCreatedApi {
+    /** Identifier of the API key. */
+    readonly id: string
+    /** Name given to the API key. */
+    readonly label: string
+    /**
+     * Masked hint identifying the key, never its secret.
+     * @nullable
+     */
+    readonly mask_value: string | null
+    /**
+     * What the key is used for.
+     * @nullable
+     */
+    readonly description: string | null
+    /**
+     * When the key was last rotated.
+     * @nullable
+     */
+    readonly last_rolled_at: string | null
+    /** API scopes granted to the key. */
+    readonly scopes: readonly string[]
+    /**
+     * Project IDs the key is restricted to. Empty or null means no project restriction.
+     * @nullable
+     */
+    readonly scoped_teams: readonly number[] | null
+    /**
+     * Organization IDs the key is restricted to. Empty or null means no organization restriction.
+     * @nullable
+     */
+    readonly scoped_organizations: readonly string[] | null
+    /** When the key was created. */
+    readonly created_at: string
+    /**
+     * When the key last authenticated a request.
+     * @nullable
+     */
+    readonly last_used_at: string | null
+    /**
+     * When the key expires. Null means it never expires.
+     * @nullable
+     */
+    readonly expires_at: string | null
+    /** Secret key value, returned only when the key is created or rolled. */
+    readonly value: string
+}
+
+export interface PatchedServiceAccountAPIKeyWriteApi {
+    /**
+     * Name given to the API key.
+     * @maxLength 40
+     */
+    label?: string
+    /**
+     * What the key is used for.
+     * @maxLength 1000
+     * @nullable
+     */
+    description?: string | null
+    /** API scopes granted to the key. Use '*' for all scopes. */
+    scopes?: string[]
+    /** Project IDs to restrict the key to within this organization. Empty means all projects the account can access. */
+    scoped_teams?: number[]
+    /**
+     * When the key stops working. Null means the key never expires.
+     * @nullable
+     */
+    expires_at?: string | null
+}
+
+export interface PersonalAPIKeyRollApi {
+    /**
+     * When the rolled key stops working. Null means the key never expires. Omit it to keep the key's current expiry.
+     * @nullable
+     */
+    expires_at?: string | null
 }
 
 export interface SharePasswordApi {
@@ -3617,6 +5372,174 @@ export interface SharingConfigurationApi {
      * @nullable
      */
     readonly user_access_level: string | null
+    /** Whether the project has configured access controls for shared content or its underlying data. */
+    readonly has_relevant_access_controls: boolean
+}
+
+/**
+ * * `draft` - Draft
+ * * `pending` - Pending
+ * * `approved` - Approved
+ * * `in_progress` - In Progress
+ * * `queued` - Queued
+ * * `completed` - Completed
+ * * `failed` - Failed
+ */
+export type RequestStatusEnumApi = (typeof RequestStatusEnumApi)[keyof typeof RequestStatusEnumApi]
+
+export const RequestStatusEnumApi = {
+    Draft: 'draft',
+    Pending: 'pending',
+    Approved: 'approved',
+    InProgress: 'in_progress',
+    Queued: 'queued',
+    Completed: 'completed',
+    Failed: 'failed',
+} as const
+
+/**
+ * Submitted HogQL variable snapshot.
+ */
+export type DataDeletionRequestApiVariables = {
+    [key: string]: {
+        code_name: string
+        isNull?: boolean | null
+        value?: unknown
+        variableId: string
+    }
+}
+
+export interface DataDeletionRequestApi {
+    /** Deletion request identifier. */
+    readonly id: string
+    /** Current deletion workflow status.
+     *
+     * * `draft` - Draft
+     * * `pending` - Pending
+     * * `approved` - Approved
+     * * `in_progress` - In Progress
+     * * `queued` - Queued
+     * * `completed` - Completed
+     * * `failed` - Failed */
+    readonly status: RequestStatusEnumApi
+    /** Submitted HogQL query snapshot. */
+    readonly query: string
+    /** Submitted HogQL variable snapshot. */
+    readonly variables: DataDeletionRequestApiVariables
+    /**
+     * Client-generated idempotency identifier.
+     * @nullable
+     */
+    readonly submission_id: string | null
+    /**
+     * Identifier of the user who submitted the request.
+     * @nullable
+     */
+    readonly created_by_id: number | null
+    /**
+     * Whether the submitter was a PostHog staff user.
+     * @nullable
+     */
+    readonly created_by_staff: boolean | null
+    /** Time when the request was submitted. */
+    readonly created_at: string
+    /** Time when the request last changed. */
+    readonly updated_at: string
+    /**
+     * Time when the request was approved, if approved.
+     * @nullable
+     */
+    readonly approved_at: string | null
+    /**
+     * Time when selection statistics were calculated, if available.
+     * @nullable
+     */
+    readonly stats_calculated_at: string | null
+}
+
+export interface PaginatedDataDeletionRequestListApi {
+    count: number
+    /** @nullable */
+    next?: string | null
+    /** @nullable */
+    previous?: string | null
+    results: DataDeletionRequestApi[]
+}
+
+/**
+ * Variables referenced by the HogQL query.
+ */
+export type DataDeletionRequestCreateApiVariables = {
+    [key: string]: {
+        code_name: string
+        isNull?: boolean | null
+        value?: unknown
+        variableId: string
+    }
+}
+
+export interface DataDeletionRequestCreateApi {
+    /** HogQL query that selects one event UUID column. When some of the project's $feature_flag_called events are stored only in posthog.flag_evaluations, a query that reads events must also select uuid from posthog.flag_evaluations, for example with UNION ALL. */
+    query: string
+    /** Variables referenced by the HogQL query. */
+    variables?: DataDeletionRequestCreateApiVariables
+    /** Client-generated identifier that makes request submission idempotent. */
+    submission_id: string
+}
+
+export interface DataDeletionConflictApi {
+    /** Reason the deletion request could not be created in the current state. */
+    readonly detail: string
+}
+
+/**
+ * Variables referenced by the HogQL query.
+ */
+export type DataDeletionRequestInputApiVariables = {
+    [key: string]: {
+        code_name: string
+        isNull?: boolean | null
+        value?: unknown
+        variableId: string
+    }
+}
+
+export interface DataDeletionRequestInputApi {
+    /** HogQL query that selects one event UUID column. When some of the project's $feature_flag_called events are stored only in posthog.flag_evaluations, a query that reads events must also select uuid from posthog.flag_evaluations, for example with UNION ALL. */
+    query: string
+    /** Variables referenced by the HogQL query. */
+    variables?: DataDeletionRequestInputApiVariables
+}
+
+export interface DataDeletionPreviewApi {
+    /** Number of event UUIDs selected when the preview ran. */
+    readonly count: number
+}
+
+export interface EmojiSuggestionApi {
+    /** The suggested emoji character. */
+    emoji: string
+    /** The emoji's English name. */
+    label: string
+}
+
+export interface EmojiSearchResponseApi {
+    /** Related emojis, or an empty list. */
+    suggestions: EmojiSuggestionApi[]
+}
+
+export interface EventPropertyValueApi {
+    /** A value of the property, always as a string. Booleans come back as 'true' or 'false', and objects and lists as JSON. */
+    name: string
+    /** How many times the value occurs, when the lookup counts values. */
+    count?: number
+}
+
+export interface EventPropertyValuesResponseApi {
+    /** Values of the property that match the request. */
+    results: EventPropertyValueApi[]
+    /** True when these results come from a stale cache and a refresh runs in the background. */
+    refreshing: boolean
 }
 
 /**
@@ -3668,6 +5591,7 @@ export interface ExportedAssetApi {
      * * `application/x-ndjson` - application/x-ndjson */
     readonly export_format: ExportedAssetExportFormatEnumApi
     readonly created_at: string
+    /** Whether the export finished and its content is ready to download. Create can return before the export finishes; poll the asset until has_content is true or exception is set. */
     readonly has_content: boolean
     export_context?: unknown
     readonly filename: string
@@ -3737,6 +5661,7 @@ export interface ExportedAssetCreateApi {
      * * `application/json` - application/json */
     export_format: ExportedAssetCreateExportFormatEnumApi
     readonly created_at: string
+    /** Whether the export finished and its content is ready to download. Create can return before the export finishes; poll the asset until has_content is true or exception is set. */
     readonly has_content: boolean
     export_context?: unknown
     readonly filename: string
@@ -3816,6 +5741,55 @@ export interface PatchedFileSystemApi {
     readonly user_access_level?: string | null
 }
 
+export interface FileSystemMoveRequestApi {
+    /** Full new path for the entry, including its own name as the last segment, such as 'Experiments/Q4/Weekly signups'. Missing parent folders are created. Escape a '/' inside a name as '\/'. */
+    new_path: string
+    /** Set to true to rename a folder without merging. When another folder already has the new path, the move returns 409 with the code 'folder_exists' and changes nothing. By default, the moved folder merges into the folder at the new path. */
+    reject_merge?: boolean
+}
+
+export interface FileSystemHomeFolderApi {
+    /**
+     * The user's home folder ID, or null if deleted.
+     * @nullable
+     */
+    readonly id: string | null
+    /**
+     * The current path of the user's home folder.
+     * @nullable
+     */
+    readonly path: string | null
+}
+
+export interface FileSystemRankedSearchItemApi {
+    /** The matching file system entry. */
+    entry: FileSystemApi
+    /** Sort key of the match. Lower sorts first. Compare element by element with other results. */
+    rank: number[]
+}
+
+export interface FileSystemRankedSearchTypeCountApi {
+    /** File system type, for example insight or dashboard. */
+    type: string
+    /** Number of matches of this type. */
+    count: number
+}
+
+export interface FileSystemRankedSearchResponseApi {
+    /** Matches, best first. */
+    results: FileSystemRankedSearchItemApi[]
+    /** True when every result contains every search word. False when no entry matched every word and the results match only some words. */
+    matched_all_words: boolean
+    /** Search words that the best result matched. Use it to tell the user which words were dropped when matched_all_words is false. */
+    matched_words: string[]
+    /** Number of matches for each type, largest first. */
+    type_counts: FileSystemRankedSearchTypeCountApi[]
+    /** True when no entry matched the words as typed, so every result is a close spelling. */
+    matched_with_typos: boolean
+    /** True when the search stopped at its candidate limit, so type_counts are lower bounds. */
+    counts_capped: boolean
+}
+
 export interface FileSystemShortcutApi {
     readonly id: string
     /** Display path of the shortcut in the sidebar. */
@@ -3827,7 +5801,7 @@ export interface FileSystemShortcutApi {
     type?: string
     /**
      * Reference to the linked item, scoped to its type. Null for href-only shortcuts.
-     * @maxLength 100
+     * @maxLength 4000
      * @nullable
      */
     ref?: string | null
@@ -3870,7 +5844,7 @@ export interface PatchedFileSystemShortcutApi {
     type?: string
     /**
      * Reference to the linked item, scoped to its type. Null for href-only shortcuts.
-     * @maxLength 100
+     * @maxLength 4000
      * @nullable
      */
     ref?: string | null
@@ -3891,6 +5865,40 @@ export interface PatchedFileSystemShortcutApi {
      * @nullable
      */
     readonly user_access_level?: string | null
+}
+
+export interface FileSystemShortcutBulkItemApi {
+    /** Display path of the shortcut in the sidebar. */
+    path: string
+    /**
+     * Type of the linked item (e.g. 'folder', 'insight'), or blank.
+     * @maxLength 100
+     */
+    type?: string
+    /**
+     * Reference to the linked item, scoped to its type. Null for href-only shortcuts.
+     * @maxLength 4000
+     * @nullable
+     */
+    ref?: string | null
+    /**
+     * Destination URL the shortcut opens. Null when the shortcut points at an item by ref.
+     * @nullable
+     */
+    href?: string | null
+}
+
+export interface FileSystemShortcutBulkUpdateApi {
+    /**
+     * Shortcuts to create, appended to the end of the current order in the given sequence. An item identical to a shortcut the user already has is skipped.
+     * @maxItems 500
+     */
+    add?: FileSystemShortcutBulkItemApi[]
+    /**
+     * IDs of the current user's shortcuts to delete.
+     * @maxItems 500
+     */
+    remove_ids?: string[]
 }
 
 export interface FileSystemShortcutReorderApi {
@@ -3944,6 +5952,11 @@ export interface ProjectSecretAPIKeyApi {
     readonly last_rolled_at: string | null
     /** Project-wide API scopes granted to this key. Project secret API keys do not honor object-level access controls, so a scope can access resources of that type even when per-resource RBAC would hide them from an individual user. */
     scopes: string[]
+    /**
+     * Value the AI gateway stamps as $ai_credential on generations made with this key, so gateway spend can be grouped by key. Derived from the key's hash, so it changes when the key is rolled.
+     * @nullable
+     */
+    readonly ai_credential: string | null
 }
 
 export interface PaginatedProjectSecretAPIKeyListApi {
@@ -3970,6 +5983,11 @@ export interface PatchedProjectSecretAPIKeyApi {
     readonly last_rolled_at?: string | null
     /** Project-wide API scopes granted to this key. Project secret API keys do not honor object-level access controls, so a scope can access resources of that type even when per-resource RBAC would hide them from an individual user. */
     scopes?: string[]
+    /**
+     * Value the AI gateway stamps as $ai_credential on generations made with this key, so gateway spend can be grouped by key. Derived from the key's hash, so it changes when the key is rolled.
+     * @nullable
+     */
+    readonly ai_credential?: string | null
 }
 
 /**
@@ -3989,6 +6007,35 @@ export const PropertyTypeEnumApi = {
     Duration: 'Duration',
 } as const
 
+export type PropertyDefinitionTypeNameEnumApi =
+    (typeof PropertyDefinitionTypeNameEnumApi)[keyof typeof PropertyDefinitionTypeNameEnumApi]
+
+export const PropertyDefinitionTypeNameEnumApi = {
+    Event: 'event',
+    Person: 'person',
+    Group: 'group',
+    Session: 'session',
+} as const
+
+export interface QueryUsageDayApi {
+    /** Day in the project's timezone. */
+    date: string
+    /** Query executions on this day. */
+    count: number
+}
+
+export interface QueryUsageApi {
+    /** Query executions that referenced this definition in the last 30 days, including cached insight views. The window starts at midnight 29 days ago in the project's timezone and includes today. */
+    total: number
+    /**
+     * Query executions in the 30 days before that window, up to the same time of day as now. Null on list responses, and when usage tracking did not cover that whole period.
+     * @nullable
+     */
+    previous_total: number | null
+    /** Query executions per day for the last 30 days, oldest first. The last day is today and is still in progress. */
+    daily: QueryUsageDayApi[]
+}
+
 /**
  * Serializer mixin that handles tags for objects.
  */
@@ -3999,7 +6046,8 @@ export interface EnterprisePropertyDefinitionApi {
     description?: string | null
     tags?: unknown[]
     readonly is_numerical: boolean
-    readonly updated_at: string
+    /** @nullable */
+    readonly updated_at: string | null
     readonly updated_by: UserBasicApi
     /** @nullable */
     readonly is_seen_on_filtered_events: boolean | null
@@ -4012,6 +6060,20 @@ export interface EnterprisePropertyDefinitionApi {
     hidden?: boolean | null
     /** Provenance for a person property populated from a data warehouse source (source/table/column/last synced), or null. Read-only. */
     readonly warehouse_origin: unknown
+    /** Kind of property: an event, person, group or session property. */
+    readonly type: PropertyDefinitionTypeNameEnumApi
+    /**
+     * Group type index of a group property, null for every other type.
+     * @nullable
+     */
+    readonly group_type_index: number | null
+    /** How often queries used this definition in the last 30 days. Only computed when the request passes `include=query_usage`, and null when it doesn't or when the counts could not be loaded in time. */
+    readonly query_usage: QueryUsageApi | null
+    /**
+     * Up to three values recently seen for this event property, in sort order. Only computed on the list when the request passes `include=example_values`. Null when it doesn't, for other property types, for hidden or restricted properties, for users without access to query results, and when the values could not be loaded in time.
+     * @nullable
+     */
+    readonly example_values: readonly string[] | null
 }
 
 export interface PaginatedEnterprisePropertyDefinitionListApi {
@@ -4033,7 +6095,8 @@ export interface PatchedEnterprisePropertyDefinitionApi {
     description?: string | null
     tags?: unknown[]
     readonly is_numerical?: boolean
-    readonly updated_at?: string
+    /** @nullable */
+    readonly updated_at?: string | null
     readonly updated_by?: UserBasicApi
     /** @nullable */
     readonly is_seen_on_filtered_events?: boolean | null
@@ -4046,6 +6109,20 @@ export interface PatchedEnterprisePropertyDefinitionApi {
     hidden?: boolean | null
     /** Provenance for a person property populated from a data warehouse source (source/table/column/last synced), or null. Read-only. */
     readonly warehouse_origin?: unknown
+    /** Kind of property: an event, person, group or session property. */
+    readonly type?: PropertyDefinitionTypeNameEnumApi
+    /**
+     * Group type index of a group property, null for every other type.
+     * @nullable
+     */
+    readonly group_type_index?: number | null
+    /** How often queries used this definition in the last 30 days. Only computed when the request passes `include=query_usage`, and null when it doesn't or when the counts could not be loaded in time. */
+    readonly query_usage?: QueryUsageApi | null
+    /**
+     * Up to three values recently seen for this event property, in sort order. Only computed on the list when the request passes `include=example_values`. Null when it doesn't, for other property types, for hidden or restricted properties, for users without access to query results, and when the values could not be loaded in time.
+     * @nullable
+     */
+    readonly example_values?: readonly string[] | null
 }
 
 /**
@@ -4073,7 +6150,11 @@ export interface BulkUpdateTagsRequestApi {
      * * `remove` - remove
      * * `set` - set */
     action: BulkUpdateTagsActionEnumApi
-    /** Tag names to add, remove, or set. */
+    /**
+     * Tag names to add, remove, or set (up to 100 per request, 255 characters each).
+     * @maxItems 100
+     * @items.maxLength 255
+     */
     tags: string[]
 }
 
@@ -4092,6 +6173,249 @@ export interface BulkUpdateTagsResponseApi {
     skipped: BulkUpdateTagsErrorApi[]
 }
 
+export interface PropertyUsageEntryApi {
+    /** Property definition type the name belongs to.
+     *
+     * * `event` - Event
+     * * `person` - Person
+     * * `group` - Group
+     * * `session` - Session */
+    type?: PropertyDefinitionTypeNameEnumApi
+    /**
+     * Property name, for example `$current_url`.
+     * @maxLength 400
+     */
+    name: string
+    /**
+     * Group type index of a group property. Required when `type` is `group`, otherwise omit it.
+     * @minimum 0
+     * @maximum 4
+     * @nullable
+     */
+    group_type_index?: number | null
+}
+
+export interface PropertyUsageMetricsRequestApi {
+    /** Properties to fetch 30-day query usage for, at most 100 per request. */
+    properties: PropertyUsageEntryApi[]
+}
+
+export interface PropertyUsageMetricsItemApi {
+    /** Property definition type the name belongs to.
+     *
+     * * `event` - Event
+     * * `person` - Person
+     * * `group` - Group
+     * * `session` - Session */
+    type: PropertyDefinitionTypeNameEnumApi
+    /** Property name. */
+    name: string
+    /**
+     * Group type index of a group property, null for other types.
+     * @nullable
+     */
+    group_type_index: number | null
+    /** Number of query executions in the last 30 days that referenced this property, including cached insight views. */
+    query_usage_30_day: number
+}
+
+export interface PropertyUsageMetricsResponseApi {
+    /** One entry per requested property, in request order. */
+    results: PropertyUsageMetricsItemApi[]
+}
+
+export interface TagDefinitionApi {
+    /** Unique identifier of this project's tag. */
+    readonly id: string
+    /** Normalized tag name. */
+    readonly name: string
+    /** Persisted assignments, including soft-deleted items. */
+    readonly usage_count: number
+}
+
+export interface PaginatedTagDefinitionListApi {
+    count: number
+    /** @nullable */
+    next?: string | null
+    /** @nullable */
+    previous?: string | null
+    results: TagDefinitionApi[]
+}
+
+export interface TagManagementErrorApi {
+    /** Error category. */
+    type: string
+    /** Stable error code. */
+    code: string
+    /** Error message. */
+    detail: string
+    /**
+     * Invalid field, if applicable.
+     * @nullable
+     */
+    attr: string | null
+}
+
+export interface RenameTagRequestApi {
+    /**
+     * New tag name. Existing names must be merged instead.
+     * @maxLength 255
+     */
+    name: string
+}
+
+export interface TagMergeRequestApi {
+    /** Existing destination tag in the same project. */
+    target_id: string
+}
+
+export interface TagMergeResultApi {
+    /** Assignments moved to the destination by this merge. */
+    moved_count: number
+    /** Overlapping assignments deduplicated by this merge. */
+    overlap_count: number
+    /** Destination assignments after the completed merge. */
+    usage_count: number
+    /** The surviving destination tag. */
+    tag: TagDefinitionApi
+}
+
+export interface TagMergePreviewApi {
+    /** Assignments currently using the source tag. */
+    source_count: number
+    /** Assignments currently using the destination tag. */
+    target_count: number
+    /** Items currently using both tags. */
+    overlap_count: number
+    /** Destination assignments after deduplicating the current snapshot. */
+    result_count: number
+    /** The destination tag. */
+    tag: TagDefinitionApi
+}
+
+export interface SearchIntentRequestApi {
+    /**
+     * What the person typed into the filter picker search box.
+     * @maxLength 200
+     */
+    query: string
+    /**
+     * The picker tab that is open, as a taxonomic group type such as event_properties.
+     * @maxLength 100
+     */
+    active_group_type: string
+    /**
+     * The taxonomic group types the picker shows. The answer is always one of these, or null.
+     * @maxItems 64
+     * @items.maxLength 100
+     */
+    available_group_types: string[]
+    /**
+     * The id of the scene the picker is open in, such as Insight or Replay.
+     * @nullable
+     * @pattern ^[A-Za-z0-9_-]{1,64}$
+     */
+    scene?: string | null
+}
+
+/**
+ * * `rule` - Matched a value pattern
+ * * `model` - Asked the decision model
+ * * `skipped` - Not classified
+ */
+export type SearchIntentSourceEnumApi = (typeof SearchIntentSourceEnumApi)[keyof typeof SearchIntentSourceEnumApi]
+
+export const SearchIntentSourceEnumApi = {
+    Rule: 'rule',
+    Model: 'model',
+    Skipped: 'skipped',
+} as const
+
+export interface SearchIntentResponseApi {
+    /**
+     * The taxonomic group type the search most likely belongs to, or null if it was not classified.
+     * @nullable
+     */
+    group_type: string | null
+    /** How far the chosen group stands out from the rest, from 0 (a coin flip) to 1. */
+    confidence: number
+    /** Whether the confidence is high enough to act on, for example to suggest a different tab. */
+    is_confident: boolean
+    /** Whether the picker should suggest switching from the open tab to group_type. */
+    suggests_switch: boolean
+    /** How the answer was found: a value pattern, the decision model, or not at all.
+     *
+     * * `rule` - Matched a value pattern
+     * * `model` - Asked the decision model
+     * * `skipped` - Not classified */
+    method: SearchIntentSourceEnumApi
+    /**
+     * The version of the managed search intent prompt the model read. Null for a value pattern, a skipped search, or the bundled fallback prompt.
+     * @nullable
+     */
+    prompt_version: number | null
+    /**
+     * The search as the decision model read it, with emails, URLs, paths, ids and tokens replaced by placeholders such as <url>. Null when the model did not answer.
+     * @nullable
+     */
+    model_query: string | null
+}
+
+/**
+ * * `offer` - offer
+ * * `answer` - answer
+ */
+export type TerminalNetplayDescriptionTypeEnumApi =
+    (typeof TerminalNetplayDescriptionTypeEnumApi)[keyof typeof TerminalNetplayDescriptionTypeEnumApi]
+
+export const TerminalNetplayDescriptionTypeEnumApi = {
+    Offer: 'offer',
+    Answer: 'answer',
+} as const
+
+export interface TerminalNetplayDescriptionApi {
+    /** WebRTC session description type.
+     *
+     * * `offer` - offer
+     * * `answer` - answer */
+    type: TerminalNetplayDescriptionTypeEnumApi
+    /**
+     * WebRTC session description with ICE candidates.
+     * @maxLength 16384
+     */
+    sdp: string
+}
+
+export interface TerminalNetplayReceivedSignalApi {
+    /** Peer that sent the description. */
+    sender: string
+    description: TerminalNetplayDescriptionApi
+}
+
+export interface TerminalNetplayMailboxApi {
+    /** Descriptions received since the last read. */
+    signals: TerminalNetplayReceivedSignalApi[]
+}
+
+export interface TerminalNetplaySignalApi {
+    /**
+     * Room code shown by the game host.
+     * @pattern ^[A-Z0-9]{4,12}$
+     */
+    room: string
+    /**
+     * Peer that sent the description.
+     * @pattern ^[a-z0-9]{1,32}$
+     */
+    sender: string
+    /**
+     * Peer that receives the description.
+     * @pattern ^[a-z0-9]{1,32}$
+     */
+    recipient: string
+    description: TerminalNetplayDescriptionApi
+}
+
 export interface UploadedMediaApi {
     readonly id: string
     /** The file's original name. */
@@ -4102,6 +6426,16 @@ export interface UploadedMediaApi {
     readonly content_type: string | null
     /** @nullable */
     readonly size_bytes: number | null
+    /**
+     * Width in pixels. Null for images uploaded before it was recorded.
+     * @nullable
+     */
+    readonly width: number | null
+    /**
+     * Height in pixels. Null for images uploaded before it was recorded.
+     * @nullable
+     */
+    readonly height: number | null
     /** Permanent, public URL of the image. For emails, put this in an image block's values.src.url. */
     readonly url: string
     readonly created_at: string
@@ -4116,6 +6450,19 @@ export interface PaginatedUploadedMediaListApi {
     results: UploadedMediaApi[]
 }
 
+export interface UploadedMediaCreatedApi {
+    /** Id of the uploaded image. */
+    readonly id: string
+    /** Permanent, public URL of the image. For emails, put this in an image block's values.src.url. */
+    readonly image_location: string
+    /** The file's original name. */
+    readonly name: string
+    /** Width in pixels. */
+    readonly width: number
+    /** Height in pixels. */
+    readonly height: number
+}
+
 export interface UploadedMediaStartUploadApi {
     /**
      * The file's display name, e.g. 'logo.png'.
@@ -4123,7 +6470,7 @@ export interface UploadedMediaStartUploadApi {
      */
     name: string
     /**
-     * Library to add this image to once uploaded, e.g. 'email'.
+     * Library to add this image to once uploaded, e.g. 'email'. Use 'conversations' for a support ticket reply image. No library lists those.
      * @maxLength 100
      */
     purpose: string
@@ -4145,24 +6492,386 @@ export interface UploadedMediaUploadStartedApi {
     readonly expires_in: number
 }
 
+/**
+ * * `github_actions` - GitHub Actions
+ * * `gitlab` - GitLab
+ * * `depot_ci` - Depot CI
+ */
+export type WorkloadProviderKeyEnumApi = (typeof WorkloadProviderKeyEnumApi)[keyof typeof WorkloadProviderKeyEnumApi]
+
+export const WorkloadProviderKeyEnumApi = {
+    GithubActions: 'github_actions',
+    Gitlab: 'gitlab',
+    DepotCi: 'depot_ci',
+} as const
+
+/**
+ * The label of each condition claim the provider allows, keyed by claim name.
+ */
+export type WorkloadClaimLabelsApiConditions = { [key: string]: string }
+
+export interface WorkloadClaimLabelsApi {
+    /** What the provider calls the subject, for example Repository ID. */
+    subject: string
+    /** What the provider calls the subject name, for example Repository. */
+    subject_name: string
+    /** The label of each condition claim the provider allows, keyed by claim name. */
+    conditions: WorkloadClaimLabelsApiConditions
+}
+
+/**
+ * Claims the token must carry, as claim name to exact value, for example a branch or an environment. Only the provider's condition claims are allowed. An empty value removes the condition.
+ */
+export type WorkloadTrustPolicyApiConditions = { [key: string]: string }
+
+export interface WorkloadTrustPolicyApi {
+    readonly id: string
+    /**
+     * A name that says what the policy is for.
+     * @maxLength 200
+     */
+    name: string
+    /**
+     * The OIDC issuer of the workload provider, from the list of supported providers.
+     * @maxLength 255
+     */
+    issuer: string
+    /** The key of the workload provider the issuer belongs to. PostHog sets it from the issuer.
+     *
+     * * `github_actions` - GitHub Actions
+     * * `gitlab` - GitLab
+     * * `depot_ci` - Depot CI */
+    readonly provider: WorkloadProviderKeyEnumApi
+    /**
+     * The workload's human-readable name, from the provider's subject name claim, for example a repository's full name. Matched exactly.
+     * @maxLength 255
+     */
+    subject_name: string
+    /**
+     * The workload's immutable ID, from the provider's subject claim, for example a repository ID. Matched exactly together with the name, so a deleted and re-created workload with the same name does not match.
+     * @maxLength 255
+     */
+    subject: string
+    /** Claims the token must carry, as claim name to exact value, for example a branch or an environment. Only the provider's condition claims are allowed. An empty value removes the condition. */
+    conditions?: WorkloadTrustPolicyApiConditions
+    /** How the provider names the subject, the subject name and each condition claim, for display. */
+    readonly claim_labels: WorkloadClaimLabelsApi
+    /**
+     * The scopes every token minted under this policy carries. Scopes that manage credentials or access are refused.
+     * @items.maxLength 100
+     */
+    scopes: string[]
+    /** Whether the policy can mint tokens. Disabling it cuts off its tokens. */
+    enabled?: boolean
+    readonly created_by: UserBasicApi | null
+    readonly created_at: string
+    readonly updated_at: string
+}
+
+export interface PaginatedWorkloadTrustPolicyListApi {
+    count: number
+    /** @nullable */
+    next?: string | null
+    /** @nullable */
+    previous?: string | null
+    results: WorkloadTrustPolicyApi[]
+}
+
+/**
+ * Claims the token must carry, as claim name to exact value, for example a branch or an environment. Only the provider's condition claims are allowed. An empty value removes the condition.
+ */
+export type PatchedWorkloadTrustPolicyApiConditions = { [key: string]: string }
+
+export interface PatchedWorkloadTrustPolicyApi {
+    readonly id?: string
+    /**
+     * A name that says what the policy is for.
+     * @maxLength 200
+     */
+    name?: string
+    /**
+     * The OIDC issuer of the workload provider, from the list of supported providers.
+     * @maxLength 255
+     */
+    issuer?: string
+    /** The key of the workload provider the issuer belongs to. PostHog sets it from the issuer.
+     *
+     * * `github_actions` - GitHub Actions
+     * * `gitlab` - GitLab
+     * * `depot_ci` - Depot CI */
+    readonly provider?: WorkloadProviderKeyEnumApi
+    /**
+     * The workload's human-readable name, from the provider's subject name claim, for example a repository's full name. Matched exactly.
+     * @maxLength 255
+     */
+    subject_name?: string
+    /**
+     * The workload's immutable ID, from the provider's subject claim, for example a repository ID. Matched exactly together with the name, so a deleted and re-created workload with the same name does not match.
+     * @maxLength 255
+     */
+    subject?: string
+    /** Claims the token must carry, as claim name to exact value, for example a branch or an environment. Only the provider's condition claims are allowed. An empty value removes the condition. */
+    conditions?: PatchedWorkloadTrustPolicyApiConditions
+    /** How the provider names the subject, the subject name and each condition claim, for display. */
+    readonly claim_labels?: WorkloadClaimLabelsApi
+    /**
+     * The scopes every token minted under this policy carries. Scopes that manage credentials or access are refused.
+     * @items.maxLength 100
+     */
+    scopes?: string[]
+    /** Whether the policy can mint tokens. Disabling it cuts off its tokens. */
+    enabled?: boolean
+    readonly created_by?: UserBasicApi | null
+    readonly created_at?: string
+    readonly updated_at?: string
+}
+
+/**
+ * What each grantable risky scope lets a token do, keyed by scope. Show it so people add the scope with care.
+ */
+export type WorkloadProvidersResponseApiRiskyScopes = { [key: string]: string }
+
+export interface WorkloadClaimApi {
+    /** The claim's name in the provider's OIDC token. */
+    name: string
+    /** What to call the claim in the UI. */
+    label: string
+    /** A hint that says where to find the claim's value. */
+    help_text: string
+    /** An example value to show in an empty field. */
+    placeholder: string
+}
+
+/**
+ * Claim name to value. {value} stands for what the person types into the preset's field.
+ */
+export type ConditionPresetApiConditions = { [key: string]: string }
+
+export interface ConditionPresetApi {
+    /** Stable identifier of the preset within its provider. */
+    key: string
+    /** What the UI calls the preset, like Pushes to a branch. */
+    label: string
+    /** What runs the preset matches. */
+    help_text: string
+    /** Claim name to value. {value} stands for what the person types into the preset's field. */
+    readonly conditions: ConditionPresetApiConditions
+    /** Whether the preset has a field to type a value into. */
+    takes_value: boolean
+    /** An example value for the preset's field. */
+    placeholder: string
+    /** The value the preset's field starts with. */
+    default_value: string
+}
+
+export interface ConditionCompanionsApi {
+    /** Condition claims a policy may set only with a companion. */
+    claims: string[]
+    /** Claims of which a policy must set at least one beside them. */
+    companions: string[]
+    /** Why the claims need a companion, to show the person. */
+    reason: string
+}
+
+/**
+ * Condition values a policy must have for resolve_subject to find its subject. Empty when any policy works.
+ */
+export type WorkloadProviderApiSubjectLookupConditions = { [key: string]: string }
+
+export interface WorkloadProviderApi {
+    /** Stable identifier of the provider.
+     *
+     * * `github_actions` - GitHub Actions
+     * * `gitlab` - GitLab
+     * * `depot_ci` - Depot CI */
+    key: WorkloadProviderKeyEnumApi
+    /** Display name of the provider. */
+    name: string
+    /** OIDC issuer a policy for this provider uses. */
+    issuer: string
+    /** Where to read how to set the provider up. */
+    docs_url: string
+    /** The claim that carries the workload's immutable ID. */
+    subject_claim: WorkloadClaimApi
+    /** The claim that carries the workload's readable name. */
+    subject_name_claim: WorkloadClaimApi
+    /** The claims a policy can require an exact value for, in display order. */
+    condition_claims: WorkloadClaimApi[]
+    /** Condition claims every policy for this provider must set. */
+    required_condition_claims: string[]
+    /** Condition claims that name the account and match every run, so they never limit which runs get a token. */
+    account_condition_claims: string[]
+    /** Common choices of conditions to offer before the raw claims, in display order. */
+    condition_presets: ConditionPresetApi[]
+    /** Rules for condition claims that a policy may set only together with another claim. */
+    condition_companions: ConditionCompanionsApi[]
+    /** Keys of the presets that set a condition claim every policy must set. */
+    required_presets: string[]
+    /** Keys of the presets a new policy starts with, in display order. */
+    default_presets: string[]
+    /** Whether PostHog can look up the subject from its name with resolve_subject. */
+    readonly can_resolve_subject: boolean
+    /** Condition values a policy must have for resolve_subject to find its subject. Empty when any policy works. */
+    readonly subject_lookup_conditions: WorkloadProviderApiSubjectLookupConditions
+    /** The CI config a job needs to get a token for PostHog, empty when the provider has none. */
+    readonly setup_snippet: string
+}
+
+export interface WorkloadJobSettingsApi {
+    /** The PostHog address a job sends its token to, which is its audience. */
+    host: string
+    /** The project a job's token works in. */
+    project_id: number
+    /** Whether hog reads the host from posthog.json. It does only for PostHog Cloud, so other hosts need HOG_HOST. */
+    host_in_posthog_json: boolean
+}
+
+export interface WorkloadProvidersResponseApi {
+    /** Providers a policy can trust. */
+    supported: WorkloadProviderApi[]
+    /** Where a job's host and project come from: posthog.json first, or HOG_HOST and HOG_PROJECT_ID. */
+    job_settings: WorkloadJobSettingsApi
+    /** Every scope a policy's ceiling may hold. */
+    grantable_scopes: string[]
+    /** What each grantable risky scope lets a token do, keyed by scope. Show it so people add the scope with care. */
+    risky_scopes: WorkloadProvidersResponseApiRiskyScopes
+}
+
+export type WorkloadTrustPolicyRequestStatusEnumApi =
+    (typeof WorkloadTrustPolicyRequestStatusEnumApi)[keyof typeof WorkloadTrustPolicyRequestStatusEnumApi]
+
+export const WorkloadTrustPolicyRequestStatusEnumApi = {
+    Pending: 'pending',
+    Approved: 'approved',
+    Rejected: 'rejected',
+    Expired: 'expired',
+} as const
+
+/**
+ * Claims the token must carry, as claim name to exact value, for example a branch or an environment. Only the provider's condition claims are allowed. An empty value removes the condition.
+ */
+export type WorkloadTrustPolicyRequestApiConditions = { [key: string]: string }
+
+/**
+ * What each risky scope in the request lets a token do, keyed by scope. Show it before approving.
+ */
+export type WorkloadTrustPolicyRequestApiRiskyScopes = { [key: string]: string }
+
+export interface WorkloadTrustPolicyRequestApi {
+    readonly id: string
+    /**
+     * The name the policy gets once approved.
+     * @maxLength 200
+     */
+    name: string
+    /**
+     * The OIDC issuer of the workload provider, from the list of supported providers.
+     * @maxLength 255
+     */
+    issuer: string
+    /** The key of the workload provider the issuer belongs to. PostHog sets it from the issuer.
+     *
+     * * `github_actions` - GitHub Actions
+     * * `gitlab` - GitLab
+     * * `depot_ci` - Depot CI */
+    readonly provider: WorkloadProviderKeyEnumApi
+    /**
+     * The display name of the workload provider, or null.
+     * @nullable
+     */
+    readonly provider_name: string | null
+    /**
+     * The workload's human-readable name, from the provider's subject name claim, for example a repository's full name. Matched exactly.
+     * @maxLength 255
+     */
+    subject_name: string
+    /**
+     * The workload's immutable ID, from the provider's subject claim, for example a repository ID. Matched exactly together with the name, so a deleted and re-created workload with the same name does not match.
+     * @maxLength 255
+     */
+    subject: string
+    /** Claims the token must carry, as claim name to exact value, for example a branch or an environment. Only the provider's condition claims are allowed. An empty value removes the condition. */
+    conditions?: WorkloadTrustPolicyRequestApiConditions
+    /** How the provider names the subject, the subject name and each condition claim, for display. */
+    readonly claim_labels: WorkloadClaimLabelsApi
+    /**
+     * The scopes the policy's tokens would carry.
+     * @items.maxLength 100
+     */
+    scopes: string[]
+    /** What each risky scope in the request lets a token do, keyed by scope. Show it before approving. */
+    readonly risky_scopes: WorkloadTrustPolicyRequestApiRiskyScopes
+    /** Where the request stands. A request expires after 24 hours. */
+    readonly status: WorkloadTrustPolicyRequestStatusEnumApi
+    /** The link to send to an admin to approve the request. */
+    readonly approval_url: string
+    /** Whether the current user's role lets them approve the request, in the browser. */
+    readonly can_approve: boolean
+    /** Names of the organization admins and owners who can approve, when the current user cannot. */
+    readonly approvers: readonly string[]
+    readonly requested_by: UserBasicApi | null
+    /**
+     * The name of the OAuth app the request came through, or null for other credentials.
+     * @nullable
+     */
+    readonly requested_via: string | null
+    /**
+     * Whether PostHog verified the OAuth app the request came through, or null for other credentials.
+     * @nullable
+     */
+    readonly requested_via_verified: boolean | null
+    /** When the request was made. */
+    readonly created_at: string
+    /** When a pending request stops being approvable. */
+    readonly expires_at: string
+    readonly resolved_by: UserBasicApi | null
+    /**
+     * When an admin approved or rejected the request.
+     * @nullable
+     */
+    readonly resolved_at: string | null
+    /**
+     * The policy created on approval.
+     * @nullable
+     */
+    readonly policy_id: string | null
+}
+
+export interface PaginatedWorkloadTrustPolicyRequestListApi {
+    count: number
+    /** @nullable */
+    next?: string | null
+    /** @nullable */
+    previous?: string | null
+    results: WorkloadTrustPolicyRequestApi[]
+}
+
+export interface ResolvedWorkloadSubjectApi {
+    /** The workload's immutable ID, for the policy's subject. */
+    subject: string
+    /** The provider's exact spelling of the name, which the token carries, for the policy's subject name. */
+    subject_name: string
+    /** Where PostHog found the workload, to show the user. */
+    found_via: string
+}
+
 export interface LeakedKeyReportApi {
     /**
-     * The leaked PostHog personal API key, project secret API key, or OAuth access/refresh token to revoke.
+     * The leaked PostHog personal API key, project secret API key, legacy feature flags secure API key, or OAuth access/refresh token to revoke.
      * @maxLength 200
      */
     token: string
 }
 
 /**
- * * `personal_api_key` - personal_api_key
- * * `project_secret_api_key` - project_secret_api_key
- * * `oauth_access_token` - oauth_access_token
- * * `oauth_refresh_token` - oauth_refresh_token
+ * * `personal_api_key` - Personal API key
+ * * `project_secret_api_key` - Project secret API key
+ * * `oauth_access_token` - OAuth access token
+ * * `oauth_refresh_token` - OAuth refresh token
  */
-export type LeakedKeyReportResponseTypeEnumApi =
-    (typeof LeakedKeyReportResponseTypeEnumApi)[keyof typeof LeakedKeyReportResponseTypeEnumApi]
+export type LeakedKeyTypeEnumApi = (typeof LeakedKeyTypeEnumApi)[keyof typeof LeakedKeyTypeEnumApi]
 
-export const LeakedKeyReportResponseTypeEnumApi = {
+export const LeakedKeyTypeEnumApi = {
     PersonalApiKey: 'personal_api_key',
     ProjectSecretApiKey: 'project_secret_api_key',
     OauthAccessToken: 'oauth_access_token',
@@ -4172,13 +6881,28 @@ export const LeakedKeyReportResponseTypeEnumApi = {
 export interface LeakedKeyReportResponseApi {
     /** Whether a matching PostHog key or token was found and revoked. */
     found: boolean
-    /** The type of key that was found and revoked, or null if no match was found.
+    /** The type of key that was found and revoked, or null if no match was found. A legacy feature flags secure API key matches as project_secret_api_key through its migrated row (#63111).
      *
-     * * `personal_api_key` - personal_api_key
-     * * `project_secret_api_key` - project_secret_api_key
-     * * `oauth_access_token` - oauth_access_token
-     * * `oauth_refresh_token` - oauth_refresh_token */
-    type: LeakedKeyReportResponseTypeEnumApi | null
+     * * `personal_api_key` - Personal API key
+     * * `project_secret_api_key` - Project secret API key
+     * * `oauth_access_token` - OAuth access token
+     * * `oauth_refresh_token` - OAuth refresh token */
+    type: LeakedKeyTypeEnumApi | null
+}
+
+/**
+ * Whether the current organization has each toolbar plan entitlement, keyed by feature name.
+ */
+export type ToolbarEntitlementsApiEntitlements = { [key: string]: boolean }
+
+export interface ToolbarEntitlementsApi {
+    /** Whether the current organization has each toolbar plan entitlement, keyed by feature name. */
+    entitlements: ToolbarEntitlementsApiEntitlements
+}
+
+export interface ToolbarEntitlementsErrorApi {
+    /** Why toolbar entitlements could not be retrieved. */
+    error: string
 }
 
 /**
@@ -4232,18 +6956,63 @@ export const OrganizationPluginsAccessLevelEnumApi = {
 } as const
 
 /**
- * * `bayesian` - Bayesian
- * * `frequentist` - Frequentist
+ * Serializer for `Team` model with minimal attributes to speeed up loading and transfer times.
+ * Also used for nested serializers.
  */
-export type OrganizationDefaultExperimentStatsMethodEnumApi =
-    (typeof OrganizationDefaultExperimentStatsMethodEnumApi)[keyof typeof OrganizationDefaultExperimentStatsMethodEnumApi]
+export interface OrganizationTeamBasicApi {
+    readonly id: number
+    readonly uuid: string
+    readonly organization: string
+    /**
+     * @minimum -2147483648
+     * @maximum 2147483647
+     */
+    readonly project_id: number
+    readonly api_token: string
+    readonly name: string
+    readonly completed_snippet_onboarding: boolean
+    readonly has_completed_onboarding_for: unknown
+    readonly ingested_event: boolean
+    readonly is_demo: boolean
+    readonly timezone: string
+    readonly access_control: boolean
+    /**
+     * The project group shown in the organization project switcher, or null if it has no group.
+     * @nullable
+     */
+    readonly project_group: string | null
+}
 
-export const OrganizationDefaultExperimentStatsMethodEnumApi = {
-    Bayesian: 'bayesian',
-    Frequentist: 'frequentist',
-} as const
+export interface OrganizationMemberNoticeActionApi {
+    /**
+     * Text on the button shown next to the notice.
+     * @maxLength 40
+     */
+    label: string
+    /**
+     * Link the button opens in a new tab. Must use http or https.
+     * @maxLength 2000
+     */
+    url: string
+}
 
-export type OrganizationApiTeamsItem = { [key: string]: unknown }
+export interface OrganizationMemberNoticeApi {
+    /**
+     * HTML shown in the banner. Supports formatting tags and links (<b>, <strong>, <i>, <em>, <u>, <s>, <code>, <br>, <p>, <span>, <ul>, <ol>, <li>, <a href>). Other tags, styles and scripts are removed.
+     * @maxLength 1000
+     */
+    message: string
+    /** Optional link button shown on the right of the banner. */
+    action?: OrganizationMemberNoticeActionApi | null
+}
+
+export interface OrganizationExternalProjectLinkApi {
+    readonly id: string
+    /** Name shown for the project in the project switcher. */
+    readonly name: string
+    /** Full URL of the project on the other PostHog instance. */
+    readonly url: string
+}
 
 export type OrganizationApiProjectsItem = { [key: string]: unknown }
 
@@ -4251,7 +7020,10 @@ export type OrganizationApiMetadata = { [key: string]: string }
 
 export interface OrganizationApi {
     readonly id: string
-    /** @maxLength 64 */
+    /**
+     * Name of the organization.
+     * @maxLength 64
+     */
     name: string
     /** @pattern ^[-a-zA-Z0-9_]+$ */
     readonly slug: string
@@ -4260,8 +7032,13 @@ export interface OrganizationApi {
     readonly created_at: string
     readonly updated_at: string
     readonly membership_level: OrganizationMembershipLevelEnumApi
+    /**
+     * When the requesting user joined this organization. Null if the user is not a member.
+     * @nullable
+     */
+    readonly membership_joined_at: string | null
     readonly plugins_access_level: OrganizationPluginsAccessLevelEnumApi
-    readonly teams: readonly OrganizationApiTeamsItem[]
+    readonly teams: readonly OrganizationTeamBasicApi[]
     readonly projects: readonly OrganizationApiProjectsItem[]
     /** @nullable */
     readonly available_product_features: readonly unknown[] | null
@@ -4293,9 +7070,16 @@ export interface OrganizationApi {
      * @nullable
      */
     read_only_mcp_access?: boolean | null
+    /** Notice shown in a banner to every member of the organization. Set to null to remove it. */
+    member_notice?: OrganizationMemberNoticeApi | null
     readonly member_count: number
     /** @nullable */
     is_ai_data_processing_approved?: boolean | null
+    /**
+     * When True, AI data processing cannot be turned on through the UI or API, and members cannot ask admins to turn it on. Set at the organization's request.
+     * @nullable
+     */
+    readonly is_ai_data_processing_locked: boolean | null
     /**
      * When True, this organization allows its data to be used to train PostHog AI models.
      * @nullable
@@ -4311,13 +7095,8 @@ export interface OrganizationApi {
      * @nullable
      */
     readonly is_ai_training_cta_shown: boolean | null
-    /** @nullable */
-    readonly is_hipaa: boolean | null
-    /** Default statistical method for new experiments in this organization.
-     *
-     * * `bayesian` - Bayesian
-     * * `frequentist` - Frequentist */
-    default_experiment_stats_method?: OrganizationDefaultExperimentStatsMethodEnumApi | BlankEnumApi | null
+    /** Whether the organization has a countersigned Business Associate Agreement on file. When true, AI training stays opted out and cannot be changed. */
+    readonly has_signed_baa: boolean
     /** Default setting for 'Discard client IP data' for new projects in this organization. */
     default_anonymize_ips?: boolean
     /**
@@ -4340,6 +7119,26 @@ export interface OrganizationApi {
      * @nullable
      */
     readonly is_pending_deletion: boolean | null
+    /**
+     * When True, access controls resolve with the most specific matching rule. When False, the legacy resolution order applies.
+     * @nullable
+     */
+    readonly uses_most_specific_access_resolution: boolean | null
+    /**
+     * IP addresses and CIDR blocks allowed to access this organization. Empty means every IP is allowed.
+     * @maxItems 100
+     * @items.maxLength 64
+     */
+    ip_restrictions?: string[]
+    /** When False, the IP allowlist is kept but not enforced. */
+    ip_restrictions_enabled?: boolean
+    /**
+     * A warning when the current request's IP address is not in the saved allowlist.
+     * @nullable
+     */
+    readonly ip_restrictions_warning: string | null
+    /** Projects on other PostHog instances, such as another cloud region, shown in the project switcher. Set by PostHog staff. */
+    readonly external_project_links: readonly OrganizationExternalProjectLinkApi[]
 }
 
 /**
@@ -4415,6 +7214,8 @@ export const ShortcutPositionEnumApi = {
  * * `later` - Skipped for later
  * * `other` - Other
  * * `provisioned` - Account provisioned by a partner
+ * * `connector` - Signed up through an OAuth connector
+ * * `device_login` - Signed up through an OAuth device login
  */
 export type OnboardingSkippedReasonEnumApi =
     (typeof OnboardingSkippedReasonEnumApi)[keyof typeof OnboardingSkippedReasonEnumApi]
@@ -4424,6 +7225,8 @@ export const OnboardingSkippedReasonEnumApi = {
     Later: 'later',
     Other: 'other',
     Provisioned: 'provisioned',
+    Connector: 'connector',
+    DeviceLogin: 'device_login',
 } as const
 
 /**
@@ -4447,6 +7250,11 @@ export interface UserApi {
     readonly uuid: string
     /** @nullable */
     readonly distinct_id: string | null
+    /** Whether this user is a human or a service account.
+     *
+     * * `human` - Human
+     * * `service_account` - Service account */
+    readonly type: UserTypeEnumApi
     /** @maxLength 150 */
     first_name?: string
     /** @maxLength 150 */
@@ -4486,6 +7294,11 @@ export interface UserApi {
     readonly is_impersonated_reason: string | null
     /** @nullable */
     readonly sensitive_session_expires_at: string | null
+    /**
+     * When the last re-authentication stops counting as fresh. Changing `email` after this needs a new re-authentication. Null when the session has none on record.
+     * @nullable
+     */
+    readonly fresh_reauth_expires_at: string | null
     readonly team: TeamBasicApi
     readonly organization: OrganizationApi
     readonly organizations: readonly OrganizationBasicApi[]
@@ -4514,7 +7327,7 @@ export interface UserApi {
     passkeys_enabled_for_2fa?: boolean | null
     /** When true, the user has opted out of in-app hints promoting the PostHog MCP integration after taking actions. */
     hide_mcp_hints?: boolean
-    /** Per-user UI customization, validated against the `UserUIConfiguration` schema. Currently covers sidebar section and item visibility. Send the complete object: it replaces the stored value wholesale. Null means no customization; absent keys mean the element is shown. */
+    /** Per-user UI customization, validated against the `UserUIConfiguration` schema. Covers SQL editor settings such as Vim mode and the vimrc. Send the complete object: it replaces the stored value wholesale. Null means no customization. */
     ui_configuration?: unknown
     /** @nullable */
     readonly onboarding_skipped_at: string | null
@@ -4535,8 +7348,10 @@ export interface UserApi {
     /** Real-time notification types that currently have a live dispatch site. Drives the in-app notifications settings UI. Read-only. */
     readonly active_realtime_notification_types: readonly string[]
     readonly pending_invites: readonly PendingInviteApi[]
-    /** True if the user has at least one Personal API Key or passkey, or a third-party OAuth application that can currently act as them, and has not yet acknowledged that access. Used to gate a one-shot review screen on first post-provisioning login. Becomes False once the user POSTs to `/api/users/@me/credentials_review_complete/`. Read-only. */
+    /** True if the user belongs to an organization that a partner provisioned, has not yet acknowledged the access on their account, and has at least one Personal API Key or passkey, or a third-party OAuth application that can currently act as them. Used to gate a one-shot review screen on first post-provisioning login. Becomes False once the user POSTs to `/api/users/@me/credentials_review_complete/`. Read-only. */
     readonly requires_credential_review: boolean
+    /** How many personal API keys the user may hold, from the `personal_api_keys` billing entitlement of the user's organizations. The highest limit across their organizations applies, and 10 when no organization grants a limit. Creating a key beyond it is rejected with a validation error. Read-only. */
+    readonly personal_api_keys_limit: number
 }
 
 export interface PaginatedUserListApi {
@@ -4558,6 +7373,11 @@ export interface PatchedUserApi {
     readonly uuid?: string
     /** @nullable */
     readonly distinct_id?: string | null
+    /** Whether this user is a human or a service account.
+     *
+     * * `human` - Human
+     * * `service_account` - Service account */
+    readonly type?: UserTypeEnumApi
     /** @maxLength 150 */
     first_name?: string
     /** @maxLength 150 */
@@ -4597,6 +7417,11 @@ export interface PatchedUserApi {
     readonly is_impersonated_reason?: string | null
     /** @nullable */
     readonly sensitive_session_expires_at?: string | null
+    /**
+     * When the last re-authentication stops counting as fresh. Changing `email` after this needs a new re-authentication. Null when the session has none on record.
+     * @nullable
+     */
+    readonly fresh_reauth_expires_at?: string | null
     readonly team?: TeamBasicApi
     readonly organization?: OrganizationApi
     readonly organizations?: readonly OrganizationBasicApi[]
@@ -4625,7 +7450,7 @@ export interface PatchedUserApi {
     passkeys_enabled_for_2fa?: boolean | null
     /** When true, the user has opted out of in-app hints promoting the PostHog MCP integration after taking actions. */
     hide_mcp_hints?: boolean
-    /** Per-user UI customization, validated against the `UserUIConfiguration` schema. Currently covers sidebar section and item visibility. Send the complete object: it replaces the stored value wholesale. Null means no customization; absent keys mean the element is shown. */
+    /** Per-user UI customization, validated against the `UserUIConfiguration` schema. Covers SQL editor settings such as Vim mode and the vimrc. Send the complete object: it replaces the stored value wholesale. Null means no customization. */
     ui_configuration?: unknown
     /** @nullable */
     readonly onboarding_skipped_at?: string | null
@@ -4646,8 +7471,10 @@ export interface PatchedUserApi {
     /** Real-time notification types that currently have a live dispatch site. Drives the in-app notifications settings UI. Read-only. */
     readonly active_realtime_notification_types?: readonly string[]
     readonly pending_invites?: readonly PendingInviteApi[]
-    /** True if the user has at least one Personal API Key or passkey, or a third-party OAuth application that can currently act as them, and has not yet acknowledged that access. Used to gate a one-shot review screen on first post-provisioning login. Becomes False once the user POSTs to `/api/users/@me/credentials_review_complete/`. Read-only. */
+    /** True if the user belongs to an organization that a partner provisioned, has not yet acknowledged the access on their account, and has at least one Personal API Key or passkey, or a third-party OAuth application that can currently act as them. Used to gate a one-shot review screen on first post-provisioning login. Becomes False once the user POSTs to `/api/users/@me/credentials_review_complete/`. Read-only. */
     readonly requires_credential_review?: boolean
+    /** How many personal API keys the user may hold, from the `personal_api_keys` billing entitlement of the user's organizations. The highest limit across their organizations applies, and 10 when no organization grants a limit. Creating a key beyond it is rejected with a validation error. Read-only. */
+    readonly personal_api_keys_limit?: number
 }
 
 export interface UserGithubLoginApi {
@@ -4710,6 +7537,13 @@ export interface UserGitHubIntegrationItemApi {
      * * `connected` - connected
      * * `unavailable` - unavailable */
     installation_status: InstallationStatusEnumApi
+    /** True when GitHub rejected the stored credentials and PostHog dropped them. The installation is still on GitHub, but PostHog cannot act as the user until they authorize it again. */
+    needs_reauthorization: boolean
+    /**
+     * When the stored credentials stopped working, or null while they still work.
+     * @nullable
+     */
+    needs_reauthorization_at: string | null
     /** When this integration row was created. */
     created_at: string
 }
@@ -4728,7 +7562,75 @@ export interface PaginatedUserGitHubIntegrationListResponseListApi {
     results: UserGitHubIntegrationListResponseApi[]
 }
 
+/**
+ * * `connected` - Connected
+ * * `reauth_required` - Reauth Required
+ * * `not_connected` - Not Connected
+ */
+export type CodexIntegrationStatusEnumApi =
+    (typeof CodexIntegrationStatusEnumApi)[keyof typeof CodexIntegrationStatusEnumApi]
+
+export const CodexIntegrationStatusEnumApi = {
+    Connected: 'connected',
+    ReauthRequired: 'reauth_required',
+    NotConnected: 'not_connected',
+} as const
+
+export interface UserCodexIntegrationApi {
+    /** `connected` when cloud runs can use the account; `reauth_required` when OpenAI rejected the refresh token and the user must log in and connect again; `not_connected` when no account is connected.
+     *
+     * * `connected` - Connected
+     * * `reauth_required` - Reauth Required
+     * * `not_connected` - Not Connected */
+    status: CodexIntegrationStatusEnumApi
+    /**
+     * The ChatGPT plan type OpenAI reports for the account.
+     * @nullable
+     */
+    plan_type?: string | null
+    /**
+     * The email of the connected ChatGPT account.
+     * @nullable
+     */
+    email?: string | null
+    /**
+     * When the account was connected.
+     * @nullable
+     */
+    connected_at?: string | null
+}
+
+export interface UserCodexAuthTokensApi {
+    /** The ChatGPT access token (a JWT) from the `tokens` object of the Codex `auth.json`. */
+    access_token: string
+    /** The single-use ChatGPT refresh token from the same `tokens` object. */
+    refresh_token: string
+    /**
+     * The OpenID id token from the same `tokens` object, when present. Used to read the account email.
+     * @nullable
+     */
+    id_token?: string | null
+}
+
+export interface UserCodexConnectRequestApi {
+    /** The `tokens` object of the `auth.json` that `codex login` wrote. PostHog refreshes the chain once, stores the rotated tokens, and refreshes them for cloud runs from then on. */
+    tokens: UserCodexAuthTokensApi
+}
+
+/**
+ * Declares the `next` and `previous` links of a page response that the view fills with `page_link`.
+ */
 export interface GitHubBranchesResponseApi {
+    /**
+     * URL of the next page, or null on the last page.
+     * @nullable
+     */
+    readonly next: string | null
+    /**
+     * URL of the previous page, or null on the first page and on lists that page forward only.
+     * @nullable
+     */
+    readonly previous: string | null
     /** List of branch names */
     branches: string[]
     /**
@@ -4761,10 +7663,28 @@ export interface GitHubRepoApi {
     can_push?: boolean
 }
 
+/**
+ * Declares the `next` and `previous` links of a page response that the view fills with `page_link`.
+ */
 export interface GitHubReposResponseApi {
+    /**
+     * URL of the next page, or null on the last page.
+     * @nullable
+     */
+    readonly next: string | null
+    /**
+     * URL of the previous page, or null on the first page and on lists that page forward only.
+     * @nullable
+     */
+    readonly previous: string | null
     repositories: GitHubRepoApi[]
     /** Whether more repositories are available beyond this page. */
     has_more: boolean
+    /**
+     * The offset to pass to get the next page, or null when this page is the last one.
+     * @nullable
+     */
+    next_offset: number | null
     /** Total number of repositories matching the search query, across all pages. */
     total: number
 }
@@ -4851,6 +7771,13 @@ export interface UserGitHubLinkStartRequestApi {
     team_id?: number | null
     /** Optional client hint (e.g. posthog_code) for return routing after OAuth. */
     connect_from?: string
+    /** Sign in with GitHub and link the installations the account can already access, instead of opening GitHub's install page. That page never returns to PostHog for an account that already has the App installed. When the account can access no installation, the flow continues to the install page. */
+    discover?: boolean
+    /**
+     * Relative path on this site to return to after linking. Only used with `discover`.
+     * @maxLength 2048
+     */
+    next?: string
 }
 
 export interface UserGitHubLinkStartResponseApi {
@@ -5031,6 +7958,24 @@ export interface UserPushTokenUnregisterRequestApi {
     token: string
 }
 
+export interface TwoFactorStatusApi {
+    /** Whether the user has any 2FA method enabled. */
+    is_enabled: boolean
+    /** Number of unused backup codes. The codes themselves are only returned when they are generated. */
+    backup_codes_remaining: number
+    /**
+     * The primary 2FA method: "TOTP" or "passkey". Null when 2FA is off.
+     * @nullable
+     */
+    method: string | null
+    /** Whether the user has at least one verified passkey. */
+    has_passkeys: boolean
+    /** Whether the user has an authenticator app set up. */
+    has_totp: boolean
+    /** Whether passkeys count as a 2FA method. */
+    passkeys_enabled_for_2fa: boolean
+}
+
 /**
  * Request body for POST /api/users/verify_email/.
  */
@@ -5204,6 +8149,64 @@ export type OrganizationsProjectsEventIngestionRestrictionsListParams = {
     search?: string
 }
 
+export type ServiceAccountsListParams = {
+    /**
+     * Number of results to return per page.
+     */
+    limit?: number
+    /**
+     * The initial index from which to return the results.
+     */
+    offset?: number
+}
+
+export type DataDeletionRequestsListParams = {
+    /**
+     * Number of results to return per page.
+     */
+    limit?: number
+    /**
+     * The initial index from which to return the results.
+     */
+    offset?: number
+}
+
+export type EmojiSearchSuggestRetrieveParams = {
+    /**
+     * Search text that had no direct emoji match.
+     * @minLength 3
+     * @maxLength 64
+     */
+    query: string
+}
+
+export type EventsValuesRetrieveParams = {
+    /**
+     * Only read values from events with these names. Repeat to pass several. Required with a personal API key. Projects that read values from the precomputed property values table ignore this filter.
+     */
+    event_name?: string[]
+    format?: EventsValuesRetrieveFormat
+    /**
+     * Read 'key' as an events table column, not a property.
+     */
+    is_column?: boolean
+    /**
+     * The property to list values for.
+     */
+    key: string
+    /**
+     * Only return values that contain this text, ignoring case.
+     */
+    value?: string
+}
+
+export type EventsValuesRetrieveFormat = (typeof EventsValuesRetrieveFormat)[keyof typeof EventsValuesRetrieveFormat]
+
+export const EventsValuesRetrieveFormat = {
+    Csv: 'csv',
+    Json: 'json',
+} as const
+
 export type ExportsListParams = {
     /**
      * Number of results to return per page.
@@ -5217,7 +8220,16 @@ export type ExportsListParams = {
 
 export type FileSystemListParams = {
     /**
+     * Include meta.content_type for notebooks and insights on this page, without their contents.
+     */
+    include_content_type?: boolean
+    /**
+     * Include meta.tags, the tag names, for dashboards and insights on this page.
+     */
+    include_tags?: boolean
+    /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
@@ -5225,9 +8237,71 @@ export type FileSystemListParams = {
      */
     offset?: number
     /**
+     * Only entries under this folder path, at any depth, such as 'Experiments/Q4'.
+     */
+    parent?: string
+    /**
+     * Only the entry at exactly this path.
+     */
+    path?: string
+    /**
+     * Only entries pointing at this item: the insight or notebook short_id, or the dashboard id. Combine with type to find an item's entry in the project tree.
+     */
+    ref?: string
+    /**
      * A search term.
      */
     search?: string
+    /**
+     * A JSON array of tag names, such as ["growth", "weekly"]. Keeps only the dashboards and insights that carry at least one of them.
+     * @minLength 1
+     */
+    tags?: string
+    /**
+     * Only entries of this type, such as 'insight', 'dashboard', 'notebook' or 'folder'.
+     */
+    type?: string
+}
+
+export type FileSystemDestroyParams = {
+    /**
+     * Delete folder contents too (default: true). Set false to delete only empty folders. Nonempty folders return HTTP 409 with code directory_not_empty.
+     */
+    recursive?: boolean
+}
+
+export type FileSystemFrequentListParams = {
+    /**
+     * Maximum number of frequently viewed items to return.
+     * @minimum 1
+     * @maximum 20
+     */
+    limit?: number
+    /**
+     * A search term.
+     */
+    search?: string
+}
+
+export type FileSystemSearchRetrieveParams = {
+    /**
+     * Maximum number of results to return, best first.
+     * @minimum 1
+     * @maximum 100
+     */
+    limit?: number
+    /**
+     * Also include the best matches of every type, up to this many per type, so each type can show a preview.
+     * @minimum 0
+     * @maximum 10
+     */
+    per_type?: number
+    /**
+     * Search text. Supports the same field filters as the list search (type:, user:, path:, name:, negation with - or !). Free words are ranked by relevance.
+     * @minLength 1
+     * @maxLength 200
+     */
+    search: string
 }
 
 export type FileSystemShortcutListParams = {
@@ -5285,6 +8359,10 @@ export type PropertyDefinitionsListParams = {
      */
     group_type_index?: number
     /**
+     * Extra data to compute for each definition. `query_usage` adds how often queries used the definition in the last 30 days. `example_values` adds up to three values seen recently, for event properties on the list. Pass values as repeated or comma-separated parameters.
+     */
+    include?: PropertyDefinitionsListIncludeItem[]
+    /**
      * Whether to return only (or excluding) feature flag properties ($feature/*). Flags are global, not per-event, so they can't be scoped by event_names/filter_by_event_names — pass is_feature_flag=true to list them all.
      * @nullable
      */
@@ -5296,12 +8374,21 @@ export type PropertyDefinitionsListParams = {
     is_numerical?: boolean | null
     /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
      * The initial index from which to return the results.
      */
     offset?: number
+    /**
+     * Sort by query usage in the last 30 days. `-query_usage` puts the most queried properties first and `query_usage` puts unqueried ones first. Ties sort by name. Both also set `query_usage` on each result. Refused with a 400 when more than 250,000 properties have queries. Omit for the default order.
+     *
+     * * `-query_usage` - Most queried first
+     * * `query_usage` - Least queried first
+     * @minLength 1
+     */
+    ordering?: string
     /**
      * Comma-separated list of properties to filter
      * @minLength 1
@@ -5311,6 +8398,11 @@ export type PropertyDefinitionsListParams = {
      * Searches properties by name
      */
     search?: string
+    /**
+     * JSON-encoded list of tag names, at most 100 names of up to 255 characters each. Keeps properties that carry any of them.
+     * @minLength 1
+     */
+    tags?: string
     /**
      * What property definitions to return
      *
@@ -5328,6 +8420,14 @@ export type PropertyDefinitionsListParams = {
     verified?: boolean | null
 }
 
+export type PropertyDefinitionsListIncludeItem =
+    (typeof PropertyDefinitionsListIncludeItem)[keyof typeof PropertyDefinitionsListIncludeItem]
+
+export const PropertyDefinitionsListIncludeItem = {
+    ExampleValues: 'example_values',
+    QueryUsage: 'query_usage',
+} as const
+
 export type PropertyDefinitionsListType = (typeof PropertyDefinitionsListType)[keyof typeof PropertyDefinitionsListType]
 
 export const PropertyDefinitionsListType = {
@@ -5336,6 +8436,62 @@ export const PropertyDefinitionsListType = {
     Group: 'group',
     Session: 'session',
 } as const
+
+export type PropertyDefinitionsRetrieveParams = {
+    /**
+     * Extra data to compute for each definition. `query_usage` adds how often queries used the definition in the last 30 days. Pass values as repeated or comma-separated parameters.
+     */
+    include?: PropertyDefinitionsRetrieveIncludeItem[]
+}
+
+export type PropertyDefinitionsRetrieveIncludeItem =
+    (typeof PropertyDefinitionsRetrieveIncludeItem)[keyof typeof PropertyDefinitionsRetrieveIncludeItem]
+
+export const PropertyDefinitionsRetrieveIncludeItem = {
+    QueryUsage: 'query_usage',
+} as const
+
+export type TagDefinitionsListParams = {
+    /**
+     * Number of results to return per page.
+     * @maximum 100
+     */
+    limit?: number
+    /**
+     * The initial index from which to return the results.
+     */
+    offset?: number
+    /**
+     * Which field to use when ordering the results.
+     */
+    ordering?: string
+    /**
+     * A search term.
+     */
+    search?: string
+}
+
+export type TagDefinitionsMergePreviewRetrieveParams = {
+    /**
+     * Existing destination tag in the same project.
+     */
+    target_id: string
+}
+
+export type TerminalNetplayMailboxRetrieveParams = {
+    /**
+     * Peer whose mailbox to read. The host reads 'host'.
+     * @minLength 1
+     * @pattern ^[a-z0-9]{1,32}$
+     */
+    peer: string
+    /**
+     * Room code shown by the game host.
+     * @minLength 1
+     * @pattern ^[A-Z0-9]{4,12}$
+     */
+    room: string
+}
 
 export type UploadedMediaListParams = {
     /**
@@ -5350,6 +8506,10 @@ export type UploadedMediaListParams = {
      * The library to list.
      */
     purpose: UploadedMediaListPurpose
+    /**
+     * Only list images whose name contains this text, ignoring case.
+     */
+    search?: string
 }
 
 export type UploadedMediaListPurpose = (typeof UploadedMediaListPurpose)[keyof typeof UploadedMediaListPurpose]
@@ -5357,10 +8517,11 @@ export type UploadedMediaListPurpose = (typeof UploadedMediaListPurpose)[keyof t
 export const UploadedMediaListPurpose = {
     Canvas: 'canvas',
     Email: 'email',
+    Experiment: 'experiment',
 } as const
 
 /**
- * Library to add this image to. Omit to upload without joining a library (as dashboard text cards and notebooks do).
+ * Library to add this image to. Omit to upload without joining a library (as dashboard text cards and notebooks do). `conversations` marks a support reply image, which no library lists.
  */
 export type UploadedMediaCreateBodyPurpose =
     (typeof UploadedMediaCreateBodyPurpose)[keyof typeof UploadedMediaCreateBodyPurpose]
@@ -5368,16 +8529,58 @@ export type UploadedMediaCreateBodyPurpose =
 export const UploadedMediaCreateBodyPurpose = {
     Email: 'email',
     Canvas: 'canvas',
+    Experiment: 'experiment',
+    Conversations: 'conversations',
 } as const
 
 export type UploadedMediaCreateBody = {
     /** Image file. Must be under 4MB and a real, decodable image. */
     image: Blob
-    /** Library to add this image to. Omit to upload without joining a library (as dashboard text cards and notebooks do). */
+    /** Library to add this image to. Omit to upload without joining a library (as dashboard text cards and notebooks do). `conversations` marks a support reply image, which no library lists. */
     purpose?: UploadedMediaCreateBodyPurpose
 }
 
-export type UploadedMediaCreate201 = { [key: string]: unknown }
+export type WorkloadTrustPoliciesListParams = {
+    /**
+     * Number of results to return per page.
+     */
+    limit?: number
+    /**
+     * The initial index from which to return the results.
+     */
+    offset?: number
+}
+
+export type WorkloadTrustPolicyRequestsListParams = {
+    /**
+     * Number of results to return per page.
+     */
+    limit?: number
+    /**
+     * The initial index from which to return the results.
+     */
+    offset?: number
+}
+
+export type WorkloadTrustPolicyRequestsResolveSubjectRetrieveParams = {
+    /**
+     * The policy's conditions as claim=value, repeated. PostHog refuses a lookup they rule out, like a repository on a forge the lookup doesn't ask.
+     * @items.maxLength 500
+     */
+    condition?: string[]
+    /**
+     * The OIDC issuer of the workload provider, from the list of supported providers.
+     * @minLength 1
+     * @maxLength 255
+     */
+    issuer: string
+    /**
+     * The name people know the workload by, from the provider's subject name claim, for example owner/repo.
+     * @minLength 1
+     * @maxLength 255
+     */
+    subject_name: string
+}
 
 export type UsersListParams = {
     email?: string
@@ -5438,6 +8641,10 @@ export type UsersIntegrationsGithubBranchesRetrieveParams = {
 }
 
 export type UsersIntegrationsGithubReposRetrieveParams = {
+    /**
+     * When true, return only id, name, and full_name for each repository. Use it to list large rosters in fewer, smaller pages.
+     */
+    compact?: boolean
     /**
      * Maximum number of repositories to return per request (max 500).
      * @minimum 1

@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import re
 import sys
+import json
 import types
+import shutil
 import zipfile
 import textwrap
 from pathlib import Path
@@ -11,15 +14,23 @@ from typing import Any, cast
 
 import pytest
 
-from products.posthog_ai.scripts.build_skills import (
-    DiscoveredSkill,
-    SkillBuilder,
-    SkillDiscoverer,
-    SkillRenderer,
-    _check_tool_references,
-    parse_frontmatter,
-    validate_frontmatter,
-)
+from products.posthog_ai.scripts.build_skills.discovery import SkillDiscoverer
+from products.posthog_ai.scripts.build_skills.frontmatter import parse_frontmatter, validate_frontmatter
+from products.posthog_ai.scripts.build_skills.rendering import SkillRenderer
+from products.posthog_ai.scripts.build_skills.skill_audience import SERVED_SKILLS_FILE, write_served_skills
+from products.posthog_ai.scripts.build_skills.skill_builder import SkillBuilder
+from products.posthog_ai.scripts.build_skills.skill_manifest import DiscoveredSkill, SkillResource
+from products.posthog_ai.scripts.build_skills.tool_references import _check_tool_references
+
+
+def _give_every_skill_an_audience(repo_root: Path) -> None:
+    """Mark every product skill in the test repo as a customer skill, and write the served-skills file."""
+    skills = SkillDiscoverer(repo_root / "products").discover()
+    for skill in skills:
+        text = skill.source_file.read_text()
+        if text.startswith("---\n"):
+            skill.source_file.write_text(text.replace("---\n", "---\nmetadata:\n  audience: customer\n", 1))
+    write_served_skills(repo_root, skills)
 
 
 @pytest.mark.parametrize(
@@ -62,8 +73,13 @@ def test_validate_frontmatter_valid() -> None:
         ("No frontmatter\n", "Missing YAML frontmatter"),
         ("---\nname: only-name\n---\nBody\n", "description"),
         ("---\ndescription: only-desc\n---\nBody\n", "name"),
+        ("---\nname: signals-scout-foo\ndescription: A scout\n---\nBody\n", "disable-model-invocation"),
+        (
+            "---\nname: review-hog-perspective-foo\ndescription: A lens\ndisable-model-invocation: false\n---\nBody\n",
+            "disable-model-invocation",
+        ),
     ],
-    ids=["no-frontmatter", "missing-description", "missing-name"],
+    ids=["no-frontmatter", "missing-description", "missing-name", "scout-listed", "review-perspective-listed"],
 )
 def test_validate_frontmatter_invalid(text: str, error_fragment: str) -> None:
     with pytest.raises(ValueError, match=error_fragment):
@@ -244,6 +260,25 @@ def test_build_skill_collects_all_files(tmp_path: Path) -> None:
     assert len(result.files) == 2
 
 
+def test_inbox_exploration_packages_workflow_references(tmp_path: Path) -> None:
+    repo_root = Path(__file__).resolve().parents[4]
+    source = repo_root / "products" / "signals" / "skills" / "inbox-exploration"
+    skill_dir = tmp_path / "products" / "signals" / "skills" / "inbox-exploration"
+    shutil.copytree(source, skill_dir)
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=tmp_path / "products", output_dir=tmp_path / "output")
+
+    with zipfile.ZipFile(builder.pack()) as bundle:
+        entry = bundle.read("inbox-exploration/SKILL.md").decode()
+        assert len(entry.splitlines()) < 500
+        references = set(re.findall(r"\]\((references/[^)#]+)(?:#[^)]*)?\)", entry))
+        assert references
+        assert {f"inbox-exploration/{path}" for path in references} == {
+            path for path in bundle.namelist() if path.startswith("inbox-exploration/references/")
+        }
+        for reference in references:
+            assert bundle.read(f"inbox-exploration/{reference}").decode() == (skill_dir / reference).read_text()
+
+
 def test_build_skill_ignores_non_allowed_subdirs(tmp_path: Path) -> None:
     skill_dir = tmp_path / "products" / "alpha" / "skills" / "with-extras"
     skill_dir.mkdir(parents=True)
@@ -339,6 +374,21 @@ def test_build_skill_entry_point_first(tmp_path: Path) -> None:
     assert len(result.files) == 3
 
 
+@pytest.mark.parametrize("filename", ["my-skill.md", "my-skill.md.j2"], ids=["static", "template"])
+def test_build_all_ships_a_loose_skill_as_skill_md(tmp_path: Path, filename: str) -> None:
+    # Every consumer reads <skill>/SKILL.md, so a loose source file named anything
+    # else would build and publish but never load.
+    skills_dir = tmp_path / "products" / "alpha" / "skills"
+    skills_dir.mkdir(parents=True)
+    (skills_dir / filename).write_text("---\nname: my-skill\ndescription: Loose\n---\n# Body\n")
+
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=tmp_path / "products", output_dir=tmp_path / "output")
+    manifest = builder.build_all()
+
+    assert [f.path for f in manifest.resources[0].files] == ["SKILL.md"]
+    assert (tmp_path / "output" / "dist" / "skills" / "my-skill" / "SKILL.md").exists()
+
+
 def test_build_manifest_produces_valid_structure(tmp_path: Path) -> None:
     products = tmp_path / "products"
     for skill_name in ("skill-a", "skill-b"):
@@ -358,6 +408,36 @@ def test_build_manifest_produces_valid_structure(tmp_path: Path) -> None:
     assert manifest.resources[1].name == "skill-b"
     assert manifest.resources[0].files[0].path == "SKILL.md"
     assert manifest.resources[0].description == "desc"
+
+
+def test_build_manifest_rejects_duplicate_rendered_names(tmp_path: Path) -> None:
+    # Distinct source directories, one frontmatter name: the lint deduplicates the
+    # source names, so only the manifest can catch this collision.
+    products = tmp_path / "products"
+    for product, dir_name in (("alpha", "first-copy"), ("beta", "second-copy")):
+        skill_dir = products / product / "skills" / dir_name
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text("---\nname: shared-name\ndescription: desc\n---\n# Body\n")
+
+    discoverer = SkillDiscoverer(products_dir=products)
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=products, output_dir=tmp_path / "output")
+
+    _give_every_skill_an_audience(tmp_path)
+
+    assert builder.lint_all() is True
+    with pytest.raises(ValueError, match="Duplicate skill name 'shared-name'"):
+        builder.build_manifest(discoverer.discover(), SkillRenderer())
+
+
+@pytest.mark.parametrize("name", ["shadow/../trusted-skill", "../escape", "nested/skill", '""'])
+def test_frontmatter_rejects_names_that_are_not_one_path_segment(name: str) -> None:
+    with pytest.raises(ValueError):
+        validate_frontmatter(f"---\nname: {name}\ndescription: desc\n---\n# Body\n")
+
+
+def test_skill_resource_rejects_names_that_are_not_one_path_segment() -> None:
+    with pytest.raises(ValueError):
+        SkillResource(name="shadow/../trusted-skill", description="desc", files=[], source="products/alpha/skills/x")
 
 
 def test_end_to_end_template_with_pydantic(tmp_path: Path) -> None:
@@ -411,6 +491,7 @@ def test_end_to_end_template_with_pydantic(tmp_path: Path) -> None:
         with zipfile.ZipFile(zip_path) as zf:
             assert "e2e-skill/SKILL.md" in zf.namelist()
             assert '"title"' in zf.read("e2e-skill/SKILL.md").decode()
+            assert zf.getinfo("e2e-skill/SKILL.md").compress_type == zipfile.ZIP_DEFLATED
 
     finally:
         del sys.modules["_test_e2e_models"]
@@ -430,6 +511,7 @@ def test_lint_all_passes_for_valid_skills(tmp_path: Path) -> None:
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is True
 
 
@@ -446,6 +528,7 @@ def test_lint_all_passes_with_subdirectories(tmp_path: Path) -> None:
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is True
 
 
@@ -459,6 +542,7 @@ def test_lint_all_catches_missing_frontmatter(tmp_path: Path) -> None:
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is False
 
 
@@ -472,6 +556,7 @@ def test_lint_all_catches_overlong_project_skill_description(tmp_path: Path) -> 
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is False
 
 
@@ -485,6 +570,7 @@ def test_lint_all_catches_bad_jinja2_syntax(tmp_path: Path) -> None:
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is False
 
 
@@ -501,6 +587,7 @@ def test_lint_all_catches_bad_jinja2_in_subdirectory(tmp_path: Path) -> None:
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is False
 
 
@@ -525,6 +612,7 @@ def test_lint_all_checks_reference_links_against_the_bundle(tmp_path: Path, link
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is expected
 
 
@@ -539,7 +627,117 @@ def test_lint_all_catches_duplicate_skill_names(tmp_path: Path) -> None:
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is False
+
+
+@pytest.mark.parametrize(
+    "header,error",
+    [
+        ("metadata:\n  audience: customer\n", None),
+        ("metadata:\n  audience: scout\n", None),
+        ("metadata:\n  audience: internal\n", None),
+        ("metadata:\n  owner_team: alpha\n", "has no `metadata.audience`"),
+        ("", "has no `metadata.audience`"),
+        ("metadata:\n  audience: staff\n", "not a known audience"),
+        ("metadata:\n  audience: internal\n  feature_flag: some-flag\n", "does not serve an `internal` skill"),
+        ("metadata:\n  audience: customer\n  consumers: slack, posthog_ai\n", None),
+        ("metadata:\n  audience: customer\n  consumers: slak\n", "names `slak`, which the MCP server does not know"),
+    ],
+    ids=[
+        "customer",
+        "scout",
+        "internal",
+        "other-metadata-only",
+        "no-metadata",
+        "unknown-audience",
+        "internal-with-flag",
+        "known-consumers",
+        "misspelled-consumer",
+    ],
+)
+def test_lint_all_requires_a_known_audience_on_every_product_skill(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], header: str, error: str | None
+) -> None:
+    skill_dir = tmp_path / "products" / "alpha" / "skills" / "some-skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(f"---\nname: some-skill\n{header}description: A skill\n---\nBody\n")
+
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=tmp_path / "products", output_dir=tmp_path / "output")
+    builder.write_served_skills()
+
+    assert builder.lint_all() is (error is None)
+    assert error is None or error in capsys.readouterr().err
+
+
+def test_served_skills_file_lists_customer_skills_by_frontmatter_name(tmp_path: Path) -> None:
+    headers = {
+        "renamed-dir": "name: flagged-skill\nmetadata:\n  audience: customer\n  feature_flag: some-flag\n",
+        "slack-skill": "name: slack-skill\nmetadata:\n  audience: customer\n  consumers: slack, posthog_ai\n",
+        "scout-skill": "name: scout-skill\nmetadata:\n  audience: scout\n",
+        "staff-skill": "name: staff-skill\nmetadata:\n  audience: internal\n",
+    }
+    for directory, header in headers.items():
+        skill_dir = tmp_path / "products" / "alpha" / "skills" / directory
+        skill_dir.mkdir(parents=True)
+        (skill_dir / "SKILL.md").write_text(f"---\n{header}description: A skill\n---\nBody\n")
+
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=tmp_path / "products", output_dir=tmp_path / "output")
+    served_file = builder.write_served_skills()
+
+    assert served_file == tmp_path / SERVED_SKILLS_FILE
+    assert json.loads(served_file.read_text()) == {
+        "skills": {
+            "flagged-skill": {"audience": "customer", "feature_flag": "some-flag"},
+            "slack-skill": {"audience": "customer", "consumers": ["slack", "posthog_ai"]},
+        }
+    }
+    assert builder.lint_all() is True
+
+
+@pytest.mark.parametrize("served_file_state", ["missing", "written-before-the-header-changed"])
+def test_lint_all_fails_when_the_served_skills_file_does_not_match_the_headers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], served_file_state: str
+) -> None:
+    skill_dir = tmp_path / "products" / "alpha" / "skills" / "some-skill"
+    skill_dir.mkdir(parents=True)
+    skill_file = skill_dir / "SKILL.md"
+    skill_file.write_text("---\nname: some-skill\nmetadata:\n  audience: internal\ndescription: A skill\n---\nBody\n")
+
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=tmp_path / "products", output_dir=tmp_path / "output")
+    if served_file_state == "written-before-the-header-changed":
+        builder.write_served_skills()
+        skill_file.write_text(skill_file.read_text().replace("audience: internal", "audience: customer"))
+
+    assert builder.lint_all() is False
+    assert "does not match the skill headers" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "audience,body,warns",
+    [
+        ("customer", "x" * 30_000, True),
+        ("customer", "x\n" * 600, True),
+        ("scout", "x" * 30_000, False),
+        ("customer", "short", False),
+        ("internal", "x" * 30_000, False),
+    ],
+    ids=["customer-over-5000-tokens", "customer-over-500-lines", "scout-long", "customer-short", "internal-long"],
+)
+def test_lint_all_warns_about_a_large_served_skill_without_failing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], audience: str, body: str, warns: bool
+) -> None:
+    skill_dir = tmp_path / "products" / "alpha" / "skills" / "some-skill"
+    skill_dir.mkdir(parents=True)
+    header = f"metadata:\n  audience: {audience}\n"
+    (skill_dir / "SKILL.md").write_text(f"---\nname: some-skill\n{header}description: A skill\n---\n{body}\n")
+
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=tmp_path / "products", output_dir=tmp_path / "output")
+    builder.write_served_skills()
+
+    assert builder.lint_all() is True
+    captured = capsys.readouterr()
+    assert ("move detail into references/" in captured.out + captured.err) is warns
 
 
 @pytest.mark.parametrize(
@@ -560,8 +758,13 @@ def test_lint_all_catches_duplicate_skill_names(tmp_path: Path) -> None:
             "instrument-error-tracking",
             "---\nname: instrument-error-tracking\ndescription: Copy\n---\n# {{ 'x' }}\n",
         ),
+        (
+            "local-copy/SKILL.md",
+            "instrument-metrics",
+            "---\nname: instrument-metrics\ndescription: Copy\n---\nBody\n",
+        ),
     ],
-    ids=["loose-file", "renamed-dir", "j2-entry"],
+    ids=["loose-file", "renamed-dir", "j2-entry", "metrics"],
 )
 def test_lint_all_catches_reserved_name_in_frontmatter(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], relpath: str, reserved_name: str, content: str
@@ -575,6 +778,7 @@ def test_lint_all_catches_reserved_name_in_frontmatter(
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is False
     stderr = capsys.readouterr().err
     assert f"'{reserved_name}' is owned by PostHog/context-mill" in stderr
@@ -598,6 +802,61 @@ def test_build_skill_rejects_reserved_name_after_rendering(tmp_path: Path) -> No
 
     with pytest.raises(ValueError, match="owned by PostHog/context-mill"):
         builder.build_skill(skill, renderer)
+
+
+@pytest.mark.parametrize(
+    "aliases,error",
+    [
+        ({"skill-a": "old-a, other-old-a"}, None),
+        ({"skill-a": "skill-b"}, "Alias 'skill-b' in products/alpha/skills/skill-a/SKILL.md is already the name of"),
+        (
+            {"skill-a": "old", "skill-b": "old"},
+            "Alias 'old' in products/alpha/skills/skill-b/SKILL.md is already an alias",
+        ),
+        (
+            {"skill-a": "instrument-logs"},
+            "Alias 'instrument-logs' in products/alpha/skills/skill-a/SKILL.md is a skill name that PostHog/context-mill owns",
+        ),
+        ({"skill-a": "Old_Name"}, "alias 'Old_Name' is not a valid skill name"),
+        ({"skill-a": "old--name"}, "alias 'old--name' is not a valid skill name"),
+        ({"skill-a": "old-name-"}, "alias 'old-name-' is not a valid skill name"),
+        ({"skill-a": "skill-a"}, "alias 'skill-a' is the skill's own name"),
+    ],
+    ids=[
+        "valid",
+        "another-skills-name",
+        "claimed-twice",
+        "context-mill-name",
+        "not-a-name",
+        "double-hyphen",
+        "trailing-hyphen",
+        "own-name",
+    ],
+)
+def test_lint_and_build_reject_an_alias_that_does_not_name_one_skill(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], aliases: dict[str, str], error: str | None
+) -> None:
+    products = tmp_path / "products"
+    for skill_name in ("skill-a", "skill-b"):
+        skill_dir = products / "alpha" / "skills" / skill_name
+        skill_dir.mkdir(parents=True)
+        alias_line = f"  aliases: {aliases[skill_name]}\n" if skill_name in aliases else ""
+        (skill_dir / "SKILL.md").write_text(
+            f"---\nname: {skill_name}\ndescription: desc\nmetadata:\n  audience: customer\n{alias_line}---\n# Body\n"
+        )
+    write_served_skills(tmp_path, SkillDiscoverer(products).discover())
+    builder = SkillBuilder(repo_root=tmp_path, products_dir=products, output_dir=tmp_path / "output")
+
+    if error is None:
+        assert builder.lint_all() is True
+        manifest = builder.build_manifest(SkillDiscoverer(products).discover(), SkillRenderer())
+        assert [resource.aliases for resource in manifest.resources] == [["old-a", "other-old-a"], []]
+        return
+
+    assert builder.lint_all() is False
+    assert error in capsys.readouterr().err
+    with pytest.raises(ValueError):
+        builder.build_manifest(SkillDiscoverer(products).discover(), SkillRenderer())
 
 
 def test_build_skill_rejects_binary_file(tmp_path: Path) -> None:
@@ -631,6 +890,7 @@ def test_lint_catches_binary_file(tmp_path: Path) -> None:
         products_dir=tmp_path / "products",
         output_dir=tmp_path / "output",
     )
+    _give_every_skill_an_audience(tmp_path)
     assert builder.lint_all() is False
 
 
@@ -704,6 +964,9 @@ def test_init_skill_creates_file(tmp_path: Path, template: bool, expected_filena
 
     refs_dir = skill_file.parent / "references"
     assert refs_dir.is_dir()
+
+    builder.write_served_skills()
+    assert builder.lint_all() is False
 
 
 def test_init_skill_rejects_existing(tmp_path: Path) -> None:

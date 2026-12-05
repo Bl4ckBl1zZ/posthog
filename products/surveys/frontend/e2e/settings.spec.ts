@@ -33,7 +33,7 @@ test.describe('Survey Settings', () => {
 
     async function toggleSurveysSettingsAndWaitResponse(page: Page): Promise<void> {
         const responsePromise = page.waitForResponse(
-            (resp) => resp.url().includes('/api/environments/') && resp.request().method() === 'PATCH'
+            (resp) => resp.url().includes('/api/projects/') && resp.request().method() === 'PATCH'
         )
         await page.locator('[data-attr="opt-in-surveys-switch"]').click()
         await responsePromise
@@ -58,7 +58,7 @@ test.describe('Survey Settings', () => {
         await expect(page).toHaveTitle('Surveys • PostHog')
 
         await page.goToMenuItem('settings')
-        await page.locator('#main-content').getByRole('link', { name: 'Surveys', exact: true }).click()
+        await page.getByRole('main').getByText('Surveys', { exact: true }).click()
         await expect(page.getByTestId('opt-in-surveys-switch')).not.toBeDisabled()
         await expect(page.getByText('Surveys opt in updated')).not.toBeVisible()
         await toggleSurveysSettingsAndWaitResponse(page)

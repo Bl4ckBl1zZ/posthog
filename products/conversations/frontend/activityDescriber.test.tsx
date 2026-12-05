@@ -30,6 +30,29 @@ const ticketLogItem = (overrides: Partial<ActivityLogItem>): ActivityLogItem => 
 })
 
 describe('ticketActivityDescriber', () => {
+    it('shows both names when a tag is renamed', () => {
+        const result = ticketActivityDescriber(
+            ticketLogItem({
+                detail: {
+                    merge: null,
+                    trigger: null,
+                    name: 'Ticket #2043',
+                    changes: [
+                        {
+                            type: ActivityScope.TICKET,
+                            action: 'changed',
+                            field: 'tag',
+                            before: 'trial',
+                            after: 'customer',
+                        },
+                    ],
+                },
+            })
+        )
+
+        expect(getTextContent(result)).toContain('renamed tag trial to customer')
+    })
+
     const statusChange: ActivityChange = {
         type: ActivityScope.TICKET,
         action: 'changed',
@@ -66,6 +89,13 @@ describe('ticketActivityDescriber', () => {
         const text = getTextContent(result)
         expect(text).toContain('workflow-actor:flow-123')
         expect(text).toContain('changed status')
+        expect(render(<>{result.summary?.actor}</>).container.textContent).toBe('workflow-actor:flow-123')
+        expect(render(<>{result.summary?.action}</>).container.textContent).toContain('changed status')
+        expect(
+            render(<>{result.summary?.target}</>)
+                .container.querySelector('a')
+                ?.getAttribute('href')
+        ).toContain('/2043')
         expect(text).not.toContain('PostHog')
     })
 

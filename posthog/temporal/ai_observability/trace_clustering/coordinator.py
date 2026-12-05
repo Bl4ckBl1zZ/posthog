@@ -41,6 +41,7 @@ with temporalio.workflow.unsafe.imports_passed_through():
         record_teams_discovered,
     )
     from posthog.temporal.ai_observability.shared_activities import (
+        CLUSTERING_OPT_IN_PATCH_ID,
         FetchAllClusteringFiltersInput,
         FetchAllClusteringJobsInput,
         JobConfig,
@@ -51,6 +52,7 @@ with temporalio.workflow.unsafe.imports_passed_through():
     from posthog.temporal.ai_observability.team_discovery import (
         DISCOVERY_ACTIVITY_RETRY_POLICY,
         DISCOVERY_ACTIVITY_TIMEOUT,
+        DISCOVERY_FAIL_CLOSED_PATCH_ID,
         GUARANTEED_TEAM_IDS,
         TeamDiscoveryInput,
         get_team_ids_for_ai_observability,
@@ -140,8 +142,6 @@ class TraceClusteringCoordinatorWorkflow(PostHogWorkflow):
                 max_samples=inputs.max_samples,
             )
 
-            # Discover teams dynamically via activity, falling back to guaranteed
-            # teams if the activity fails (e.g. ClickHouse timeout).
             try:
                 team_ids = await temporalio.workflow.execute_activity(
                     get_team_ids_for_ai_observability,
@@ -150,6 +150,8 @@ class TraceClusteringCoordinatorWorkflow(PostHogWorkflow):
                     retry_policy=DISCOVERY_ACTIVITY_RETRY_POLICY,
                 )
             except Exception:
+                if temporalio.workflow.patched(DISCOVERY_FAIL_CLOSED_PATCH_ID):
+                    raise
                 logger.warning("Team discovery activity failed, falling back to guaranteed teams", exc_info=True)
                 team_ids = sorted(GUARANTEED_TEAM_IDS)
 
@@ -200,6 +202,7 @@ class TraceClusteringCoordinatorWorkflow(PostHogWorkflow):
                     team_jobs=team_jobs,
                     analysis_level=inputs.analysis_level,
                     legacy_event_filters=per_team_filters.get(team_id, []),
+                    allow_legacy_fallback=not temporalio.workflow.patched(CLUSTERING_OPT_IN_PATCH_ID),
                 )
                 if not level_jobs:
                     logger.info(

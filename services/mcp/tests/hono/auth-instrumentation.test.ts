@@ -15,7 +15,7 @@ vi.mock('@/lib/posthog', () => ({
 import { handleCatchError } from '@/hono/request-utils'
 import { classifyAuthFailure } from '@/lib/auth-errors'
 import { classifyAuthMethod } from '@/lib/auth-method'
-import { ErrorCode, PostHogPermissionError, wrapError } from '@/lib/errors'
+import { ErrorCode, PostHogPermissionError, PostHogRateLimitError, wrapError } from '@/lib/errors'
 import type { RequestProperties } from '@/lib/request-properties'
 
 function makeProps(overrides: Partial<RequestProperties> = {}): RequestProperties {
@@ -83,6 +83,7 @@ describe('MCP auth instrumentation', () => {
         const response = handleCatchError(new Error(`boom ${ErrorCode.INVALID_API_KEY}`), makeProps())
 
         expect(response.status).toBe(401)
+        expect(response.headers.get('WWW-Authenticate')).toContain('error="invalid_token"')
         expect(mockCapture).toHaveBeenCalledTimes(1)
         const call = mockCapture.mock.calls[0]![0]
         expect(call.event).toBe('$mcp_auth_failed')
@@ -92,7 +93,7 @@ describe('MCP auth instrumentation', () => {
             $mcp_auth_status: 401,
             $mcp_auth_method: 'oauth',
             $mcp_client_name: 'claude-ai',
-            mcp_vendor_client: 'ClaudeAI',
+            $mcp_vendor_client: 'ClaudeAI',
         })
         expect(call.properties.$mcp_missing_scope).toBeUndefined()
     })
@@ -121,6 +122,21 @@ describe('MCP auth instrumentation', () => {
         handleCatchError(permissionError(), makeProps({ apiToken: 'pha_super-secret' }))
 
         expect(JSON.stringify(mockCapture.mock.calls[0]![0])).not.toContain('pha_super-secret')
+    })
+
+    it('returns the upstream rate limit when state resolution is throttled', () => {
+        const error = new PostHogRateLimitError({
+            body: '{}',
+            url: '/api/users/@me/',
+            method: 'GET',
+            retryAfterSeconds: 12,
+        })
+
+        const response = handleCatchError(wrapError('Failed to resolve state', error), makeProps())
+
+        expect(response.status).toBe(429)
+        expect(response.headers.get('Retry-After')).toBe('12')
+        expect(mockCaptureException).not.toHaveBeenCalled()
     })
 
     it('leaves non-auth failures on the exception path', () => {

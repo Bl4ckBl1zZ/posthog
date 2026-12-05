@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"crypto/sha512"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -19,6 +20,16 @@ func GenerateSecret() (string, error) {
 	}
 	hash := sha512.Sum384(b)
 	return hex.EncodeToString(hash[:]), nil
+}
+
+// GenerateSealKey returns a Fernet key for CDP_SEALED_STATE_KEYS. The node service reads its 32 characters
+// as bytes, so base64 of 24 random bytes keeps every byte random, unlike 32 hex characters.
+func GenerateSealKey() (string, error) {
+	b := make([]byte, 24)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(b), nil
 }
 
 func GenerateEncryptionKey() (string, error) {
@@ -93,23 +104,31 @@ func ReadEnvValue(key string) string {
 		return ""
 	}
 	lines := strings.Split(string(data), "\n")
+	value := ""
 	for _, line := range lines {
 		if strings.HasPrefix(line, key+"=") {
-			value := strings.TrimPrefix(line, key+"=")
-			value = strings.Trim(value, "\"'")
-			return value
+			value = strings.Trim(strings.TrimPrefix(line, key+"="), "\"'")
 		}
 	}
-	return ""
+	return value
 }
 
 func AppendToEnv(key, value string) error {
+	data, err := os.ReadFile(".env")
+	if err != nil {
+		return err
+	}
 	f, err := os.OpenFile(".env", os.O_APPEND|os.O_WRONLY, 0644)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = f.Close() }()
 
+	if len(data) > 0 && data[len(data)-1] != '\n' {
+		if _, err := f.WriteString("\n"); err != nil {
+			return err
+		}
+	}
 	_, err = fmt.Fprintf(f, "%s=%s\n", key, value)
 	return err
 }

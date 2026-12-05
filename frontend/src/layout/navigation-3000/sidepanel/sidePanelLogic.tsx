@@ -3,7 +3,7 @@ import { combineUrl, router, urlToAction } from 'kea-router'
 
 import { FEATURE_FLAGS } from 'lib/constants'
 import { FeatureFlagsSet, featureFlagLogic } from 'lib/logic/featureFlagLogic'
-import { preflightLogic } from 'scenes/PreflightCheck/preflightLogic'
+import { preflightLogic } from 'lib/logic/preflightLogic'
 import { sceneLogic } from 'scenes/sceneLogic'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
@@ -32,6 +32,9 @@ const TABS_REQUIRING_A_TEAM = [
  * when the user moves to a different scene.
  */
 export const TABS_PERSISTED_ACROSS_NAVIGATION = [SidePanelTab.Max, SidePanelTab.Support, SidePanelTab.Notebooks]
+
+/** The tabs a canvas scene shows instead of the general ones, in order. */
+export const CANVAS_SIDE_PANEL_TABS = [SidePanelTab.CanvasChat, SidePanelTab.CanvasBlocks, SidePanelTab.CanvasTimeline]
 
 /**
  * Closes the panel when the context it described goes away — a tab like activity logs or access
@@ -71,7 +74,9 @@ export interface sidePanelLogicValues {
     selectedTab: SidePanelTab | null // sidePanelStateLogic
     sidePanelOpen: boolean // sidePanelStateLogic
     currentTeam: TeamPublicType | TeamType | null // teamLogic
-    hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number | undefined) => boolean // userLogic
+    hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean // userLogic
+    defaultTab: SidePanelTab
+    deprecatedTabs: SidePanelTab[]
     enabledTabs: SidePanelTab[]
     isAccessControlSettings: boolean
     visibleTabs: SidePanelTab[]
@@ -95,7 +100,11 @@ export interface sidePanelLogicActions {
 export interface sidePanelLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
         isAccessControlSettings: (
-            location: { hash: string; pathname: string; search: string },
+            location: {
+                hash: string
+                pathname: string
+                search: string
+            },
             featureFlags: FeatureFlagsSet
         ) => boolean
         enabledTabs: (
@@ -103,10 +112,18 @@ export interface sidePanelLogicMeta {
             currentTeam: TeamPublicType | TeamType | null,
             scenePanelIsPresent: boolean,
             isCloudOrDev: boolean | undefined,
-            hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number | undefined) => boolean, // userLogic
-            isAccessControlSettings: boolean
+            hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean,
+            isAccessControlSettings: boolean,
+            featureFlags: FeatureFlagsSet
         ) => SidePanelTab[]
-        visibleTabs: (enabledTabs: SidePanelTab[]) => SidePanelTab[]
+        deprecatedTabs: (featureFlags: FeatureFlagsSet) => SidePanelTab[]
+        defaultTab: (scenePanelIsPresent: boolean, deprecatedTabs: SidePanelTab[]) => SidePanelTab
+        visibleTabs: (
+            enabledTabs: SidePanelTab[],
+            sceneSidePanelContext: SidePanelSceneContext,
+            featureFlags: FeatureFlagsSet,
+            deprecatedTabs: SidePanelTab[]
+        ) => SidePanelTab[]
     }
 }
 
@@ -158,6 +175,7 @@ export const sidePanelLogic = kea<sidePanelLogicType>([
                 s.isCloudOrDev,
                 s.hasAvailableFeature,
                 s.isAccessControlSettings,
+                s.featureFlags,
             ],
             (
                 sceneSidePanelContext: import('./types').SidePanelSceneContext,
@@ -165,8 +183,19 @@ export const sidePanelLogic = kea<sidePanelLogicType>([
                 scenePanelIsPresent: boolean,
                 isCloudOrDev: boolean | undefined,
                 hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number | undefined) => boolean,
-                isAccessControlSettings: boolean
+                isAccessControlSettings: boolean,
+                featureFlags: FeatureFlagsSet
             ) => {
+                if (sceneSidePanelContext.canvas_id && currentTeam) {
+                    // Support stays openable from the help menu, but the canvas tabs take the bar. The web app
+                    // only views canvases, so the authoring tabs (chat and blocks) are left out.
+                    return [
+                        SidePanelTab.CanvasTimeline,
+                        SidePanelTab.Exports,
+                        ...(isCloudOrDev ? [SidePanelTab.Support] : []),
+                    ]
+                }
+
                 const tabs: SidePanelTab[] = []
 
                 if (scenePanelIsPresent) {
@@ -190,7 +219,8 @@ export const sidePanelLogic = kea<sidePanelLogicType>([
                     tabs.push(SidePanelTab.AccessControl)
                 }
 
-                if (isAccessControlSettings) {
+                // The Today layout opens the detail in a dialog on the page instead
+                if (isAccessControlSettings && !featureFlags[FEATURE_FLAGS.TODAY_RAIL_NAV]) {
                     tabs.push(SidePanelTab.AccessDetail)
                 }
 
@@ -216,13 +246,41 @@ export const sidePanelLogic = kea<sidePanelLogicType>([
             },
         ],
 
+        /** Tabs on their way out. They stay usable, but sit at the end of the bar and never open by default. */
+        deprecatedTabs: [
+            (s) => [s.featureFlags],
+            (featureFlags: FeatureFlagsSet): SidePanelTab[] =>
+                featureFlags[FEATURE_FLAGS.TODAY_RAIL_NAV] ? [SidePanelTab.Info] : [],
+        ],
+        defaultTab: [
+            (s) => [s.scenePanelIsPresent, s.deprecatedTabs],
+            (scenePanelIsPresent: boolean, deprecatedTabs: SidePanelTab[]): SidePanelTab =>
+                scenePanelIsPresent && !deprecatedTabs.includes(SidePanelTab.Info)
+                    ? SidePanelTab.Info
+                    : SidePanelTab.Max,
+        ],
         /** Tabs shown in the navigation bar */
         visibleTabs: [
-            (s) => [s.enabledTabs],
-            (enabledTabs: SidePanelTab[]): SidePanelTab[] => {
+            (s) => [s.enabledTabs, s.sceneSidePanelContext, s.featureFlags, s.deprecatedTabs],
+            (
+                enabledTabs: SidePanelTab[],
+                sceneSidePanelContext: SidePanelSceneContext,
+                featureFlags: FeatureFlagsSet,
+                deprecatedTabs: SidePanelTab[]
+            ): SidePanelTab[] => {
                 // Some tabs are openable programmatically but not shown in the nav bar
-                const hiddenTabs: SidePanelTab[] = [SidePanelTab.Exports]
-                return enabledTabs.filter((tab) => !hiddenTabs.includes(tab))
+                const hiddenTabs: SidePanelTab[] = sceneSidePanelContext.canvas_id
+                    ? [SidePanelTab.Exports, SidePanelTab.Support]
+                    : [SidePanelTab.Exports]
+                // The Today layout has no home for Notebooks yet. It stays openable from its entry points.
+                if (featureFlags[FEATURE_FLAGS.TODAY_RAIL_NAV]) {
+                    hiddenTabs.push(SidePanelTab.Notebooks)
+                }
+                const tabs = enabledTabs.filter((tab) => !hiddenTabs.includes(tab))
+                return [
+                    ...tabs.filter((tab) => !deprecatedTabs.includes(tab)),
+                    ...tabs.filter((tab) => deprecatedTabs.includes(tab)),
+                ]
             },
         ],
     }),

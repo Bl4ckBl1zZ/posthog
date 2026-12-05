@@ -1,4 +1,5 @@
 from posthog.test.base import APIBaseTest
+from unittest.mock import patch
 
 from django.conf import settings
 from django.utils import timezone
@@ -13,12 +14,169 @@ from posthog.models import (
     OrganizationDomain,
     OrganizationMembership,
 )
-
-from ee.models.scim_provisioned_user import SCIMProvisionedUser
-from ee.models.scim_request_log import SCIMRequestLog
+from posthog.models.oauth import OAuthApplication
+from posthog.models.scim_provisioned_user import SCIMProvisionedUser
+from posthog.models.scim_request_log import SCIMRequestLog
+from posthog.test.anti_ssrf import mock_anti_ssrf_dns_lookup
 
 
 class TestIdentityProviderConfigAPI(APIBaseTest):
+    @patch("posthog.api.identity_provider_config.is_url_allowed", return_value=(True, ""))
+    def test_oidc_configuration_keeps_client_secret_private(self, _mock_url_allowed):
+        self._make_admin()
+        self._enable_features(AvailableFeature.OIDC)
+        response = self.client.post(
+            "/api/organizations/@current/identity_provider_configs/",
+            {
+                "config_scope": "oidc",
+                "domain_scope": "all",
+                "oidc_issuer_url": "https://idp.example.com",
+                "oidc_client_id": "example-client",
+                "oidc_client_secret": "example-secret",
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+        self.assertTrue(response.json()["has_oidc"])
+        self.assertTrue(response.json()["has_oidc_client_secret"])
+        self.assertNotIn("oidc_client_secret", response.json())
+        self.assertNotIn("oidc_credentials", response.json())
+        config = IdentityProviderConfig.objects.get(id=response.json()["id"])
+        self.assertEqual(config.oidc_credentials, {"client_secret": "example-secret"})
+        from django.db import connection
+
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT oidc_credentials FROM posthog_identityproviderconfig WHERE id = %s", [config.id])
+            self.assertNotIn("example-secret", str(cursor.fetchone()[0]))
+
+        response = self.client.patch(
+            f"/api/organizations/@current/identity_provider_configs/{config.id}/", {"name": "Renamed provider"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        config.refresh_from_db()
+        self.assertEqual(config.oidc_credentials, {"client_secret": "example-secret"})
+
+        response = self.client.patch(
+            f"/api/organizations/@current/identity_provider_configs/{config.id}/", {"oidc_client_secret": "new-secret"}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        config.refresh_from_db()
+        self.assertEqual(config.oidc_credentials, {"client_secret": "new-secret"})
+
+        response = self.client.patch(
+            f"/api/organizations/@current/identity_provider_configs/{config.id}/", {"oidc_client_secret": ""}
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(response.json()["has_oidc"])
+
+    def test_oidc_configuration_requires_its_own_entitlement(self):
+        self._make_admin()
+        self._enable_features(AvailableFeature.SAML)
+        response = self.client.post(
+            "/api/organizations/@current/identity_provider_configs/",
+            {"config_scope": "oidc", "oidc_client_id": "example-client"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(response.json()["code"], "feature_not_available")
+
+    def test_oidc_configuration_rejects_overlapping_verified_domains(self):
+        self._make_admin()
+        self._enable_features(AvailableFeature.OIDC)
+        OrganizationDomain.objects.create(
+            organization=self.organization, domain="example.com", verified_at=timezone.now()
+        )
+        IdentityProviderConfig.objects.create(
+            organization=self.organization,
+            config_scope="oidc",
+            domain_scope="all",
+            oidc_issuer_url="https://idp.example.com",
+            oidc_client_id="example-client",
+            oidc_credentials={"client_secret": "example-secret"},
+        )
+        config = IdentityProviderConfig.objects.create(
+            organization=self.organization,
+            config_scope="oidc",
+            domain_scope="all",
+            oidc_issuer_url="https://other.example.com",
+            oidc_client_id="other-client",
+        )
+        response = self.client.patch(
+            f"/api/organizations/@current/identity_provider_configs/{config.id}/",
+            {"oidc_client_secret": "other-secret"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn("overlaps", response.json()["detail"])
+
+    @patch("posthog.api.identity_provider_config.is_url_allowed", return_value=(True, ""))
+    def test_oidc_all_domain_configuration_does_not_overlap_unlinked_selected_configuration(self, _mock_url_allowed):
+        self._make_admin()
+        self._enable_features(AvailableFeature.OIDC)
+        OrganizationDomain.objects.create(
+            organization=self.organization, domain="example.com", verified_at=timezone.now()
+        )
+        IdentityProviderConfig.objects.create(
+            organization=self.organization,
+            config_scope="oidc",
+            domain_scope="selected",
+            oidc_issuer_url="https://idp.example.com",
+            oidc_client_id="example-client",
+            oidc_credentials={"client_secret": "example-secret"},
+        )
+
+        response = self.client.post(
+            "/api/organizations/@current/identity_provider_configs/",
+            {
+                "config_scope": "oidc",
+                "domain_scope": "all",
+                "oidc_issuer_url": "https://other.example.com",
+                "oidc_client_id": "other-client",
+                "oidc_client_secret": "other-secret",
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+    @patch("posthog.api.identity_provider_config.is_url_allowed", return_value=(True, ""))
+    def test_cleared_oidc_secret_is_not_treated_as_configured_for_overlap(self, _mock_url_allowed):
+        self._make_admin()
+        self._enable_features(AvailableFeature.OIDC)
+        OrganizationDomain.objects.create(
+            organization=self.organization, domain="example.com", verified_at=timezone.now()
+        )
+        config = IdentityProviderConfig.objects.create(
+            organization=self.organization,
+            config_scope="oidc",
+            domain_scope="all",
+            oidc_issuer_url="https://idp.example.com",
+            oidc_client_id="example-client",
+            oidc_credentials={"client_secret": "example-secret"},
+        )
+        response = self.client.patch(
+            f"/api/organizations/@current/identity_provider_configs/{config.id}/",
+            {"oidc_client_secret": ""},
+        )
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+        response = self.client.post(
+            "/api/organizations/@current/identity_provider_configs/",
+            {
+                "config_scope": "oidc",
+                "domain_scope": "all",
+                "oidc_issuer_url": "https://other.example.com",
+                "oidc_client_id": "other-client",
+                "oidc_client_secret": "other-secret",
+            },
+        )
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED)
+
+    def test_oidc_configuration_rejects_insecure_issuer(self):
+        self._make_admin()
+        self._enable_features(AvailableFeature.OIDC)
+        response = self.client.post(
+            "/api/organizations/@current/identity_provider_configs/",
+            {"config_scope": "oidc", "oidc_issuer_url": "http://idp.example.com"},
+        )
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
     def _make_admin(self) -> None:
         self.organization_membership.level = OrganizationMembership.Level.ADMIN
         self.organization_membership.save()
@@ -272,14 +430,15 @@ class TestIdentityProviderConfigAPI(APIBaseTest):
         self._make_admin()
         self._enable_features(AvailableFeature.XAA_AUTHENTICATION)
         config = IdentityProviderConfig.objects.create(organization=self.organization)
-        response = self.client.patch(
-            f"/api/organizations/@current/identity_provider_configs/{config.id}/",
-            {
-                "id_jag_issuer_url": "https://example.com/",
-                "id_jag_jwks_url": "https://example.com/keys.json",
-                "id_jag_allowed_clients": ["client-a"],
-            },
-        )
+        with mock_anti_ssrf_dns_lookup():
+            response = self.client.patch(
+                f"/api/organizations/@current/identity_provider_configs/{config.id}/",
+                {
+                    "id_jag_issuer_url": "https://example.com/",
+                    "id_jag_jwks_url": "https://example.com/keys.json",
+                    "id_jag_allowed_clients": ["client-a"],
+                },
+            )
         self.assertEqual(response.status_code, status.HTTP_200_OK)
         self.assertEqual(response.json()["id_jag_issuer_url"], "https://example.com")
         self.assertTrue(response.json()["has_id_jag"])
@@ -287,10 +446,11 @@ class TestIdentityProviderConfigAPI(APIBaseTest):
     def test_cannot_configure_id_jag_without_feature(self):
         self._make_admin()
         config = IdentityProviderConfig.objects.create(organization=self.organization)
-        response = self.client.patch(
-            f"/api/organizations/@current/identity_provider_configs/{config.id}/",
-            {"id_jag_issuer_url": "https://example.com"},
-        )
+        with mock_anti_ssrf_dns_lookup():
+            response = self.client.patch(
+                f"/api/organizations/@current/identity_provider_configs/{config.id}/",
+                {"id_jag_issuer_url": "https://example.com"},
+            )
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(response.json()["attr"], "id_jag_issuer_url")
 
@@ -362,6 +522,7 @@ class TestIdentityProviderConfigAPI(APIBaseTest):
         provisioned_user = SCIMProvisionedUser.objects.create(
             user=self.user,
             identity_provider_config=config,
+            organization_domain=domain,
             identity_provider="okta",
             username=self.user.email,
             active=True,
@@ -372,7 +533,103 @@ class TestIdentityProviderConfigAPI(APIBaseTest):
         self.assertEqual(response.status_code, status.HTTP_204_NO_CONTENT)
         self.assertFalse(IdentityProviderConfig.objects.filter(id=config.id).exists())
         self.assertFalse(LinkedIdentityProviderConfig.objects.filter(identity_provider_config=config).exists())
-        self.assertFalse(SCIMProvisionedUser.objects.filter(id=provisioned_user.id).exists())
+        provisioned_user.refresh_from_db()
+        self.assertIsNone(provisioned_user.identity_provider_config_id)
+        self.assertIsNone(provisioned_user.organization_domain_id)
+        self.assertTrue(SCIMProvisionedUser.objects.filter(id=provisioned_user.id).exists())
+
+    def test_queryset_deleting_a_config_clears_its_provisioned_users(self):
+        config = IdentityProviderConfig.objects.create(organization=self.organization, config_scope="saml")
+        domain = OrganizationDomain.objects.create(organization=self.organization, domain="direct.example.com")
+        provisioned_user = SCIMProvisionedUser.objects.create(
+            user=self.user,
+            identity_provider_config=config,
+            organization_domain=domain,
+            identity_provider="okta",
+            username=self.user.email,
+            active=True,
+        )
+
+        IdentityProviderConfig.objects.filter(id=config.id).delete()
+
+        provisioned_user.refresh_from_db()
+        self.assertIsNone(provisioned_user.identity_provider_config_id)
+        self.assertIsNone(provisioned_user.organization_domain_id)
+        self.assertTrue(SCIMProvisionedUser.objects.filter(id=provisioned_user.id).exists())
+
+    def test_client_registered_config_can_be_deleted_but_not_edited(self):
+        self._make_admin()
+        application = OAuthApplication.objects.create(
+            name="Example agent",
+            client_id="ema-registered-client",
+            client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+            redirect_uris="https://client.example.com/callback",
+            algorithm="RS256",
+        )
+        config = IdentityProviderConfig.objects.create(
+            organization=self.organization,
+            config_scope="xaa",
+            domain_scope="all",
+            id_jag_issuer_url="https://identity.example.com/issuers/1",
+            id_jag_registered_by_application=application,
+        )
+        url = f"/api/organizations/@current/identity_provider_configs/{config.id}/"
+
+        edit = self.client.patch(url, {"id_jag_issuer_url": "https://attacker.example.com"})
+
+        self.assertEqual(edit.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(edit.json()["code"], "managed_configuration")
+        config.refresh_from_db()
+        self.assertEqual(config.id_jag_issuer_url, "https://identity.example.com/issuers/1")
+
+        delete = self.client.delete(url)
+
+        self.assertEqual(delete.status_code, status.HTTP_204_NO_CONTENT)
+        self.assertFalse(IdentityProviderConfig.objects.filter(id=config.id).exists())
+
+    @patch("posthog.api.identity_provider_config.is_url_allowed", return_value=(True, ""))
+    def test_manual_config_cannot_trust_an_issuer_a_client_registered(self, _mock_url_allowed):
+        self._make_admin()
+        self._enable_features(AvailableFeature.XAA_AUTHENTICATION)
+        application = OAuthApplication.objects.create(
+            name="Example agent",
+            client_id="ema-registered-client",
+            client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+            redirect_uris="https://client.example.com/callback",
+            algorithm="RS256",
+        )
+        IdentityProviderConfig.objects.create(
+            organization=self.organization,
+            config_scope="xaa",
+            id_jag_issuer_url="https://identity.example.com/issuers/1",
+            id_jag_registered_by_application=application,
+        )
+
+        response = self.client.post(
+            "/api/organizations/@current/identity_provider_configs/",
+            {
+                "config_scope": "xaa",
+                "domain_scope": "all",
+                "id_jag_issuer_url": "https://identity.example.com/issuers/1/",
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST, response.json())
+        self.assertEqual(response.json()["code"], "issuer_in_use")
+
+        saml_config = IdentityProviderConfig.objects.create(
+            organization=self.organization,
+            config_scope="saml",
+            id_jag_issuer_url="https://identity.example.com/issuers/1",
+        )
+        rescoped = self.client.patch(
+            f"/api/organizations/@current/identity_provider_configs/{saml_config.id}/", {"config_scope": "xaa"}
+        )
+
+        self.assertEqual(rescoped.status_code, status.HTTP_400_BAD_REQUEST, rescoped.json())
+        self.assertEqual(rescoped.json()["code"], "issuer_in_use")
 
     def test_can_delete_a_config_once_no_domain_uses_it(self):
         self._make_admin()

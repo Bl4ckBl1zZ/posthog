@@ -34,13 +34,14 @@ describe('buildTrendsBarTimeSeries', () => {
     })
 
     it.each([
-        { compare_label: undefined, expectedColor: RED },
-        { compare_label: 'previous' as const, expectedColor: hexToRGBA(RED, 0.5) },
+        { compare_label: undefined, expectedColor: RED, expectedTag: undefined },
+        { compare_label: 'previous' as const, expectedColor: hexToRGBA(RED, 0.5), expectedTag: 'Previous' },
     ])(
-        'applies getColor and dims compare-previous to 0.5 alpha (compare_label=$compare_label)',
-        ({ compare_label, expectedColor }) => {
+        'applies getColor, and dims and tags compare-previous (compare_label=$compare_label)',
+        ({ compare_label, expectedColor, expectedTag }) => {
             const series = buildTrendsBarTimeSeries([makeResult({ compare_label })], { getColor: () => RED })
             expect(series[0].color).toBe(expectedColor)
+            expect(series[0].legendTag).toBe(expectedTag)
         }
     )
 
@@ -113,10 +114,8 @@ describe('buildTrendsBarAggregatedSeries', () => {
 
     it('splits same-label results into separate bands when they come from different series (no breakdown)', () => {
         // Four trends series of the same event surface label="$pageview" each but have
-        // distinct action.order — they should not collapse onto one band.
-        const results = [0, 1, 2, 3].map((order) =>
-            mkResult({ id: `r${order}`, label: '$pageview', action: { order } })
-        )
+        // distinct order — they should not collapse onto one band.
+        const results = [0, 1, 2, 3].map((order) => mkResult({ id: `r${order}`, label: '$pageview', order }))
         const { labels, displayLabels } = buildTrendsBarAggregatedSeries(results, { getColor: () => RED })
         expect(displayLabels).toEqual(['$pageview', '$pageview', '$pageview', '$pageview'])
         expect(new Set(labels).size).toBe(4)
@@ -331,6 +330,34 @@ describe('buildTrendsBarTimeSeriesConfig', () => {
         expect(cfg.xAxis).toEqual(expected)
     })
 
+    it.each([
+        { name: 'leaves axes visible by default', hideAxes: undefined, expectedHide: undefined },
+        { name: 'hides axes while preserving their configuration', hideAxes: true, expectedHide: true },
+    ])('$name', ({ hideAxes, expectedHide }) => {
+        const tickFormatter = (value: string): string => `tick:${value}`
+        const cfg = buildTrendsBarTimeSeriesConfig({
+            isPercentStackView: false,
+            isGrouped: false,
+            hideAxes,
+            interval: 'week',
+            timezone: 'UTC',
+            allDays: ['2024-01-01', '2024-01-08'],
+            xAxisLabel: 'Signup date',
+            yAxisLabel: 'Total events',
+            xAxisTickFormatter: tickFormatter,
+        })
+
+        expect(cfg.xAxis).toMatchObject({
+            label: 'Signup date',
+            timezone: 'UTC',
+            interval: 'week',
+            allDays: ['2024-01-01', '2024-01-08'],
+            tickFormatter,
+            hide: expectedHide,
+        })
+        expect(cfg.yAxis).toMatchObject({ label: 'Total events', showGrid: true, hide: expectedHide })
+    })
+
     it('forwards the y-axis from buildTrendsYAxisConfig with showGrid: true', () => {
         const trendsFilter: TrendsFilter = { aggregationAxisFormat: 'duration', aggregationAxisPrefix: '~' }
         const cfg = buildTrendsBarTimeSeriesConfig({
@@ -356,8 +383,9 @@ describe('buildTrendsBarTimeSeriesConfig', () => {
             isPercentStackView: true,
             isGrouped: false,
             trendsFilter: { aggregationAxisFormat: 'currency' },
+            yAxisPositions: ['right'],
         })
-        expect(cfg.yAxis?.format).toBe('percentage_scaled')
+        expect(cfg.yAxis).toMatchObject({ format: 'percentage_scaled' })
     })
 
     it('maps schema goal lines through the shared adapter', () => {
@@ -378,7 +406,7 @@ describe('buildTrendsBarTimeSeriesConfig', () => {
             yAxisLabel: 'Total events',
         })
         expect(cfg.xAxis?.label).toBe('Signup date')
-        expect(cfg.yAxis?.label).toBe('Total events')
+        expect(cfg.yAxis).toMatchObject({ label: 'Total events' })
     })
 
     it('passes valueLabels and tooltip through unchanged', () => {

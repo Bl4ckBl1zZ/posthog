@@ -6,16 +6,22 @@ import temporalio.exceptions
 
 from posthog.temporal.common.base import PostHogWorkflow
 from posthog.temporal.delete_teams.activities import (
+    check_project_pending_deletion_activity,
     delete_batch_exports_activity,
     delete_cohort_members_activity,
     delete_data_modeling_schedules_activity,
+    delete_event_properties_activity,
     delete_groups_activity,
     delete_loop_trigger_schedules_activity,
     delete_misc_small_tables_activity,
     delete_organization_record_activity,
+    delete_organization_task_storage_activity,
     delete_project_record_activity,
+    delete_task_session_storage_activity,
+    delete_task_storage_activity,
     delete_team_persons_activity,
     delete_team_records_activity,
+    delete_ui_customization_activity,
     deprovision_managed_warehouse_activity,
     enqueue_clickhouse_deletion_activity,
     queue_recording_deletions_activity,
@@ -52,6 +58,10 @@ SIDE_EFFECT_RETRY_POLICY = temporalio.common.RetryPolicy(
 )
 
 HEAVY_ACTIVITY_TIMEOUT = dt.timedelta(hours=2)
+TASK_SESSIONS_ACTIVITY_TIMEOUT = dt.timedelta(hours=12)
+TASK_UPLOAD_URLS_EXPIRY = dt.timedelta(hours=1, minutes=5)
+# Persons batches wait for TEAM_DELETE_PERSONS_MAX_CONCURRENT_BATCHES slots, so a large deletion takes hours.
+PERSONS_ACTIVITY_TIMEOUT = dt.timedelta(hours=12)
 HEAVY_HEARTBEAT_TIMEOUT = dt.timedelta(seconds=60)
 LIGHT_ACTIVITY_TIMEOUT = dt.timedelta(minutes=10)
 LIGHT_HEARTBEAT_TIMEOUT = dt.timedelta(seconds=60)
@@ -107,6 +117,29 @@ class DeleteTeamsDataWorkflow(PostHogWorkflow):
             await temporalio.workflow.execute_activity(
                 activity,
                 team_inputs,
+                start_to_close_timeout=(
+                    PERSONS_ACTIVITY_TIMEOUT if activity is delete_team_persons_activity else HEAVY_ACTIVITY_TIMEOUT
+                ),
+                heartbeat_timeout=HEAVY_HEARTBEAT_TIMEOUT,
+                retry_policy=DELETE_RETRY_POLICY,
+            )
+
+        # Gated with `patched` so in-flight deletions from before this deploy don't fail replay on a new
+        # command. The purge leaves the Team cascade no event properties to delete in one statement.
+        if temporalio.workflow.patched("delete-event-properties"):
+            await temporalio.workflow.execute_activity(
+                delete_event_properties_activity,
+                team_inputs,
+                start_to_close_timeout=HEAVY_ACTIVITY_TIMEOUT,
+                heartbeat_timeout=HEAVY_HEARTBEAT_TIMEOUT,
+                retry_policy=DELETE_RETRY_POLICY,
+            )
+
+        # Older histories have no customization activity; the patch preserves their command sequence on replay.
+        if temporalio.workflow.patched("delete-ui-customization"):
+            await temporalio.workflow.execute_activity(
+                delete_ui_customization_activity,
+                team_inputs,
                 start_to_close_timeout=HEAVY_ACTIVITY_TIMEOUT,
                 heartbeat_timeout=HEAVY_HEARTBEAT_TIMEOUT,
                 retry_policy=DELETE_RETRY_POLICY,
@@ -135,10 +168,10 @@ class DeleteTeamsDataWorkflow(PostHogWorkflow):
                 "delete_data_modeling_schedules_activity failed; continuing team deletion without it",
                 exc_info=True,
             )
-        # Gated with `patched` so in-flight deletions from before this deploy don't fail replay on a
-        # new command. Best-effort: a loop-schedule teardown failure must never wedge team deletion,
-        # the schedules it misses are a nuisance, not a blocker (reconciliation/one-off GC catch up).
-        if temporalio.workflow.patched("delete-loop-trigger-schedules"):
+        # Legacy loops are gone: new executions skip this, histories that already scheduled it replay it.
+        if temporalio.workflow.patched("delete-loop-trigger-schedules") and not temporalio.workflow.patched(
+            "skip-loop-trigger-schedules"
+        ):
             try:
                 await temporalio.workflow.execute_activity(
                     delete_loop_trigger_schedules_activity,
@@ -152,6 +185,16 @@ class DeleteTeamsDataWorkflow(PostHogWorkflow):
                     "delete_loop_trigger_schedules_activity failed; continuing team deletion without it",
                     exc_info=True,
                 )
+
+        task_storage_patched = temporalio.workflow.patched("delete-task-storage")
+        if task_storage_patched and inputs.delete_task_sessions:
+            await temporalio.workflow.execute_activity(
+                delete_task_session_storage_activity,
+                team_inputs,
+                start_to_close_timeout=TASK_SESSIONS_ACTIVITY_TIMEOUT,
+                heartbeat_timeout=HEAVY_HEARTBEAT_TIMEOUT,
+                retry_policy=DELETE_RETRY_POLICY,
+            )
 
         # The bulky children are gone, so the Team row delete is cheap, then hand off to ClickHouse.
         await temporalio.workflow.execute_activity(
@@ -167,6 +210,37 @@ class DeleteTeamsDataWorkflow(PostHogWorkflow):
             start_to_close_timeout=LIGHT_ACTIVITY_TIMEOUT,
             heartbeat_timeout=LIGHT_HEARTBEAT_TIMEOUT,
             retry_policy=SIDE_EFFECT_RETRY_POLICY,
+        )
+        if task_storage_patched:
+            await temporalio.workflow.execute_activity(
+                delete_task_storage_activity,
+                team_inputs,
+                start_to_close_timeout=HEAVY_ACTIVITY_TIMEOUT,
+                heartbeat_timeout=HEAVY_HEARTBEAT_TIMEOUT,
+                retry_policy=DELETE_RETRY_POLICY,
+            )
+            info = temporalio.workflow.info()
+            await temporalio.workflow.start_child_workflow(
+                DeleteTaskStorageAfterUploadsExpireWorkflow.run,
+                team_inputs,
+                id=f"{info.workflow_id}-{info.run_id}-task-storage-after-uploads-expire",
+                parent_close_policy=temporalio.workflow.ParentClosePolicy.ABANDON,
+            )
+
+
+@temporalio.workflow.defn(name="delete-task-storage-after-uploads-expire")
+class DeleteTaskStorageAfterUploadsExpireWorkflow(PostHogWorkflow):
+    inputs_cls = TeamDataActivityInputs
+
+    @temporalio.workflow.run
+    async def run(self, inputs: TeamDataActivityInputs) -> None:
+        await temporalio.workflow.sleep(TASK_UPLOAD_URLS_EXPIRY)
+        await temporalio.workflow.execute_activity(
+            delete_task_storage_activity,
+            inputs,
+            start_to_close_timeout=HEAVY_ACTIVITY_TIMEOUT,
+            heartbeat_timeout=HEAVY_HEARTBEAT_TIMEOUT,
+            retry_policy=DELETE_RETRY_POLICY,
         )
 
 
@@ -186,6 +260,19 @@ class DeleteProjectDataWorkflow(PostHogWorkflow):
 
     @temporalio.workflow.run
     async def run(self, inputs: DeleteProjectDataWorkflowInputs) -> None:
+        # Gated with `patched` so in-flight deletions from before this deploy don't fail replay on a
+        # changed command sequence.
+        if inputs.project_id is not None and temporalio.workflow.patched("check-project-pending-deletion"):
+            project_is_pending_deletion = await temporalio.workflow.execute_activity(
+                check_project_pending_deletion_activity,
+                ProjectRecordInputs(project_id=inputs.project_id),
+                start_to_close_timeout=LIGHT_ACTIVITY_TIMEOUT,
+                heartbeat_timeout=LIGHT_HEARTBEAT_TIMEOUT,
+                retry_policy=DELETE_RETRY_POLICY,
+            )
+            if not project_is_pending_deletion:
+                return
+
         if inputs.team_ids:
             await _delete_teams_data_child(
                 DeleteTeamsDataWorkflowInputs(team_ids=inputs.team_ids, user_id=inputs.user_id),
@@ -242,7 +329,9 @@ class DeleteOrganizationWorkflow(PostHogWorkflow):
 
         if inputs.team_ids:
             await _delete_teams_data_child(
-                DeleteTeamsDataWorkflowInputs(team_ids=inputs.team_ids, user_id=inputs.user_id),
+                DeleteTeamsDataWorkflowInputs(
+                    team_ids=inputs.team_ids, user_id=inputs.user_id, delete_task_sessions=False
+                ),
                 f"{temporalio.workflow.info().workflow_id}-teams-data",
             )
 
@@ -254,6 +343,14 @@ class DeleteOrganizationWorkflow(PostHogWorkflow):
             heartbeat_timeout=LIGHT_HEARTBEAT_TIMEOUT,
             retry_policy=DELETE_RETRY_POLICY,
         )
+        if temporalio.workflow.patched("delete-organization-task-storage"):
+            await temporalio.workflow.execute_activity(
+                delete_organization_task_storage_activity,
+                OrganizationRecordInputs(organization_id=inputs.organization_id, user_id=inputs.user_id),
+                start_to_close_timeout=HEAVY_ACTIVITY_TIMEOUT,
+                heartbeat_timeout=HEAVY_HEARTBEAT_TIMEOUT,
+                retry_policy=DELETE_RETRY_POLICY,
+            )
 
         await temporalio.workflow.execute_activity(
             send_organization_deleted_email_activity,

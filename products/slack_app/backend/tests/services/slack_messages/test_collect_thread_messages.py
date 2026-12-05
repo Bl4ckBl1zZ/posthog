@@ -10,223 +10,14 @@ from posthog.models.organization import Organization
 from posthog.models.team.team import Team
 
 from products.slack_app.backend.services.slack_messages import (
+    SlackFileRef,
+    SlackThreadMessage,
     collect_thread_messages,
+    decode_slack_entities,
     decode_slack_event_text,
-    extract_message_text,
-    flatten_block_text,
     labeled_mentions_to_display_names,
     resolve_user_mentions_text,
 )
-
-
-class TestFlattenBlockText:
-    @parameterized.expand(
-        [
-            ("none", None, []),
-            ("plain_string", "hello", ["hello"]),
-            ("whitespace_string", "   ", []),
-            ("padded_string", "  hi  ", ["hi"]),
-            ("non_str_scalar", 12345, []),
-            ("empty_section", {"type": "section"}, []),
-            (
-                "section_text",
-                {"type": "section", "text": {"type": "mrkdwn", "text": "🔴 Alert firing"}},
-                ["🔴 Alert firing"],
-            ),
-            (
-                "section_fields",
-                {
-                    "type": "section",
-                    "fields": [
-                        {"type": "mrkdwn", "text": "*Threshold:* 10"},
-                        {"type": "mrkdwn", "text": "*Value:* 42"},
-                    ],
-                },
-                ["*Threshold:* 10", "*Value:* 42"],
-            ),
-            (
-                "header",
-                {"type": "header", "text": {"type": "plain_text", "text": "High error rate"}},
-                ["High error rate"],
-            ),
-            (
-                "context_elements",
-                {
-                    "type": "context",
-                    "elements": [
-                        {"type": "mrkdwn", "text": "service: web"},
-                        {"type": "mrkdwn", "text": "severity: critical"},
-                    ],
-                },
-                ["service: web", "severity: critical"],
-            ),
-            (
-                "rich_text_nested",
-                {
-                    "type": "rich_text",
-                    "elements": [
-                        {
-                            "type": "rich_text_section",
-                            "elements": [{"type": "text", "text": "hello world"}],
-                        }
-                    ],
-                },
-                ["hello world"],
-            ),
-        ]
-    )
-    def test_flatten_cases(self, _name: str, node, expected: list[str]) -> None:
-        assert flatten_block_text(node) == expected
-
-    def test_skips_actions_and_dividers(self) -> None:
-        blocks = [
-            {"type": "header", "text": {"type": "plain_text", "text": "Title"}},
-            {"type": "divider"},
-            {
-                "type": "actions",
-                "elements": [{"type": "button", "text": {"type": "plain_text", "text": "Click me"}}],
-            },
-        ]
-        assert flatten_block_text(blocks) == ["Title"]
-
-
-class TestExtractMessageText:
-    @parameterized.expand(
-        [
-            (
-                "text_only_no_blocks",
-                {"text": "hello world"},
-                "hello world",
-            ),
-            (
-                "text_and_block_with_extra_detail_combines",
-                {
-                    "text": "🔴 Alert firing",
-                    "blocks": [
-                        {"type": "header", "text": {"type": "plain_text", "text": "🔴 Alert firing"}},
-                        {
-                            "type": "section",
-                            "text": {"type": "mrkdwn", "text": "value 42 exceeded threshold 10"},
-                        },
-                    ],
-                },
-                "🔴 Alert firing\nvalue 42 exceeded threshold 10",
-            ),
-            (
-                "blocks_only_falls_back",
-                {
-                    "text": "",
-                    "blocks": [
-                        {"type": "section", "text": {"type": "mrkdwn", "text": "real content"}},
-                    ],
-                },
-                "real content",
-            ),
-            (
-                "attachments_fallback",
-                {
-                    "text": "",
-                    "blocks": [],
-                    "attachments": [
-                        {"fallback": "PostHog alert: signups dropped 30% week over week"},
-                    ],
-                },
-                "PostHog alert: signups dropped 30% week over week",
-            ),
-            (
-                "whitespace_text_treated_as_empty",
-                {
-                    "text": "   ",
-                    "blocks": [
-                        {"type": "section", "text": {"type": "mrkdwn", "text": "real content"}},
-                    ],
-                },
-                "real content",
-            ),
-            (
-                "dedupes_repeats_across_text_and_blocks",
-                {
-                    "text": "duplicated",
-                    "blocks": [
-                        {"type": "section", "text": {"type": "mrkdwn", "text": "duplicated"}},
-                        {"type": "section", "text": {"type": "mrkdwn", "text": "different"}},
-                    ],
-                },
-                "duplicated\ndifferent",
-            ),
-            (
-                # Human messages carry a rich_text mirror of `text` whose flattening drops
-                # mentions and emoji — a near-duplicate that must not reach the agent prompt.
-                "rich_text_mirror_of_text_is_skipped",
-                {
-                    "text": "never seen it work anywhere :joy: cc <@UCLEO>",
-                    "blocks": [
-                        {
-                            "type": "rich_text",
-                            "elements": [
-                                {
-                                    "type": "rich_text_section",
-                                    "elements": [
-                                        {"type": "text", "text": "never seen it work anywhere "},
-                                        {"type": "emoji", "name": "joy"},
-                                        {"type": "text", "text": " cc "},
-                                        {"type": "user", "user_id": "UCLEO"},
-                                    ],
-                                }
-                            ],
-                        }
-                    ],
-                },
-                "never seen it work anywhere :joy: cc <@UCLEO>",
-            ),
-            (
-                "rich_text_still_flattened_when_text_empty",
-                {
-                    "text": "",
-                    "blocks": [
-                        {
-                            "type": "rich_text",
-                            "elements": [
-                                {
-                                    "type": "rich_text_section",
-                                    "elements": [{"type": "text", "text": "bot content only in blocks"}],
-                                }
-                            ],
-                        }
-                    ],
-                },
-                "bot content only in blocks",
-            ),
-            (
-                "non_rich_text_blocks_kept_alongside_text",
-                {
-                    "text": "🔴 Alert firing",
-                    "blocks": [
-                        {
-                            "type": "rich_text",
-                            "elements": [
-                                {"type": "rich_text_section", "elements": [{"type": "text", "text": "🔴 Alert firing"}]}
-                            ],
-                        },
-                        {"type": "section", "text": {"type": "mrkdwn", "text": "value 42 exceeded threshold 10"}},
-                    ],
-                },
-                "🔴 Alert firing\nvalue 42 exceeded threshold 10",
-            ),
-            (
-                "no_content_returns_empty",
-                {"text": "", "blocks": [], "attachments": []},
-                "",
-            ),
-            (
-                "missing_keys_returns_empty",
-                {},
-                "",
-            ),
-        ]
-    )
-    def test_extract_cases(self, _name: str, msg: dict, expected: str) -> None:
-        assert extract_message_text(msg) == expected
 
 
 @patch("products.slack_app.backend.services.slack_messages.get_slack_user_info")
@@ -307,6 +98,20 @@ class TestResolveUserMentionsText:
         assert result == "ping <@UCLEO|Unknown>"
 
 
+class TestDecodeSlackEntities:
+    @parameterized.expand(
+        [
+            ("decodes_the_three_slack_entities", "a &lt; b &gt; c &amp; d", "a < b > c & d"),
+            ("decodes_double_escaped_input_once", "&amp;gt; &amp;lt; &amp;amp;", "&gt; &lt; &amp;"),
+            ("keeps_escaped_mention_shaped_text_inert", "&lt;@U123|boss&gt; ok", "&lt;@U123|boss> ok"),
+            ("keeps_escaped_broadcast_inert", "&lt;!here&gt; deploy", "&lt;!here> deploy"),
+            ("leaves_literal_html_entities_alone", "say &quot;hi&quot; &#62;", "say &quot;hi&quot; &#62;"),
+        ]
+    )
+    def test_decode_cases(self, _name: str, text: str, expected: str) -> None:
+        assert decode_slack_entities(text) == expected
+
+
 class TestDecodeSlackEventText:
     """The wrapper at the 3 trigger sites — look up the bot, label the rest, strip."""
 
@@ -347,6 +152,14 @@ class TestDecodeSlackEventText:
 
         assert result == "hello world"
 
+    @patch("products.slack_app.backend.services.slack_messages.get_cached_bot_user_id")
+    def test_decodes_slack_text_entities_once(self, mock_get_bot_user_id):
+        mock_get_bot_user_id.return_value = "UBOT"
+
+        result = decode_slack_event_text(self.slack, self.integration, "alpha &amp;gt; beta")
+
+        assert result == "alpha &gt; beta"
+
 
 class TestLabeledMentionsToDisplayNames:
     def test_unwraps_labeled_mention(self):
@@ -362,6 +175,17 @@ class TestLabeledMentionsToDisplayNames:
 
     def test_no_op_on_plain_text(self):
         assert labeled_mentions_to_display_names("just some text") == "just some text"
+
+
+_CONFIGURE_A1 = "<slack://app?team=T1&id=A1&tab=home|Configure>"
+
+
+def _rich_text(*parts: dict) -> dict:
+    return {"type": "rich_text", "elements": list(parts)}
+
+
+def _rich_section(*elements: dict) -> dict:
+    return {"type": "rich_text_section", "elements": list(elements)}
 
 
 class TestCollectThreadMessages:
@@ -411,7 +235,7 @@ class TestCollectThreadMessages:
                         },
                     ],
                 },
-                {"user": "U_ANDY", "text": "<@UBOT> was that really an anomaly?"},
+                {"user": "U_ANDY", "text": "<@UBOT> was that really &gt; expected?"},
             ]
         )
         self.mock_get_user_info.return_value = {"user": {"profile": {"display_name": "andy"}}}
@@ -419,11 +243,54 @@ class TestCollectThreadMessages:
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR_CODE_BOT")
 
         assert len(result) == 2
-        assert result[0]["user"] == "PostHog"
-        assert "🔴 Log alert 'High Error Rate' is firing" in result[0]["text"]
-        assert "Result count *42* exceeded threshold *10*" in result[0]["text"]
-        assert result[1]["user"] == "andy"
-        assert "was that really an anomaly?" in result[1]["text"]
+        assert result[0].user == "PostHog"
+        assert "🔴 Log alert 'High Error Rate' is firing" in result[0].text
+        assert "Result count *42* exceeded threshold *10*" in result[0].text
+        assert result[1].user == "andy"
+        assert "was that really > expected?" in result[1].text
+
+    def test_carries_attachment_metadata_needed_to_fetch_the_file(self):
+        # The screenshot a thread opens with is usually the one the request is about, so
+        # what it takes to fetch it has to survive the snapshot the agent is built from.
+        self._set_thread(
+            [
+                {
+                    "user": "U_ANDY",
+                    "text": "",
+                    "ts": "1.000",
+                    "files": [
+                        {
+                            "id": "F_CHART",
+                            "name": "costs.png",
+                            "mimetype": "image/png",
+                            "filetype": "png",
+                            "size": 165100,
+                            "url_private": "https://files.slack.com/files-pri/T1-F_CHART/costs.png",
+                            "url_private_download": "https://files.slack.com/files-pri/T1-F_CHART/download/costs.png",
+                            "thumb_360": "https://files.slack.com/files-tmb/T1-F_CHART/costs_360.png",
+                            "shares": {"public": {"C001": []}},
+                        }
+                    ],
+                },
+                {"user": "U_ANDY", "text": "<@UBOT> what is this telling us?", "ts": "2.000"},
+            ]
+        )
+        self.mock_get_user_info.return_value = {"user": {"profile": {"display_name": "andy"}}}
+
+        result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR_CODE_BOT")
+
+        assert result[0].files == [
+            SlackFileRef(
+                id="F_CHART",
+                name="costs.png",
+                mimetype="image/png",
+                filetype="png",
+                size=165100,
+                url_private="https://files.slack.com/files-pri/T1-F_CHART/costs.png",
+                url_private_download="https://files.slack.com/files-pri/T1-F_CHART/download/costs.png",
+            )
+        ]
+        assert result[1].files == []
 
     def test_skips_our_own_bot_reply_messages(self):
         # Our own bot replies (e.g. "Working on it...") must be filtered so the agent
@@ -439,8 +306,8 @@ class TestCollectThreadMessages:
 
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR_CODE_BOT")
 
-        assert [m["ts"] for m in result] == ["1.000", "3.000"]
-        assert all(m["user"] == "andy" for m in result)
+        assert [m.ts for m in result] == ["1.000", "3.000"]
+        assert all(m.user == "andy" for m in result)
 
     def test_keeps_thread_root_even_when_bot_id_matches_our_own(self):
         # Regression: in workspaces where the alerting Slack app and the `@PostHog` code
@@ -476,9 +343,9 @@ class TestCollectThreadMessages:
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR_CODE_BOT")
 
         assert len(result) == 2
-        assert result[0]["user"] == "PostHog"
-        assert "Alert 'Headline anomaly: Trial activated'" in result[0]["text"]
-        assert result[1]["user"] == "andy"
+        assert result[0].user == "PostHog"
+        assert "Alert 'Headline anomaly: Trial activated'" in result[0].text
+        assert result[1].user == "andy"
 
     def test_other_bot_uses_bot_profile_name(self):
         self._set_thread(
@@ -496,7 +363,7 @@ class TestCollectThreadMessages:
 
         # Bot posts carry no raw user id, so `user_id` is empty — downstream prompt
         # builders fall back to the plain name instead of building a labeled mention.
-        assert result == [{"user": "Grafana", "user_id": "", "text": "alert: latency p95 above 2s", "ts": "1.000"}]
+        assert result == [SlackThreadMessage(user="Grafana", text="alert: latency p95 above 2s", ts="1.000")]
         self.mock_get_user_info.assert_not_called()
 
     def test_bot_without_profile_falls_back_to_username_field(self):
@@ -504,7 +371,7 @@ class TestCollectThreadMessages:
 
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id=None)
 
-        assert result == [{"user": "PostHog Webhook", "user_id": "", "text": "ping", "ts": "2.000"}]
+        assert result == [SlackThreadMessage(user="PostHog Webhook", text="ping", ts="2.000")]
 
     def test_includes_raw_user_id_for_real_users(self):
         # Downstream prompt builders render each message author as a labeled
@@ -516,7 +383,7 @@ class TestCollectThreadMessages:
 
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id=None)
 
-        assert result == [{"user": "andy", "user_id": "U_ANDY", "text": "hi", "ts": "1.000"}]
+        assert result == [SlackThreadMessage(user="andy", user_id="U_ANDY", text="hi", ts="1.000")]
 
     def test_includes_ts_for_initiator_disambiguation(self):
         self._set_thread(
@@ -529,7 +396,7 @@ class TestCollectThreadMessages:
 
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR")
 
-        assert [m["ts"] for m in result] == ["1.000", "2.000"]
+        assert [m.ts for m in result] == ["1.000", "2.000"]
 
     def test_preserves_user_mention_replacement(self):
         self._set_thread([{"user": "U_ANDY", "text": "hey <@UBOT> can you help"}])
@@ -537,7 +404,7 @@ class TestCollectThreadMessages:
 
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id=None)
 
-        assert result[0]["text"] == "hey <@UBOT|posthog-code> can you help"
+        assert result[0].text == "hey <@UBOT|posthog-code> can you help"
 
     def test_includes_thread_root_when_our_bot_id_is_none(self):
         # Defensive: if auth_test() somehow returned no bot_id we still process the thread.
@@ -551,7 +418,70 @@ class TestCollectThreadMessages:
 
         result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id=None)
 
-        assert [m["user"] for m in result] == ["PostHog", "andy"]
+        assert [m.user for m in result] == ["PostHog", "andy"]
+
+    def test_reply_from_another_posthog_app_reads_once_and_without_its_footer(self):
+        footer = (
+            "<https://example.com/tasks/1?runId=2|View session> · *Some model* · "
+            "<slack://app?team=T1&id=A1&tab=home|Configure>"
+        )
+        self._set_thread(
+            [
+                {"user": "U_ANDY", "text": "why did the push fail?"},
+                {
+                    "bot_id": "B_OTHER_POSTHOG",
+                    "bot_profile": {"name": "PostHog", "app_id": "A1"},
+                    "text": "It failed with **403**, see [the PR](<https://example.com/pr/1>).",
+                    "blocks": [
+                        _rich_text(
+                            _rich_section(
+                                {"type": "text", "text": "It failed with "},
+                                {"type": "text", "text": "403", "style": {"bold": True}},
+                                {"type": "text", "text": ", see "},
+                                {"type": "link", "url": "https://example.com/pr/1", "text": "the PR"},
+                                {"type": "text", "text": "."},
+                            )
+                        ),
+                        {"type": "context", "elements": [{"type": "mrkdwn", "text": "service: web"}]},
+                        {"type": "context", "elements": [{"type": "mrkdwn", "text": footer}]},
+                    ],
+                },
+            ]
+        )
+        self.mock_get_user_info.return_value = {"user": {"profile": {"display_name": "andy"}}}
+
+        result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR")
+
+        assert result[1].text == "It failed with **403**, see [the PR](<https://example.com/pr/1>).\nservice: web"
+
+    @parameterized.expand(
+        [
+            ("person_not_an_app", {"user": "U_ANDY"}, f"read this · {_CONFIGURE_A1}"),
+            ("session_link_only", {"bot_id": "B1", "app_id": "A1"}, "<https://e.com/tasks/1|View session> · read this"),
+            ("configure_link_names_another_app", {"bot_id": "B2", "app_id": "A2"}, f"read this · {_CONFIGURE_A1}"),
+            (
+                "link_between_the_footer_links",
+                {"bot_id": "B1", "app_id": "A1"},
+                f"<https://e.com|read this> · {_CONFIGURE_A1}",
+            ),
+        ]
+    )
+    def test_context_that_only_looks_like_the_footer_is_kept(self, _name: str, author: dict, context: str) -> None:
+        self._set_thread(
+            [
+                {"user": "U_ANDY", "text": "root"},
+                {
+                    **author,
+                    "text": "",
+                    "blocks": [{"type": "context", "elements": [{"type": "mrkdwn", "text": context}]}],
+                },
+            ]
+        )
+        self.mock_get_user_info.return_value = {"user": {"profile": {"display_name": "andy"}}}
+
+        result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR")
+
+        assert "read this" in result[1].text
 
     def test_registers_rate_limit_retry_handler(self):
         self.slack.client.retry_handlers = []
@@ -565,29 +495,6 @@ class TestCollectThreadMessages:
         handlers = [h for h in self.slack.client.retry_handlers if isinstance(h, RateLimitErrorRetryHandler)]
         assert len(handlers) == 1
         assert handlers[0].max_retry_count == 3
-        # If block flattening blows up for one message, the rest of the thread still flows.
-        self._set_thread(
-            [
-                {
-                    "bot_id": "B_ALERT",
-                    "bot_profile": {"name": "PostHog"},
-                    "text": "",
-                    "blocks": [{"type": "section"}],
-                },
-                {"user": "U_ANDY", "text": "still here"},
-            ]
-        )
-        self.mock_get_user_info.return_value = {"user": {"profile": {"display_name": "andy"}}}
-
-        with patch(
-            "products.slack_app.backend.services.slack_messages.flatten_block_text",
-            side_effect=RuntimeError("boom"),
-        ):
-            result = collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id="B_OUR")
-
-        assert len(result) == 2
-        assert result[0]["user"] == "PostHog"
-        assert result[1]["text"] == "still here"
 
     @parameterized.expand(["thread_not_found", "message_not_found"])
     def test_deleted_root_reads_as_an_empty_thread(self, error):
@@ -602,31 +509,3 @@ class TestCollectThreadMessages:
 
         with pytest.raises(SlackApiError):
             collect_thread_messages(self.slack, self.integration, "C001", "1.234", our_bot_id=None)
-
-
-class TestCollectThreadMessagesUntilTs:
-    """A fork reads the thread as it stood when the reader forked it. Without the clip
-    it would answer using messages posted after they stopped looking."""
-
-    def _collect(self, until_ts=None):
-        slack = MagicMock()
-        slack.client.conversations_replies.return_value = {
-            "messages": [
-                {"ts": "1.000", "user": "U1", "text": "first"},
-                {"ts": "2.000", "user": "U1", "text": "forked here"},
-                {"ts": "3.000", "user": "U1", "text": "said afterwards"},
-            ]
-        }
-        integration = MagicMock()
-        with patch(
-            "products.slack_app.backend.services.slack_messages.get_slack_user_info",
-            return_value={"user": {"profile": {"display_name": "mira"}}},
-        ):
-            return collect_thread_messages(slack, integration, "C1", "1.000", None, until_ts=until_ts)
-
-    def test_the_clip_is_inclusive_of_the_forked_message(self):
-        assert [m["text"] for m in self._collect(until_ts="2.000")] == ["first", "forked here"]
-
-    def test_no_bound_reads_the_whole_thread(self):
-        # The mention path passes none — it answers the thread as it stands.
-        assert [m["text"] for m in self._collect()] == ["first", "forked here", "said afterwards"]

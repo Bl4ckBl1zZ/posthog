@@ -1,9 +1,10 @@
-from posthog.test.base import BaseTest
+import hashlib
+
 from unittest.mock import MagicMock, patch
 
 from django.core.cache import cache
 from django.http import JsonResponse
-from django.test import override_settings
+from django.test import SimpleTestCase, override_settings
 
 from parameterized import parameterized
 from rest_framework.parsers import JSONParser
@@ -12,13 +13,19 @@ from rest_framework.test import APIRequestFactory
 
 from ee.api.agentic_provisioning.constants import AUTH_CODE_CACHE_PREFIX
 from ee.api.agentic_provisioning.region_proxy import (
+    BEARER_EXISTS_CACHE_PREFIX,
     _proxy_to_region,
     _should_proxy_bearer_lookup,
     _should_proxy_body_region,
     _should_proxy_token_lookup,
 )
-from ee.api.agentic_provisioning.test.base import ProvisioningTestBase
-from ee.api.agentic_provisioning.throttling import RegionProxyThrottle
+from ee.api.agentic_provisioning.test.base import (
+    ProvisioningTestBase,
+    RunsCodeWhenLoaded,
+    UnreachableCache,
+    planted_redis_value,
+)
+from ee.api.agentic_provisioning.throttling import RegionProxyThrottle, process_forwarding_budget
 
 factory = APIRequestFactory()
 
@@ -28,7 +35,7 @@ def _make_drf_request(data=None):
     return Request(raw, parsers=[JSONParser()])
 
 
-class TestShouldProxyBodyRegion(BaseTest):
+class TestShouldProxyBodyRegion(SimpleTestCase):
     def test_proxies_on_region_mismatch(self):
         request = _make_drf_request({"configuration": {"region": "EU"}})
         assert _should_proxy_body_region(request, "US") is True
@@ -55,7 +62,7 @@ class TestShouldProxyBodyRegion(BaseTest):
         assert _should_proxy_body_region(request2, "US") is False
 
 
-class TestShouldProxyTokenLookup(BaseTest):
+class TestShouldProxyTokenLookup(SimpleTestCase):
     def setUp(self):
         super().setUp()
         cache.clear()
@@ -63,6 +70,11 @@ class TestShouldProxyTokenLookup(BaseTest):
     def test_proxies_when_auth_code_not_in_cache(self):
         request = _make_drf_request({"grant_type": "authorization_code", "code": "unknown_code"})
         assert _should_proxy_token_lookup(request, "US") is True
+
+    def test_proxies_when_the_auth_code_cache_is_unreachable(self):
+        request = _make_drf_request({"grant_type": "authorization_code", "code": "unknown_code"})
+        with patch("ee.api.agentic_provisioning.region_proxy.provisioning_cache", UnreachableCache()):
+            assert _should_proxy_token_lookup(request, "US") is True
 
     def test_skips_when_auth_code_in_cache(self):
         cache.set(f"{AUTH_CODE_CACHE_PREFIX}known_code", {"user_id": 1}, timeout=300)
@@ -89,7 +101,7 @@ class TestShouldProxyTokenLookup(BaseTest):
         assert _should_proxy_token_lookup(request, "US") is False
 
 
-class TestShouldProxyBearerLookup(BaseTest):
+class TestShouldProxyBearerLookup(SimpleTestCase):
     def setUp(self):
         super().setUp()
         cache.clear()
@@ -155,7 +167,7 @@ class TestShouldProxyBearerLookup(BaseTest):
             assert _should_proxy_bearer_lookup(req_unknown, "US") is True
 
 
-class TestProxyHeaderAllowlist(BaseTest):
+class TestProxyHeaderAllowlist(SimpleTestCase):
     @patch("ee.api.agentic_provisioning.region_proxy.requests")
     def test_strips_cookies_and_carries_the_caller_address(self, mock_requests):
         mock_response = MagicMock()
@@ -224,7 +236,7 @@ class TestDecoratorIntegration(ProvisioningTestBase):
             "configuration": {"region": "EU"},
             "scopes": ["query:read"],
         }
-        res = self._post_with_client_secret("/api/agentic/provisioning/account_requests", data=payload)
+        res = self._post_as_partner("/api/agentic/provisioning/account_requests", data=payload)
         assert res.status_code == 200
         assert res.json()["type"] == "oauth"
 
@@ -235,7 +247,7 @@ class TestDecoratorIntegration(ProvisioningTestBase):
             "configuration": {"region": "US"},
             "scopes": ["query:read"],
         }
-        res = self._post_with_client_secret("/api/agentic/provisioning/account_requests", data=payload)
+        res = self._post_as_partner("/api/agentic/provisioning/account_requests", data=payload)
         assert res.status_code == 200
         assert res.json()["type"] == "oauth"
 
@@ -280,6 +292,24 @@ class TestBearerLookupDecoratorCoverage(ProvisioningTestBase):
 
     @override_settings(CLOUD_DEPLOYMENT="US")
     @patch("ee.api.agentic_provisioning.region_proxy._proxy_to_region")
+    def test_planted_bearer_memo_does_not_run_code(self, mock_proxy):
+        mock_proxy.return_value = JsonResponse({"error": "invalid_token"}, status=401)
+        token = "planted_bearer_token"
+        memo_key = f"{BEARER_EXISTS_CACHE_PREFIX}{hashlib.sha256(token.encode()).hexdigest()}"
+        with planted_redis_value(memo_key, RunsCodeWhenLoaded()) as runs:
+            self._get_with_bearer(f"/api/agentic/provisioning/resources/{self.team.id}", token=token)
+        assert runs == []
+
+    @override_settings(CLOUD_DEPLOYMENT="US")
+    @patch("ee.api.agentic_provisioning.region_proxy._proxy_to_region")
+    def test_memo_outage_falls_back_to_the_db_for_a_local_bearer(self, mock_proxy):
+        with patch("ee.api.agentic_provisioning.region_proxy.provisioning_memo_cache", UnreachableCache()):
+            res = self._get_with_bearer(f"/api/agentic/provisioning/resources/{self.team.id}", token=self._local_token)
+        assert res.status_code == 200
+        assert not mock_proxy.called
+
+    @override_settings(CLOUD_DEPLOYMENT="US")
+    @patch("ee.api.agentic_provisioning.region_proxy._proxy_to_region")
     def test_known_bearer_token_is_not_proxied(self, mock_proxy):
         for method, url in self._resource_endpoints():
             mock_proxy.reset_mock()
@@ -295,6 +325,30 @@ class TestRegionProxyThrottle(ProvisioningTestBase):
     def setUp(self):
         super().setUp()
         cache.clear()
+        process_forwarding_budget().clear()
+
+    @override_settings(CLOUD_DEPLOYMENT="US")
+    @patch.object(RegionProxyThrottle, "rate", "2/minute")
+    @patch.object(RegionProxyThrottle, "outage_rate", "1/minute")
+    @patch("ee.api.agentic_provisioning.region_proxy._proxy_to_region")
+    def test_redis_outage_still_forwards_codes_under_the_cap(self, mock_proxy):
+        mock_proxy.return_value = JsonResponse({"access_token": "pha_from_the_other_region"})
+        exchange = {"grant_type": "authorization_code", "code": "code_minted_in_the_other_region"}
+
+        with (
+            patch("ee.api.agentic_provisioning.region_proxy.provisioning_cache", UnreachableCache()),
+            patch.object(RegionProxyThrottle, "cache", UnreachableCache()),
+        ):
+            forwarded = self._post_api("/api/agentic/oauth/token", data=exchange, HTTP_X_FORWARDED_FOR="198.51.100.1")
+            mock_proxy.reset_mock()
+            capped = self._post_api("/api/agentic/oauth/token", data=exchange, HTTP_X_FORWARDED_FOR="198.51.100.2")
+            capped_reached_the_other_region = mock_proxy.called
+            other_caller = self._post_api("/api/agentic/oauth/token", data=exchange, REMOTE_ADDR="203.0.113.7")
+
+        assert forwarded.json()["access_token"] == "pha_from_the_other_region"
+        assert capped.status_code == 429
+        assert not capped_reached_the_other_region
+        assert other_caller.json()["access_token"] == "pha_from_the_other_region"
 
     @parameterized.expand(
         [
@@ -314,16 +368,18 @@ class TestRegionProxyThrottle(ProvisioningTestBase):
     def test_forwarding_is_capped_per_ip(self, _name, url, data, envelope_key, mock_proxy):
         mock_proxy.return_value = JsonResponse({"status": "ok"})
 
-        def call():
+        def call(forwarded_for: str):
             if data is None:
-                return self._get_with_bearer(url, token="unknown_token_from_the_other_region")
-            return self._post_api(url, data=data)
+                return self._get_with_bearer(
+                    url, token="unknown_token_from_the_other_region", HTTP_X_FORWARDED_FOR=forwarded_for
+                )
+            return self._post_api(url, data=data, HTTP_X_FORWARDED_FOR=forwarded_for)
 
-        assert call().status_code == 200
+        assert call("198.51.100.1").status_code == 200
         assert mock_proxy.called
 
         mock_proxy.reset_mock()
-        rejected = call()
+        rejected = call("198.51.100.2")
 
         assert not mock_proxy.called, "over-budget requests must not reach the other region"
         assert rejected.status_code == 429
@@ -333,7 +389,7 @@ class TestRegionProxyThrottle(ProvisioningTestBase):
         assert body["error"]["code"] == "rate_limited"
 
 
-class TestRegionProxyCoverageContract(BaseTest):
+class TestRegionProxyCoverageContract(SimpleTestCase):
     """Catches forgotten ``region_proxy_strategy`` on bearer-auth endpoints.
 
     If you add a new endpoint that accepts a bearer access token, either declare
@@ -346,8 +402,6 @@ class TestRegionProxyCoverageContract(BaseTest):
         "ResourceDetailView": "bearer_lookup",
         "RotateCredentialsView": "bearer_lookup",
         "ResourceRemoveView": "bearer_lookup",
-        "GitHubIntegrationView": "bearer_lookup",
-        "WizardRunsView": "bearer_lookup",
         "DeepLinksView": "bearer_lookup",
         "LimitsView": "bearer_lookup",
         "AccountRequestsView": "body_region",
@@ -432,7 +486,7 @@ class TestCrossRegionLoopback(ProvisioningTestBase):
             "scopes": ["query:read"],
         }
 
-        res = self._post_with_client_secret("/api/agentic/provisioning/account_requests", data=payload)
+        res = self._post_as_partner("/api/agentic/provisioning/account_requests", data=payload)
 
         assert mock_request.called, "US instance should have proxied to EU"
         assert captured["host"] == "eu.posthog.com"
@@ -514,7 +568,7 @@ class TestCrossRegionLoopback(ProvisioningTestBase):
             "configuration": {"region": "EU"},
             "scopes": ["query:read"],
         }
-        self._post_with_client_secret("/api/agentic/provisioning/account_requests", data=payload)
+        self._post_as_partner("/api/agentic/provisioning/account_requests", data=payload)
 
         assert call_count["n"] == 1, (
             f"proxy should fire exactly once (US→EU); got {call_count['n']} — loop header not respected"

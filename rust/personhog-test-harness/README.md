@@ -14,8 +14,10 @@ The docker-compose dev dependencies must be running: Postgres (`posthog_persons`
 For `gate` without `--external-router-url`, build the service binaries first:
 
 ```bash
-cargo build -p personhog-replica -p personhog-router -p personhog-leader -p personhog-writer -p personhog-test-harness
+cargo build -p personhog-replica -p personhog-router -p personhog-leader -p personhog-writer -p personhog-identity -p personhog-test-harness
 ```
+
+The identity crate also builds `personhog-publisher`, which `--publish` spawns; `stack --relay-output-topic` needs `cargo build -p personhog-changelog-relay`.
 
 ## `gate` — the e2e correctness gate
 
@@ -110,6 +112,63 @@ target/debug/personhog-test-harness gate --leaders 3 --partitions 8 \
   --kill-after 5s --scale-up-after 8s
 ```
 
+### Publishing to Kafka
+
+`--publish` adds the plane that feeds ClickHouse and the cohort processor: the spawned identity writes an outbox row for every create, attach, merge and delete, `--publishers` replicas of `personhog-publisher` (default 2, so the claim's `SKIP LOCKED` is contended) drain it to two per-run topics (`personhog_test_harness_<run_id>_distinct_ids` and `_merge_events`, deleted on teardown), and the gate reads the topics back once the outbox is empty.
+It implies `--create-via-identity`. The publishers claim every team's rows, so the gate refuses to start while another team has pending outbox rows in the database; clear them or use a dedicated database.
+
+- Distinct ids: after the Postgres quiesce, the highest-version row per distinct id on the topic must equal the Postgres mapping (person uuid, `is_deleted`, version), and no distinct id may be on the topic that Postgres does not hold. Rows repeated at the same version are fine: a replay after a crash is the publisher's contract, and the consumers absorb it. Two different rows at one version are a violation, because a ReplacingMergeTree would keep either.
+- Merge events: the set of (old, new) person uuid pairs on the topic must equal the merged sources the merge lane journaled, each event carrying `schema_version` 1, a positive `merged_at_ms` and the key `<team_id>:<old uuid>` the cohort processor places it by. A source whose merge op never settled is excused either way; those are violations already. The event count is printed next to the pair count, so a replay shows in the output without failing the gate.
+- Deletes: after the delete leg, Postgres must hold every mapping as a tombstone under the same uuid, and the topic must match those rows exactly, version included.
+- The fold itself (strict decoding, highest version per distinct id, one merge target per person, the key check) is `personhog_common::cdc_parity`; the gate only maps its findings to violations and adds the Postgres side.
+- The outbox must drain within 60 s after the Postgres quiesce, and again after the delete leg. A row the publisher cannot read stays pending with its `last_error` and is listed when the drain misses its deadline; a row parked by hand (`given_up_at`) is a violation, because only an operator sets it.
+
+`--publish-rows-per-pass` (default 100) keeps `LIFECYCLE_PUBLISH_MAX_ROWS_PER_PASS` small, so a wide merge drains across several passes and the pointer cursor is exercised.
+`--publisher-crash-after` crash-restarts one publisher mid-traffic (its in-flight claim rolls back, and whatever it had produced republishes); `--identity-crash-after` crash-restarts the identity service, which the merge lane and the delete leg must survive.
+
+```bash
+# Creates, wide merges drained in chunks, deletes, all read back from Kafka
+target/debug/personhog-test-harness gate --publish --pg-target-table posthog_person \
+  --persons 100 --duration 10s --merge-concurrency 2 --merge-rate 2 \
+  --merge-wide-persons 2 --merge-wide-distinct-ids 500
+
+# Through a leader kill, an identity crash and a publisher crash
+target/debug/personhog-test-harness gate --publish --pg-target-table posthog_person \
+  --leaders 3 --partitions 8 --persons 200 --duration 15s \
+  --merge-concurrency 4 --merge-rate 5 --merge-sources 2 \
+  --kill-after 5s --identity-crash-after 7s --publisher-crash-after 9s
+```
+
+### Changelog followers
+
+`--followers N` spawns N follower replicas and checks followed reads two ways: live, a read two seconds after each acked probe write must show it, and at the end every acked write must be visible through a followed read. A follower that cannot answer leaves the read to Postgres, so the stack runs on `posthog_person`, the table a replica reads, and `--followers` refuses any other `--pg-target-table`.
+The live check runs only when the sole chaos is a writer pause, where Postgres lacks the write and only a fresh follower can show it. Other runs have the end-of-run check only.
+
+```bash
+# Followed reads while Postgres does not hold the writes yet
+cargo run -p personhog-test-harness -- gate --followers 2 --pg-target-table posthog_person \
+  --writer-pause-after 1s --verify-followers-before-writer-resume
+
+# A follower crash and restart, and a partition-count migration
+cargo run -p personhog-test-harness -- gate --followers 2 --pg-target-table posthog_person \
+  --follower-crash-after 6s
+cargo run -p personhog-test-harness -- gate --followers 2 --pg-target-table posthog_person \
+  --partitions 4 --migrate-after 8s --migrate-to-partitions 8
+```
+
+`traffic` reads through followers when `TRAFFIC_FOLLOWER_ROUTER_URL` names a router that has them. Each probe write is read back there as a flag context two seconds after its ack. The reads are counted in `personhog_traffic_followed_reads_total` by who answered, a follower or Postgres, and whether the answer held the write. One rule is a violation, also while pods are being killed: a follower that was confirmed current after the ack must show the write. `stack --followers N` holds a stack whose router reads through followers, to run `traffic` against locally.
+
+```bash
+target/debug/personhog-test-harness stack --followers 2 --pg-target-table posthog_person \
+  --ready-file /tmp/personhog-stack.json
+# With the router and identity addresses from the ready file:
+TRAFFIC_ROUTER_URL=http://127.0.0.1:24054 TRAFFIC_FOLLOWER_ROUTER_URL=http://127.0.0.1:24054 \
+  TRAFFIC_IDENTITY_URL=http://127.0.0.1:24054 TRAFFIC_PG_TARGET_TABLE=posthog_person \
+  TRAFFIC_TEAM_IDS=900301,900302 TRAFFIC_HOSTILE_TEAM_ID=900399 \
+  TRAFFIC_PERSONS_DB_URL=postgres://posthog:posthog@localhost:5432/posthog_persons \
+  target/debug/personhog-test-harness traffic
+```
+
 ### Chaos disruptions
 
 Disruptions fire mid-traffic, scheduled relative to the start of the traffic phase (spawned stack only).
@@ -144,6 +203,10 @@ target/debug/personhog-test-harness gate --leaders 3 --duration 15s --restart-af
 # and writer pause/resume (controlled lag injection)
 target/debug/personhog-test-harness gate --duration 15s --writer-crash-after 5s
 target/debug/personhog-test-harness gate --duration 15s --writer-pause-after 3s --writer-pause-duration 8s
+
+# Identity crash-restart while the merge lane runs: in-flight merges lose
+# their response and settle from the op record; the delete leg must still work
+target/debug/personhog-test-harness gate --merge-concurrency 2 --duration 15s --identity-crash-after 5s
 
 # Kill the coordinator: the kill resolves the live election holder from etcd
 # (the traffic router never campaigns, so it can never be the target),
@@ -239,6 +302,23 @@ Routing it off the prune loop's committed-offset snapshot is circular — every 
 A leader refuses requests it cannot safely serve — a write against a fenced partition, or a read that races a release (both refuse *before* any state changes, so a redirect cannot double-apply) — and today those refusals propagate to the client as `FAILED_PRECONDITION`.
 The router should absorb them instead: detect the not-owned refusal in the raw-proxy response (a typed header from the leader, not status-code matching), and re-stash the request if a handoff is in flight for the partition, else re-resolve the owner and retry once.
 Most of the gate's residual failed writes during handoff scenarios are these refusals; with the redirect in place those counts become hard zero-failure invariants.
+
+## `stack` — hold a stack for another test runner
+
+`stack` brings up the same isolated stack the gate uses, with the identity service and, under `--publish`, the publishers and their per-run topics, then holds it until SIGTERM or Ctrl-C and tears it down.
+It is the fixture behind tests in other languages that need the real stack without re-implementing its orchestration.
+
+```bash
+target/debug/personhog-test-harness stack --publish --ready-file /tmp/personhog-stack.json
+```
+
+Once the stack is up it prints one line, `PERSONHOG_STACK_READY {…}`, and writes the same JSON to `--ready-file` when given: the router and identity addresses as `host:port`, the persons database URL and table set, the changelog topic and the two publish topics, and the log directory.
+A parent process should wait for the file rather than parse stdout, which the logs share.
+A spawned service that exits ends the command with that service's last log lines, so a fixture never stays up over a dead stack.
+
+`--publish-distinct-ids-topic`, `--publish-merge-events-topic` and `--relay-output-topic` send what the publishers and the changelog relay produce to topics the caller already has; the stack neither creates nor deletes them.
+`--etcd-prefix` gives the stack its own etcd keys: starting a stack clears its prefix, so two stacks on one etcd need one each.
+The Node suites under `nodejs/tests/service-e2e/persons/` start it this way through `nodejs/tests/helpers/personhog-stack.ts`.
 
 ## `seed` / `cleanup` — manage traffic targets
 

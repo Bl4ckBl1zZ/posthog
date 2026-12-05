@@ -93,10 +93,16 @@ async function runBulkAction(
   };
 }
 
-/** Active workflow statuses for snooze and suppress. Terminal `suppressed` / `deleted` are excluded. */
 const suppressibleStatuses = new Set<SignalReport["status"]>([
   "potential",
   "candidate",
+  "in_progress",
+  "pending_input",
+  "ready",
+  "failed",
+]);
+
+const snoozableStatuses = new Set<SignalReport["status"]>([
   "in_progress",
   "pending_input",
   "ready",
@@ -138,7 +144,7 @@ function formatBulkActionSummary(
     action === "suppress"
       ? `${pluralized} dismissed`
       : action === "snooze"
-        ? `${pluralized} snoozed`
+        ? `${pluralized} paused until new signals arrive`
         : action === "delete"
           ? `${pluralized} deleted`
           : action === "reingest"
@@ -150,7 +156,7 @@ function formatBulkActionSummary(
   return `${successCount} ${formulated}, ${failureCount} failed`;
 }
 
-function getSnoozeOrSuppressDisabledReason(
+function getSuppressDisabledReason(
   selectedCount: number,
   selectedReports: SignalReport[],
 ): string | null {
@@ -176,7 +182,7 @@ function getSelectedReportEligibility(
   );
   const selectedCount = selectedReports.length;
 
-  const snoozeOrSuppressDisabledReason = getSnoozeOrSuppressDisabledReason(
+  const suppressDisabledReason = getSuppressDisabledReason(
     selectedCount,
     selectedReports,
   );
@@ -185,8 +191,12 @@ function getSelectedReportEligibility(
     selectedReports,
     selectedIds: selectedReports.map((report) => report.id),
     selectedCount,
-    snoozeDisabledReason: snoozeOrSuppressDisabledReason,
-    suppressDisabledReason: snoozeOrSuppressDisabledReason,
+    snoozeDisabledReason:
+      suppressDisabledReason ??
+      (selectedReports.every((report) => snoozableStatuses.has(report.status))
+        ? null
+        : "a selected report is waiting for signals or an investigation"),
+    suppressDisabledReason,
     deleteDisabledReason: selectedCount === 0 ? DISABLED_NO_SELECTION : null,
     reingestDisabledReason: selectedCount === 0 ? DISABLED_NO_SELECTION : null,
     removeReviewerDisabledReason:
@@ -279,6 +289,7 @@ export function useInboxBulkActions(
           triageId,
           bulkSize: result.totalCount,
           dismissalReason: dismissal?.reason,
+          dismissalNote: dismissal?.note,
         });
         for (const event of events) {
           track(ANALYTICS_EVENTS.INBOX_REPORT_ACTION, event);
@@ -424,6 +435,8 @@ export function useInboxBulkActions(
 
         if (result.failureCount > 0) {
           toast.error(formatBulkActionSummary("suppress", result));
+        } else {
+          toast.success(formatBulkActionSummary("suppress", result));
         }
       },
       onError: (error, _variables, context) => {
@@ -501,6 +514,8 @@ export function useInboxBulkActions(
 
         if (result.failureCount > 0) {
           toast.error(formatBulkActionSummary("snooze", result));
+        } else {
+          toast.success(formatBulkActionSummary("snooze", result));
         }
       },
       onError: (error, _variables, context) => {
@@ -563,9 +578,8 @@ export function useInboxBulkActions(
 
   /**
    * Remove the current user from each selected report's suggested reviewers.
-   * The artefact PUT replaces the whole list, so per report we fetch the latest
-   * `suggested_reviewers` artefact, drop the entry matching the current user's
-   * uuid, and write the rest back. Reports where the user isn't listed are a
+   * Keep a full-list fallback for older servers and send only the current user's
+   * UUID as the removal target. Reports where the user isn't listed are a
    * no-op (fetched only for reports the list already flags via
    * `is_suggested_reviewer`).
    */
@@ -594,6 +608,7 @@ export function useInboxBulkActions(
           reportId,
           artefact.id,
           toReviewerWriteContent(next),
+          { action: "remove", targets: [{ user_uuid: input.meUuid }] },
         );
       }),
     {

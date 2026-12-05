@@ -1,15 +1,22 @@
 import { InternalPerson } from '~/types'
 
 import { PersonHogClient } from './client'
+import { BatchCallFailedError, GetOrCreateCoalescer } from './get-or-create-coalescer'
 import { withRetry } from './grpc-retry'
-import { DistinctIdKey, GetOrCreatePersonEntry, PersonhogIdentityOperations } from './identity'
+import {
+    DistinctIdKey,
+    GetOrCreatePersonEntry,
+    GetOrCreatePersonOutcome,
+    MergeSagaRequest,
+    MergeSagaResult,
+    PersonhogIdentityOperations,
+} from './identity'
 import { timedGrpc } from './metrics'
-import { FoldedPersonUpdate } from './persons'
+import { FoldedPersonUpdate, PersonIdentity } from './persons'
 
 /**
  * Write-side person repository backed by personhog gRPC, the
- * counterpart to PersonHogPersonReadRepository speaking personhog's own
- * vocabulary rather than the Postgres-shaped contract. No verb touches
+ * counterpart to PersonHogPersonReadRepository. No verb touches
  * the replica: resolution goes to the identity service (primary), person
  * state and folded updates go through the router to the partition's
  * leader.
@@ -25,22 +32,35 @@ export class PersonHogPersonWriteRepository {
     constructor(
         private grpcClient: PersonHogClient,
         private identity: PersonhogIdentityOperations,
-        private clientLabel: string = 'unknown'
+        private clientLabel: string = 'unknown',
+        private createCoalescer?: GetOrCreateCoalescer
     ) {}
 
     /**
      * Primary-backed distinct-id resolution; never creates. Results in
-     * request order, null person for an unresolved key. State freshness
-     * is writer-applied — callers that need the leader's view fetch the
-     * person by id afterwards.
+     * request order, null person for an unresolved key. Identity only:
+     * callers that need state fetch the person by id from its leader.
      */
     resolvePersonsByDistinctIds(
         keys: DistinctIdKey[],
         callerTag?: string
-    ): Promise<{ teamId: number; distinctId: string; person: InternalPerson | null }[]> {
+    ): Promise<{ teamId: number; distinctId: string; person: PersonIdentity | null }[]> {
         const method = 'resolvePersonsByDistinctIds'
         return withRetry(
             () => timedGrpc(this.clientLabel, method, () => this.identity.getPersonsByDistinctIds(keys, callerTag)),
+            this.clientLabel,
+            method
+        )
+    }
+
+    /** Person ids only; confirm each person through `fetchPersonById` before trusting it. */
+    resolvePersonIdsByDistinctIds(
+        keys: DistinctIdKey[],
+        callerTag?: string
+    ): Promise<{ teamId: number; distinctId: string; personId: string | null }[]> {
+        const method = 'resolvePersonIdsByDistinctIds'
+        return withRetry(
+            () => timedGrpc(this.clientLabel, method, () => this.identity.getPersonIdsByDistinctIds(keys, callerTag)),
             this.clientLabel,
             method
         )
@@ -77,37 +97,44 @@ export class PersonHogPersonWriteRepository {
         )
     }
 
-    /** Primary-backed expansion via identity — the merge pre-checks read their own writes. */
-    getDistinctIdsForPersons(
-        teamId: number,
-        personIntIds: string[],
-        limitPerPerson?: number,
+    /**
+     * Resolution and creation in one idempotent verb; the uuid derives deterministically server-side.
+     * A failed batch call moves this key's retries to the singular path.
+     */
+    getOrCreatePersonByDistinctId(
+        entry: GetOrCreatePersonEntry,
         callerTag?: string
-    ): Promise<Record<string, string[]>> {
-        const method = 'getDistinctIdsForPersons'
+    ): Promise<GetOrCreatePersonOutcome> {
+        const method = 'getOrCreatePersonByDistinctId'
+        let coalescer = this.createCoalescer
         return withRetry(
             () =>
-                timedGrpc(this.clientLabel, method, () =>
-                    this.identity.getDistinctIdsForPersons(teamId, personIntIds, limitPerPerson, callerTag)
-                ),
+                timedGrpc(this.clientLabel, method, async () => {
+                    if (coalescer === undefined) {
+                        return await this.identity.getOrCreatePersonByDistinctId(entry, callerTag)
+                    }
+                    try {
+                        return await coalescer.submit(entry, callerTag)
+                    } catch (error) {
+                        if (error instanceof BatchCallFailedError) {
+                            coalescer = undefined
+                            throw error.cause
+                        }
+                        throw error
+                    }
+                }),
             this.clientLabel,
             method
         )
     }
 
-    /** Resolution and creation in one idempotent verb; the uuid derives deterministically server-side. */
-    getOrCreatePersonByDistinctId(
-        entry: GetOrCreatePersonEntry,
-        callerTag?: string
-    ): Promise<{ person: InternalPerson; created: boolean }> {
-        const method = 'getOrCreatePersonByDistinctId'
-        return withRetry(
-            () =>
-                timedGrpc(this.clientLabel, method, () =>
-                    this.identity.getOrCreatePersonByDistinctId(entry, callerTag)
-                ),
-            this.clientLabel,
-            method
-        )
+    /**
+     * Runs the identity service's merge saga to completion; the op id
+     * dedupes, so a retried call returns the recorded outcome. No
+     * transport retries: the merge service owns the single bounded retry
+     * layer, and layering both multiplies a wedged saga's deadline.
+     */
+    mergePersons(request: MergeSagaRequest, callerTag?: string): Promise<MergeSagaResult> {
+        return timedGrpc(this.clientLabel, 'mergePersons', () => this.identity.mergePersons(request, callerTag))
     }
 }

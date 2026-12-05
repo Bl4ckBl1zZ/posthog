@@ -41,6 +41,7 @@ class _RecordingBackend:
     without a real box."""
 
     def __init__(self):
+        self.web_port = 8000
         self.files: dict[str, bytes | str] = {}
         self.long_runs: dict[str, str] = {}
         self.attached = False
@@ -54,6 +55,8 @@ class _RecordingBackend:
         # out of the override — hand back the key the box already uses.
         if "SECRET_KEY=" in command:
             return ExecResult(0, _EXISTING_KEY + "\n", "")
+        if "grep -c" in command:
+            return ExecResult(0, "1\n", "")
         return ExecResult(0, "", "")
 
     def write_file(self, remote_path, content) -> None:

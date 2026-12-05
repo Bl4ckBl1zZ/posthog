@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use personhog_common::client::RouterClient;
+use personhog_common::grpc::CLIENT_NAME_HEADER;
 use personhog_proto::personhog::{
     identity::v1::{
         person_hog_identity_client::PersonHogIdentityClient, GetOrCreatePersonEntry,
@@ -14,14 +15,32 @@ use personhog_proto::personhog::{
     },
     types::v1::{
         ConsistencyLevel, FencePersonRequest, FencePersonResponse, LifecycleOpType, Person,
-        ReleaseFenceRequest, ReleaseOutcome, UpdatePersonPropertiesRequest,
+        PersonSource, ReleaseFenceRequest, ReleaseOutcome, UpdatePersonPropertiesRequest,
         UpdatePersonPropertiesResponse,
     },
 };
+use tonic::metadata::MetadataValue;
 use tonic::transport::Channel;
 use tonic::Request;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const HARNESS_CLIENT_NAME: &str = "personhog-test-harness";
+
+fn with_client_name<T>(message: T) -> Request<T> {
+    let mut request = Request::new(message);
+    request.metadata_mut().insert(
+        CLIENT_NAME_HEADER,
+        MetadataValue::from_static(HARNESS_CLIENT_NAME),
+    );
+    request
+}
+
+pub struct FollowedPerson {
+    pub person: Option<Person>,
+    /// How long before the answer the follower last held every committed write. `None`
+    /// when Postgres answered.
+    pub follower_age: Option<Duration>,
+}
 
 /// Harness wrapper over the shared router client: same wire behavior,
 /// anyhow-flavored results for scenario code.
@@ -41,7 +60,8 @@ impl HarnessClient {
     /// connection landed on.
     pub async fn connect_with_channels(url: &str, channels: usize) -> Result<Self> {
         let inner = RouterClient::with_channels(url, REQUEST_TIMEOUT, channels)
-            .context("invalid router URL")?;
+            .context("invalid router URL")?
+            .with_client_name(HARNESS_CLIENT_NAME);
         Ok(Self { inner })
     }
 
@@ -55,6 +75,42 @@ impl HarnessClient {
             .get_person(team_id, person_id, consistency)
             .await
             .context("GetPerson failed")
+    }
+
+    /// The person as a followed read shows them, read as part of a flag context.
+    pub async fn followed_person_in_flag_context(
+        &self,
+        team_id: i64,
+        person_id: i64,
+    ) -> Result<Option<Person>> {
+        self.followed_flag_context(team_id, person_id)
+            .await
+            .map(|followed| followed.person)
+    }
+
+    pub async fn followed_flag_context(
+        &self,
+        team_id: i64,
+        person_id: i64,
+    ) -> Result<FollowedPerson> {
+        let request = personhog_proto::personhog::types::v1::GetFlagContextRequest {
+            team_id,
+            person_id: Some(person_id),
+            ..Default::default()
+        };
+        let response = self
+            .inner
+            .get_flag_context(request)
+            .await
+            .context("GetFlagContext failed")?;
+        let by_follower = response.person_source() == PersonSource::Follower;
+        Ok(FollowedPerson {
+            follower_age: response
+                .follower_age_ms
+                .filter(|_| by_follower)
+                .map(Duration::from_millis),
+            person: response.person,
+        })
     }
 
     /// Fence a person for a delete op, returning the sealed version.
@@ -91,6 +147,7 @@ impl HarnessClient {
                 outcome: ReleaseOutcome::Aborted.into(),
                 sealed_version: None,
                 created_at: 0,
+                tombstone_version: None,
             })
             .await
             .context("ReleaseFence failed")?;
@@ -122,8 +179,9 @@ impl HarnessClient {
     }
 }
 
-/// Client for the personhog-identity service — the get-or-create entry
-/// point. Called directly, not through the router, so no routing headers.
+/// Client for the personhog-identity service, the get-or-create entry
+/// point. No routing headers: identity pods are interchangeable, and the
+/// router forwards these paths verbatim when it fronts the service.
 #[derive(Clone)]
 pub struct IdentityClient {
     inner: PersonHogIdentityClient<Channel>,
@@ -150,7 +208,7 @@ impl IdentityClient {
         let resp = self
             .inner
             .clone()
-            .get_or_create_persons_by_distinct_ids(Request::new(
+            .get_or_create_persons_by_distinct_ids(with_client_name(
                 GetOrCreatePersonsByDistinctIdsRequest { entries },
             ))
             .await
@@ -179,7 +237,7 @@ impl IdentityClient {
         let resp = self
             .inner
             .clone()
-            .merge_persons(Request::new(MergePersonsRequest {
+            .merge_persons(with_client_name(MergePersonsRequest {
                 team_id,
                 target_distinct_id: target_distinct_id.to_string(),
                 sources: source_distinct_ids
@@ -236,7 +294,7 @@ impl LifecycleClient {
         let resp = self
             .inner
             .clone()
-            .delete_persons(Request::new(DeletePersonsRequest {
+            .delete_persons(with_client_name(DeletePersonsRequest {
                 team_id,
                 person_ids,
                 op_id: op_id.to_string(),

@@ -6,6 +6,9 @@ export const COHORT_BEHAVIORAL_LIMITATIONS_URL =
 export const EARLY_ACCESS_GROUP_TARGETING_DISABLED_REASON =
     'This flag is linked to an early access feature, so it can only target users. Remove the early access feature to target groups.'
 
+export const CONDITION_SET_LOGICAL_OPERATOR_TOOLTIP =
+    'Filters within a group are combined with AND. To use OR, add another group.'
+
 export const MATCHING_ESTIMATE_TOOLTIP = (
     <>
         <div>
@@ -20,6 +23,12 @@ export const MATCHING_ESTIMATE_TOOLTIP = (
                 identified users
             </Link>{' '}
             only. Anonymous visitors can still match this flag, so the actual number may be higher.
+        </div>
+        <div className="mt-1">
+            <Link to="https://posthog.com/docs/feature-flags/property-overrides" target="_blank">
+                Property overrides
+            </Link>{' '}
+            sent with flag requests aren't stored, so users who match only through them aren't counted.
         </div>
     </>
 )

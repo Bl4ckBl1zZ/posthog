@@ -4,10 +4,16 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from django.utils import timezone
 
+from posthog.models.activity_logging.activity_log import ActivityLog
 from posthog.models.user import User
 
-from ee.partners.stripe.api.provisioning.signature import compute_signature
-from ee.partners.stripe.api.provisioning.test.base import BASE_PATH, HMAC_SECRET, StripeProvisioningTestBase
+from ee.api.agentic_provisioning.test.base import use_lagging_redis_replica
+from ee.partners.stripe.api.provisioning.test.base import (
+    BASE_PATH,
+    HMAC_SECRET,
+    StripeProvisioningTestBase,
+    compute_signature,
+)
 
 
 class TestE2EProvisioningFlow(StripeProvisioningTestBase):
@@ -87,6 +93,8 @@ class TestE2EProvisioningFlow(StripeProvisioningTestBase):
         assert res.json()["status"] == "complete"
         rotated_api_key = res.json()["complete"]["access_configuration"]["api_key"]
         assert rotated_api_key != original_api_key
+        rotation = ActivityLog.objects.filter(scope="Team", activity="updated").latest("created_at")
+        assert (rotation.credential_type, rotation.credential_id) == ("oauth", str(self.stripe_app.id))
 
         res = self._post_signed_with_bearer(
             f"{BASE_PATH}/provisioning/resources/{resource_id}/update_service",
@@ -146,6 +154,7 @@ class TestE2EProvisioningFlow(StripeProvisioningTestBase):
             "scopes": ["query:read", "project:read"],
             "expires_at": (timezone.now() + timedelta(minutes=10)).isoformat(),
             "orchestrator": {"type": "stripe", "stripe": {"account": "acct_e2e_existing"}},
+            "kyc": {"verified_fields": ["email"]},
         }
         res = self._post_signed(f"{BASE_PATH}/provisioning/account_requests", data=account_request)
         assert res.status_code == 200
@@ -163,3 +172,9 @@ class TestE2EProvisioningFlow(StripeProvisioningTestBase):
         assert res.status_code == 200
         assert res.json()["status"] == "complete"
         assert "api_key" in res.json()["complete"]["access_configuration"]
+
+
+class TestE2EProvisioningFlowWithLaggingRedisReplica(TestE2EProvisioningFlow):
+    def setUp(self) -> None:
+        super().setUp()
+        use_lagging_redis_replica(self, "ee.partners.stripe.api.provisioning.region_proxy")

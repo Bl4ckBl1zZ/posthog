@@ -1,39 +1,36 @@
 import clsx from 'clsx'
 import { useActions, useValues } from 'kea'
-import React, { useCallback, useEffect, useRef, useState } from 'react'
+import React, { useMemo, useState } from 'react'
 
-import { IconInfo, IconPulse, IconThumbsDown, IconThumbsUp, IconWarning } from '@posthog/icons'
+import { IconClock, IconPulse, IconThumbsDown, IconThumbsUp } from '@posthog/icons'
 import { lemonToast } from '@posthog/lemon-ui'
 
 import { CardMeta } from 'lib/components/Cards/CardMeta'
 import { CardMetaRefreshButton } from 'lib/components/Cards/CardMetaRefreshButton'
-import { DashboardTileRefreshDataButton } from 'lib/components/Cards/InsightCard/DashboardTileRefreshDataButton'
+import { CompactInfoPopover } from 'lib/components/Cards/InsightCard/CompactInfoPopover'
 import { TopHeading } from 'lib/components/Cards/InsightCard/TopHeading'
-import { EditableField } from 'lib/components/EditableField/EditableField'
-import { ExportButton } from 'lib/components/ExportButton/ExportButton'
+import { QuillCardMeta } from 'lib/components/Cards/QuillCardMeta'
+import { QuillCardMetaRefreshButton } from 'lib/components/Cards/QuillCardMetaRefreshButton'
+import type { DisplayOptionTab } from 'lib/components/ChartOptions/displayOptions'
+import { useDisplayOptions } from 'lib/components/ChartOptions/useDisplayOptions'
 import { ObjectTags } from 'lib/components/ObjectTags/ObjectTags'
 import { captureImageLogic } from 'lib/components/Scenes/InsightOrDashboard/captureImageLogic'
 import { FEATURE_FLAGS } from 'lib/constants'
 import { dayjs } from 'lib/dayjs'
-import { IconLink } from 'lib/lemon-ui/icons'
 import { LemonButton } from 'lib/lemon-ui/LemonButton'
-import { LemonDivider } from 'lib/lemon-ui/LemonDivider'
 import { LemonMarkdown } from 'lib/lemon-ui/LemonMarkdown'
-import { LemonMenu } from 'lib/lemon-ui/LemonMenu'
 import { LemonTableLoader } from 'lib/lemon-ui/LemonTable/LemonTableLoader'
+import { LemonTag } from 'lib/lemon-ui/LemonTag'
 import { Link } from 'lib/lemon-ui/Link'
-import { Popover } from 'lib/lemon-ui/Popover'
 import { Spinner } from 'lib/lemon-ui/Spinner'
-import { Splotch, SplotchColor } from 'lib/lemon-ui/Splotch'
 import { Tooltip } from 'lib/lemon-ui/Tooltip'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
+import { useQuillSurface } from 'lib/ui/QuillSurface/quillSurfaceContext'
 import { accessLevelSatisfied } from 'lib/utils/accessControlUtils'
 import { copyToClipboard } from 'lib/utils/copyToClipboard'
 import { eventUsageLogic } from 'lib/utils/eventUsageLogic'
-import { capitalizeFirstLetter } from 'lib/utils/strings'
+import { reportDashboardInsightMetaUpdated } from 'scenes/dashboard/dashboardEvents'
 import { getEffectiveDateOverride } from 'scenes/dashboard/dashboardUtils'
-import { dataRetentionBannerLogic } from 'scenes/insights/dataRetention/dataRetentionBannerLogic'
-import { exceedsRetention } from 'scenes/insights/dataRetention/exceedsRetention'
 import { insightDataLogic } from 'scenes/insights/insightDataLogic'
 import { insightLogic } from 'scenes/insights/insightLogic'
 import { insightVizDataLogic } from 'scenes/insights/insightVizDataLogic'
@@ -44,11 +41,19 @@ import { SURVEY_CREATED_SOURCE } from 'scenes/surveys/constants'
 import { isSurveyableFunnelInsight, SurveyableFunnelInsight } from 'scenes/surveys/utils/opportunityDetection'
 import { urls } from 'scenes/urls'
 
-import { dashboardsModel } from '~/models/dashboardsModel'
 import { insightsModel } from '~/models/insightsModel'
-import { useInsightDisplayOptions } from '~/queries/nodes/InsightViz/insightDisplayOptions'
-import { Node, ProductKey } from '~/queries/schema/schema-general'
-import { isDataVisualizationNode, isDataVisualizationNodeWithHogQLQuery } from '~/queries/utils'
+import { queryScanHasActionableFinding } from '~/queries/nodes/DataNode/queryScan'
+import { QueryScanTileTooltip } from '~/queries/nodes/DataNode/QueryScanTileTooltip'
+import { WarehouseSyncWarningList } from '~/queries/nodes/DataNode/WarehouseSyncWarningList'
+import { outOfDateSyncWarnings } from '~/queries/nodes/DataNode/warehouseSyncWarnings'
+import { copyTableData, getInsightExportAdapter } from '~/queries/nodes/InsightViz/exportAdapters'
+import {
+    isDataVisualizationNode,
+    isDataVisualizationNodeWithHogQLQuery,
+    isInsightVizNode,
+    isTrendsQuery,
+} from '~/queries/schema/node-guards'
+import { Node, NodeKind, ProductKey } from '~/queries/schema/schema-general'
 import {
     AccessControlLevel,
     AccessControlResourceType,
@@ -58,7 +63,7 @@ import {
     InsightColor,
     InsightLogicProps,
     InsightShortId,
-    QueryBasedInsightModel,
+    InsightModel,
 } from '~/types'
 
 import {
@@ -68,15 +73,19 @@ import {
 } from 'products/alerts/frontend/logic/insightAlertsLogic'
 import type { AlertType } from 'products/alerts/frontend/types'
 import { ManageAlertsModal } from 'products/alerts/frontend/views/ManageAlertsModal'
+import { insightDisplayOptions } from 'products/product_analytics/frontend/insights/editor/insightDisplayOptions'
 
-import { DashboardInsightDisplayOptions } from './DashboardInsightDisplayOptions'
 import { useDashboardVisualizationOptions } from './dashboardVisualizationOptions'
-import type { DashboardSqlVisualizationPersistence } from './dashboardVisualizationOptions'
+import type { DashboardVisualizationPersistence } from './dashboardVisualizationOptions'
 import { dashboardWidgetMenusLogic } from './dashboardWidgetMenusLogic'
-import { DashboardWidgetPlacementMenus } from './DashboardWidgetPlacementMenus'
 import { InsightCardProps } from './InsightCard'
 import { insightCardCaptureTarget } from './insightCardImageCapture'
+import type { InsightCardMenu } from './insightCardMenu'
+import { InsightCardMoreButtons } from './InsightCardMoreButtons'
 import { InsightDetails } from './InsightDetails'
+import { QuillCompactInfoPopover } from './QuillCompactInfoPopover'
+import { QuillInsightCardMenuItems } from './QuillInsightCardMenuItems'
+import { QuillInsightMetaContent } from './QuillInsightMetaContent'
 
 interface InsightMetaProps extends Pick<
     InsightCardProps,
@@ -86,13 +95,17 @@ interface InsightMetaProps extends Pick<
     | 'removeFromDashboard'
     | 'deleteWithUndo'
     | 'refresh'
+    | 'refreshAfterDisplayOptionsChange'
     | 'loading'
     | 'loadingQueued'
     | 'rename'
     | 'setOverride'
     | 'duplicate'
     | 'dashboardId'
+    | 'canEditDashboard'
     | 'moveToDashboard'
+    | 'tileGroupMoveOptions'
+    | 'moveToTileGroup'
     | 'copyToDashboard'
     | 'showEditingControls'
     | 'showDetailsControls'
@@ -102,24 +115,50 @@ interface InsightMetaProps extends Pick<
     | 'placement'
     | 'surveyOpportunity'
     | 'showCreateAnomalyAlertButton'
+    | 'projectId'
+    | 'contextHeading'
 > {
     /** Called when the user mousedowns on the card meta (drag handle) in view mode to enter edit mode. */
     onDragHandleMouseDown?: React.MouseEventHandler<HTMLDivElement>
-    tile?: DashboardTile<QueryBasedInsightModel>
-    insight: QueryBasedInsightModel
+    tile?: DashboardTile
+    headerStatus?: JSX.Element
+    insight: InsightModel
+    refreshDisabledReason?: string
     areDetailsShown?: boolean
     setAreDetailsShown?: React.Dispatch<React.SetStateAction<boolean>>
+    onInfoVisibilityChange?: (visible: boolean) => void
     persistDisplayOptions?: (node: Node) => void
     onCreateAlert?: () => void
     onEditAlert?: (alertId: AlertType['id']) => void
     onCreateAnomalyAlert?: () => void
 }
 
-export function InsightMeta({
+const NO_DISPLAY_OPTION_TABS: DisplayOptionTab[] = []
+
+// SQL tiles have no display option tabs, so they skip the hook and the insight logics it mounts.
+export function InsightMeta(props: InsightMetaProps): JSX.Element {
+    return isDataVisualizationNode(props.insight.query) ? (
+        <InsightMetaBody {...props} displayOptionTabs={NO_DISPLAY_OPTION_TABS} />
+    ) : (
+        <InsightMetaWithDisplayOptions {...props} />
+    )
+}
+
+function InsightMetaWithDisplayOptions(props: InsightMetaProps): JSX.Element {
+    // Hoist the hooks out of the More overlay so kea logics they mount don't do so lazily inside a
+    // portal, which cascades into closing the dropdown before the user can interact with it.
+    const { tabs } = useDisplayOptions(insightDisplayOptions)
+    return <InsightMetaBody {...props} displayOptionTabs={tabs} />
+}
+
+function InsightMetaBody({
+    displayOptionTabs,
+    headerStatus,
     tile,
     insight,
     ribbonColor,
     dashboardId,
+    canEditDashboard,
     updateColor,
     toggleShowDescription,
     filtersOverride,
@@ -127,15 +166,20 @@ export function InsightMeta({
     removeFromDashboard,
     deleteWithUndo,
     refresh,
+    refreshDisabledReason: capacityDisabledReason,
+    refreshAfterDisplayOptionsChange,
     loading,
     loadingQueued,
     rename,
     duplicate,
     setOverride,
     moveToDashboard,
+    tileGroupMoveOptions,
+    moveToTileGroup,
     copyToDashboard,
     areDetailsShown,
     setAreDetailsShown,
+    onInfoVisibilityChange,
     showEditingControls = true,
     showDetailsControls = true,
     moreButtons,
@@ -147,7 +191,9 @@ export function InsightMeta({
     onCreateAlert,
     onEditAlert,
     onCreateAnomalyAlert,
-}: InsightMetaProps): JSX.Element {
+    projectId,
+    contextHeading,
+}: InsightMetaProps & { displayOptionTabs: DisplayOptionTab[] }): JSX.Element {
     const { short_id, name, next_allowed_client_refresh: nextAllowedClientRefresh } = insight
     const tileFiltersOverride = tile?.filters_overrides
     const insightLogicProps: InsightLogicProps = {
@@ -158,12 +204,19 @@ export function InsightMeta({
         variablesOverride: variablesOverride ?? null,
         tileFiltersOverride: tileFiltersOverride ?? null,
         setQuery: persistDisplayOptions,
+        refreshAfterDisplayOptionsChange,
     }
     const { insightFeedback } = useValues(insightLogic(insightLogicProps))
     const { setInsightFeedback } = useActions(insightLogic(insightLogicProps))
-    const { exportContext, insightData, query, savingSqlVisualization, sqlVisualizationVersion } = useValues(
-        insightDataLogic(insightLogicProps)
-    )
+    const {
+        exportContext,
+        insightData,
+        insightDataRaw,
+        query,
+        savingDisplayOptions,
+        savingSqlVisualization,
+        sqlVisualizationVersion,
+    } = useValues(insightDataLogic(insightLogicProps))
     const { persistSqlVisualization } = useActions(insightDataLogic(insightLogicProps))
     const [isManageAlertsModalOpen, setIsManageAlertsModalOpen] = useState(false)
     const { loadAlerts: loadDeferredInsightAlerts } = useActions(
@@ -174,21 +227,18 @@ export function InsightMeta({
         })
     )
     const { samplingFactor, hasDataWarehouseSeries } = useValues(insightVizDataLogic(insightLogicProps))
-    const { retentionApplies, retentionMonths, retentionPeriodLabel } = useValues(dataRetentionBannerLogic)
-    const { nameSortedDashboards } = useValues(dashboardsModel)
-    const { copyToDestinations } = useValues(
-        dashboardWidgetMenusLogic({
-            instanceKey: insight.short_id,
-            dashboardId,
-            dashboards: insight.dashboards,
-            dashboard_tiles: insight.dashboard_tiles,
-        })
-    )
+    const dashboardWidgetMenusLogicProps = {
+        instanceKey: insight.short_id,
+        dashboardId,
+        dashboard_tiles: insight.dashboard_tiles,
+    }
+    const { copyToDestinations } = useValues(dashboardWidgetMenusLogic(dashboardWidgetMenusLogicProps))
     const { copyImage } = useActions(captureImageLogic)
     const { isCapturing: isCapturingImage } = useValues(captureImageLogic)
     const { updateInsightDirect } = useActions(insightsModel)
-    const { reportDashboardInsightMetaUpdated } = useActions(eventUsageLogic)
+    const { reportInsightResultsCopiedToClipboard } = useActions(eventUsageLogic)
     const { featureFlags } = useValues(featureFlagLogic)
+    const quillSurface = useQuillSurface()
 
     const showCompactTile =
         placement === DashboardPlacement.Dashboard ||
@@ -205,20 +255,6 @@ export function InsightMeta({
     // The ignore flag is surfaced by its own notice, so it alone shouldn't trigger the overrides warning.
     const hasTileOverrides = Object.keys(tileFiltersOverride ?? {}).some((key) => key !== 'ignoreDashboardFilters')
     const dateOverride = getEffectiveDateOverride(insight.filter_override_context, filtersOverride, tileFiltersOverride)
-    const showsDataRetentionWarning =
-        retentionApplies &&
-        placement !== DashboardPlacement.Public &&
-        placement !== DashboardPlacement.Export &&
-        exceedsRetention({
-            query: insight.query,
-            dateFromOverride: dateOverride.dateFromOverride,
-            resolvedDateFrom: insightData?.resolved_date_range?.date_from,
-            retentionMonths,
-        })
-    const dataRetentionWarning =
-        showsDataRetentionWarning && retentionPeriodLabel
-            ? `This insight's date range goes beyond your ${retentionPeriodLabel} data retention, so events older than that aren't included.`
-            : null
     const topHeadingProps = {
         query: insight.query,
         lastRefresh: insight.last_refresh,
@@ -242,17 +278,33 @@ export function InsightMeta({
               )
             : true
 
+    // A killed run has no result to carry the scan, so it arrives on the query status instead.
+    const queryScan: InsightModel['query_scan'] = insight.query_scan ?? insight.query_status?.query_scan
+    const scanFindings = queryScan?.analysis?.findings ?? []
+    const queryScanTooltip =
+        canEditInsight && queryScan && scanFindings.length > 0 ? (
+            <QueryScanTileTooltip summary={queryScan} findings={scanFindings} />
+        ) : null
+    const syncWarnings = outOfDateSyncWarnings(insight.warnings)
+    const warehouseSyncTooltip =
+        syncWarnings.length > 0 ? (
+            <div className="flex flex-col gap-1">
+                <span>
+                    Some warehouse tables this insight reads are out of date, so its results may not be current:
+                </span>
+                <WarehouseSyncWarningList warnings={syncWarnings} />
+            </div>
+        ) : null
+
     const showDashboardAlertsMenuItem = isUsedAsDashboardTile && !!dashboardId && !!insight.id && canViewInsight
-    const canCreateAlertForInsight = areAlertsSupportedForInsight(query, {
-        metricsAlertsEnabled: !!featureFlags[FEATURE_FLAGS.METRICS],
-    })
+    const canCreateAlertForInsight = areAlertsSupportedForInsight(query)
     const canCreateAnomalyAlertForInsight = areAnomalyAlertsSupportedForInsight(query)
 
+    const showCopyTableData = isInsightVizNode(query) && isTrendsQuery(query.source)
+    const copyTableAdapter = useMemo(() => getInsightExportAdapter(insightDataRaw, query), [insightDataRaw, query])
+
     const showDisplayOptionsMenu = isUsedAsDashboardTile && canEditInsight && !!persistDisplayOptions
-    // Hoist the hooks out of the More overlay so kea logics they mount don't do so lazily inside a
-    // portal, which cascades into closing the dropdown before the user can interact with it.
-    const { items: displayOptionItems } = useInsightDisplayOptions()
-    const sqlVisualizationPersistence: DashboardSqlVisualizationPersistence | undefined = persistDisplayOptions
+    const dashboardVisualizationPersistence: DashboardVisualizationPersistence | undefined = persistDisplayOptions
         ? {
               saving: savingSqlVisualization,
               version: sqlVisualizationVersion,
@@ -266,23 +318,14 @@ export function InsightMeta({
         insightData,
         variablesOverride,
         loading: loading || loadingQueued,
-        persistence: sqlVisualizationPersistence,
+        persistence: dashboardVisualizationPersistence,
+        savingDisplayOptions,
     })
-    const displayMenuItems = [...visualizationItems, ...displayOptionItems]
 
-    const hasTileStyleActions = !!(showCompactTile && toggleShowDescription && insight.description) || !!updateColor
     const canShowCopyToDashboardTile = showCompactTile && !!copyToDashboard && canViewInsight
     const hasDashboardPlacementActions = canShowCopyToDashboardTile || !!moveToDashboard || !!removeFromDashboard
 
-    // For dashboard-specific actions (remove from dashboard, change tile color), check dashboard permissions
-    const currentDashboard = dashboardId ? nameSortedDashboards.find((d) => d.id === dashboardId) : null
-    const canEditDashboard = currentDashboard?.user_access_level
-        ? accessLevelSatisfied(
-              AccessControlResourceType.Dashboard,
-              currentDashboard.user_access_level,
-              AccessControlLevel.Editor
-          )
-        : true
+    const canEditCurrentDashboard = canEditDashboard ?? !dashboardId
 
     // Feedback buttons for Customer Analytics
     const feedbackButtons =
@@ -314,8 +357,26 @@ export function InsightMeta({
         !!insight.id &&
         !!onCreateAnomalyAlert
 
+    const showQuillCard = quillSurface && showCompactTile
+
     // If user can't view the insight, show minimal interface
     if (!canViewInsight) {
+        if (showQuillCard) {
+            return (
+                <QuillCardMeta
+                    ribbonColor={ribbonColor}
+                    onMouseDown={onDragHandleMouseDown}
+                    content={
+                        <QuillInsightMetaContent
+                            title="Access denied"
+                            fallbackTitle={summary}
+                            loading={loading}
+                            loadingQueued={loadingQueued}
+                        />
+                    }
+                />
+            )
+        }
         return (
             <CardMeta
                 compact={showCompactTile}
@@ -352,12 +413,13 @@ export function InsightMeta({
         nextAllowedClientRefresh && dayjs(nextAllowedClientRefresh).isAfter(dayjs())
             ? dayjs(nextAllowedClientRefresh).fromNow()
             : null
-    const refreshDisabledReason = nextRefreshFromNow
-        ? `These results are already up to date. The next refresh is available ${nextRefreshFromNow}.`
-        : undefined
-    // The always-visible "⋯" menu keeps refresh reachable on touch/keyboard. Unlike the hover
-    // icon (which hides while this tile refreshes) the menu item stays but disables.
-    const refreshMenuDisabledReason = tileRefreshing ? 'Refreshing…' : refreshDisabledReason
+    const refreshDisabledReason =
+        capacityDisabledReason ??
+        (nextRefreshFromNow
+            ? `These results are already up to date. The next refresh is available ${nextRefreshFromNow}.`
+            : undefined)
+    // Shared by the hover icon and the always-visible "⋯" menu, which keeps refresh reachable on touch/keyboard.
+    const refreshControlDisabledReason = tileRefreshing ? 'Refreshing…' : refreshDisabledReason
 
     // A browser capture takes whatever is on screen, so a tile captured mid-load makes a valid PNG of an
     // empty card.
@@ -368,16 +430,24 @@ export function InsightMeta({
           : undefined
 
     // Gate the hover icon on `showEditingControls` so it doesn't appear on public/export
-    // dashboards, matching the "⋯" menu (which is already gated there).
-    const refreshControl =
-        refresh && showEditingControls && !tileRefreshing ? (
-            <CardMetaRefreshButton
-                onRefresh={() => refresh()}
-                lastRefresh={insight.last_refresh}
-                disabledReason={refreshDisabledReason}
-                dataAttr="insight-card-refresh"
-            />
-        ) : null
+    // dashboards, matching the "⋯" menu (which is already gated there). It stays mounted (disabled)
+    // while the tile refreshes so the title doesn't widen and shrink back.
+    const showRefreshControl = refresh && showEditingControls
+    const refreshControl = !showRefreshControl ? null : showQuillCard ? (
+        <QuillCardMetaRefreshButton
+            onRefresh={() => refresh()}
+            lastRefresh={insight.last_refresh}
+            disabledReason={refreshControlDisabledReason}
+            dataAttr="insight-card-refresh"
+        />
+    ) : (
+        <CardMetaRefreshButton
+            onRefresh={() => refresh()}
+            lastRefresh={insight.last_refresh}
+            disabledReason={refreshControlDisabledReason}
+            dataAttr="insight-card-refresh"
+        />
+    )
 
     // On compact dashboard tiles the date just mirrors the dashboard's own range unless the
     // tile overrides it, so suppress the redundant label and only keep it for tile-level overrides.
@@ -422,21 +492,214 @@ export function InsightMeta({
         : undefined
 
     // Carries the dashboard's filters and variables, so the link opens exactly what the tile shows
-    const insightViewUrl = urls.insightView(
-        short_id,
-        dashboardId,
-        variablesOverride,
-        filtersOverride,
-        tileFiltersOverride
+    // A card showing another project's insight must link into that project, not the current one.
+    const inInsightProject = (path: string): string => (projectId ? urls.project(projectId, path) : path)
+    const insightViewUrl = inInsightProject(
+        urls.insightView(short_id, dashboardId, variablesOverride, filtersOverride, tileFiltersOverride)
     )
     const copyInsightLink = (): void => {
-        void copyToClipboard(urls.absolute(urls.currentProject(insightViewUrl)), 'insight link')
+        void copyToClipboard(
+            urls.absolute(projectId ? insightViewUrl : urls.currentProject(insightViewUrl)),
+            'insight link'
+        )
+    }
+
+    const placementActions = {
+        destinations: copyToDestinations,
+        onMoveToDashboard: moveToDashboard,
+        tileGroupMoveOptions,
+        onMoveToTileGroup: moveToTileGroup,
+        onCopyToDashboard: canShowCopyToDashboardTile ? copyToDashboard : undefined,
+    }
+    const menu: InsightCardMenu = {
+        view: canViewInsight
+            ? {
+                  url: insightViewUrl,
+                  onCopyLink: copyInsightLink,
+                  copyLinkDataAttr: dashboardId
+                      ? 'copy-insight-link-from-dashboard'
+                      : 'copy-insight-link-from-card-list-view',
+              }
+            : null,
+        edit: canEditInsight
+            ? {
+                  url: inInsightProject(
+                      isDataVisualizationNode(insight.query) && insight.query.kind !== NodeKind.BIVisualizationNode
+                          ? urls.sqlEditor({ insightShortId: short_id, dashboard: dashboardId ?? undefined })
+                          : urls.insightEdit(short_id, dashboardId)
+                  ),
+                  overrideWarning: getOverrideWarningPropsForButton(
+                      insight.query,
+                      filtersOverride,
+                      variablesOverride,
+                      tileFiltersOverride
+                  ),
+              }
+            : null,
+        rename: canEditInsight && rename ? rename : null,
+        setOverride: canEditInsight && tile ? () => setOverride?.() : null,
+        duplicate: duplicate
+            ? {
+                  onClick: duplicate,
+                  dataAttr: dashboardId ? 'duplicate-insight-from-dashboard' : 'duplicate-insight-from-card-list-view',
+              }
+            : null,
+        openAlerts:
+            showDashboardAlertsMenuItem && insight.id
+                ? () => {
+                      void loadDeferredInsightAlerts()
+                      setIsManageAlertsModalOpen(true)
+                  }
+                : null,
+        displayOptions: showDisplayOptionsMenu ? { visualizationItems, tabs: displayOptionTabs } : null,
+        viewerPlacement:
+            canShowCopyToDashboardTile && !canEditCurrentDashboard
+                ? { destinations: copyToDestinations, onCopyToDashboard: copyToDashboard }
+                : null,
+        dashboard: canEditCurrentDashboard
+            ? {
+                  description:
+                      showCompactTile && toggleShowDescription && !!insight.description
+                          ? { shown: tile?.show_description !== false, toggle: toggleShowDescription }
+                          : null,
+                  color: updateColor ? { current: ribbonColor || InsightColor.White, update: updateColor } : null,
+                  placement: hasDashboardPlacementActions ? { ...placementActions, removeFromDashboard } : null,
+              }
+            : null,
+        deleteInsight:
+            canEditInsight && !removeFromDashboard && deleteWithUndo
+                ? () => {
+                      void (async () => {
+                          try {
+                              await deleteWithUndo()
+                          } catch (error: any) {
+                              lemonToast.error(`Failed to delete insight meta: ${error.detail}`)
+                          }
+                      })()
+                  }
+                : null,
+        export: exportContext
+            ? {
+                  items: [
+                      {
+                          export_format: ExporterFormat.PNG,
+                          insight: insight.id,
+                          dashboard: insightLogicProps.dashboardId,
+                          export_context: exportContext,
+                      },
+                      { export_format: ExporterFormat.CSV, export_context: exportContext },
+                      { export_format: ExporterFormat.XLSX, export_context: exportContext },
+                  ],
+                  copyToClipboardItems: showCopyTableData
+                      ? [
+                            {
+                                title: 'CSV',
+                                onClick: () => {
+                                    if (!copyTableAdapter) {
+                                        return
+                                    }
+                                    copyTableData(copyTableAdapter.toTableData(), ExporterFormat.CSV)
+                                    reportInsightResultsCopiedToClipboard(
+                                        'csv',
+                                        insight.id ?? null,
+                                        dashboardId ?? null
+                                    )
+                                },
+                                disabledReason: copyTableAdapter ? undefined : 'No data to copy yet',
+                                'data-attr': 'insight-card-copy-as-csv',
+                            },
+                        ]
+                      : undefined,
+              }
+            : null,
+        copyImage: {
+            onClick: () => copyImage(insightCardCaptureTarget(insight, tile, dashboardId)),
+            disabledReason: copyImageDisabledReason,
+        },
+        refresh: refresh
+            ? { onRefresh: refresh, disabledReason: refreshControlDisabledReason, lastRefresh: insight.last_refresh }
+            : null,
+    }
+    const menuTooltip = canEditInsight
+        ? 'Rename, duplicate, export, copy as PNG, refresh and more…'
+        : 'Duplicate, export, copy as PNG, refresh and more…'
+
+    const metaContentProps: InsightMetaContentProps = {
+        link: insightViewUrl,
+        title: name,
+        fallbackTitle: summary,
+        description: insight.description,
+        loading,
+        loadingQueued,
+        tags: insight.tags,
+        compact: showCompactTile,
+        showDescription: tile?.show_description !== false,
+        queryScanTooltip,
+        warehouseSyncTooltip,
+        queryScanActionable: queryScanHasActionableFinding(scanFindings),
+    }
+    const infoPopoverProps = {
+        onVisibilityChange: onInfoVisibilityChange,
+        popoverTopHeading: popoverTopHeadingEl ?? topHeadingEl,
+        metaTitle: name,
+        metaDescription: metaDescriptionEl,
+        metaDescriptionText: insight.description || '',
+        onMetaSave,
+        metaDetails: metaDetailsEl,
+    }
+    const topHeading = contextHeading ? (
+        <span className="flex items-center gap-2 min-w-0">
+            {contextHeading}
+            {topHeadingEl}
+        </span>
+    ) : (
+        topHeadingEl
+    )
+    const manageAlertsModal =
+        showDashboardAlertsMenuItem && insight.id ? (
+            <ManageAlertsModal
+                isOpen={isManageAlertsModalOpen}
+                onClose={() => setIsManageAlertsModalOpen(false)}
+                insightLogicProps={insightLogicProps}
+                insightId={insight.id}
+                insightShortId={short_id as InsightShortId}
+                canCreateAlertForInsight={canCreateAlertForInsight}
+                onCreateAlert={onCreateAlert}
+                onEditAlert={onEditAlert}
+                insightQuery={query}
+                deferInitialAlertsLoad
+            />
+        ) : null
+
+    if (showQuillCard) {
+        return (
+            <>
+                <QuillCardMeta
+                    headerStatus={headerStatus}
+                    ribbonColor={ribbonColor}
+                    onMouseDown={onDragHandleMouseDown}
+                    topHeading={topHeading}
+                    content={
+                        <QuillInsightMetaContent
+                            {...metaContentProps}
+                            infoPopover={<QuillCompactInfoPopover {...infoPopoverProps} />}
+                            onCopyLink={showEditingControls ? copyInsightLink : undefined}
+                        />
+                    }
+                    menuItems={showEditingControls ? <QuillInsightCardMenuItems menu={menu} /> : null}
+                    menuTooltip={menuTooltip}
+                    refreshControl={refreshControl}
+                />
+                {manageAlertsModal}
+            </>
+        )
     }
 
     return (
         <>
             <CardMeta
                 compact={showCompactTile}
+                headerStatus={headerStatus}
                 ribbonColor={ribbonColor}
                 showEditingControls={showEditingControls}
                 showDetailsControls={showDetailsControls}
@@ -444,32 +707,12 @@ export function InsightMeta({
                 areDetailsShown={areDetailsShown}
                 detailsTooltip="Show insight details, such as creator, last edit, and applied filters."
                 onMouseDown={onDragHandleMouseDown}
-                topHeading={topHeadingEl}
+                topHeading={topHeading}
                 popoverTopHeading={popoverTopHeadingEl}
                 content={
                     <InsightMetaContent
-                        link={insightViewUrl}
-                        title={name}
-                        fallbackTitle={summary}
-                        description={insight.description}
-                        loading={loading}
-                        loadingQueued={loadingQueued}
-                        tags={insight.tags}
-                        compact={showCompactTile}
-                        showDescription={tile?.show_description !== false}
-                        dataRetentionWarning={dataRetentionWarning}
-                        infoPopover={
-                            showCompactTile ? (
-                                <CompactInfoPopover
-                                    popoverTopHeading={popoverTopHeadingEl ?? topHeadingEl}
-                                    metaTitle={name}
-                                    metaDescription={metaDescriptionEl}
-                                    metaDescriptionText={insight.description || ''}
-                                    onMetaSave={onMetaSave}
-                                    metaDetails={metaDetailsEl}
-                                />
-                            ) : null
-                        }
+                        {...metaContentProps}
+                        infoPopover={showCompactTile ? <CompactInfoPopover {...infoPopoverProps} /> : null}
                     />
                 }
                 metaTitle={name}
@@ -478,221 +721,8 @@ export function InsightMeta({
                 onMetaSave={onMetaSave}
                 metaDetails={metaDetailsEl}
                 samplingFactor={samplingFactor}
-                moreButtons={
-                    <>
-                        {/* Insight related */}
-                        {canViewInsight && (
-                            <LemonButton
-                                to={insightViewUrl}
-                                fullWidth
-                                sideAction={{
-                                    icon: <IconLink />,
-                                    tooltip: 'Copy link to insight',
-                                    'aria-label': 'Copy link to insight',
-                                    'data-attr': dashboardId
-                                        ? 'copy-insight-link-from-dashboard'
-                                        : 'copy-insight-link-from-card-list-view',
-                                    onClick: copyInsightLink,
-                                }}
-                            >
-                                View
-                            </LemonButton>
-                        )}
-                        {canEditInsight && (
-                            <>
-                                <LemonButton
-                                    to={
-                                        isDataVisualizationNode(insight.query)
-                                            ? urls.sqlEditor({
-                                                  insightShortId: short_id,
-                                                  dashboard: dashboardId ?? undefined,
-                                              })
-                                            : urls.insightEdit(short_id, dashboardId)
-                                    }
-                                    fullWidth
-                                    {...getOverrideWarningPropsForButton(filtersOverride, variablesOverride)}
-                                >
-                                    Edit
-                                </LemonButton>
-                                <LemonButton onClick={rename} fullWidth>
-                                    Rename
-                                </LemonButton>
-                                {tile && (
-                                    <LemonButton onClick={setOverride} fullWidth>
-                                        Set override
-                                    </LemonButton>
-                                )}
-                            </>
-                        )}
-                        <LemonButton
-                            onClick={duplicate}
-                            fullWidth
-                            data-attr={
-                                dashboardId
-                                    ? 'duplicate-insight-from-dashboard'
-                                    : 'duplicate-insight-from-card-list-view'
-                            }
-                        >
-                            Duplicate
-                        </LemonButton>
-                        {showDashboardAlertsMenuItem && insight.id ? (
-                            <LemonButton
-                                onClick={() => {
-                                    void loadDeferredInsightAlerts()
-                                    setIsManageAlertsModalOpen(true)
-                                }}
-                                fullWidth
-                                data-attr="dashboard-insight-manage-alerts"
-                            >
-                                Alerts
-                            </LemonButton>
-                        ) : null}
-                        {showDisplayOptionsMenu && <DashboardInsightDisplayOptions items={displayMenuItems} />}
-
-                        {canShowCopyToDashboardTile && !canEditDashboard && (
-                            <>
-                                <LemonDivider />
-                                <h5 className="mx-2 my-1">Dashboard</h5>
-                                <DashboardWidgetPlacementMenus
-                                    placementDestinations={copyToDestinations}
-                                    onCopyToDashboard={copyToDashboard}
-                                />
-                            </>
-                        )}
-
-                        {/* Dashboard related */}
-                        {canEditDashboard && (
-                            <>
-                                <LemonDivider />
-                                {showCompactTile && toggleShowDescription && !!insight.description && (
-                                    <LemonButton onClick={toggleShowDescription} fullWidth>
-                                        {tile?.show_description === false ? 'Show description' : 'Hide description'}
-                                    </LemonButton>
-                                )}
-                                {updateColor && (
-                                    <LemonMenu
-                                        items={Object.values(InsightColor).map((availableColor) => ({
-                                            label: (
-                                                <span className="flex items-center gap-2">
-                                                    {availableColor !== InsightColor.White ? (
-                                                        <Splotch color={availableColor as string as SplotchColor} />
-                                                    ) : null}
-                                                    <span>
-                                                        {availableColor !== InsightColor.White
-                                                            ? capitalizeFirstLetter(availableColor)
-                                                            : 'No color'}
-                                                    </span>
-                                                </span>
-                                            ),
-                                            key: availableColor,
-                                            active: availableColor === (ribbonColor || InsightColor.White),
-                                            onClick: () => {
-                                                updateColor?.(availableColor)
-                                            },
-                                        }))}
-                                        placement="right-start"
-                                        fallbackPlacements={['left-start']}
-                                        closeParentPopoverOnClickInside
-                                    >
-                                        <LemonButton fullWidth>Set color</LemonButton>
-                                    </LemonMenu>
-                                )}
-                                {hasDashboardPlacementActions && (
-                                    <>
-                                        {hasTileStyleActions && <LemonDivider />}
-                                        <h5 className="mx-2 my-1">Dashboard</h5>
-                                        <DashboardWidgetPlacementMenus
-                                            placementDestinations={copyToDestinations}
-                                            onMoveToDashboard={moveToDashboard}
-                                            onCopyToDashboard={canShowCopyToDashboardTile ? copyToDashboard : undefined}
-                                        />
-                                        {removeFromDashboard && (
-                                            <LemonButton status="danger" onClick={removeFromDashboard} fullWidth>
-                                                Remove from dashboard
-                                            </LemonButton>
-                                        )}
-                                    </>
-                                )}
-                            </>
-                        )}
-
-                        {/* Insight deletion - separate from dashboard actions */}
-                        {canEditInsight && !removeFromDashboard && deleteWithUndo && (
-                            <>
-                                <LemonDivider />
-                                <LemonButton
-                                    status="danger"
-                                    onClick={() => {
-                                        void (async () => {
-                                            try {
-                                                await deleteWithUndo?.()
-                                            } catch (error: any) {
-                                                lemonToast.error(`Failed to delete insight meta: ${error.detail}`)
-                                            }
-                                        })()
-                                    }}
-                                    fullWidth
-                                >
-                                    Delete insight
-                                </LemonButton>
-                            </>
-                        )}
-
-                        {/* Data related */}
-                        {exportContext ? (
-                            <>
-                                <LemonDivider />
-                                <ExportButton
-                                    fullWidth
-                                    items={[
-                                        {
-                                            export_format: ExporterFormat.PNG,
-                                            insight: insight.id,
-                                            dashboard: insightLogicProps.dashboardId,
-                                            export_context: exportContext,
-                                        },
-                                        {
-                                            export_format: ExporterFormat.CSV,
-                                            export_context: exportContext,
-                                        },
-                                        {
-                                            export_format: ExporterFormat.XLSX,
-                                            export_context: exportContext,
-                                        },
-                                    ]}
-                                />
-                            </>
-                        ) : null}
-                        <LemonButton
-                            onClick={() => copyImage(insightCardCaptureTarget(insight, tile, dashboardId))}
-                            disabledReason={copyImageDisabledReason}
-                            tooltip="Copy the tile to your clipboard as a PNG"
-                            fullWidth
-                            data-attr="insight-card-copy-image"
-                        >
-                            Copy as PNG
-                        </LemonButton>
-                        {refresh && (
-                            <DashboardTileRefreshDataButton
-                                onRefresh={refresh}
-                                disabledReason={refreshMenuDisabledReason}
-                                lastRefresh={insight.last_refresh}
-                            />
-                        )}
-                        {/* More */}
-                        {moreButtons && (
-                            <>
-                                <LemonDivider />
-                                {moreButtons}
-                            </>
-                        )}
-                    </>
-                }
-                moreTooltip={
-                    canEditInsight
-                        ? 'Rename, duplicate, export, copy as PNG, refresh and more…'
-                        : 'Duplicate, export, copy as PNG, refresh and more…'
-                }
+                moreButtons={<InsightCardMoreButtons menu={menu} moreButtons={moreButtons} />}
+                moreTooltip={menuTooltip}
                 extraControls={
                     placement !== DashboardPlacement.Public &&
                     (surveyOpportunityInsight || canShowCreateAnomalyAlert || feedbackButtons) ? (
@@ -705,20 +735,7 @@ export function InsightMeta({
                 }
                 refreshControl={refreshControl}
             />
-            {showDashboardAlertsMenuItem && insight.id ? (
-                <ManageAlertsModal
-                    isOpen={isManageAlertsModalOpen}
-                    onClose={() => setIsManageAlertsModalOpen(false)}
-                    insightLogicProps={insightLogicProps}
-                    insightId={insight.id}
-                    insightShortId={short_id as InsightShortId}
-                    canCreateAlertForInsight={canCreateAlertForInsight}
-                    onCreateAlert={onCreateAlert}
-                    onEditAlert={onEditAlert}
-                    insightQuery={query}
-                    deferInitialAlertsLoad
-                />
-            ) : null}
+            {manageAlertsModal}
         </>
     )
 }
@@ -771,6 +788,25 @@ function InsightMetaExtraControls({
     )
 }
 
+export interface InsightMetaContentProps {
+    title: string
+    fallbackTitle?: string
+    description?: string
+    link?: string
+    loading?: boolean
+    loadingQueued?: boolean
+    tags?: string[]
+    compact?: boolean
+    showDescription?: boolean
+    infoPopover?: JSX.Element | null
+    queryScanTooltip?: JSX.Element | null
+    /** Whether the person can act on a finding. Without one the tile only notes that the query is slow. */
+    queryScanActionable?: boolean
+    warehouseSyncTooltip?: JSX.Element | null
+    /** Shows a copy link icon beside the title while the card is hovered. */
+    onCopyLink?: () => void
+}
+
 export function InsightMetaContent({
     title,
     fallbackTitle,
@@ -782,28 +818,35 @@ export function InsightMetaContent({
     compact,
     showDescription,
     infoPopover,
-    dataRetentionWarning,
-}: {
-    title: string
-    fallbackTitle?: string
-    description?: string
-    link?: string
-    loading?: boolean
-    loadingQueued?: boolean
-    tags?: string[]
-    compact?: boolean
-    showDescription?: boolean
-    infoPopover?: JSX.Element | null
-    dataRetentionWarning?: string | null
-}): JSX.Element {
-    const dataRetentionIndicator = dataRetentionWarning ? (
-        <Tooltip title={dataRetentionWarning}>
-            <IconWarning className="ml-1.5 text-base shrink-0 text-warning" />
+    queryScanTooltip,
+    queryScanActionable,
+    warehouseSyncTooltip,
+}: InsightMetaContentProps): JSX.Element {
+    const queryScanIndicator = queryScanTooltip ? (
+        <Tooltip title={queryScanTooltip}>
+            {queryScanActionable ? (
+                <LemonTag type="warning" size="small" className="ml-1.5 shrink-0" data-attr="insight-card-query-scan">
+                    Slow query
+                </LemonTag>
+            ) : (
+                <IconClock
+                    className="ml-1.5 text-base shrink-0 text-secondary"
+                    data-attr="insight-card-query-scan-note"
+                />
+            )}
         </Tooltip>
     ) : null
+    const warehouseSyncIndicator = warehouseSyncTooltip ? (
+        <Tooltip title={warehouseSyncTooltip} interactive>
+            <LemonTag type="warning" size="small" className="ml-1.5 shrink-0" data-attr="insight-card-warehouse-sync">
+                Out of date
+            </LemonTag>
+        </Tooltip>
+    ) : null
+    const hasTitleIndicator = !!(infoPopover || queryScanIndicator || warehouseSyncIndicator)
     const titleContent = (
         <>
-            <span className={clsx('text-primary', (infoPopover || dataRetentionIndicator) && 'truncate')}>
+            <span className={clsx('text-primary', hasTitleIndicator && 'truncate')}>
                 {title || <i>{fallbackTitle || 'Untitled'}</i>}
             </span>
             {(loading || loadingQueued) && (
@@ -819,7 +862,7 @@ export function InsightMetaContent({
         <h4
             title={!compact ? title : undefined}
             data-attr="insight-card-title"
-            className={clsx((infoPopover || dataRetentionIndicator) && 'inline-flex items-center overflow-visible')}
+            className={clsx(hasTitleIndicator && 'inline-flex items-center overflow-visible')}
         >
             {link ? (
                 <Link to={link} className="max-w-full truncate">
@@ -828,7 +871,8 @@ export function InsightMetaContent({
             ) : (
                 titleContent
             )}
-            {dataRetentionIndicator}
+            {queryScanIndicator}
+            {warehouseSyncIndicator}
             {infoPopover}
         </h4>
     )
@@ -836,7 +880,7 @@ export function InsightMetaContent({
     return (
         <>
             {titleEl}
-            {(!compact || showDescription) && !!description && (
+            {showDescription !== false && !!description && (
                 <LemonMarkdown className="CardMeta__description" lowKeyHeadings>
                     {description}
                 </LemonMarkdown>
@@ -844,134 +888,5 @@ export function InsightMetaContent({
             {!compact && tags && tags.length > 0 && <ObjectTags tags={tags} staticOnly />}
             <LemonTableLoader loading={loading} />
         </>
-    )
-}
-
-function CompactInfoPopover({
-    popoverTopHeading,
-    metaTitle,
-    metaDescription,
-    metaDescriptionText,
-    onMetaSave,
-    metaDetails,
-}: {
-    popoverTopHeading?: JSX.Element | null
-    metaTitle: string
-    metaDescription?: JSX.Element | null
-    metaDescriptionText: string
-    onMetaSave?: (updates: { name?: string; description?: string }) => void
-    metaDetails?: JSX.Element | null
-}): JSX.Element {
-    const [popoverVisible, setPopoverVisible] = useState(false)
-    const [pinned, setPinned] = useState(false)
-    const hoverTimerRef = useRef<ReturnType<typeof setTimeout>>()
-
-    useEffect(() => () => clearTimeout(hoverTimerRef.current), [])
-
-    const clearHoverTimer = (): void => clearTimeout(hoverTimerRef.current)
-
-    const showDetails = useCallback(() => {
-        clearHoverTimer()
-        hoverTimerRef.current = setTimeout(() => setPopoverVisible(true), 300)
-    }, [])
-
-    const hideDetails = useCallback(() => {
-        clearHoverTimer()
-        hoverTimerRef.current = setTimeout(() => setPopoverVisible(false), 800)
-    }, [])
-
-    const handleClickInfo = useCallback(
-        (e: React.MouseEvent) => {
-            e.preventDefault()
-            e.stopPropagation()
-            clearHoverTimer()
-            const newPinned = !pinned
-            setPinned(newPinned)
-            setPopoverVisible(newPinned)
-        },
-        [pinned]
-    )
-
-    const handleClickOutside = useCallback(() => {
-        clearHoverTimer()
-        setPinned(false)
-        setPopoverVisible(false)
-    }, [])
-
-    return (
-        <Popover
-            visible={popoverVisible}
-            placement="bottom"
-            showArrow
-            onClickOutside={handleClickOutside}
-            onMouseEnterInside={showDetails}
-            onMouseLeaveInside={pinned ? undefined : hideDetails}
-            overlay={
-                <div
-                    className="p-4 max-w-md space-y-3"
-                    onMouseDown={(e) => e.stopPropagation()}
-                    onClick={(e) => {
-                        e.preventDefault()
-                        e.stopPropagation()
-                    }}
-                >
-                    {popoverTopHeading && (
-                        <h5 className="uppercase text-xs font-bold text-muted tracking-wide m-0">
-                            {popoverTopHeading}
-                        </h5>
-                    )}
-                    {onMetaSave ? (
-                        <>
-                            <EditableField
-                                name="title"
-                                value={metaTitle || ''}
-                                onSave={(value) => onMetaSave({ name: value })}
-                                placeholder="Untitled"
-                                saveOnBlur
-                                clickToEdit
-                                compactButtons
-                                compactIcon
-                                className="font-semibold text-sm mt-1"
-                                data-attr="insight-card-title"
-                            />
-                            <EditableField
-                                name="description"
-                                value={metaDescriptionText || ''}
-                                onSave={(value) => onMetaSave({ description: value })}
-                                placeholder="Enter description (optional)"
-                                saveOnBlur
-                                clickToEdit
-                                multiline
-                                markdown
-                                compactButtons
-                                compactIcon
-                                className="text-xs w-full"
-                                data-attr="insight-card-description"
-                            />
-                        </>
-                    ) : (
-                        <>
-                            {metaTitle && <p className="font-semibold m-0">{metaTitle}</p>}
-                            {metaDescription}
-                        </>
-                    )}
-                    {metaDetails}
-                </div>
-            }
-        >
-            <span
-                className="ml-1 flex-shrink-0"
-                onMouseEnter={showDetails}
-                onMouseLeave={pinned ? undefined : hideDetails}
-            >
-                <LemonButton
-                    icon={<IconInfo />}
-                    size="small"
-                    noPadding
-                    data-attr="card-meta-info"
-                    onClick={handleClickInfo}
-                />
-            </span>
-        </Popover>
     )
 }

@@ -3,7 +3,9 @@ import {
     MakeLogicType,
     actions,
     afterMount,
+    beforeUnmount,
     connect,
+    isBreakpoint,
     kea,
     key,
     listeners,
@@ -17,32 +19,39 @@ import type { BreakPointFunction } from 'kea'
 import { DeepPartialMap, ValidationErrorType, forms } from 'kea-forms'
 import type { DeepPartial, FieldName } from 'kea-forms'
 import { loaders } from 'kea-loaders'
-import { beforeUnload, router, urlToAction } from 'kea-router'
+import { beforeUnload, combineUrl, router, urlToAction } from 'kea-router'
+import type { LocationChangedPayload } from 'kea-router/lib/types'
 import { CombinedLocation } from 'kea-router/lib/utils'
-import { createElement } from 'react'
+import posthog from 'posthog-js'
 
-import api, { PaginatedResponse } from 'lib/api'
-import { isAccessDeniedError } from 'lib/api-error'
+import api, { PaginatedResponse, isAbortError } from 'lib/api'
+import { isAccessDeniedError, isApprovalRequiredError, isRollbackReasonRequiredError } from 'lib/api-error'
 import { handleApprovalRequired } from 'lib/approvals/utils'
 import { ACTIVITY_SEARCH_PARAM } from 'lib/components/ActivityLog/activityLogLogic'
 import { tryShowMCPHint } from 'lib/components/MCPHint/mcpHintLogic'
 import { SetupTaskId, globalSetupLogic } from 'lib/components/ProductSetup'
 import { FEATURE_FLAGS } from 'lib/constants'
-import { describeCron } from 'lib/cron'
+import { describeCron, nextCronOccurrence } from 'lib/cron'
 import { Dayjs, dayjs } from 'lib/dayjs'
 import { scrollToFormError } from 'lib/forms/scrollToFormError'
-import { LemonDialog } from 'lib/lemon-ui/LemonDialog'
-import { lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
+import { ToastButton, lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
 import { featureFlagLogic as enabledFeaturesLogic } from 'lib/logic/featureFlagLogic'
 import { trackedActionToUrl } from 'lib/logic/scenes/trackedActionToUrl'
 import { deleteWithUndo } from 'lib/utils/deleteWithUndo'
-import { eventUsageLogic } from 'lib/utils/eventUsageLogic'
 import { stringifyWithBigInts } from 'lib/utils/json'
 import { removeProjectIdIfPresent } from 'lib/utils/kea-router'
 import { objectsEqual } from 'lib/utils/objects'
 import { capitalizeFirstLetter, humanList, slugify } from 'lib/utils/strings'
+import { showApprovalRequiredToast } from 'scenes/approvals/ApprovalRequiredBanner'
+import { dispatchChangeRequestCreated } from 'scenes/approvals/utils'
 import { experimentLogic } from 'scenes/experiments/experimentLogic'
-import { FeatureFlagsTab, featureFlagsLogic, isFeatureFlagsTab } from 'scenes/feature-flags/featureFlagsLogic'
+import {
+    FeatureFlagsTab,
+    carriedListFilterParams,
+    featureFlagsLogic,
+    isFeatureFlagsTab,
+    listFilterParamsFromCarried,
+} from 'scenes/feature-flags/featureFlagsLogic'
 import { projectLogic } from 'scenes/projectLogic'
 import { Scene } from 'scenes/sceneTypes'
 import { NEW_SURVEY, NewSurvey, SURVEY_CREATED_SOURCE } from 'scenes/surveys/constants'
@@ -53,13 +62,13 @@ import { sidePanelStateLogic } from '~/layout/navigation-3000/sidepanel/sidePane
 import { SIDE_PANEL_CONTEXT_KEY, SidePanelSceneContext } from '~/layout/navigation-3000/sidepanel/types'
 import { deleteFromTree, refreshTreeItem } from '~/layout/panel-layout/ProjectTree/projectTreeLogic'
 import { groupsModel } from '~/models/groupsModel'
-import { getQueryBasedInsightModel } from '~/queries/nodes/InsightViz/utils'
 import { ProductIntentContext, ProductKey } from '~/queries/schema/schema-general'
 import {
     AccessControlLevel,
     ActivityScope,
     AvailableFeature,
     Breadcrumb,
+    CohortPropertyFilter,
     CohortType,
     EarlyAccessFeatureType,
     FeatureFlagBucketingIdentifier,
@@ -67,6 +76,7 @@ import {
     FeatureFlagGroupType,
     FeatureFlagStatus,
     FeatureFlagType,
+    FeatureFlagWithV1Config,
     FilterLogicalOperator,
     InsightModel,
     JsonType,
@@ -77,7 +87,6 @@ import {
     ProjectTreeRef,
     PropertyFilterType,
     PropertyOperator,
-    QueryBasedInsightModel,
     RecordingUniversalFilters,
     RecurrenceInterval,
     ScheduledChangeOperationType,
@@ -87,18 +96,47 @@ import {
     SurveyQuestionType,
 } from '~/types'
 
+import { cohortsList, cohortsRetrieve } from 'products/cohorts/frontend/generated/api'
+import { cohortsActivityRetrieve } from 'products/cohorts/frontend/generated/api'
+import type { CohortApi } from 'products/cohorts/frontend/generated/api.schemas'
 import { NEW_EARLY_ACCESS_FEATURE } from 'products/early_access_features/frontend/earlyAccessFeatureLogic'
+import { percentageDistribution } from 'products/experiments/frontend/utils'
+import { deletedCohortFilters, withCohortAnnotationsFrom } from 'products/feature_flags/frontend/deletedCohortFilters'
+import {
+    FeatureFlagConfigFormat,
+    featureFlagConfigFormat,
+    featureFlagDeleteOptions,
+    isRulesV2EditableConfig,
+    isV1FeatureFlagConfig,
+    reloadIfStaleRowVersion,
+    rowVersionToken,
+} from 'products/feature_flags/frontend/featureFlagConfigFormat'
+import { forgetFlagLookup } from 'products/feature_flags/frontend/featureFlagSummaryLogic'
 import { TEMPLATE_NAMES } from 'products/feature_flags/frontend/featureFlagTemplateConstants'
 import {
     featureFlagsCopyFlagsCreate,
     featureFlagsCopyFlagsDependencyRequirementsCreate,
+    featureFlagsCreateStaticCohortForFlagCreate,
     featureFlagsList,
+    featureFlagsRetrieve,
     featureFlagsStatusRetrieve,
 } from 'products/feature_flags/frontend/generated/api'
 import type {
     CopyFlagsDependencyRequirementsResponseApi,
     FeatureFlagStatusResponseApi,
 } from 'products/feature_flags/frontend/generated/api.schemas'
+import {
+    RollbackReasonAnswer,
+    RollbackReasonRequestFields,
+    rollbackReasonRequestFields,
+} from 'products/feature_flags/frontend/rollbackReason'
+import { openRollbackReasonDialog } from 'products/feature_flags/frontend/rollbackReasonDialog'
+import {
+    captureMessageAudienceClicked,
+    cohortAudienceProperties,
+    messageAudienceAccessDisabledReason,
+    messageAudienceUrl,
+} from 'products/workflows/frontend/MessageAudience/messageAudience'
 
 import type { CopyFlagsResponseApi } from '../../../../products/feature_flags/frontend/generated/api.schemas'
 import type { FeatureFlagsSet } from '../../lib/logic/featureFlagLogic'
@@ -128,12 +166,16 @@ import { uniformAggregationGroupTypeIndex } from './defaultReleaseConditionsUtil
 import { FeatureFlagArchivedSource, reportFeatureFlagArchived } from './featureFlagArchiveDialog'
 import { checkFeatureFlagConfirmation } from './featureFlagConfirmationLogic'
 import type { FlagIntent } from './featureFlagIntentWarningLogic'
+import { confirmFeatureFlagKeyChange } from './featureFlagKeyChangeDialog'
+import { featureFlagReleaseConditionsLogic } from './featureFlagReleaseConditionsLogic'
+import { MAX_VARIANTS } from './featureFlagRulesV2Draft'
 import {
     ProjectSelectOption,
     aggregateCopyResponse,
     errorMessageFrom,
     projectSelectOptions,
 } from './flagSelectionLogic'
+import { PropertySelectError, getConditionSetErrors } from './propertySelectErrorMessages'
 import {
     ScheduleOccurrence,
     expandScheduleOccurrences,
@@ -141,6 +183,214 @@ import {
     isSchedulePaused,
 } from './scheduleOccurrences'
 import { flagToggleKey, updateFlagActiveInProject } from './updateFlagActiveInProject'
+
+const BROADCAST_COHORT_POLL_MS = 2000
+const BROADCAST_COHORT_WAIT_MS = 60_000
+const BROADCAST_COHORT_PAGE_SIZE = 20
+// A flag cohort is a snapshot, so reuse it only while it still reflects who has the flag now.
+const REUSABLE_FLAG_COHORT_MAX_AGE_MS = 60 * 60 * 1000
+// insert_cohort_from_feature_flag stops at a 4-hour soft limit, so a cohort still calculating after that is stuck.
+const FLAG_COHORT_MAX_FILL_MS = 4 * 60 * 60 * 1000
+// pinned: sent as the broadcast's entry_source and the click event's source, so renaming it splits the history
+const FLAG_BROADCAST_SOURCE = 'feature_flag'
+// pinned: the toast offered when a save turns a flag on for everyone
+const FLAG_LIVE_BROADCAST_SOURCE = 'feature_flag_live'
+export const FINDING_FLAG_PEOPLE_MESSAGE = 'Finding the people who have this flag…'
+
+function flagCohortNamePrefix(flagKey: string): string {
+    // Matches the name that create_static_cohort_for_flag gives its cohort. Renaming it there stops reuse here.
+    return `Users with feature flag ${flagKey} enabled at`
+}
+
+function reusableFlagCohorts(
+    cohorts: CohortApi[],
+    flag: Pick<FeatureFlagType, 'key' | 'updated_at'>,
+    userUuid: string,
+    now: number
+): CohortApi[] {
+    // A cohort made before the flag's last save can hold people the current conditions no longer match.
+    if (!flag.updated_at) {
+        return []
+    }
+    const flagUpdatedAt = new Date(flag.updated_at).getTime()
+    const prefix = `${flagCohortNamePrefix(flag.key)} `
+    const reusable = cohorts.filter(
+        (cohort) =>
+            !!cohort.name?.startsWith(prefix) &&
+            // Any project member can create a cohort with this name, so only the current user's own snapshot is trusted.
+            cohort.created_by?.uuid === userUuid &&
+            cohort.is_static === true &&
+            !cohort.deleted &&
+            cohort.errors_calculating === 0 &&
+            !!cohort.created_at &&
+            new Date(cohort.created_at).getTime() >= flagUpdatedAt &&
+            // A cohort still filling shares its running scan, so a later click doesn't start a second one.
+            now - new Date(cohort.created_at).getTime() <
+                (cohort.is_calculating ? FLAG_COHORT_MAX_FILL_MS : REUSABLE_FLAG_COHORT_MAX_AGE_MS)
+    )
+    reusable.sort((a, b) => new Date(b.created_at as string).getTime() - new Date(a.created_at as string).getTime())
+    return reusable
+}
+
+async function flagCohortWasEdited(projectId: string, cohortId: number): Promise<boolean> {
+    // Creating and filling the snapshot logs no activity, so any entry means someone edited its people by hand.
+    // When the history can't be read, a fresh snapshot is the safe choice.
+    try {
+        const { results } = await cohortsActivityRetrieve(projectId, cohortId, { limit: 1 })
+        return results.length > 0
+    } catch {
+        return true
+    }
+}
+
+/** Why a broadcast to this flag's audience would reach no one, if it would. */
+export function broadcastNoOneReason(
+    flag: Pick<FeatureFlagType, 'deleted' | 'archived' | 'active' | 'filters'> | null | undefined
+): string | undefined {
+    if (flag?.deleted) {
+        return 'This flag is deleted'
+    }
+    if (flag?.archived) {
+        return 'This flag is archived, so no one has it. Unarchive and enable it first.'
+    }
+    if (!flag?.active) {
+        return 'This flag is disabled, so no one has it. Enable it first.'
+    }
+    // The cohort task skips group-targeted flags, so their cohort stays empty.
+    if (flag.filters?.aggregation_group_type_index != null) {
+        return 'This flag targets groups, not people, so there is no one to email.'
+    }
+    return undefined
+}
+
+function isOnForEveryone(flag: Pick<FeatureFlagType, 'active' | 'filters'> | null | undefined): boolean {
+    if (!flag?.active || !isV1FeatureFlagConfig(flag.filters) || flag.filters.multivariate) {
+        return false
+    }
+    // The matcher checks enrollment before release conditions, so a person who opted out never reaches them.
+    if (flag.filters.feature_enrollment || flag.filters.super_groups?.length) {
+        return false
+    }
+    const flagAggregation = flag.filters.aggregation_group_type_index ?? null
+    // A set that aggregates by group matches only requests that carry that group, so it can't cover everyone.
+    const reachesEveryPerson = (group: FeatureFlagGroupType): boolean =>
+        !group.properties?.length &&
+        (group.aggregation_group_type_index === undefined ? flagAggregation : group.aggregation_group_type_index) ===
+            null
+    const groups = flag.filters.groups ?? []
+    if (!flag.filters.early_exit) {
+        return groups.some((group) => reachesEveryPerson(group) && (group.rollout_percentage ?? 100) === 100)
+    }
+    // With early exit, a person who matches a set's properties but falls outside its rollout stops there
+    // with no match, so a partial set ahead of the untargeted one leaves some people without the flag.
+    for (const group of groups) {
+        if ((group.rollout_percentage ?? 100) !== 100) {
+            return false
+        }
+        if (reachesEveryPerson(group)) {
+            return true
+        }
+    }
+    return false
+}
+
+/** True when this save is the one that turned the flag on for everyone, so the launch is worth announcing. */
+export function flagWentLive(
+    before: Pick<FeatureFlagType, 'id' | 'active' | 'filters'> | null | undefined,
+    after: Pick<FeatureFlagType, 'deleted' | 'archived' | 'active' | 'filters'>
+): boolean {
+    // A never-saved baseline holds the form's starting config, which no one has received yet.
+    const savedBefore = before?.id != null ? before : null
+    return isOnForEveryone(after) && !broadcastNoOneReason(after) && !isOnForEveryone(savedBefore)
+}
+
+function liveFlagToastOptions(
+    before: FeatureFlagType | null,
+    after: FeatureFlagType,
+    cohortCreationEnabled: boolean
+): { button: ToastButton; toastId: string } | undefined {
+    const flagId = after.id
+    if (
+        flagId === null ||
+        !cohortCreationEnabled ||
+        messageAudienceAccessDisabledReason() ||
+        !flagWentLive(before, after)
+    ) {
+        return undefined
+    }
+    const button: ToastButton = {
+        label: "Tell people it's live",
+        dataAttr: 'feature-flag-live-broadcast',
+        action: () => {
+            // The toast outlives the logic that showed it: a create redirects from the 'new' key to the saved ID,
+            // and leaving the page unmounts the logic. Bind to the saved ID and hold it mounted for the whole search.
+            const logic = featureFlagLogic({ id: flagId })
+            const unmount = logic.mount()
+            // A search started from the flag's menu is still running. A second one could pass the same reuse
+            // check and fill a second cohort.
+            if (logic.values.broadcastCohortLoading) {
+                unmount()
+                return
+            }
+            void logic.asyncActions.findOrCreateBroadcastCohort(FLAG_LIVE_BROADCAST_SOURCE).finally(unmount)
+        },
+    }
+    // Toasts with the same message share an id and a visible one swallows the next, which would drop this button.
+    return { button, toastId: `feature-flag-live-${flagId}` }
+}
+
+const COHORT_REFUSAL_ERROR_CODES = new Set([
+    'behavioral_cohort_found',
+    'realtime_cohort_not_ready',
+    'cohort_does_not_exist',
+])
+
+function reportFailedToCreateFeatureFlagWithCohort(code: string, detail: string): void {
+    posthog.capture('failed to create feature flag with cohort', { detail, code })
+}
+
+function reportFeatureFlagCopyFailure(error: string): void {
+    posthog.capture('feature flag copy failure', { error })
+}
+
+function reportFeatureFlagScheduleSuccess(): void {
+    posthog.capture('feature flag scheduled')
+}
+
+// A flag opened from the list arrives through refreshFeatureFlag, not loadFeatureFlag.
+// Clicking Edit loads the flag again. The cache entry limits the event to one capture per mount.
+function reportFlagWithDeletedCohortLoaded(featureFlag: FeatureFlagType | null, cache: Record<string, any>): void {
+    if (!featureFlag?.id || cache.hasCapturedDeletedCohortLoad) {
+        return
+    }
+    const filters = deletedCohortFilters(featureFlag.filters)
+    if (filters.length === 0) {
+        return
+    }
+    cache.hasCapturedDeletedCohortLoad = true
+    posthog.capture('feature flag with deleted cohort loaded', {
+        active: featureFlag.active,
+        archived: featureFlag.archived,
+        deleted: featureFlag.deleted,
+        deleted_cohort_count: filters.length,
+    })
+}
+
+// A collapsed condition-set panel renders none of its children, so an inline release-condition
+// error has no element to render into and `scrollToFormError` has nothing to scroll to. Open every
+// set that holds a blocking error before the scroll runs.
+function openConditionSets(flagId: string, conditionSetErrors: { index: number }[]): void {
+    const releaseConditionsLogic = featureFlagReleaseConditionsLogic.findMounted({ id: flagId })
+    if (!releaseConditionsLogic) {
+        return
+    }
+    for (const { index } of conditionSetErrors) {
+        const sortKey = releaseConditionsLogic.values.filters.groups[index]?.sort_key
+        if (sortKey) {
+            releaseConditionsLogic.actions.openCondition(sortKey)
+        }
+    }
+}
 
 const VALID_INTENTS: FlagIntent[] = ['local-eval', 'first-page-load']
 
@@ -294,6 +544,17 @@ export function scheduleDateFromStoredISO(isoString: string, timezone: string): 
     return dayjs(dayjs.utc(isoString).tz(timezone).format('YYYY-MM-DDTHH:mm:ss.SSS'))
 }
 
+// Returns the first cron match after now, or on or after `fromDay` when that day is later, or null for an invalid cron.
+// `fromDay` is a browser-local Dayjs whose wall clock shows project time, so `.tz(timezone, true)` reinterprets it.
+// Searching from a previously computed run would skip the first match after a second cron edit.
+export function nextCronRunDate(cron: string, timezone: string, fromDay: Dayjs | null): Dayjs | null {
+    const now = new Date()
+    // Step back 1 ms so that a match at exactly midnight of the picked day counts.
+    const dayStart = fromDay?.startOf('day').tz(timezone, true).subtract(1, 'millisecond').toDate()
+    const nextDate = nextCronOccurrence(cron, timezone, dayStart && dayStart > now ? dayStart : now)
+    return nextDate ? scheduleDateFromStoredISO(nextDate.toISOString(), timezone) : null
+}
+
 // Order scheduled changes by their `scheduled_at` time, soonest first. `scheduled_at` holds the
 // next occurrence for recurring changes too, so it is a uniform sort key across all change types.
 // Unparseable/missing dates sort last; ties break by `id` (creation order) for a stable order.
@@ -348,7 +609,7 @@ export const PAIRED_PRESETS: Record<Exclude<PairedPresetKey, 'custom_pair'>, Pai
  * then collapsed behind a button when the flag already has a plan to read. */
 export type ScheduleFormState = 'loading' | 'collapsed' | 'expanded'
 
-export type ScheduleFlagPayload = Pick<FeatureFlagType, 'filters' | 'active'> & {
+export type ScheduleFlagPayload = Pick<FeatureFlagWithV1Config, 'filters' | 'active'> & {
     variants?: MultivariateFlagVariant[]
     payloads?: Record<string, any>
 }
@@ -357,13 +618,22 @@ export type VariantError = {
     key: string | undefined
 }
 
+/** Another flag in the project that uses the key typed in the form. */
+export interface FeatureFlagKeyConflict {
+    key: string
+    existingFlagId: number
+    existingFlagKey: string
+    /** False when the keys differ only by letter case. The backend rejects only exact matches. */
+    exact: boolean
+}
+
 export interface DependentFlag {
     id: number
     key: string
     name: string
 }
 
-export const NEW_FLAG: FeatureFlagType = {
+export const NEW_FLAG: FeatureFlagWithV1Config = {
     id: null,
     created_at: null,
     updated_at: null,
@@ -415,6 +685,26 @@ const EMPTY_MULTIVARIATE_OPTIONS: MultivariateFlagOptions = {
     ],
 }
 
+/** The `?key=` from a new-flag link, or null when it isn't a valid key. Code examples render it before save-time validation. */
+export function prefilledFlagKey(value: unknown): string | null {
+    const key = scalarParam(value) ?? ''
+    return validateFeatureFlagKey(key) ? null : key
+}
+
+// The router JSON-decodes `[...]` and `{...}` params, and `String()` can throw on an object.
+function scalarParam(value: unknown): string | null {
+    return ['string', 'number', 'boolean'].includes(typeof value) ? String(value) : null
+}
+
+function variantsFromSearchParam(value: unknown): MultivariateFlagVariant[] {
+    const raw = Array.isArray(value) ? value.map(scalarParam) : (scalarParam(value)?.split(',') ?? [])
+    const keys = [...new Set(raw.map((key) => (key ?? '').trim()))]
+        .filter((key) => !validateFeatureFlagVariantKey(key))
+        .slice(0, MAX_VARIANTS)
+    const percentages = percentageDistribution(keys.length)
+    return keys.map((key, index) => ({ key, name: '', rollout_percentage: percentages[index] }))
+}
+
 const FLAG_DEPENDENCY_TIMEOUT_MS = 2000
 
 // Only returns true when groups are present and ALL explicitly set to 0.
@@ -458,17 +748,23 @@ export function validateFeatureFlagKey(key: string): string | undefined {
             : undefined
 }
 
+// Mirrors RESERVED_NEW_VARIANT_KEYS in products/feature_flags/backend/reserved_variant_keys.py.
+const RESERVED_NEW_VARIANT_KEYS: readonly string[] = ['null', 'true', 'false']
+
 /** Check whether a string is a valid variant key. If not, a reason string is returned - otherwise undefined.
  * Wider than flag keys: dots and slashes are allowed because variant keys often carry values SDKs consume
- * directly (e.g. model IDs like "provider/model-1.2"), and the API has always accepted them. */
-export function validateFeatureFlagVariantKey(key: string): string | undefined {
+ * directly (e.g. model IDs like "provider/model-1.2"), and the API has always accepted them.
+ * `savedKeys` are the saved flag's variant keys. A reserved key passes when the saved flag already has it. */
+export function validateFeatureFlagVariantKey(key: string, savedKeys: readonly string[] = []): string | undefined {
     return !key
         ? 'Please set a key'
         : key.length > 400
           ? 'Key must be 400 characters or less.'
           : !key.match?.(/^[a-zA-Z0-9_\-./]+$/)
             ? 'Only letters, numbers, hyphens (-), underscores (_), dots (.) & slashes (/) are allowed.'
-            : undefined
+            : RESERVED_NEW_VARIANT_KEYS.includes(key) && !savedKeys.includes(key)
+              ? `The key "${key}" is reserved. Choose another key.`
+              : undefined
 }
 
 function getVariantRolloutSum(variants: MultivariateFlagVariant[] = []): number {
@@ -477,7 +773,7 @@ function getVariantRolloutSum(variants: MultivariateFlagVariant[] = []): number 
 
 // Absorbs float drift (0.01/64.04/35.95 adds up to 100.00000000000001) while staying below the
 // 0.01 this form can express. Mirrored by products/feature_flags/backend/variant_rollout.py.
-const ROLLOUT_SUM_TOLERANCE = 1e-9
+export const ROLLOUT_SUM_TOLERANCE = 1e-9
 
 /** Reason string when variant rollouts do not add up, otherwise undefined.
  * Boolean flags carry no variants and are exempt. */
@@ -522,12 +818,96 @@ function validatePayloadRequired(is_remote_configuration: boolean, payload?: Jso
     return undefined
 }
 
+/** The editor the flag scene mounts, if any; a document never reaches the editor of another config format. */
+export type FeatureFlagEditorKind = 'v1' | 'rules_v2' | null
+
 export interface FeatureFlagLogicProps {
     id: number | 'new' | 'link'
 }
 
+function dismissBroadcastProgress(cache: Record<string, any>): void {
+    if (cache.broadcastToastId) {
+        lemonToast.dismiss(cache.broadcastToastId)
+        cache.broadcastToastId = null
+    }
+}
+
 function isOnFeatureFlagPage(id: FeatureFlagLogicProps['id']): boolean {
     return removeProjectIdIfPresent(router.values.location.pathname) === urls.featureFlag(id)
+}
+
+// Leaving the flag page unmounts its logic, so the wait and its outcome avoid breakpoints and the logic's values.
+async function waitForFlagCohort(projectId: string, cohortId: number): Promise<CohortApi> {
+    const deadline = Date.now() + BROADCAST_COHORT_WAIT_MS
+    // Each request gets what is left of the wait, so a stalled one cannot hold the toast past the deadline.
+    const retrieve = async (): Promise<CohortApi> => {
+        // A plain abort, because the API client passes AbortError through but wraps a TimeoutError.
+        const controller = new AbortController()
+        const timer = window.setTimeout(
+            () => controller.abort(),
+            Math.max(deadline - Date.now(), BROADCAST_COHORT_POLL_MS)
+        )
+        try {
+            return await cohortsRetrieve(projectId, cohortId, { signal: controller.signal })
+        } finally {
+            window.clearTimeout(timer)
+        }
+    }
+    let status = await retrieve()
+    while (status.is_calculating && Date.now() < deadline) {
+        await new Promise((resolve) => window.setTimeout(resolve, BROADCAST_COHORT_POLL_MS))
+        try {
+            status = await retrieve()
+        } catch (error) {
+            if (isAbortError(error)) {
+                return status
+            }
+            throw error
+        }
+    }
+    return status
+}
+
+function showFlagCohortOutcome(
+    cohort: CohortApi,
+    flagId: FeatureFlagLogicProps['id'],
+    flagKey: string,
+    source: string,
+    attemptId: string
+): void {
+    if (cohort.errors_calculating > 0) {
+        lemonToast.error("Couldn't find the people who have this flag. Try again in a few minutes.")
+        return
+    }
+    if (cohort.is_calculating) {
+        lemonToast.info(
+            'Still finding the people who have this flag. Send the broadcast from the cohort once it is ready.',
+            {
+                button: {
+                    label: 'View cohort',
+                    action: () => router.actions.push(urls.cohort(cohort.id)),
+                },
+            }
+        )
+        return
+    }
+    const broadcastUrl = messageAudienceUrl(
+        {
+            source,
+            properties: cohortAudienceProperties(cohort),
+            broadcastName: `${flagKey} announcement`,
+        },
+        'broadcast',
+        attemptId
+    )
+    if (isOnFeatureFlagPage(flagId)) {
+        router.actions.push(broadcastUrl)
+        return
+    }
+    // The wait can outlast the visit, so don't pull someone off the page they moved to.
+    lemonToast.success('The people who have this flag are ready for your broadcast.', {
+        button: { label: 'Open broadcast', action: () => router.actions.push(broadcastUrl) },
+    })
 }
 
 /**
@@ -593,13 +973,13 @@ async function copyNewFlagToAdditionalProjects(
         ),
     ].filter((part): part is string => part !== null)
 
-    eventUsageLogic.actions.reportFeatureFlagCreatedInAdditionalProjects(
-        targetProjectIds.length,
-        created.length,
-        overwritten.length,
-        pendingApproval.length,
-        hardFailures.length
-    )
+    posthog.capture('feature flag created in additional projects', {
+        target_count: targetProjectIds.length,
+        created_count: created.length,
+        overwritten_count: overwritten.length,
+        pending_approval_count: pendingApproval.length,
+        failed_count: hardFailures.length,
+    })
 
     const level =
         aggregated.failed.length === 0 && overwritten.length === 0
@@ -617,7 +997,7 @@ async function copyNewFlagToAdditionalProjects(
 // This doesn't work for forms because variant-keys can be updated too which would invalidate the dictionary entry.
 // If a multivariant flag is returned, the payload dictionary will be transformed to be <variant-key-index>: <payload>
 export const variantKeyToIndexFeatureFlagPayloads = (flag: FeatureFlagType): FeatureFlagType => {
-    if (!flag.filters.multivariate) {
+    if (!isV1FeatureFlagConfig(flag.filters) || !flag.filters.multivariate) {
         return flag
     }
 
@@ -658,6 +1038,9 @@ export const convertIndexBasedPayloadsToVariantKeys = (
 }
 
 export const indexToVariantKeyFeatureFlagPayloads = (flag: Partial<FeatureFlagType>): Partial<FeatureFlagType> => {
+    if (flag.filters && !isV1FeatureFlagConfig(flag.filters)) {
+        return flag
+    }
     if (flag.filters?.multivariate) {
         const newPayloads = convertIndexBasedPayloadsToVariantKeys(
             flag.filters.multivariate.variants,
@@ -694,6 +1077,9 @@ const reorderVariantState = (
     fromIndex: number,
     toIndex: number
 ): FeatureFlagType => {
+    if (!isV1FeatureFlagConfig(state.filters)) {
+        return state
+    }
     // Create new variants array with reordered elements
     const newVariants = [...variants]
     const [movedVariant] = newVariants.splice(fromIndex, 1)
@@ -808,8 +1194,36 @@ export const getRecordingFilterForFlagVariant = (
     }
 }
 
+// A v2 write must carry the row version the previous write returned, so inline saves go out one at a time.
+function queueInlineSave<T>(cache: Record<string, any>, send: () => Promise<T>): Promise<T> {
+    const request = (cache.inlineSaveQueue ?? Promise.resolve()).catch(() => null).then(send)
+    cache.inlineSaveQueue = request
+    return request
+}
+
+// pinned: the `source` property value of the rollback reason events.
+export type RollbackReasonSource = 'save' | 'toggle'
+
+/**
+ * The answer from the rollback reason question rides on every save from the same source until one succeeds, so a
+ * retry after a failed save does not ask again. The success listeners clear it, and so do the listeners that discard
+ * the refused edit, so it never rides on an unrelated edit.
+ */
+function rollbackReasonFields(
+    cache: Record<string, any>,
+    source: RollbackReasonSource,
+    ask: boolean
+): RollbackReasonRequestFields {
+    const pending: { source: RollbackReasonSource; answer: RollbackReasonAnswer } | undefined =
+        cache.rollbackReasonAnswer
+    return rollbackReasonRequestFields(pending?.source === source ? pending.answer : undefined, ask)
+}
+
 function cleanFlag(flag: Partial<FeatureFlagType>): Partial<FeatureFlagType> {
     const { created_at, id, created_by, last_modified_by, ...cleanedFlag } = flag
+    if (cleanedFlag.filters && !isV1FeatureFlagConfig(cleanedFlag.filters)) {
+        return cleanedFlag
+    }
     return {
         ...cleanedFlag,
         filters: {
@@ -817,6 +1231,133 @@ function cleanFlag(flag: Partial<FeatureFlagType>): Partial<FeatureFlagType> {
             groups: cleanFilterGroups(cleanedFlag.filters?.groups) || [],
         },
     }
+}
+
+// Key the agent-change notices to one flag. The default id hashes the message, and neither message
+// names a flag, so a notice still open for another flag would swallow this one as a duplicate and
+// leave its button reloading that flag.
+function agentChangeToastId(id: FeatureFlagLogicProps['id']): string {
+    return `feature-flag-agent-change-${id}`
+}
+
+// Each raise of the failure notice gets its own id. Its button dismisses the notice on click, and
+// react-toastify keeps a dismissed id reserved until the exit animation ends and drops a toast raised
+// under it in that window, so a retry that fails fast would re-raise into nothing.
+function agentRefreshFailedToastId(id: FeatureFlagLogicProps['id'], attempt: number): string {
+    return `feature-flag-agent-refresh-failed-${id}-${attempt}`
+}
+
+function dismissAgentNotices(id: FeatureFlagLogicProps['id'], cache: Record<string, any>): void {
+    lemonToast.dismiss(agentChangeToastId(id))
+    if (cache.agentRefreshFailedToastId) {
+        lemonToast.dismiss(cache.agentRefreshFailedToastId)
+    }
+}
+
+// Each raise gets its own id, for the same react-toastify reason as the agent refresh failure notice.
+function saveConflictToastId(id: FeatureFlagLogicProps['id'], attempt: number): string {
+    return `feature-flag-save-conflict-${id}-${attempt}`
+}
+
+function nextSaveConflictToastId(id: FeatureFlagLogicProps['id'], cache: Record<string, any>): string {
+    cache.saveConflictAttempt = (cache.saveConflictAttempt ?? 0) + 1
+    cache.saveConflictToastId = saveConflictToastId(id, cache.saveConflictAttempt)
+    return cache.saveConflictToastId
+}
+
+function dismissSaveConflictNotice(cache: Record<string, any>): void {
+    if (cache.saveConflictToastId) {
+        lemonToast.dismiss(cache.saveConflictToastId)
+    }
+}
+
+// Payloads are keyed by variant index in the working copy, so they only make sense with their own variants.
+const FILTER_PARTS_KEPT_TOGETHER = [['multivariate', 'payloads']]
+
+function filterParts(...filters: Record<string, unknown>[]): string[][] {
+    const together = new Set(FILTER_PARTS_KEPT_TOGETHER.flat())
+    const keys = new Set(filters.flatMap((part) => Object.keys(part)))
+    return [...FILTER_PARTS_KEPT_TOGETHER, ...[...keys].filter((key) => !together.has(key)).map((key) => [key])]
+}
+
+function overridesMissingVariant(filters: Record<string, unknown>): boolean {
+    const multivariate = filters.multivariate as { variants?: { key: string }[] } | null | undefined
+    const variantKeys = new Set((multivariate?.variants ?? []).map((variant) => variant.key))
+    const groups = (filters.groups ?? []) as { variant?: string | null }[]
+    return groups.some((group) => !!group.variant && !variantKeys.has(group.variant))
+}
+
+function filtersRecord(flag: FeatureFlagType | null): Record<string, unknown> {
+    return Object.fromEntries(Object.entries(flag?.filters ?? {}))
+}
+
+interface FlagEditsRebase {
+    flag: FeatureFlagType
+    keptParts: string[]
+    replacedParts: string[]
+}
+
+// Puts the reader's unsaved edits onto a newer server flag. A part only the reader changed keeps the
+// edit. A part the server also changed takes the server's value: the next save carries the server's
+// `version`, so the stale-write check can no longer refuse an edit that overwrites that change.
+// `filters` is compared part by part, so an edit to the variants does not take back newer release conditions.
+function rebaseEditsOntoServerFlag(
+    featureFlag: FeatureFlagType,
+    baseline: FeatureFlagType,
+    serverFlag: FeatureFlagType
+): FlagEditsRebase {
+    // `local`, `server` and their filters are in the baseline's shape: payloads keyed by variant key and groups
+    // without `sort_key`. Kept values come from `featureFlag` and `workingFilters`, which key payloads by
+    // variant index, so writing `local[field]` into the form would store variant-keyed payloads.
+    const local = toFeatureFlagBaseline(featureFlag)
+    const server = toFeatureFlagBaseline(serverFlag)
+    const fields = new Set([...Object.keys(local ?? {}), ...Object.keys(baseline)]) as Set<keyof FeatureFlagType>
+    fields.delete('version')
+    fields.delete('filters')
+    const rebased: Record<string, unknown> = { ...serverFlag }
+    let keptParts: string[] = []
+    let replacedParts: string[] = []
+    for (const field of fields) {
+        if (objectsEqual(local?.[field], baseline[field])) {
+            continue
+        }
+        if (objectsEqual(server?.[field], baseline[field])) {
+            rebased[field] = featureFlag[field]
+            keptParts.push(field)
+        } else {
+            replacedParts.push(field)
+        }
+    }
+    const [localFilters, baselineFilters, serverFilters] = [local, baseline, server].map(filtersRecord)
+    const workingFilters = filtersRecord(featureFlag)
+    let rebasedFilters = filtersRecord(serverFlag)
+    for (const keys of filterParts(localFilters, baselineFilters, serverFilters)) {
+        const part = `filters.${keys.join('+')}`
+        if (keys.every((key) => objectsEqual(localFilters[key], baselineFilters[key]))) {
+            continue
+        }
+        if (keys.some((key) => !objectsEqual(serverFilters[key], baselineFilters[key]))) {
+            replacedParts.push(part)
+            continue
+        }
+        for (const key of keys) {
+            if (key in workingFilters) {
+                rebasedFilters[key] = workingFilters[key]
+            } else {
+                delete rebasedFilters[key]
+            }
+        }
+        keptParts.push(part)
+    }
+    // A kept variant edit and a newer release condition can disagree: the newer condition may override a
+    // variant the edit removed. Neither part is valid alone, so the server's whole `filters` wins.
+    if (keptParts.some((part) => part.startsWith('filters.')) && overridesMissingVariant(rebasedFilters)) {
+        rebasedFilters = filtersRecord(serverFlag)
+        keptParts = keptParts.filter((part) => !part.startsWith('filters.'))
+        replacedParts = [...replacedParts.filter((part) => !part.startsWith('filters.')), 'filters']
+    }
+    rebased.filters = rebasedFilters
+    return { flag: rebased as unknown as FeatureFlagType, keptParts, replacedParts }
 }
 
 // Shape a freshly-loaded server flag into the `originalFeatureFlag` baseline the dirty check
@@ -846,7 +1387,7 @@ export interface featureFlagLogicValues {
     currentProjectId: number | null // projectLogic
     currentTeam: TeamPublicType | TeamType | null // teamLogic
     currentTeamId: number | null // teamLogic
-    hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number | undefined) => boolean // userLogic
+    hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean // userLogic
     user: UserType | null // userLogic
     accessDeniedToFeatureFlag: boolean
     activeRecurringSchedules: ScheduledChangeType[]
@@ -857,11 +1398,15 @@ export interface featureFlagLogicValues {
     aggregationTargetName: string
     alsoCreateInProjectOptions: ProjectSelectOption[]
     alsoCreateInProjects: number[]
+    asksRollbackReason: boolean
     availableTabs: FeatureFlagsTab[]
     breadcrumbs: Breadcrumb[]
+    broadcastCohort: CohortApi | null
+    broadcastCohortLoading: boolean
     canCreateEarlyAccessFeature: boolean
     canCreatePairedSchedule: boolean
     completedSchedules: ScheduledChangeType[]
+    configFormat: FeatureFlagConfigFormat
     copyDependencies: boolean
     copyDependencyRequirements: CopyFlagsDependencyRequirementsResponseApi | null
     copyDependencyRequirementsLoading: boolean
@@ -869,14 +1414,17 @@ export interface featureFlagLogicValues {
     copySchedule: boolean
     cronExpression: string | null
     cronPreview: string | null
+    currentKeyConflict: FeatureFlagKeyConflict | null
     customPairDisableCron: string
     customPairDisableCronPreview: string | null
     customPairEnableCron: string
     customPairEnableCronPreview: string | null
+    deletedCohortFilters: CohortPropertyFilter[]
     dependentFlags: DependentFlag[]
     dependentFlagsLoading: boolean
     disableCopiedFlag: boolean
     earlyAccessFeaturesList: MinimalEarlyAccessFeatureType[]
+    editorKind: FeatureFlagEditorKind
     emailDomain: string
     endDate: Dayjs | null
     expandAdvancedOnEdit: boolean
@@ -891,10 +1439,10 @@ export interface featureFlagLogicValues {
     featureFlagCopyLoading: boolean
     featureFlagErrors: DeepPartialMap<
         {
-            _create_in_folder?: string | null | undefined
+            _create_in_folder?: string | null
             active: boolean
             archived: boolean
-            bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+            bucketing_identifier?: FeatureFlagBucketingIdentifier | null
             can_edit: boolean
             created_at: string | null
             created_by: UserBasicType | null
@@ -905,6 +1453,7 @@ export interface featureFlagLogicValues {
             experiment_set: number[] | null
             experiment_set_metadata:
                 | {
+                      feature_flag_rule_id?: string | null
                       id: number
                       is_running: boolean
                       name: string
@@ -913,19 +1462,19 @@ export interface featureFlagLogicValues {
             features: MinimalEarlyAccessFeatureType[] | null
             filters: FeatureFlagFilters
             has_encrypted_payloads: boolean
-            has_enriched_analytics?: boolean | undefined
+            has_enriched_analytics?: boolean
             id: number | null
             is_remote_configuration: boolean
-            is_used_in_replay_settings?: boolean | undefined
+            is_used_in_replay_settings?: boolean
             key: string
-            last_called_at?: string | null | undefined
+            last_called_at?: string | null
             last_modified_by: UserBasicType | null
             name: string
             status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
             surveys: Survey[] | null
             tags: string[]
             updated_at: string | null
-            usage_dashboard?: number | null | undefined
+            usage_dashboard?: number | null
             user_access_level: AccessControlLevel
             version: number | null
         },
@@ -933,19 +1482,22 @@ export interface featureFlagLogicValues {
     >
     featureFlagHasErrors: boolean
     featureFlagKey: string
+    featureFlagLoadFailed: boolean
     featureFlagLoading: boolean
     featureFlagManualErrors: Record<string, any>
     featureFlagMissing: boolean
     featureFlagRefresh: FeatureFlagType | null
     featureFlagRefreshLoading: boolean
+    featureFlagRestore: FeatureFlagType | null
+    featureFlagRestoreLoading: boolean
     featureFlagTouched: boolean
     featureFlagTouches: Record<string, boolean>
     featureFlagValidationErrors: DeepPartialMap<
         {
-            _create_in_folder?: string | null | undefined
+            _create_in_folder?: string | null
             active: boolean
             archived: boolean
-            bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+            bucketing_identifier?: FeatureFlagBucketingIdentifier | null
             can_edit: boolean
             created_at: string | null
             created_by: UserBasicType | null
@@ -956,6 +1508,7 @@ export interface featureFlagLogicValues {
             experiment_set: number[] | null
             experiment_set_metadata:
                 | {
+                      feature_flag_rule_id?: string | null
                       id: number
                       is_running: boolean
                       name: string
@@ -964,25 +1517,27 @@ export interface featureFlagLogicValues {
             features: MinimalEarlyAccessFeatureType[] | null
             filters: FeatureFlagFilters
             has_encrypted_payloads: boolean
-            has_enriched_analytics?: boolean | undefined
+            has_enriched_analytics?: boolean
             id: number | null
             is_remote_configuration: boolean
-            is_used_in_replay_settings?: boolean | undefined
+            is_used_in_replay_settings?: boolean
             key: string
-            last_called_at?: string | null | undefined
+            last_called_at?: string | null
             last_modified_by: UserBasicType | null
             name: string
             status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
             surveys: Survey[] | null
             tags: string[]
             updated_at: string | null
-            usage_dashboard?: number | null | undefined
+            usage_dashboard?: number | null
             user_access_level: AccessControlLevel
             version: number | null
         },
         ValidationErrorType
     >
     flagIntent: FlagIntent | null
+    flagMutationCount: number
+    flagReplacementCount: number
     flagStatus: FeatureFlagStatusResponseApi | null
     flagStatusLoading: boolean
     flagType: 'boolean' | 'multivariate' | 'remote_config'
@@ -1001,6 +1556,8 @@ export interface featureFlagLogicValues {
     isFeatureFlagValid: boolean
     isFormDirty: boolean
     isRecurring: boolean
+    keyConflict: FeatureFlagKeyConflict | null
+    keyConflictLoading: boolean
     multivariateEnabled: boolean
     newCohort: CohortType | null
     newCohortLoading: boolean
@@ -1022,10 +1579,15 @@ export interface featureFlagLogicValues {
     props: any
     recordingFilterForFlag: Partial<RecordingUniversalFilters>
     recurrenceInterval: RecurrenceInterval | null
-    relatedInsights: QueryBasedInsightModel[]
+    relatedInsights: InsightModel[]
     relatedInsightsLoading: boolean
     repeatsValue: RecurrenceInterval | 'cron' | 'none'
     roleBasedAccessEnabled: boolean
+    rowVersionToken: {
+        version?: number
+    }
+    rulesV2DraftDirty: boolean
+    savedVariantKeys: string[]
     scheduleDateMarker: any
     scheduleDefaultsAppliedFromFlag: boolean
     scheduleFormCollapsible: boolean
@@ -1033,6 +1595,7 @@ export interface featureFlagLogicValues {
     scheduleFormState: ScheduleFormState
     schedulePayload: ScheduleFlagPayload
     schedulePayloadErrors: any
+    schedulePickedDay: Dayjs | null
     schedulePreset: PairedPresetKey | null
     scheduleTimelineOccurrences: ScheduleOccurrence[]
     scheduledChange: ScheduledChangeType
@@ -1050,7 +1613,7 @@ export interface featureFlagLogicValues {
     templateExpanded: boolean
     templates: Array<{
         description: string
-        getValues: (flag: FeatureFlagType) => Partial<FeatureFlagType>
+        getValues: (filters: FeatureFlagFilters) => Partial<FeatureFlagType>
         id: string
         name: string
     }>
@@ -1091,6 +1654,34 @@ export interface featureFlagLogicActions {
     }
     applyUrlTemplate: (templateId: string) => {
         templateId: string
+    }
+    askRollbackReason: (source: RollbackReasonSource) => {
+        source: RollbackReasonSource
+    }
+    checkKeyConflict: (key: string) => string
+    checkKeyConflictFailure: (
+        error: string,
+        errorObject?: any
+    ) => {
+        error: string
+        errorObject?: any
+    }
+    checkKeyConflictSuccess: (
+        keyConflict: {
+            exact: boolean
+            existingFlagId: number
+            existingFlagKey: string
+            key: string
+        } | null,
+        payload?: string
+    ) => {
+        keyConflict: {
+            exact: boolean
+            existingFlagId: number
+            existingFlagKey: string
+            key: string
+        } | null
+        payload?: string
     }
     copyFlag: () => any
     copyFlagFailure: (
@@ -1211,8 +1802,20 @@ export interface featureFlagLogicActions {
         editing: boolean
         expandAdvanced: boolean
     }
-    enrichUsageDashboard: () => {
-        value: true
+    findOrCreateBroadcastCohort: (source?: string) => string
+    findOrCreateBroadcastCohortFailure: (
+        error: string,
+        errorObject?: any
+    ) => {
+        error: string
+        errorObject?: any
+    }
+    findOrCreateBroadcastCohortSuccess: (
+        broadcastCohort: CohortApi | null,
+        payload?: string
+    ) => {
+        broadcastCohort: CohortApi | null
+        payload?: string
     }
     loadCopyDependencyRequirements: () => {
         value: true
@@ -1313,10 +1916,10 @@ export interface featureFlagLogicActions {
         errorObject?: any
     }
     loadRelatedInsightsSuccess: (
-        relatedInsights: QueryBasedInsightModel<Node<Record<string, any>>>[],
+        relatedInsights: InsightModel<Node<Record<string, any>>>[],
         payload?: any
     ) => {
-        relatedInsights: QueryBasedInsightModel<Node<Record<string, any>>>[]
+        relatedInsights: InsightModel<Node<Record<string, any>>>[]
         payload?: any
     }
     loadScheduledChanges: () => any
@@ -1356,7 +1959,13 @@ export interface featureFlagLogicActions {
         flagId: number
         teamId: number
     }
-    refreshFeatureFlag: () => any
+    refreshFeatureFlag: (payload?: { afterAgentChange?: boolean; afterConflict?: boolean }) => {
+        afterAgentChange?: boolean
+        afterConflict?: boolean
+    }
+    refreshFeatureFlagAfterAgentChange: () => {
+        value: true
+    }
     refreshFeatureFlagFailure: (
         error: string,
         errorObject?: any
@@ -1366,10 +1975,16 @@ export interface featureFlagLogicActions {
     }
     refreshFeatureFlagSuccess: (
         featureFlagRefresh: FeatureFlagType | null,
-        payload?: any
+        payload?: {
+            afterAgentChange?: boolean
+            afterConflict?: boolean
+        }
     ) => {
         featureFlagRefresh: FeatureFlagType | null
-        payload?: any
+        payload?: {
+            afterAgentChange?: boolean
+            afterConflict?: boolean
+        }
     }
     removeVariant: (index: number) => {
         index: number
@@ -1383,10 +1998,10 @@ export interface featureFlagLogicActions {
     }
     resetEncryptedPayload: () => {}
     resetFeatureFlag: (values?: {
-        _create_in_folder?: string | null | undefined
+        _create_in_folder?: string | null
         active: boolean
         archived: boolean
-        bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+        bucketing_identifier?: FeatureFlagBucketingIdentifier | null
         can_edit: boolean
         created_at: string | null
         created_by: UserBasicType | null
@@ -1397,6 +2012,7 @@ export interface featureFlagLogicActions {
         experiment_set: number[] | null
         experiment_set_metadata:
             | {
+                  feature_flag_rule_id?: string | null
                   id: number
                   is_running: boolean
                   name: string
@@ -1405,27 +2021,27 @@ export interface featureFlagLogicActions {
         features: MinimalEarlyAccessFeatureType[] | null
         filters: FeatureFlagFilters
         has_encrypted_payloads: boolean
-        has_enriched_analytics?: boolean | undefined
+        has_enriched_analytics?: boolean
         id: number | null
         is_remote_configuration: boolean
-        is_used_in_replay_settings?: boolean | undefined
+        is_used_in_replay_settings?: boolean
         key: string
-        last_called_at?: string | null | undefined
+        last_called_at?: string | null
         last_modified_by: UserBasicType | null
         name: string
         status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
         surveys: Survey[] | null
         tags: string[]
         updated_at: string | null
-        usage_dashboard?: number | null | undefined
+        usage_dashboard?: number | null
         user_access_level: AccessControlLevel
         version: number | null
     }) => {
         values?: {
-            _create_in_folder?: string | null | undefined
+            _create_in_folder?: string | null
             active: boolean
             archived: boolean
-            bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+            bucketing_identifier?: FeatureFlagBucketingIdentifier | null
             can_edit: boolean
             created_at: string | null
             created_by: UserBasicType | null
@@ -1436,6 +2052,7 @@ export interface featureFlagLogicActions {
             experiment_set: number[] | null
             experiment_set_metadata:
                 | {
+                      feature_flag_rule_id?: string | null
                       id: number
                       is_running: boolean
                       name: string
@@ -1444,19 +2061,19 @@ export interface featureFlagLogicActions {
             features: MinimalEarlyAccessFeatureType[] | null
             filters: FeatureFlagFilters
             has_encrypted_payloads: boolean
-            has_enriched_analytics?: boolean | undefined
+            has_enriched_analytics?: boolean
             id: number | null
             is_remote_configuration: boolean
-            is_used_in_replay_settings?: boolean | undefined
+            is_used_in_replay_settings?: boolean
             key: string
-            last_called_at?: string | null | undefined
+            last_called_at?: string | null
             last_modified_by: UserBasicType | null
             name: string
             status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
             surveys: Survey[] | null
             tags: string[]
             updated_at: string | null
-            usage_dashboard?: number | null | undefined
+            usage_dashboard?: number | null
             user_access_level: AccessControlLevel
             version: number | null
         }
@@ -1464,8 +2081,20 @@ export interface featureFlagLogicActions {
     resetScheduleFormExpanded: () => {
         value: true
     }
-    restoreFeatureFlag: (featureFlag: Partial<FeatureFlagType>) => {
-        featureFlag: Partial<FeatureFlagType>
+    restoreFeatureFlag: (featureFlag: Partial<FeatureFlagType>) => Partial<FeatureFlagType>
+    restoreFeatureFlagFailure: (
+        error: string,
+        errorObject?: any
+    ) => {
+        error: string
+        errorObject?: any
+    }
+    restoreFeatureFlagSuccess: (
+        featureFlagRestore: FeatureFlagType | null,
+        payload?: Partial<FeatureFlagType>
+    ) => {
+        featureFlagRestore: FeatureFlagType | null
+        payload?: Partial<FeatureFlagType>
     }
     resumeRecurringScheduledChange: (scheduledChangeId: number) => {
         scheduledChangeId: number
@@ -1502,6 +2131,13 @@ export interface featureFlagLogicActions {
     ) => {
         featureFlag: FeatureFlagType
         payload?: Partial<FeatureFlagType>
+    }
+    saveSidebarTags: (
+        tags: string[],
+        evaluationContexts?: string[]
+    ) => {
+        evaluationContexts: string[] | undefined
+        tags: string[]
     }
     saveTagsInline: (tags: string[]) => {
         tags: string[]
@@ -1547,11 +2183,14 @@ export interface featureFlagLogicActions {
         featureFlag: FeatureFlagType
     }
     setFeatureFlagFilters: (
-        filters: FeatureFlagType['filters'],
+        filters: FeatureFlagFilters,
         errors: any
     ) => {
         errors: any
         filters: FeatureFlagFilters
+    }
+    setFeatureFlagLoadFailed: () => {
+        value: true
     }
     setFeatureFlagManualErrors: (errors: Record<string, any>) => {
         errors: Record<string, any>
@@ -1568,10 +2207,10 @@ export interface featureFlagLogicActions {
     }
     setFeatureFlagValues: (
         values: DeepPartial<{
-            _create_in_folder?: string | null | undefined
+            _create_in_folder?: string | null
             active: boolean
             archived: boolean
-            bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+            bucketing_identifier?: FeatureFlagBucketingIdentifier | null
             can_edit: boolean
             created_at: string | null
             created_by: UserBasicType | null
@@ -1582,6 +2221,7 @@ export interface featureFlagLogicActions {
             experiment_set: number[] | null
             experiment_set_metadata:
                 | {
+                      feature_flag_rule_id?: string | null
                       id: number
                       is_running: boolean
                       name: string
@@ -1590,28 +2230,28 @@ export interface featureFlagLogicActions {
             features: MinimalEarlyAccessFeatureType[] | null
             filters: FeatureFlagFilters
             has_encrypted_payloads: boolean
-            has_enriched_analytics?: boolean | undefined
+            has_enriched_analytics?: boolean
             id: number | null
             is_remote_configuration: boolean
-            is_used_in_replay_settings?: boolean | undefined
+            is_used_in_replay_settings?: boolean
             key: string
-            last_called_at?: string | null | undefined
+            last_called_at?: string | null
             last_modified_by: UserBasicType | null
             name: string
             status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
             surveys: Survey[] | null
             tags: string[]
             updated_at: string | null
-            usage_dashboard?: number | null | undefined
+            usage_dashboard?: number | null
             user_access_level: AccessControlLevel
             version: number | null
         }>
     ) => {
         values: DeepPartial<{
-            _create_in_folder?: string | null | undefined
+            _create_in_folder?: string | null
             active: boolean
             archived: boolean
-            bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+            bucketing_identifier?: FeatureFlagBucketingIdentifier | null
             can_edit: boolean
             created_at: string | null
             created_by: UserBasicType | null
@@ -1622,6 +2262,7 @@ export interface featureFlagLogicActions {
             experiment_set: number[] | null
             experiment_set_metadata:
                 | {
+                      feature_flag_rule_id?: string | null
                       id: number
                       is_running: boolean
                       name: string
@@ -1630,19 +2271,19 @@ export interface featureFlagLogicActions {
             features: MinimalEarlyAccessFeatureType[] | null
             filters: FeatureFlagFilters
             has_encrypted_payloads: boolean
-            has_enriched_analytics?: boolean | undefined
+            has_enriched_analytics?: boolean
             id: number | null
             is_remote_configuration: boolean
-            is_used_in_replay_settings?: boolean | undefined
+            is_used_in_replay_settings?: boolean
             key: string
-            last_called_at?: string | null | undefined
+            last_called_at?: string | null
             last_modified_by: UserBasicType | null
             name: string
             status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
             surveys: Survey[] | null
             tags: string[]
             updated_at: string | null
-            usage_dashboard?: number | null | undefined
+            usage_dashboard?: number | null
             user_access_level: AccessControlLevel
             version: number | null
         }>
@@ -1677,6 +2318,9 @@ export interface featureFlagLogicActions {
     setRepeatsValue: (value: RecurrenceInterval | 'cron' | 'none') => {
         value: RecurrenceInterval | 'cron' | 'none'
     }
+    setRulesV2DraftDirty: (dirty: boolean) => {
+        dirty: boolean
+    }
     setScheduleDateMarker: (dateMarker: any) => {
         dateMarker: any
     }
@@ -1684,7 +2328,7 @@ export interface featureFlagLogicActions {
         expanded: boolean
     }
     setSchedulePayload: (
-        filters: FeatureFlagType['filters'] | null,
+        filters: FeatureFlagFilters | null,
         active: FeatureFlagType['active'] | null,
         errors?: any,
         variants?: MultivariateFlagVariant[] | null,
@@ -1695,6 +2339,9 @@ export interface featureFlagLogicActions {
         filters: FeatureFlagFilters | null
         payloads: Record<string, any> | null | undefined
         variants: MultivariateFlagVariant[] | null | undefined
+    }
+    setSchedulePickedDay: (day: Dayjs | null) => {
+        day: Dayjs | null
     }
     setSchedulePreset: (preset: PairedPresetKey | null) => {
         preset: PairedPresetKey | null
@@ -1721,12 +2368,15 @@ export interface featureFlagLogicActions {
         updatedFlag: Partial<FeatureFlagType>
     }) => {
         dependentFlags: DependentFlag[]
-        isBeingDisabled?: boolean | undefined
+        isBeingDisabled?: boolean
         onConfirm: () => void
-        onDisableAndArchive?: (() => void) | undefined
+        onDisableAndArchive?: () => void
         originalFlag: FeatureFlagType | null
-        requireStatusConfirmation?: boolean | undefined
+        requireStatusConfirmation?: boolean
         updatedFlag: Partial<FeatureFlagType>
+    }
+    startNewFlagDisabled: () => {
+        value: true
     }
     stopRecurringScheduledChange: (scheduledChangeId: number) => {
         scheduledChangeId: number
@@ -1742,10 +2392,10 @@ export interface featureFlagLogicActions {
         errors: Record<string, any>
     }
     submitFeatureFlagRequest: (featureFlag: {
-        _create_in_folder?: string | null | undefined
+        _create_in_folder?: string | null
         active: boolean
         archived: boolean
-        bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+        bucketing_identifier?: FeatureFlagBucketingIdentifier | null
         can_edit: boolean
         created_at: string | null
         created_by: UserBasicType | null
@@ -1756,6 +2406,7 @@ export interface featureFlagLogicActions {
         experiment_set: number[] | null
         experiment_set_metadata:
             | {
+                  feature_flag_rule_id?: string | null
                   id: number
                   is_running: boolean
                   name: string
@@ -1764,27 +2415,27 @@ export interface featureFlagLogicActions {
         features: MinimalEarlyAccessFeatureType[] | null
         filters: FeatureFlagFilters
         has_encrypted_payloads: boolean
-        has_enriched_analytics?: boolean | undefined
+        has_enriched_analytics?: boolean
         id: number | null
         is_remote_configuration: boolean
-        is_used_in_replay_settings?: boolean | undefined
+        is_used_in_replay_settings?: boolean
         key: string
-        last_called_at?: string | null | undefined
+        last_called_at?: string | null
         last_modified_by: UserBasicType | null
         name: string
         status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
         surveys: Survey[] | null
         tags: string[]
         updated_at: string | null
-        usage_dashboard?: number | null | undefined
+        usage_dashboard?: number | null
         user_access_level: AccessControlLevel
         version: number | null
     }) => {
         featureFlag: {
-            _create_in_folder?: string | null | undefined
+            _create_in_folder?: string | null
             active: boolean
             archived: boolean
-            bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+            bucketing_identifier?: FeatureFlagBucketingIdentifier | null
             can_edit: boolean
             created_at: string | null
             created_by: UserBasicType | null
@@ -1795,6 +2446,7 @@ export interface featureFlagLogicActions {
             experiment_set: number[] | null
             experiment_set_metadata:
                 | {
+                      feature_flag_rule_id?: string | null
                       id: number
                       is_running: boolean
                       name: string
@@ -1803,28 +2455,28 @@ export interface featureFlagLogicActions {
             features: MinimalEarlyAccessFeatureType[] | null
             filters: FeatureFlagFilters
             has_encrypted_payloads: boolean
-            has_enriched_analytics?: boolean | undefined
+            has_enriched_analytics?: boolean
             id: number | null
             is_remote_configuration: boolean
-            is_used_in_replay_settings?: boolean | undefined
+            is_used_in_replay_settings?: boolean
             key: string
-            last_called_at?: string | null | undefined
+            last_called_at?: string | null
             last_modified_by: UserBasicType | null
             name: string
             status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
             surveys: Survey[] | null
             tags: string[]
             updated_at: string | null
-            usage_dashboard?: number | null | undefined
+            usage_dashboard?: number | null
             user_access_level: AccessControlLevel
             version: number | null
         }
     }
     submitFeatureFlagSuccess: (featureFlag: {
-        _create_in_folder?: string | null | undefined
+        _create_in_folder?: string | null
         active: boolean
         archived: boolean
-        bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+        bucketing_identifier?: FeatureFlagBucketingIdentifier | null
         can_edit: boolean
         created_at: string | null
         created_by: UserBasicType | null
@@ -1835,6 +2487,7 @@ export interface featureFlagLogicActions {
         experiment_set: number[] | null
         experiment_set_metadata:
             | {
+                  feature_flag_rule_id?: string | null
                   id: number
                   is_running: boolean
                   name: string
@@ -1843,27 +2496,27 @@ export interface featureFlagLogicActions {
         features: MinimalEarlyAccessFeatureType[] | null
         filters: FeatureFlagFilters
         has_encrypted_payloads: boolean
-        has_enriched_analytics?: boolean | undefined
+        has_enriched_analytics?: boolean
         id: number | null
         is_remote_configuration: boolean
-        is_used_in_replay_settings?: boolean | undefined
+        is_used_in_replay_settings?: boolean
         key: string
-        last_called_at?: string | null | undefined
+        last_called_at?: string | null
         last_modified_by: UserBasicType | null
         name: string
         status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
         surveys: Survey[] | null
         tags: string[]
         updated_at: string | null
-        usage_dashboard?: number | null | undefined
+        usage_dashboard?: number | null
         user_access_level: AccessControlLevel
         version: number | null
     }) => {
         featureFlag: {
-            _create_in_folder?: string | null | undefined
+            _create_in_folder?: string | null
             active: boolean
             archived: boolean
-            bucketing_identifier?: FeatureFlagBucketingIdentifier | null | undefined
+            bucketing_identifier?: FeatureFlagBucketingIdentifier | null
             can_edit: boolean
             created_at: string | null
             created_by: UserBasicType | null
@@ -1874,6 +2527,7 @@ export interface featureFlagLogicActions {
             experiment_set: number[] | null
             experiment_set_metadata:
                 | {
+                      feature_flag_rule_id?: string | null
                       id: number
                       is_running: boolean
                       name: string
@@ -1882,19 +2536,19 @@ export interface featureFlagLogicActions {
             features: MinimalEarlyAccessFeatureType[] | null
             filters: FeatureFlagFilters
             has_encrypted_payloads: boolean
-            has_enriched_analytics?: boolean | undefined
+            has_enriched_analytics?: boolean
             id: number | null
             is_remote_configuration: boolean
-            is_used_in_replay_settings?: boolean | undefined
+            is_used_in_replay_settings?: boolean
             key: string
-            last_called_at?: string | null | undefined
+            last_called_at?: string | null
             last_modified_by: UserBasicType | null
             name: string
             status: 'ACTIVE' | 'ARCHIVED' | 'DELETED' | 'STALE' | 'UNKNOWN'
             surveys: Survey[] | null
             tags: string[]
             updated_at: string | null
-            usage_dashboard?: number | null | undefined
+            usage_dashboard?: number | null
             user_access_level: AccessControlLevel
             version: number | null
         }
@@ -1941,6 +2595,7 @@ export interface featureFlagLogicActions {
         via?: FeatureFlagArchivedSource
     }) => {
         archived: boolean
+        /** Telemetry source; only meaningful (and only captured) when archiving, not unarchiving. */
         via?: FeatureFlagArchivedSource
     }
     updateFeatureFlagArchivedFailure: (
@@ -1954,12 +2609,14 @@ export interface featureFlagLogicActions {
         featureFlagActiveUpdate: FeatureFlagType,
         payload?: {
             archived: boolean
+            /** Telemetry source; only meaningful (and only captured) when archiving, not unarchiving. */
             via?: FeatureFlagArchivedSource
         }
     ) => {
         featureFlagActiveUpdate: FeatureFlagType
         payload?: {
             archived: boolean
+            /** Telemetry source; only meaningful (and only captured) when archiving, not unarchiving. */
             via?: FeatureFlagArchivedSource
         }
     }
@@ -1972,9 +2629,9 @@ export interface featureFlagLogicMeta {
         checkDependentFlagsAndConfirm: (
             payload: {
                 onConfirm: () => void
-                onDisableAndArchive?: (() => void) | undefined
+                onDisableAndArchive?: () => void
                 originalFlag: FeatureFlagType | null
-                requireStatusConfirmation?: boolean | undefined
+                requireStatusConfirmation?: boolean
                 updatedFlag: Partial<FeatureFlagType>
             },
             breakpoint: BreakPointFunction,
@@ -1982,9 +2639,9 @@ export interface featureFlagLogicMeta {
                 type: string
                 payload: {
                     onConfirm: () => void
-                    onDisableAndArchive?: (() => void) | undefined
+                    onDisableAndArchive?: () => void
                     originalFlag: FeatureFlagType | null
-                    requireStatusConfirmation?: boolean | undefined
+                    requireStatusConfirmation?: boolean
                     updatedFlag: Partial<FeatureFlagType>
                 }
             },
@@ -1993,11 +2650,11 @@ export interface featureFlagLogicMeta {
         showDependentFlagsConfirmation: (
             payload: {
                 dependentFlags: DependentFlag[]
-                isBeingDisabled?: boolean | undefined
+                isBeingDisabled?: boolean
                 onConfirm: () => void
-                onDisableAndArchive?: (() => void) | undefined
+                onDisableAndArchive?: () => void
                 originalFlag: FeatureFlagType | null
-                requireStatusConfirmation?: boolean | undefined
+                requireStatusConfirmation?: boolean
                 updatedFlag: Partial<FeatureFlagType>
             },
             breakpoint: BreakPointFunction,
@@ -2005,11 +2662,11 @@ export interface featureFlagLogicMeta {
                 type: string
                 payload: {
                     dependentFlags: DependentFlag[]
-                    isBeingDisabled?: boolean | undefined
+                    isBeingDisabled?: boolean
                     onConfirm: () => void
-                    onDisableAndArchive?: (() => void) | undefined
+                    onDisableAndArchive?: () => void
                     originalFlag: FeatureFlagType | null
-                    requireStatusConfirmation?: boolean | undefined
+                    requireStatusConfirmation?: boolean
                     updatedFlag: Partial<FeatureFlagType>
                 }
             },
@@ -2018,7 +2675,19 @@ export interface featureFlagLogicMeta {
     }
     __keaTypeGenInternalSelectorTypes: {
         props: (arg: any) => any
-        availableTabs: (featureFlag: FeatureFlagType, props: any) => FeatureFlagsTab[]
+        availableTabs: (featureFlag: FeatureFlagType, props: any, enabledFeatures: FeatureFlagsSet) => FeatureFlagsTab[]
+        configFormat: (featureFlag: FeatureFlagType) => FeatureFlagConfigFormat
+        asksRollbackReason: (enabledFeatures: FeatureFlagsSet, configFormat: FeatureFlagConfigFormat) => boolean
+        editorKind: (
+            props: any,
+            isEditingFlag: boolean,
+            featureFlag: FeatureFlagType,
+            enabledFeatures: FeatureFlagsSet,
+            searchParams: Record<string, any>
+        ) => FeatureFlagEditorKind
+        rowVersionToken: (featureFlag: FeatureFlagType) => {
+            version?: number
+        }
         activeTab: (selectedTab: FeatureFlagsTab, availableTabs: FeatureFlagsTab[]) => FeatureFlagsTab
         hasUnsavedChanges: (featureFlag: FeatureFlagType, originalFeatureFlag: FeatureFlagType | null) => boolean
         isFormDirty: (
@@ -2035,18 +2704,22 @@ export interface featureFlagLogicMeta {
             | 'Release toggle (boolean)'
             | 'Remote configuration (single payload)'
         roleBasedAccessEnabled: (
-            hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number | undefined) => boolean // userLogic
+            hasAvailableFeature: (feature: AvailableFeature, currentUsage?: number) => boolean
         ) => boolean
         variants: (featureFlag: FeatureFlagType) => MultivariateFlagVariant[]
         nonEmptyVariants: (variants: MultivariateFlagVariant[]) => MultivariateFlagVariant[]
         aggregationTargetName: (
             featureFlag: FeatureFlagType,
-            aggregationLabel: (groupTypeIndex: number | null | undefined, deferToUserWording?: boolean) => Noun // groupsModel
+            aggregationLabel: (groupTypeIndex: number | null | undefined, deferToUserWording?: boolean) => Noun
         ) => string
-        breadcrumbs: (featureFlag: FeatureFlagType) => Breadcrumb[]
+        breadcrumbs: (featureFlag: FeatureFlagType, searchParams: Record<string, any>) => Breadcrumb[]
         projectTreeRef: (arg: number | 'link' | 'new') => ProjectTreeRef
         sidePanelContext: (featureFlag: FeatureFlagType) => SidePanelSceneContext | null
         recordingFilterForFlag: (featureFlag: FeatureFlagType) => Partial<RecordingUniversalFilters>
+        currentKeyConflict: (
+            keyConflict: FeatureFlagKeyConflict | null,
+            featureFlag: FeatureFlagType
+        ) => FeatureFlagKeyConflict | null
         hasEarlyAccessFeatures: (featureFlag: FeatureFlagType) => boolean
         tagsRequired: (currentTeam: TeamPublicType | TeamType | null) => boolean
         advancedPanelOpen: (
@@ -2066,9 +2739,11 @@ export interface featureFlagLogicMeta {
         hasEncryptedPayloadBeenSaved: (featureFlag: FeatureFlagType, props: any) => boolean | undefined
         hasExperiment: (featureFlag: FeatureFlagType) => boolean | null
         showStaleFlagBanner: (featureFlag: FeatureFlagType, flagStatus: FeatureFlagStatusResponseApi | null) => boolean
+        deletedCohortFilters: (featureFlag: FeatureFlagType) => CohortPropertyFilter[]
         isDraftExperiment: (experiment: any) => boolean
         properties: (featureFlag: FeatureFlagType) => AnyPropertyFilter[]
-        variantErrors: (variants: MultivariateFlagVariant[]) => VariantError[]
+        savedVariantKeys: (originalFeatureFlag: FeatureFlagType | null) => string[]
+        variantErrors: (variants: MultivariateFlagVariant[], savedVariantKeys: string[]) => VariantError[]
         repeatsValue: (
             isRecurring: boolean,
             cronExpression: string | null,
@@ -2107,10 +2782,36 @@ export interface featureFlagLogicMeta {
         emailDomain: (user: UserType | null) => string
         templates: (emailDomain: string) => Array<{
             description: string
-            getValues: (flag: FeatureFlagType) => Partial<FeatureFlagType>
+            getValues: (filters: FeatureFlagFilters) => Partial<FeatureFlagType>
             id: string
             name: string
         }>
+    }
+    __keaTypeGenInternalReducerActions: {
+        'location changed (kea.router)': ({
+            method,
+            pathname,
+            search,
+            searchParams,
+            hash,
+            hashParams,
+            initial,
+            url,
+            routerState,
+        }: LocationChangedPayload) => {
+            payload: {
+                hash: string
+                hashParams: Record<string, any>
+                initial: boolean
+                method: 'POP' | 'PUSH' | 'REPLACE'
+                pathname: string
+                routerState: Record<string, any>
+                search: string
+                searchParams: Record<string, any>
+                url: string
+            }
+            type: 'location changed (kea.router)'
+        }
     }
 }
 
@@ -2162,12 +2863,18 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         // Re-establishes the saved-state baseline the unsaved-changes guard diffs against.
         // Only dispatch with server-authoritative state, so in-progress edits stay dirty.
         setOriginalFeatureFlag: (featureFlag: FeatureFlagType | null) => ({ featureFlag }),
-        setFeatureFlagFilters: (filters: FeatureFlagType['filters'], errors: any) => ({ filters, errors }),
+        // A new flag starts disabled while enabling needs approval. The baseline follows, so the
+        // unsaved-changes guard does not count the forced value as an edit.
+        startNewFlagDisabled: true,
+        refreshFeatureFlagAfterAgentChange: true,
+        setFeatureFlagFilters: (filters: FeatureFlagFilters, errors: any) => ({ filters, errors }),
         setSelectedTab: (tab: FeatureFlagsTab) => ({ tab }),
         setFeatureFlagMissing: true,
+        setFeatureFlagLoadFailed: true,
         deleteFeatureFlag: (featureFlag: Partial<FeatureFlagType>) => ({ featureFlag }),
-        restoreFeatureFlag: (featureFlag: Partial<FeatureFlagType>) => ({ featureFlag }),
         setRemoteConfigEnabled: (enabled: boolean) => ({ enabled }),
+        // The rules v2 editor keeps its draft in its own logic; this mirrors whether it has unsaved edits.
+        setRulesV2DraftDirty: (dirty: boolean) => ({ dirty }),
         resetEncryptedPayload: () => ({}),
         setMultivariateEnabled: (enabled: boolean) => ({ enabled }),
         setMultivariateOptions: (multivariateOptions: MultivariateFlagOptions | null) => ({ multivariateOptions }),
@@ -2182,7 +2889,6 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             expandAdvanced: options?.expandAdvanced ?? false,
         }),
         distributeVariantsEqually: true,
-        enrichUsageDashboard: true,
         setCopyDestinationProject: (id: number | null) => ({ id }),
         setAlsoCreateInProjects: (projectIds: number[]) => ({ projectIds }),
         setCopySchedule: (copySchedule: boolean) => ({ copySchedule }),
@@ -2194,10 +2900,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         ) => ({ copyDependencyRequirements }),
         loadCopyDependencyRequirementsFailure: (error: string, errorObject?: unknown) => ({ error, errorObject }),
         setScheduleDateMarker: (dateMarker: any) => ({ dateMarker }),
+        setSchedulePickedDay: (day: Dayjs | null) => ({ day }),
         setScheduleFormExpanded: (expanded: boolean) => ({ expanded }),
         resetScheduleFormExpanded: true,
         setSchedulePayload: (
-            filters: FeatureFlagType['filters'] | null,
+            filters: FeatureFlagFilters | null,
             active: FeatureFlagType['active'] | null,
             errors?: any,
             variants?: MultivariateFlagVariant[] | null,
@@ -2216,6 +2923,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         createPairedSchedule: true,
         setAccessDeniedToFeatureFlag: true,
         toggleFeatureFlagActive: (active: boolean) => ({ active }),
+        askRollbackReason: (source: RollbackReasonSource) => ({ source }),
         toggleProjectFlagActive: (teamId: number, flagId: number, active: boolean) => ({ teamId, flagId, active }),
         projectFlagActiveUpdated: (teamId: number, flagId: number, active: boolean) => ({ teamId, flagId, active }),
         projectFlagActiveUpdateFailed: (teamId: number, flagId: number) => ({ teamId, flagId }),
@@ -2234,6 +2942,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         }) => payload,
         saveDescriptionInline: (name: string) => ({ name }),
         saveTagsInline: (tags: string[]) => ({ tags }),
+        saveSidebarTags: (tags: string[], evaluationContexts?: string[]) => ({ tags, evaluationContexts }),
         // V2 form UI actions
         setShowImplementation: (show: boolean) => ({ show }),
         setOpenVariants: (openVariants: string[]) => ({ openVariants }),
@@ -2267,7 +2976,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         multivariate: {
                             variants: filters?.multivariate?.variants?.map(
                                 ({ key: variantKey }: MultivariateFlagVariant) => ({
-                                    key: validateFeatureFlagVariantKey(variantKey),
+                                    key: validateFeatureFlagVariantKey(variantKey, values.savedVariantKeys),
                                     // One string on the array key (the usual form) can't say which
                                     // panels to expand, so the set-level error fans out per index.
                                     rollout_percentage: rolloutSumError,
@@ -2293,6 +3002,25 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         },
     })),
     reducers({
+        rulesV2DraftDirty: [false, { setRulesV2DraftDirty: (_, { dirty }) => dirty }],
+        // Read by the refresh loader, which samples it around its request to tell whether newer
+        // state landed while the request was open.
+        flagMutationCount: [
+            0,
+            {
+                // loadFeatureFlagSuccess re-baselines in the reducer below rather than dispatching
+                // setOriginalFeatureFlag, so it has to be counted separately.
+                loadFeatureFlagSuccess: (state) => state + 1,
+                setOriginalFeatureFlag: (state) => state + 1,
+            },
+        ],
+        flagReplacementCount: [
+            0,
+            {
+                loadFeatureFlagSuccess: (state) => state + 1,
+                saveFeatureFlagSuccess: (state) => state + 1,
+            },
+        ],
         originalFeatureFlag: [
             null as FeatureFlagType | null,
             {
@@ -2303,6 +3031,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 // navigation. Server-authoritative re-baselines flow through setOriginalFeatureFlag.
                 loadFeatureFlagSuccess: (_, { featureFlag }) => toFeatureFlagBaseline(featureFlag),
                 setOriginalFeatureFlag: (_, { featureFlag }) => featureFlag,
+                startNewFlagDisabled: (state) => (state ? { ...state, active: false } : state),
             },
         ],
         featureFlag: [
@@ -2311,6 +3040,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 setFeatureFlag: (_, { featureFlag }) => {
                     return featureFlag
                 },
+                startNewFlagDisabled: (state) => ({ ...state, active: false }),
                 setFeatureFlagFilters: (state, { filters }) => {
                     if (!state) {
                         return state
@@ -2326,7 +3056,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     }
                 },
                 setMultivariateOptions: (state, { multivariateOptions }) => {
-                    if (!state) {
+                    if (!state || !isV1FeatureFlagConfig(state.filters)) {
                         return state
                     }
                     const variantsSet = new Set(multivariateOptions?.variants.map((variant) => variant.key))
@@ -2366,7 +3096,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     }
                 },
                 resetEncryptedPayload: (state) => {
-                    if (!state) {
+                    if (!state || !isV1FeatureFlagConfig(state.filters)) {
                         return state
                     }
 
@@ -2380,7 +3110,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     }
                 },
                 addVariant: (state) => {
-                    if (!state) {
+                    if (!state || !isV1FeatureFlagConfig(state.filters)) {
                         return state
                     }
                     const variants = [...(state.filters.multivariate?.variants || [])]
@@ -2396,7 +3126,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     }
                 },
                 removeVariant: (state, { index }) => {
-                    if (!state) {
+                    if (!state || !isV1FeatureFlagConfig(state.filters)) {
                         return state
                     }
                     const variants = [...(state.filters.multivariate?.variants || [])]
@@ -2468,7 +3198,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 distributeVariantsEqually: (state) => {
                     // Adjust the variants to be as evenly distributed as possible,
                     // taking integer rounding into account
-                    if (!state) {
+                    if (!state || !isV1FeatureFlagConfig(state.filters)) {
                         return state
                     }
                     const variants = [...(state.filters.multivariate?.variants || [])]
@@ -2543,7 +3273,17 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 setSelectedTab: (_, { tab }) => tab,
             },
         ],
-        featureFlagMissing: [false, { setFeatureFlagMissing: () => true }],
+        featureFlagMissing: [false, { setFeatureFlagMissing: () => true, loadFeatureFlagSuccess: () => false }],
+        // A retry does not clear this, so the retry banner stays mounted and shows its spinner.
+        featureFlagLoadFailed: [
+            false,
+            {
+                setFeatureFlagLoadFailed: () => true,
+                setFeatureFlagMissing: () => false,
+                setAccessDeniedToFeatureFlag: () => false,
+                loadFeatureFlagSuccess: () => false,
+            },
+        ],
         isEditingFlag: [
             false,
             {
@@ -2635,6 +3375,16 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             null as any,
             {
                 setScheduleDateMarker: (_, { dateMarker }) => dateMarker,
+            },
+        ],
+        // The day last picked in the date picker. Kept apart from scheduleDateMarker, which each
+        // cron edit overwrites, so a cron typed after picking a day still searches from that day.
+        schedulePickedDay: [
+            null as Dayjs | null,
+            {
+                setSchedulePickedDay: (_, { day }) => day,
+                // A null marker means the form was reset or the picker was cleared, so drop the picked day
+                setScheduleDateMarker: (state, { dateMarker }) => (dateMarker ? state : null),
             },
         ],
         // Null until the user opens or closes the form; the default is derived from
@@ -2904,6 +3654,8 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
 
             const shouldDisplayConfirmation = featureFlagConfirmationEnabled || dependentFlags.length > 0
+            // Releasing an existing flag to everyone is always confirmed, whatever the team setting says.
+            const releasesToEveryone = flagWentLive(originalFlag, updatedFlag as FeatureFlagType)
 
             const confirmationShown = checkFeatureFlagConfirmation(
                 originalFlag,
@@ -2915,7 +3667,8 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 dependentFlags,
                 isBeingDisabled,
                 requireStatusConfirmation,
-                onDisableAndArchive
+                onDisableAndArchive,
+                releasesToEveryone
             )
 
             // If no confirmation was shown, proceed immediately
@@ -2924,14 +3677,44 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
         },
     })),
-    loaders(({ values, props, actions }) => ({
+    loaders(({ values, props, actions, cache }) => ({
         featureFlag: {
             loadFeatureFlag: async () => {
                 const sourceId = router.values.searchParams.sourceId
 
-                if (props.id === 'new' && sourceId) {
-                    // Used when "duplicating a feature flag". This populates the form with the source flag's data.
-                    const sourceFlag = await api.featureFlags.get(sourceId)
+                // Only a 404 means the flag is gone. Any other failure says nothing about whether the
+                // flag exists, so a page with no server state yet gets a retry banner instead.
+                const getFlag = async (fetchFlag: () => Promise<FeatureFlagType>): Promise<FeatureFlagType> => {
+                    try {
+                        return await fetchFlag()
+                    } catch (e: any) {
+                        if (isAccessDeniedError(e)) {
+                            actions.setAccessDeniedToFeatureFlag()
+                        } else if (e?.status === 404) {
+                            actions.setFeatureFlagMissing()
+                        } else if (!values.originalFeatureFlag) {
+                            actions.setFeatureFlagLoadFailed()
+                        }
+                        throw e
+                    }
+                }
+
+                // Used when "duplicating a feature flag". This populates the form with the source flag's data.
+                const sourceFlag =
+                    props.id === 'new' && sourceId
+                        ? await getFlag(
+                              async () =>
+                                  (await featureFlagsRetrieve(
+                                      String(values.currentProjectId),
+                                      Number(sourceId)
+                                  )) as unknown as FeatureFlagType
+                          )
+                        : null
+                if (sourceFlag && !isV1FeatureFlagConfig(sourceFlag.filters)) {
+                    // The form edits only v1 documents, so a duplicate link to another version starts a blank flag.
+                    lemonToast.error("This flag's configuration format can't be duplicated yet.")
+                    router.actions.replace(router.values.location.pathname)
+                } else if (sourceFlag) {
                     // But first, remove fields that we don't want to duplicate
                     const {
                         id,
@@ -2963,40 +3746,32 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 }
 
                 if (props.id && props.id !== 'new' && props.id !== 'link') {
-                    try {
-                        // Get the flag first to check if it has an experiment
-                        const retrievedFlag: FeatureFlagType = await api.featureFlags.get(props.id)
+                    // Get the flag first to check if it has an experiment
+                    const flagId = props.id
+                    const retrievedFlag = await getFlag(
+                        async () =>
+                            (await featureFlagsRetrieve(
+                                String(values.currentProjectId),
+                                flagId
+                            )) as unknown as FeatureFlagType
+                    )
 
-                        // If there's an experiment, load it concurrently before returning to prevent UI flicker
-                        if (retrievedFlag.experiment_set && retrievedFlag.experiment_set.length > 0) {
-                            try {
-                                const experiment = await api.experiments.get(retrievedFlag.experiment_set[0])
-                                actions.loadExperimentSuccess(experiment)
-                            } catch (error) {
-                                // If experiment load fails, don't block the flag from loading
-                                console.warn('Failed to load experiment:', error)
-                            }
+                    // If there's an experiment, load it concurrently before returning to prevent UI flicker
+                    if (retrievedFlag.experiment_set && retrievedFlag.experiment_set.length > 0) {
+                        try {
+                            const experiment = await api.experiments.get(retrievedFlag.experiment_set[0])
+                            actions.loadExperimentSuccess(experiment)
+                        } catch (error) {
+                            // If experiment load fails, don't block the flag from loading
+                            console.warn('Failed to load experiment:', error)
                         }
-
-                        return variantKeyToIndexFeatureFlagPayloads(retrievedFlag)
-                    } catch (e: any) {
-                        if (isAccessDeniedError(e)) {
-                            actions.setAccessDeniedToFeatureFlag()
-                        } else {
-                            actions.setFeatureFlagMissing()
-                        }
-                        throw e
                     }
+
+                    return variantKeyToIndexFeatureFlagPayloads(retrievedFlag)
                 }
                 // For new flags, load default evaluation contexts and set default tags
                 if (props.id === 'new') {
                     const flagType = router.values.searchParams.type as FlagType | undefined
-
-                    // Only load and apply default evaluation contexts if BOTH conditions are met:
-                    // 1. The feature flag is enabled globally
-                    // 2. The team has enabled default evaluation contexts
-                    const isFeatureEnabled = values.enabledFeatures[FEATURE_FLAGS.DEFAULT_EVALUATION_ENVIRONMENTS]
-                    const isTeamEnabled = values.currentTeam?.default_evaluation_contexts_enabled
 
                     let baseFlagConfig: typeof NEW_FLAG = {
                         ...NEW_FLAG,
@@ -3025,17 +3800,35 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         }
                     }
 
+                    const prefilledProperties = router.values.searchParams.properties
+                    if (Array.isArray(prefilledProperties) && prefilledProperties.length > 0) {
+                        baseFlagConfig = {
+                            ...baseFlagConfig,
+                            filters: {
+                                ...baseFlagConfig.filters,
+                                groups: [{ properties: prefilledProperties, rollout_percentage: 100, variant: null }],
+                                aggregation_group_type_index: null,
+                            },
+                        }
+                    }
+
+                    const prefilledKey = prefilledFlagKey(router.values.searchParams.key)
+                    if (prefilledKey) {
+                        baseFlagConfig = { ...baseFlagConfig, key: prefilledKey }
+                    }
+
                     // Apply type-specific configuration
                     if (flagType === 'multivariate') {
+                        const prefilledVariants = variantsFromSearchParam(router.values.searchParams.variants)
                         baseFlagConfig = {
                             ...baseFlagConfig,
                             filters: {
                                 ...baseFlagConfig.filters,
                                 multivariate: {
-                                    variants: [
-                                        { key: 'control', name: '', rollout_percentage: 50 },
-                                        { key: 'test', name: '', rollout_percentage: 50 },
-                                    ],
+                                    variants:
+                                        prefilledVariants.length > 0
+                                            ? prefilledVariants
+                                            : EMPTY_MULTIVARIATE_OPTIONS.variants,
                                 },
                             },
                         }
@@ -3050,7 +3843,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         }
                     }
 
-                    if (isFeatureEnabled && isTeamEnabled) {
+                    if (values.currentTeam?.default_evaluation_contexts_enabled) {
                         try {
                             actions.loadDefaultEvaluationContexts()
                         } catch (error) {
@@ -3066,7 +3859,6 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         }
                     }
 
-                    // If either condition is false, return flag without default tags
                     return baseFlagConfig
                 }
 
@@ -3084,6 +3876,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     let savedFlag: FeatureFlagType
                     if (!updatedFlag.id) {
                         // Creating a new flag
+                        // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsCreate() from 'products/feature_flags/frontend/generated/api' instead.
                         savedFlag = await api.create(
                             `api/projects/${values.currentProjectId}/feature_flags`,
                             preparedFlag
@@ -3121,19 +3914,21 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                                 ?.actions.markTaskAsCompleted(SetupTaskId.UpdateFeatureFlagReleaseConditions)
                         }
 
+                        // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsPartialUpdate() from 'products/feature_flags/frontend/generated/api' instead.
                         savedFlag = await api.update(
                             `api/projects/${values.currentProjectId}/feature_flags/${updatedFlag.id}`,
                             {
                                 ...preparedFlag,
                                 original_flag: values.originalFeatureFlag,
+                                ...rollbackReasonFields(cache, 'save', values.asksRollbackReason),
                             }
                         )
                     }
                     savedFlag.id && refreshTreeItem('feature_flag', String(savedFlag.id))
                     return variantKeyToIndexFeatureFlagPayloads(savedFlag)
                 } catch (error: any) {
-                    if (error.code === 'behavioral_cohort_found' || error.code === 'cohort_does_not_exist') {
-                        eventUsageLogic.actions.reportFailedToCreateFeatureFlagWithCohort(error.code, error.detail)
+                    if (COHORT_REFUSAL_ERROR_CODES.has(error.code)) {
+                        reportFailedToCreateFeatureFlagWithCohort(error.code, error.detail)
                     } else if (isAccessDeniedError(error)) {
                         // Mirror the load path's access-denied handling instead of the generic
                         // "Save feature flag failed: ..." toast. The global loaders handler
@@ -3157,11 +3952,13 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     let savedFlag: FeatureFlagType
                     if (!updatedFlag.id) {
                         // Creating a new flag
+                        // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsCreate() from 'products/feature_flags/frontend/generated/api' instead.
                         savedFlag = await api.create(
                             `api/projects/${values.currentProjectId}/feature_flags`,
                             preparedFlag
                         )
                     } else {
+                        // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsPartialUpdate() from 'products/feature_flags/frontend/generated/api' instead.
                         savedFlag = await api.update(
                             `api/projects/${values.currentProjectId}/feature_flags/${updatedFlag.id}`,
                             {
@@ -3174,8 +3971,8 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
 
                     return variantKeyToIndexFeatureFlagPayloads(savedFlag)
                 } catch (error: any) {
-                    if (error.code === 'behavioral_cohort_found' || error.code === 'cohort_does_not_exist') {
-                        eventUsageLogic.actions.reportFailedToCreateFeatureFlagWithCohort(error.code, error.detail)
+                    if (COHORT_REFUSAL_ERROR_CODES.has(error.code)) {
+                        reportFailedToCreateFeatureFlagWithCohort(error.code, error.detail)
                     }
                     throw error
                 }
@@ -3189,9 +3986,15 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     if (!values.featureFlag.id) {
                         throw new Error('Cannot toggle active state of unsaved flag')
                     }
+                    // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsPartialUpdate() from 'products/feature_flags/frontend/generated/api' instead.
                     const savedFlag = await api.update(
                         `api/projects/${values.currentProjectId}/feature_flags/${values.featureFlag.id}`,
-                        { active }
+                        {
+                            active,
+                            ...values.rowVersionToken,
+                            // Turning a flag on never lowers its exposure, so only turning it off asks.
+                            ...rollbackReasonFields(cache, 'toggle', values.asksRollbackReason && !active),
+                        }
                     )
                     savedFlag.id && refreshTreeItem('feature_flag', String(savedFlag.id))
                     return variantKeyToIndexFeatureFlagPayloads(savedFlag)
@@ -3209,9 +4012,12 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         throw new Error('Cannot archive an unsaved flag')
                     }
                     // Archiving also disables the flag — the backend rejects archived+enabled flags
+                    // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsPartialUpdate() from 'products/feature_flags/frontend/generated/api' instead.
                     const savedFlag = await api.update(
                         `api/projects/${values.currentProjectId}/feature_flags/${values.featureFlag.id}`,
-                        archived ? { archived: true, active: false } : { archived: false }
+                        archived
+                            ? { archived: true, active: false, ...values.rowVersionToken }
+                            : { archived: false, ...values.rowVersionToken }
                     )
                     savedFlag.id && refreshTreeItem('feature_flag', String(savedFlag.id))
                     if (archived && via) {
@@ -3221,38 +4027,123 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 },
             },
         ],
-        // Silent background refresh used when the overview paints instantly from the list
-        // cache on mount. Has its own loading key so it never triggers the page skeleton,
-        // while reconciling the flag (notably `active`) with the server — otherwise a stale
-        // cached `active` can make the toggle and its confirmation dialog contradict the
-        // flag's real state.
-        featureFlagRefresh: [
+        featureFlagRestore: [
             null as FeatureFlagType | null,
             {
-                refreshFeatureFlag: async () => {
-                    if (!props.id || props.id === 'new' || props.id === 'link') {
-                        return null
-                    }
+                restoreFeatureFlag: async (featureFlag: Partial<FeatureFlagType>) => {
                     try {
-                        const retrievedFlag: FeatureFlagType = await api.featureFlags.get(props.id)
-                        return variantKeyToIndexFeatureFlagPayloads(retrievedFlag)
-                    } catch {
-                        // Swallow errors — this is a silent background reconciliation, so a
-                        // transient failure shouldn't surface a toast or get reported.
+                        // nosemgrep: prefer-codegen-api -- The generated partial update request type has no `deleted` field.
+                        const restoredFlag = await api.update(
+                            `api/projects/${values.currentProjectId}/feature_flags/${featureFlag.id}`,
+                            { deleted: false, ...rowVersionToken(featureFlag) }
+                        )
+                        // Restore gives the flag a new tree entry. A delete from another tab or the API leaves the old entry in this tab's tree.
+                        deleteFromTree('feature_flag', String(featureFlag.id))
+                        refreshTreeItem('feature_flag', String(featureFlag.id))
+                        actions.loadFeatureFlag()
+                        // The flag is no longer deleted, so its real verdict may differ from the retained
+                        // DELETED one. Refetch it so the banner reflects the restored flag.
+                        actions.loadFeatureFlagStatus()
+                        // A deleted flag that an experiment uses has a tombstoned key. The response carries the restored key.
+                        lemonToast.success(`${restoredFlag.key} has been restored`)
+                        return restoredFlag
+                    } catch (error: any) {
+                        lemonToast.error(error?.detail || "Couldn't restore this feature flag. Try again.")
                         return null
                     }
                 },
             },
         ],
+        // Silent background refresh used when the overview paints instantly from the list
+        // cache on mount. Has its own loading key so it never triggers the page skeleton,
+        // while reconciling the flag (notably `active`) with the server — otherwise a stale
+        // cached `active` can make the toggle and its confirmation dialog contradict the
+        // flag's real state. `refreshFeatureFlagAfterAgentChange` also dispatches it.
+        // That path is not silent: it replaces the whole flag when the form is clean, and shows a
+        // notice when the form is dirty.
+        featureFlagRefresh: [
+            null as FeatureFlagType | null,
+            {
+                // `refreshFeatureFlagSuccess` also reads `afterAgentChange` and `afterConflict` off the payload,
+                // and `afterConflict` also raises save-conflict notices. The
+                // `= {}` default keeps the generated action's payload optional, so the mount-path
+                // `refreshFeatureFlag()` call still typechecks once kea-typegen regenerates.
+                refreshFeatureFlag: async (
+                    payload: { afterAgentChange?: boolean; afterConflict?: boolean } = {},
+                    breakpoint
+                ) => {
+                    if (!props.id || props.id === 'new' || props.id === 'link') {
+                        return null
+                    }
+                    const mutationsBefore = values.flagMutationCount
+                    const replacementsBefore = values.flagReplacementCount
+                    let retrievedFlag: FeatureFlagType
+                    try {
+                        retrievedFlag = await api.featureFlags.get(props.id)
+                    } catch (error) {
+                        if (payload.afterConflict) {
+                            breakpoint()
+                            dismissSaveConflictNotice(cache)
+                            lemonToast.error(
+                                "We couldn't load the latest version of this flag. Your edits are still here.",
+                                {
+                                    autoClose: false,
+                                    toastId: nextSaveConflictToastId(props.id, cache),
+                                    button: {
+                                        label: 'Try again',
+                                        action: () => actions.refreshFeatureFlag({ afterConflict: true }),
+                                        dataAttr: 'feature-flag-save-conflict-refresh-failed-reload',
+                                    },
+                                }
+                            )
+                            return null
+                        }
+                        // A mount-path failure stays silent, because that path is a background
+                        // reconciliation. An agent-path failure cannot: PostHog AI has already told
+                        // the reader the flag changed.
+                        if (!payload.afterAgentChange) {
+                            return null
+                        }
+                        // Breakpoint first, so a superseded refresh that fails late raises no notice
+                        // about values the page already shows. kea-loaders swallows the breakpoint
+                        // and dispatches no failure, as the status loader below does for its verdict.
+                        breakpoint()
+                        // A full load or save that landed while this request was open replaced every
+                        // field, so the values the notice would call old are gone. A partial fold (a
+                        // toggle, an inline description or tag save) must not count: it updates only
+                        // its own fields and carries the fresh `version` into the form, so the page
+                        // still lacks the agent's other changes while a later save passes the
+                        // stale-write check and overwrites them. The notice is the only warning.
+                        if (values.flagReplacementCount !== replacementsBefore) {
+                            return null
+                        }
+                        throw error
+                    }
+                    // A second mutation can start a newer refresh while this one is open. Discard this
+                    // response if so, or a slow earlier request would overwrite the newer flag, its
+                    // baseline and its list entry, as the status loader below does for its verdict.
+                    // The breakpoint sits after the catch, which would otherwise swallow it.
+                    breakpoint()
+                    // `breakpoint` only supersedes another refresh. A mutation that lands while this
+                    // request is open leaves newer state that this response would roll back,
+                    // `version` included, which makes the next save read as a stale write.
+                    if (values.flagMutationCount !== mutationsBefore) {
+                        return null
+                    }
+                    return variantKeyToIndexFeatureFlagPayloads(retrievedFlag)
+                },
+            },
+        ],
         relatedInsights: [
-            [] as QueryBasedInsightModel[],
+            [] as InsightModel[],
             {
                 loadRelatedInsights: async () => {
                     if (props.id && props.id !== 'new' && values.featureFlag.key) {
+                        // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use insightsList() from 'products/product_analytics/frontend/generated/api' instead.
                         const response = await api.get<PaginatedResponse<InsightModel>>(
-                            `api/environments/${values.currentProjectId}/insights/?feature_flag=${values.featureFlag.key}&order=-created_at`
+                            `api/projects/${values.currentProjectId}/insights/?feature_flag=${values.featureFlag.key}&order=-last_modified_at&limit=5`
                         )
-                        return response.results.map((legacyInsight) => getQueryBasedInsightModel(legacyInsight))
+                        return response.results
                     }
                     return []
                 },
@@ -3311,6 +4202,63 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         return (await api.featureFlags.createStaticCohort(props.id)).cohort
                     }
                     return null
+                },
+            },
+        ],
+        broadcastCohort: [
+            null as CohortApi | null,
+            {
+                findOrCreateBroadcastCohort: async (source: string = FLAG_BROADCAST_SOURCE, breakpoint) => {
+                    const attemptId = captureMessageAudienceClicked(source, 'broadcast')
+                    if (!props.id || props.id === 'new' || props.id === 'link' || !values.currentProjectId) {
+                        return null
+                    }
+                    const projectId = String(values.currentProjectId)
+                    // The tab's copy of the flag can be older than a teammate's edit or a scheduled change.
+                    const flag = (await featureFlagsRetrieve(projectId, props.id)) as unknown as FeatureFlagType
+                    breakpoint()
+                    const noOneReason = broadcastNoOneReason(flag)
+                    if (noOneReason) {
+                        lemonToast.error(noOneReason)
+                        return null
+                    }
+                    const user = values.user
+                    let cohortId: number | null = null
+                    if (user) {
+                        const now = Date.now()
+                        // Newest first, so paging stops once a page reaches cohorts too old to reuse.
+                        for (let offset = 0; cohortId === null; offset += BROADCAST_COHORT_PAGE_SIZE) {
+                            const { results, next } = await cohortsList(projectId, {
+                                type: 'static',
+                                created_by_id: user.id,
+                                limit: BROADCAST_COHORT_PAGE_SIZE,
+                                offset,
+                            })
+                            breakpoint()
+                            for (const candidate of reusableFlagCohorts(results, flag, user.uuid, now)) {
+                                const edited = await flagCohortWasEdited(projectId, candidate.id)
+                                breakpoint()
+                                if (!edited) {
+                                    cohortId = candidate.id
+                                    break
+                                }
+                            }
+                            const oldest = results[results.length - 1]?.created_at
+                            if (!next || !oldest || now - new Date(oldest).getTime() >= FLAG_COHORT_MAX_FILL_MS) {
+                                break
+                            }
+                        }
+                    }
+                    if (cohortId === null) {
+                        const { cohort } = await featureFlagsCreateStaticCohortForFlagCreate(projectId, props.id)
+                        breakpoint()
+                        cohortId = cohort.id
+                    }
+                    // The cohort fills in the background. Opening the broadcast earlier would let it send to no one.
+                    const status = await waitForFlagCohort(projectId, cohortId)
+                    dismissBroadcastProgress(cache)
+                    showFlagCohortOutcome(status, props.id, flag.key, source, attemptId)
+                    return status
                 },
             },
         ],
@@ -3458,12 +4406,40 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 return null
             },
         },
+        keyConflict: [
+            null as FeatureFlagKeyConflict | null,
+            {
+                checkKeyConflict: async (key: string, breakpoint) => {
+                    await breakpoint(300)
+                    const { currentProjectId, featureFlag, originalFeatureFlag } = values
+                    if (
+                        !currentProjectId ||
+                        validateFeatureFlagKey(key) ||
+                        (featureFlag.id && key === originalFeatureFlag?.key)
+                    ) {
+                        return null
+                    }
+                    // A failed lookup must not block the form. The save-time check stays as the fallback.
+                    const response = await featureFlagsList(String(currentProjectId), { key }).catch(() => null)
+                    breakpoint()
+                    // The list filter is case-insensitive, so it also returns keys that differ only by case.
+                    const others = (response?.results ?? []).filter((flag) => flag.id !== featureFlag.id)
+                    const match =
+                        others.find((flag) => flag.key === key) ??
+                        others.find((flag) => flag.key.toLowerCase() === key.toLowerCase())
+                    return match
+                        ? { key, existingFlagId: match.id, existingFlagKey: match.key, exact: match.key === key }
+                        : null
+                },
+            },
+        ],
         dependentFlags: [
             [] as DependentFlag[],
             {
                 loadDependentFlags: async () => {
                     const { currentProjectId } = values
                     if (currentProjectId && props.id && props.id !== 'new' && props.id !== 'link') {
+                        // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsDependentFlagsList() from 'products/feature_flags/frontend/generated/api' instead.
                         return await api.get(
                             `api/projects/${currentProjectId}/feature_flags/${props.id}/dependent_flags/`
                         )
@@ -3489,7 +4465,14 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             loadFeatureFlagStatusFailure: () => null,
         },
     }),
-    listeners(({ actions, values, props, sharedListeners }) => ({
+    listeners(({ actions, values, props, sharedListeners, cache }) => ({
+        setFeatureFlagValue: ({ name, value }) => {
+            // The form `Field` dispatches the name as a path array (`['key']`), while direct calls pass a string.
+            const field = Array.isArray(name) ? name.join('.') : name
+            if (field === 'key') {
+                actions.checkKeyConflict(value)
+            }
+        },
         loadCopyDependencyRequirements: async (_, breakpoint): Promise<void> => {
             const { copyDestinationProject, currentOrganizationId, currentProjectId, featureFlag } = values
 
@@ -3555,26 +4538,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             if (!cronExpression) {
                 return
             }
-            // Only compute next run for valid 5-field cron expressions
-            const fields = cronExpression.trim().split(/\s+/)
-            if (fields.length !== 5) {
-                return
-            }
-            try {
-                const timezone = values.currentTeam?.timezone || 'UTC'
-                // scheduleDateMarker is a browser-local Dayjs whose wall clock matches the
-                // project timezone. Reinterpret it in the project timezone before passing to
-                // cron-parser so the cron fields (e.g. "0 9") are evaluated in the project's
-                // timezone rather than the browser's.
-                const baseDate = values.scheduleDateMarker?.tz(timezone, true).toDate() ?? new Date()
-                const interval = CronExpressionParser.parse(cronExpression, {
-                    currentDate: baseDate,
-                    tz: timezone,
-                })
-                const nextDate = interval.next().toDate()
-                actions.setScheduleDateMarker(scheduleDateFromStoredISO(nextDate.toISOString(), timezone))
-            } catch {
-                // Invalid expression — don't update the date picker
+            const timezone = values.currentTeam?.timezone || 'UTC'
+            const nextRun = nextCronRunDate(cronExpression, timezone, values.schedulePickedDay)
+            // Invalid expression: leave the date picker as it is
+            if (nextRun) {
+                actions.setScheduleDateMarker(nextRun)
             }
         },
         setRepeatsValue: ({ value }) => {
@@ -3709,17 +4677,9 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 lemonToast.success('Paired schedules created')
             }
             resetScheduleForm()
-            eventUsageLogic.actions.reportFeatureFlagScheduleSuccess()
+            reportFeatureFlagScheduleSuccess()
         },
         showDependentFlagsConfirmation: sharedListeners.showDependentFlagsConfirmation,
-        enrichUsageDashboard: async (_, breakpoint) => {
-            if (props.id) {
-                await breakpoint(1000) // in ms
-                await api.create(
-                    `api/projects/${values.currentProjectId}/feature_flags/${props.id}/enrich_usage_dashboard`
-                )
-            }
-        },
         submitFeatureFlagFailure: async () => {
             // Collapsed LemonCollapse panels don't render their children, so any inline error
             // and its `.Field--error` scroll target won't exist in the DOM until the panel is open.
@@ -3741,16 +4701,27 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             if (formErrors?.tags && !values.advancedPanelOpen) {
                 actions.setAdvancedExpanded(true)
             }
+            const conditionSetErrors = getConditionSetErrors(filtersErrors?.groups as PropertySelectError[] | undefined)
+            openConditionSets(String(props.id), conditionSetErrors)
             // Yield so React flushes the expand-actions re-render before scrollToFormError schedules
             // its requestAnimationFrame callback — otherwise on browsers/scheduler combinations where
             // the render lands after RAF, `.Field--error` isn't in the DOM yet and the fallback toast
             // fires instead of scrolling to the error.
             await Promise.resolve()
             scrollToFormError({
-                fallbackErrorMessage: 'This flag has validation errors. Please review the highlighted fields above.',
+                fallbackErrorMessage: conditionSetErrors.length
+                    ? `Condition set ${conditionSetErrors[0].index + 1} needs a fix: ${conditionSetErrors[0].message}`
+                    : 'This flag has validation errors. Please review the highlighted fields above.',
             })
         },
         updateFeatureFlagActiveFailure: ({ errorObject }) => {
+            if (isRollbackReasonRequiredError(errorObject)) {
+                actions.askRollbackReason('toggle')
+                return
+            }
+            if (reloadIfStaleRowVersion(values.rowVersionToken, errorObject, actions.refreshFeatureFlag)) {
+                return
+            }
             if (values.featureFlag.id && handleApprovalRequired(errorObject, 'feature_flag', values.featureFlag.id)) {
                 return
             }
@@ -3758,14 +4729,30 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             // For non-approval errors, let the global error handler show the toast to avoid duplicates
         },
         saveFeatureFlagSuccess: ({ featureFlag }) => {
-            lemonToast.success('Feature flag saved')
+            delete cache.rollbackReasonAnswer
+            forgetFlagLookup(featureFlag.key)
+            lemonToast.success(
+                'Feature flag saved',
+                liveFlagToastOptions(
+                    values.originalFeatureFlag,
+                    featureFlag,
+                    !!values.enabledFeatures[FEATURE_FLAGS.FEATURE_FLAG_COHORT_CREATION]
+                )
+            )
+            dismissAgentNotices(props.id, cache)
+            dismissSaveConflictNotice(cache)
             actions.setFeatureFlag(featureFlag)
             // Whole flag just persisted — the baseline is now the saved state, so the form reads clean.
             actions.setOriginalFeatureFlag(toFeatureFlagBaseline(featureFlag))
             actions.updateFlag(featureFlag)
             actions.loadFeatureFlagStatus()
             if (featureFlag.id && isOnFeatureFlagPage(props.id)) {
-                router.actions.replace(urls.featureFlag(featureFlag.id))
+                // Keep the list filter params from the flag URL through the post-save redirect,
+                // so the breadcrumb still returns to the filtered list. Only `list_`-prefixed
+                // params are carried, so a new flag's creation presets (`type`, `properties`)
+                // fall away here on their own.
+                const listParams = carriedListFilterParams(router.values.searchParams)
+                router.actions.replace(combineUrl(urls.featureFlag(featureFlag.id), listParams).url)
             }
             actions.editFeatureFlag(false)
 
@@ -3800,12 +4787,96 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             globalSetupLogic.findMounted()?.actions.markTaskAsCompleted(completedTasks)
         },
         saveFeatureFlagFailure: async ({ errorObject }) => {
-            if (values.featureFlag.id && handleApprovalRequired(errorObject, 'feature_flag', values.featureFlag.id)) {
-                if (isOnFeatureFlagPage(props.id)) {
-                    // Redirect to detail page so user can see the CR banner
-                    router.actions.replace(urls.featureFlag(values.featureFlag.id))
-                    actions.editFeatureFlag(false)
+            if (isRollbackReasonRequiredError(errorObject)) {
+                actions.askRollbackReason('save')
+                return
+            }
+            if (isApprovalRequiredError(errorObject)) {
+                const changeRequestId: string = errorObject.data.change_request_id
+                showApprovalRequiredToast(changeRequestId, undefined, errorObject.data.code)
+                const flagId = values.featureFlag.id
+                if (flagId) {
+                    dispatchChangeRequestCreated({ resourceType: 'feature_flag', resourceId: flagId })
                 }
+                if (!isOnFeatureFlagPage(props.id)) {
+                    return
+                }
+                if (flagId) {
+                    // The unsaved-changes guard compares against the router's pathname, which carries the
+                    // project prefix that urls.featureFlag() lacks. Reuse it so the guard sees the same page.
+                    // Keep the carried list filter params, so the breadcrumb still returns to the filtered list.
+                    router.actions.replace(
+                        router.values.location.pathname,
+                        carriedListFilterParams(router.values.searchParams)
+                    )
+                    actions.editFeatureFlag(false)
+                    // The edit waits in the change request, so the page shows the stored flag again.
+                    actions.loadFeatureFlag()
+                } else {
+                    // A gated create has no flag page yet, so open the change request instead. Reset the
+                    // form to the flag this page loaded, because the submitted values now live in the change
+                    // request. The hard-coded defaults would differ from a template's baseline and read as an edit.
+                    const baseline = values.originalFeatureFlag
+                    const loaded = baseline
+                        ? (variantKeyToIndexFeatureFlagPayloads(baseline) as FeatureFlagWithV1Config)
+                        : null
+                    actions.resetFeatureFlag(
+                        loaded
+                            ? { ...loaded, ensure_experience_continuity: loaded.ensure_experience_continuity ?? false }
+                            : undefined
+                    )
+                    router.actions.replace(urls.approval(changeRequestId))
+                }
+                return
+            }
+
+            if (errorObject?.status === 409) {
+                // A version conflict. Keep the editor open, so the edit survives the reload below.
+                const message =
+                    errorObject.detail ||
+                    'This flag changed since you started editing it. Load the latest version and save again.'
+                if (!values.isEditingFlag) {
+                    // A save from outside the editor holds no form edits, so the reload has nothing to keep.
+                    lemonToast.error(message)
+                    actions.refreshFeatureFlag()
+                    return
+                }
+                dismissSaveConflictNotice(cache)
+                lemonToast.error(message, {
+                    // Every save fails until the page loads the newer version, so the way out has to stay.
+                    autoClose: false,
+                    toastId: nextSaveConflictToastId(props.id, cache),
+                    button: {
+                        label: 'Reload and keep my edits',
+                        action: () => actions.refreshFeatureFlag({ afterConflict: true }),
+                        dataAttr: 'feature-flag-save-conflict-reload',
+                    },
+                })
+                return
+            }
+
+            if (errorObject?.code === 'policy_conflict') {
+                lemonToast.error(
+                    "Couldn't save the flag. These changes need approval under more than one policy, so save them one at a time."
+                )
+                return
+            }
+
+            // initKea only toasts errors that carry a status, so a request that never reached the
+            // server needs its own toast.
+            if (errorObject?.status === undefined) {
+                posthog.capture('feature flag save failed', { reason: errorObject?.name ?? null })
+                // A form save retries through the form, so edits made after this failure are saved too.
+                // Other saves (sidebar tags) are not in the working copy, so they resend their payload.
+                const isFormSave = values.isEditingFlag || props.id === 'new'
+                const failedPayload = cache.lastSaveAttempt
+                lemonToast.error("We couldn't save this feature flag. Your changes are still here.", {
+                    button: {
+                        label: 'Try again',
+                        action: () =>
+                            isFormSave ? actions.submitFeatureFlag() : actions.saveFeatureFlag(failedPayload),
+                    },
+                })
                 return
             }
 
@@ -3836,8 +4907,16 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
         },
         updateFeatureFlagActiveSuccess: ({ featureFlagActiveUpdate }) => {
+            delete cache.rollbackReasonAnswer
             if (featureFlagActiveUpdate) {
-                lemonToast.success(`Feature flag ${featureFlagActiveUpdate.active ? 'enabled' : 'disabled'}`)
+                lemonToast.success(
+                    `Feature flag ${featureFlagActiveUpdate.active ? 'enabled' : 'disabled'}`,
+                    liveFlagToastOptions(
+                        values.originalFeatureFlag,
+                        featureFlagActiveUpdate,
+                        !!values.enabledFeatures[FEATURE_FLAGS.FEATURE_FLAG_COHORT_CREATION]
+                    )
+                )
                 // Only active/version were persisted, so fold just those onto the working copy and
                 // the baseline. Taking the whole server flag would drop any in-progress edit and
                 // re-baseline over it, leaving the guard clean.
@@ -3853,7 +4932,13 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
         },
         toggleProjectFlagActive: async ({ teamId, flagId, active }) => {
-            const updatedFlag = await updateFlagActiveInProject({ teamId, flagId, active })
+            const row = values.projectsWithCurrentFlag.find((p) => p.team_id === teamId && p.flag_id === flagId)
+            const updatedFlag = await updateFlagActiveInProject({
+                teamId,
+                flagId,
+                active,
+                filters: row?.filters,
+            })
             if (!updatedFlag) {
                 actions.projectFlagActiveUpdateFailed(teamId, flagId)
                 return
@@ -3886,28 +4971,131 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 actions.loadFeatureFlagStatus()
             }
         },
-        refreshFeatureFlagSuccess: ({ featureFlagRefresh }) => {
-            // Reconcile the cache-painted flag with the freshly fetched server state, and keep
-            // the list cache in sync so the two views agree.
-            if (featureFlagRefresh) {
-                if (values.originalFeatureFlag) {
-                    // This refresh exists to correct a stale cached `active`, and it lands while the
-                    // page is already interactive (its own loader key means no skeleton). Replacing
-                    // the whole flag here would discard an edit made during the request and
-                    // re-baseline over it, so the guard would read clean and lose it silently.
-                    const persisted = {
-                        active: featureFlagRefresh.active,
-                        archived: featureFlagRefresh.archived,
-                        version: featureFlagRefresh.version,
-                    }
-                    actions.setFeatureFlag({ ...values.featureFlag, ...persisted })
-                    actions.setOriginalFeatureFlag({ ...values.originalFeatureFlag, ...persisted })
-                } else {
-                    actions.setFeatureFlag(featureFlagRefresh)
-                    actions.setOriginalFeatureFlag(toFeatureFlagBaseline(featureFlagRefresh))
-                }
-                actions.updateFlag(featureFlagRefresh)
+        // The scene cache keeps this logic mounted after the reader leaves the flag, so `beforeUnmount` cannot close these notices.
+        [router.actionTypes.locationChanged]: () => {
+            if (!isOnFeatureFlagPage(props.id)) {
+                dismissSaveConflictNotice(cache)
             }
+        },
+        refreshFeatureFlagAfterAgentChange: () => {
+            actions.refreshFeatureFlag({ afterAgentChange: true })
+            // The stale banner is a server verdict, so it outlives the change without this.
+            actions.loadFeatureFlagStatus()
+        },
+        refreshFeatureFlagSuccess: ({ featureFlagRefresh, payload }) => {
+            if (!featureFlagRefresh) {
+                return
+            }
+            reportFlagWithDeletedCohortLoaded(featureFlagRefresh, cache)
+            const afterAgentChange = !!payload?.afterAgentChange
+            if (payload?.afterConflict) {
+                // The conflict notice, or the failed-reload notice a retry answers, is stale once the reload lands.
+                dismissSaveConflictNotice(cache)
+            }
+            if (afterAgentChange && cache.agentRefreshFailedToastId) {
+                // This response carries what the failed one missed, so its notice is now wrong.
+                lemonToast.dismiss(cache.agentRefreshFailedToastId)
+            }
+            const baseline = values.originalFeatureFlag
+            let rebase: FlagEditsRebase | null = null
+            const configChanged = !isV1FeatureFlagConfig(featureFlagRefresh.filters)
+            // A clean form has no edits to keep, so it takes the whole refresh. Folding only some
+            // fields would pair the current `version` with older values for the rest, which a later
+            // full save sends back without tripping the server's stale-write check.
+            // A row in another config version never has form edits to keep, so it always takes the whole refresh.
+            if (!baseline || !isV1FeatureFlagConfig(values.featureFlag.filters) || !values.isFormDirty) {
+                actions.setFeatureFlag(featureFlagRefresh)
+                actions.setOriginalFeatureFlag(toFeatureFlagBaseline(featureFlagRefresh))
+            } else if (afterAgentChange) {
+                // Keep the loaded `version` after an agent change. The server runs its stale-write
+                // check only when the submitted version is behind the stored row, and that check is
+                // what stops these unsaved edits from overwriting the fields the agent rewrote.
+                // `active` and `archived` are form fields, so fold one only where the reader has not
+                // edited it. Folding over a local edit drops it, and when it is the only edit the
+                // form goes clean again while the notice below says the edits were kept.
+                const isEditedLocally = (field: 'active' | 'archived'): boolean =>
+                    values.featureFlag[field] !== baseline[field]
+                const persisted = {
+                    ...(isEditedLocally('active') ? {} : { active: featureFlagRefresh.active }),
+                    ...(isEditedLocally('archived') ? {} : { archived: featureFlagRefresh.archived }),
+                }
+                // A list-cached flag can carry cohort markers from before a cohort was deleted or restored.
+                actions.setFeatureFlag(
+                    withCohortAnnotationsFrom({ ...values.featureFlag, ...persisted }, featureFlagRefresh)
+                )
+                actions.setOriginalFeatureFlag(
+                    withCohortAnnotationsFrom({ ...baseline, ...persisted }, featureFlagRefresh)
+                )
+                lemonToast.info(
+                    'PostHog AI changed this flag. The page kept your unsaved edits, so it does not show the saved version.',
+                    {
+                        // This notice is the only signal that the page and the server disagree,
+                        // so it waits to be acted on instead of closing on the container's timer.
+                        autoClose: false,
+                        toastId: agentChangeToastId(props.id),
+                        button: {
+                            label: 'Discard edits and reload',
+                            action: () => actions.loadFeatureFlag(),
+                            dataAttr: 'feature-flag-agent-change-reload',
+                        },
+                    }
+                )
+            } else if (configChanged) {
+                // v1 edits cannot be put onto a flag in another config version. Leave the form and its
+                // stale `version` alone, so the edits stay on screen and the leave guard still holds them.
+                lemonToast.warning(
+                    "This flag now uses a condition format this editor can't change, so your edits can't be saved. Copy anything you need, then reload the page.",
+                    { autoClose: false }
+                )
+            } else {
+                rebase = rebaseEditsOntoServerFlag(values.featureFlag, baseline, featureFlagRefresh)
+                actions.setFeatureFlag(withCohortAnnotationsFrom(rebase.flag, featureFlagRefresh))
+                actions.setOriginalFeatureFlag(toFeatureFlagBaseline(featureFlagRefresh))
+            }
+            if (payload?.afterConflict) {
+                posthog.capture('feature flag save conflict reloaded', {
+                    kept_parts: rebase?.keptParts ?? [],
+                    replaced_parts: rebase?.replacedParts ?? [],
+                    config_changed: configChanged,
+                })
+            }
+            if (rebase?.replacedParts.length) {
+                lemonToast.warning(
+                    rebase.keptParts.length
+                        ? 'Loaded the latest version and kept your other edits. Settings that also changed there now show the newer values, so make those edits again before you save.'
+                        : 'Loaded the latest version. The settings you edited also changed there, so they now show the newer values. Make those edits again before you save.',
+                    { autoClose: false, toastId: nextSaveConflictToastId(props.id, cache) }
+                )
+            } else if (rebase && payload?.afterConflict) {
+                lemonToast.info(
+                    'Loaded the latest version and kept your edits on top of it. Check the flag, then save again.'
+                )
+            }
+            // Keep the list cache in sync with the server state either way, so the two views agree.
+            actions.updateFlag(featureFlagRefresh)
+        },
+        // Only the agent path throws, so this needs no `afterAgentChange` check of its own, and
+        // initKea's ERROR_FILTER_ALLOW_LIST keeps the generic loader toast off the same failure.
+        refreshFeatureFlagFailure: () => {
+            // This notice supersedes the one a successful refresh left open, and both reload the
+            // same flag, so stacking them would offer the reader two buttons for one action.
+            lemonToast.dismiss(agentChangeToastId(props.id))
+            cache.agentRefreshFailedAttempt = (cache.agentRefreshFailedAttempt ?? 0) + 1
+            cache.agentRefreshFailedToastId = agentRefreshFailedToastId(props.id, cache.agentRefreshFailedAttempt)
+            // The button retries this refresh rather than running the full loader, because the full
+            // loader replaces the working copy and discards any unsaved edits.
+            lemonToast.error(
+                'PostHog AI changed this flag, but the page could not load the new values. It still shows the old ones.',
+                {
+                    autoClose: false,
+                    toastId: cache.agentRefreshFailedToastId,
+                    button: {
+                        label: 'Try again',
+                        action: () => actions.refreshFeatureFlag({ afterAgentChange: true }),
+                        dataAttr: 'feature-flag-agent-refresh-failed-reload',
+                    },
+                }
+            )
         },
         updateFeatureFlagArchivedSuccess: ({ featureFlagActiveUpdate }) => {
             if (featureFlagActiveUpdate) {
@@ -3930,6 +5118,9 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
         },
         updateFeatureFlagArchivedFailure: ({ errorObject }) => {
+            if (reloadIfStaleRowVersion(values.rowVersionToken, errorObject, actions.refreshFeatureFlag)) {
+                return
+            }
             // Archiving an enabled flag also disables it, which can trip the approval gate (409).
             // Surface the change-request flow instead of silently doing nothing.
             if (values.featureFlag.id && handleApprovalRequired(errorObject, 'feature_flag', values.featureFlag.id)) {
@@ -3947,42 +5138,29 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             const experimentId = currentPath.split('/').pop()
 
             if (experimentId) {
-                eventUsageLogic.actions.reportExperimentReleaseConditionsUpdated(parseInt(experimentId))
+                posthog.capture('experiment release conditions updated', {
+                    experiment_id: parseInt(experimentId),
+                })
                 experimentLogic({ experimentId: parseInt(experimentId) }).actions.loadExperiment()
             }
         },
         deleteFeatureFlag: async ({ featureFlag }) => {
             await deleteWithUndo({
                 endpoint: `projects/${values.currentProjectId}/feature_flags`,
-                object: { name: featureFlag.key, id: featureFlag.id },
+                object: { id: featureFlag.id },
+                label: featureFlag.key,
+                // Read the row version now: an inline save may have moved it on since the dialog opened.
+                ...featureFlagDeleteOptions(values.featureFlag, actions.refreshFeatureFlag),
                 callback: (undo) => {
-                    featureFlag.id && actions.deleteFlag(featureFlag.id)
                     if (undo) {
                         refreshTreeItem('feature_flag', String(featureFlag.id))
                     } else {
+                        featureFlag.id && actions.deleteFlag(featureFlag.id)
                         deleteFromTree('feature_flag', String(featureFlag.id))
                     }
                     // Load latest change so a backwards navigation shows the flag as deleted
                     actions.loadFeatureFlag()
                     router.actions.push(urls.featureFlags())
-                },
-            })
-        },
-        restoreFeatureFlag: async ({ featureFlag }) => {
-            await deleteWithUndo({
-                endpoint: `projects/${values.currentProjectId}/feature_flags`,
-                object: { name: featureFlag.key, id: featureFlag.id },
-                undo: true,
-                callback: (undo) => {
-                    if (undo) {
-                        deleteFromTree('feature_flag', String(featureFlag.id))
-                    } else {
-                        refreshTreeItem('feature_flag', String(featureFlag.id))
-                    }
-                    actions.loadFeatureFlag()
-                    // The flag is no longer deleted, so its real verdict may differ from the retained
-                    // DELETED one. Refetch it so the banner reflects the restored flag.
-                    actions.loadFeatureFlagStatus()
                 },
             })
         },
@@ -3993,7 +5171,45 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 actions.setMultivariateOptions(null)
             }
         },
+        loadFeatureFlagFailure: ({ errorObject }) => {
+            // Count each dead end once per mount, because a retry that fails again is the same dead end.
+            if (values.featureFlagMissing) {
+                if (!cache.hasCapturedFlagMissing) {
+                    cache.hasCapturedFlagMissing = true
+                    posthog.capture('feature flag not found')
+                }
+                return
+            }
+            if (values.featureFlagLoadFailed) {
+                if (!cache.hasCapturedFlagLoadFailure) {
+                    cache.hasCapturedFlagLoadFailure = true
+                    // `status` separates a transport failure (no status) from a server one.
+                    posthog.capture('feature flag load failed', { status: errorObject?.status ?? null })
+                }
+                return
+            }
+            if (values.accessDeniedToFeatureFlag) {
+                return
+            }
+            // A reload of a flag already on screen failed, and initKea does not toast this action.
+            // kea-loaders keeps the previous working copy, so after Cancel it still shows the
+            // discarded edits as if they were saved.
+            lemonToast.error("We couldn't reload this feature flag. The page may not show its saved version.", {
+                toastId: `feature-flag-reload-failed-${props.id}`,
+                button: {
+                    label: 'Try again',
+                    action: () => actions.loadFeatureFlag(),
+                },
+            })
+        },
+        // The payload a non-form save retries with. Read in saveFeatureFlagFailure and askRollbackReason.
+        saveFeatureFlag: (updatedFlag) => {
+            cache.lastSaveAttempt = updatedFlag
+        },
         loadFeatureFlagSuccess: async ({ featureFlag }) => {
+            // The page now shows the stored flag, so a refused edit and its answer are gone.
+            delete cache.rollbackReasonAnswer
+            dismissAgentNotices(props.id, cache)
             // A ?tab=schedule deep link selects the tab before this load finishes, so the
             // schedule form's default was computed against the NEW_FLAG placeholder. Correct
             // it once against the loaded flag; only on the first load, so a later reload (e.g.
@@ -4017,6 +5233,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
             actions.loadRelatedInsights()
             actions.loadDependentFlags()
+            // A key prefilled from the URL never goes through the key field, so check it once here.
+            if (props.id === 'new' && featureFlag?.key) {
+                actions.checkKeyConflict(featureFlag.key)
+            }
+            reportFlagWithDeletedCohortLoaded(featureFlag, cache)
             // Experiment is now loaded inline during loadFeatureFlag, not here
 
             // Auto-apply template from URL param on first load
@@ -4032,10 +5253,10 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         },
         applyTemplate: async ({ templateId }, breakpoint) => {
             const template = values.templates.find((t) => t.id === templateId)
-            if (!template || !values.featureFlag) {
+            if (!template || !values.featureFlag || !isV1FeatureFlagConfig(values.featureFlag.filters)) {
                 return
             }
-            const templateValues = template.getValues(values.featureFlag)
+            const templateValues = template.getValues(values.featureFlag.filters)
 
             const defaultConfig = await resolveDefaultReleaseConditions(
                 values.defaultReleaseConditions,
@@ -4093,7 +5314,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         ? `Feature flag ${operation} successfully with ${copiedDependencyCount} dependenc${copiedDependencyCount === 1 ? 'y' : 'ies'}!`
                         : `Feature flag ${operation} successfully!`
                 )
-                eventUsageLogic.actions.reportFeatureFlagCopySuccess()
+                posthog.capture('feature flag copied')
 
                 // Surface any warnings the copy returned (e.g. a flag dependency dropped because it
                 // doesn't exist in the target, or scheduled changes that failed to copy).
@@ -4115,12 +5336,12 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                             projectName ?? 'the destination project'
                         }; the copy will apply once approved.`
                     )
-                    eventUsageLogic.actions.reportFeatureFlagCopyFailure(failure.error_message ?? 'Approval pending')
+                    reportFeatureFlagCopyFailure(failure.error_message ?? 'Approval pending')
                 } else {
                     const errorMessage =
                         failure?.error_message ?? stringifyWithBigInts(featureFlagCopy?.failed ?? featureFlagCopy)
                     lemonToast.error(`Error while copying feature flag: ${errorMessage}`)
-                    eventUsageLogic.actions.reportFeatureFlagCopyFailure(errorMessage)
+                    reportFeatureFlagCopyFailure(errorMessage)
                 }
             }
 
@@ -4133,6 +5354,21 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         copyFlagFailure: () => {
             if (values.copyDependencies && values.copyDestinationProject) {
                 actions.loadCopyDependencyRequirements()
+            }
+        },
+        findOrCreateBroadcastCohort: () => {
+            dismissBroadcastProgress(cache)
+            cache.broadcastToastId = lemonToast.loading(FINDING_FLAG_PEOPLE_MESSAGE, {
+                // A fresh id per click: a dismissed id stays cancelled, which would hide the next click's toast.
+                toastId: `flag-broadcast-${props.id}-${Date.now()}`,
+                autoClose: false,
+            })
+        },
+        findOrCreateBroadcastCohortFailure: ({ errorObject }) => {
+            dismissBroadcastProgress(cache)
+            // The shared loader error toast needs an HTTP status, which a dropped connection never has.
+            if (errorObject?.status === undefined) {
+                lemonToast.error("Couldn't reach PostHog to find the people who have this flag. Try again.")
             }
         },
         createStaticCohortSuccess: ({ newCohort }) => {
@@ -4171,7 +5407,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 actions.setCronExpression(null)
                 actions.setEndDate(null)
                 actions.loadScheduledChanges()
-                eventUsageLogic.actions.reportFeatureFlagScheduleSuccess()
+                reportFeatureFlagScheduleSuccess()
             }
         },
         setScheduledChangeOperation: ({ changeType }) => {
@@ -4219,7 +5455,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
         },
         createScheduledChangeFailure: ({ error }) => {
-            eventUsageLogic.actions.reportFeatureFlagScheduleFailure({ error })
+            posthog.capture('feature flag schedule failure', { error: { error } })
         },
         deleteScheduledChangeSuccess: ({ scheduledChange }) => {
             if (scheduledChange) {
@@ -4256,7 +5492,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
         },
         setRemoteConfigEnabled: ({ enabled }) => {
-            if (enabled) {
+            if (enabled && isV1FeatureFlagConfig(values.featureFlag.filters)) {
                 actions.setFeatureFlagFilters(
                     {
                         ...values.featureFlag.filters,
@@ -4278,22 +5514,31 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             }
         },
         saveDescriptionInline: async ({ name }) => {
-            const flag = values.featureFlag
-            if (!flag.id || name === flag.name) {
+            const flagId = values.featureFlag.id
+            if (!flagId || name === values.featureFlag.name) {
                 return
             }
             try {
-                const savedFlag = await api.update(`api/projects/${values.currentProjectId}/feature_flags/${flag.id}`, {
-                    name,
-                })
-                actions.setFeatureFlag({ ...flag, name: savedFlag.name })
+                const savedFlag = await queueInlineSave(cache, () =>
+                    // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsPartialUpdate() from 'products/feature_flags/frontend/generated/api' instead.
+                    api.update(`api/projects/${values.currentProjectId}/feature_flags/${flagId}`, {
+                        name,
+                        ...values.rowVersionToken,
+                    })
+                )
+                // A v1 page keeps the version it loaded. A later full save then sends a version behind the
+                // stored row, so the server's stale-write check drops the fields this page did not change.
+                const persisted = { name: savedFlag.name, ...rowVersionToken(savedFlag) }
+                actions.setFeatureFlag({ ...values.featureFlag, ...persisted })
                 if (values.originalFeatureFlag) {
-                    actions.setOriginalFeatureFlag({ ...values.originalFeatureFlag, name: savedFlag.name })
+                    actions.setOriginalFeatureFlag({ ...values.originalFeatureFlag, ...persisted })
                 }
-                actions.updateFlag({ ...flag, name: savedFlag.name })
+                actions.updateFlag({ ...values.featureFlag, ...persisted })
                 lemonToast.success('Description saved')
-            } catch {
-                lemonToast.error('Failed to save description')
+            } catch (error: any) {
+                if (!reloadIfStaleRowVersion(values.rowVersionToken, error, actions.refreshFeatureFlag)) {
+                    lemonToast.error(error?.detail || 'Failed to save description')
+                }
             }
         },
         saveTagsInline: async ({ tags }, breakpoint) => {
@@ -4320,45 +5565,77 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             await breakpoint(250)
 
             try {
-                const savedFlag = await api.update(`api/projects/${values.currentProjectId}/feature_flags/${flag.id}`, {
-                    tags,
+                const savedFlag = await queueInlineSave(cache, () => {
+                    breakpoint()
+                    // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use featureFlagsPartialUpdate() from 'products/feature_flags/frontend/generated/api' instead.
+                    return api.update(`api/projects/${values.currentProjectId}/feature_flags/${flag.id}`, {
+                        tags,
+                        ...values.rowVersionToken,
+                    })
                 })
+                // Store the bumped row version before the breakpoint, because a newer call's write needs it.
+                const savedVersion = rowVersionToken(savedFlag)
+                if (savedVersion.version !== undefined) {
+                    actions.setFeatureFlag({ ...values.featureFlag, ...savedVersion })
+                    if (values.originalFeatureFlag) {
+                        actions.setOriginalFeatureFlag({ ...values.originalFeatureFlag, ...savedVersion })
+                    }
+                }
                 // If the listener has been invoked again since this await started, bail out
                 // — the newer call owns reconciliation.
                 breakpoint()
 
-                // Reconcile with server only if the *set* of tags differs (e.g. server-side
-                // normalization added/removed a tag). Avoid blindly overwriting — the
-                // server may return tags in a different order which would re-shuffle chips.
+                // Keep the local tags when the server returns the same set, because the server may reorder them
+                // and that would reshuffle the chips. Take the server's tags when the set differs, e.g. after
+                // server-side normalization.
                 const localSet = new Set(tags)
                 const serverTags = savedFlag.tags ?? []
                 const serverSet = new Set(serverTags)
                 const setsEqual = localSet.size === serverSet.size && tags.every((t) => serverSet.has(t))
-                if (!setsEqual) {
-                    actions.setFeatureFlag({ ...flag, tags: serverTags })
-                    if (values.originalFeatureFlag) {
-                        actions.setOriginalFeatureFlag({ ...values.originalFeatureFlag, tags: serverTags })
-                    }
-                    actions.updateFlag({ ...flag, tags: serverTags })
+                const persisted = { tags: setsEqual ? tags : serverTags }
+                actions.setFeatureFlag({ ...values.featureFlag, ...persisted })
+                if (values.originalFeatureFlag) {
+                    actions.setOriginalFeatureFlag({ ...values.originalFeatureFlag, ...persisted })
                 }
+                actions.updateFlag({ ...values.featureFlag, ...persisted })
             } catch (error: any) {
                 // Re-throw breakpoint cancellation so kea swallows it silently.
-                if (error?.isBreakpoint) {
+                if (isBreakpoint(error)) {
                     throw error
                 }
-                actions.setFeatureFlag({ ...flag, tags: previousTags })
+                // Roll back the tags only: the page may hold a newer row version than when this call started.
+                actions.setFeatureFlag({ ...values.featureFlag, tags: previousTags })
                 if (values.originalFeatureFlag) {
                     actions.setOriginalFeatureFlag({ ...values.originalFeatureFlag, tags: previousTags })
                 }
-                actions.updateFlag({ ...flag, tags: previousTags })
+                actions.updateFlag({ ...values.featureFlag, tags: previousTags })
                 // The server explains rule failures such as a project that requires tags, so show
                 // its message rather than a generic one the user cannot act on.
-                lemonToast.error(error?.detail || 'Failed to save tags')
+                if (!reloadIfStaleRowVersion(values.rowVersionToken, error, actions.refreshFeatureFlag)) {
+                    lemonToast.error(error?.detail || 'Failed to save tags')
+                }
             }
+        },
+        saveSidebarTags: ({ tags, evaluationContexts }) => {
+            // The full save sends every loaded field, and a row in another config version refuses most of them.
+            if (values.configFormat !== 'v1') {
+                actions.saveTagsInline(tags)
+                return
+            }
+            const updatedFlag = {
+                ...values.featureFlag,
+                tags,
+                ...(evaluationContexts ? { evaluation_contexts: evaluationContexts } : {}),
+            }
+            actions.updateFlag(updatedFlag)
+            actions.saveFeatureFlag(updatedFlag)
         },
         editFeatureFlag: async ({ editing }) => {
             if (editing) {
                 actions.loadFeatureFlag()
+            } else {
+                // Leaving the editor discards a refused save, and its answer with it.
+                delete cache.rollbackReasonAnswer
             }
         },
         submitFeatureFlagWithValidation: async (_payload, breakpoint, action, previousState) => {
@@ -4367,31 +5644,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             const keyChanged = originalFlag && featureFlag.id && originalFlag.key !== featureFlag.key
 
             if (keyChanged) {
-                const confirmed = await new Promise<boolean>((resolve) => {
-                    LemonDialog.open({
-                        title: 'Change flag key?',
-                        description: createElement(
-                            'span',
-                            null,
-                            'Renaming this key will break any existing code that references it (e.g. ',
-                            createElement(
-                                'code',
-                                { className: 'text-xs bg-fill-secondary rounded px-1 py-0.5' },
-                                `getFeatureFlag('${originalFlag.key}')`
-                            ),
-                            '). Make sure to update all SDK calls and integrations.'
-                        ),
-                        primaryButton: {
-                            children: 'Change key',
-                            status: 'danger',
-                            onClick: () => resolve(true),
-                        },
-                        secondaryButton: {
-                            children: 'Cancel',
-                        },
-                        onAfterClose: () => resolve(false),
-                    })
-                })
+                const confirmed = await confirmFeatureFlagKeyChange(originalFlag.key)
                 if (!confirmed) {
                     return
                 }
@@ -4413,6 +5666,26 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 action as any,
                 previousState
             )
+        },
+        askRollbackReason: ({ source }) => {
+            // pinned: analytics event names. The server captures `feature flag rollback reason given`.
+            posthog.capture('feature flag rollback reason asked', { source })
+            // Read now: a save dispatched while the question is open overwrites lastSaveAttempt.
+            const refusedSave = cache.lastSaveAttempt
+            openRollbackReasonDialog({
+                onAnswer: (answer) => {
+                    if (answer === 'skipped') {
+                        posthog.capture('feature flag rollback reason skipped', { source })
+                    }
+                    cache.rollbackReasonAnswer = { source, answer }
+                    if (source === 'toggle') {
+                        actions.updateFeatureFlagActive(false)
+                    } else {
+                        actions.saveFeatureFlag(refusedSave)
+                    }
+                },
+                onCancel: () => posthog.capture('feature flag rollback reason canceled', { source }),
+            })
         },
         toggleFeatureFlagActive: async ({ active }, breakpoint, action, previousState) => {
             const updatedFlag = { ...values.featureFlag, active }
@@ -4438,11 +5711,20 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         props: [() => [(_, props) => props], (props) => props],
         // Which tabs the flag offers; FeatureFlag.tsx renders exactly this set
         availableTabs: [
-            (s) => [s.featureFlag, s.props],
-            (featureFlag: FeatureFlagType, props: FeatureFlagLogicProps): FeatureFlagsTab[] => {
+            (s) => [s.featureFlag, s.props, s.enabledFeatures],
+            (
+                featureFlag: FeatureFlagType,
+                props: FeatureFlagLogicProps,
+                enabledFeatures: FeatureFlagsSet
+            ): FeatureFlagsTab[] => {
                 const tabs = [FeatureFlagsTab.OVERVIEW]
+                // Projects (copy), Schedule and Testing read or rewrite the v1 document.
+                const v1 = isV1FeatureFlagConfig(featureFlag.filters)
                 if (props.id) {
-                    tabs.push(FeatureFlagsTab.USAGE, FeatureFlagsTab.PROJECTS, FeatureFlagsTab.SCHEDULE)
+                    tabs.push(FeatureFlagsTab.USAGE)
+                    if (v1) {
+                        tabs.push(FeatureFlagsTab.PROJECTS, FeatureFlagsTab.SCHEDULE)
+                    }
                 }
                 if (featureFlag.id) {
                     tabs.push(FeatureFlagsTab.HISTORY)
@@ -4451,11 +5733,50 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     tabs.push(FeatureFlagsTab.PERMISSIONS)
                 }
                 tabs.push(FeatureFlagsTab.FEEDBACK, FeatureFlagsTab.EXPERIMENTS)
-                if (props.id) {
+                if (props.id && v1) {
                     tabs.push(FeatureFlagsTab.TESTING)
+                }
+                if (featureFlag.id && enabledFeatures[FEATURE_FLAGS.FEATURE_FLAG_CODE_ANALYSIS]) {
+                    tabs.push(FeatureFlagsTab.CODE)
                 }
                 return tabs
             },
+        ],
+        configFormat: [
+            (s) => [s.featureFlag],
+            (featureFlag: FeatureFlagType): FeatureFlagConfigFormat => featureFlagConfigFormat(featureFlag.filters),
+        ],
+        // The server ignores the question for a flag in another config version.
+        asksRollbackReason: [
+            (s) => [s.enabledFeatures, s.configFormat],
+            (enabledFeatures: FeatureFlagsSet, configFormat: FeatureFlagConfigFormat): boolean =>
+                !!enabledFeatures[FEATURE_FLAGS.FEATURE_FLAG_ROLLBACK_REASON] && configFormat === 'v1',
+        ],
+        editorKind: [
+            (s) => [s.props, s.isEditingFlag, s.featureFlag, s.enabledFeatures, router.selectors.searchParams],
+            (
+                props: FeatureFlagLogicProps,
+                isEditingFlag: boolean,
+                featureFlag: FeatureFlagType,
+                enabledFeatures: FeatureFlagsSet,
+                searchParams: Record<string, any>
+            ): FeatureFlagEditorKind => {
+                const rulesV2 = !!enabledFeatures[FEATURE_FLAGS.FEATURE_FLAG_RULES_V2_EDITOR]
+                if (props.id === 'new') {
+                    return rulesV2 && searchParams.format === 'rules_v2' ? 'rules_v2' : 'v1'
+                }
+                if (!isEditingFlag) {
+                    return null
+                }
+                if (isV1FeatureFlagConfig(featureFlag.filters)) {
+                    return 'v1'
+                }
+                return isRulesV2EditableConfig(featureFlag.filters, enabledFeatures) ? 'rules_v2' : null
+            },
+        ],
+        rowVersionToken: [
+            (s) => [s.featureFlag],
+            (featureFlag: FeatureFlagType): { version?: number } => rowVersionToken(featureFlag),
         ],
         // Clamped in a selector rather than in urlToAction so it re-derives when the flag
         // loads (a deep-linked tab can arrive before `can_edit` is known)
@@ -4538,12 +5859,17 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             },
         ],
         breadcrumbs: [
-            (s) => [s.featureFlag],
-            (featureFlag: FeatureFlagType): Breadcrumb[] => [
+            (s) => [s.featureFlag, router.selectors.searchParams],
+            (featureFlag: FeatureFlagType, searchParams: Record<string, any>): Breadcrumb[] => [
                 {
                     key: Scene.FeatureFlags,
                     name: 'Feature Flags',
-                    path: urls.featureFlags(),
+                    // A flag's URL carries the list's filter params (`list_`-prefixed) when opened
+                    // from the list. Hand them back, so this crumb (and the scene back arrow, which
+                    // follows the same path) returns to the view the user left. A new flag's URL
+                    // params are unprefixed creation presets (`type`, `properties`), so they stay
+                    // out of the crumb on their own.
+                    path: combineUrl(urls.featureFlags(), listFilterParamsFromCarried(searchParams)).url,
                     iconType: 'feature_flag',
                 },
                 {
@@ -4585,6 +5911,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 return getRecordingFilterForFlagVariant(flagKey, null, featureFlag.has_enriched_analytics)
             },
         ],
+        currentKeyConflict: [
+            (s) => [s.keyConflict, s.featureFlag],
+            (keyConflict: FeatureFlagKeyConflict | null, featureFlag: FeatureFlagType): FeatureFlagKeyConflict | null =>
+                keyConflict && keyConflict.key === featureFlag.key ? keyConflict : null,
+        ],
         hasEarlyAccessFeatures: [
             (s) => [s.featureFlag],
             (featureFlag: FeatureFlagType) => {
@@ -4623,7 +5954,12 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
         canCreateEarlyAccessFeature: [
             (s) => [s.featureFlag, s.variants],
             (featureFlag: FeatureFlagType, variants: MultivariateFlagVariant[]) => {
-                return featureFlag && featureFlag.filters.aggregation_group_type_index == null && variants.length === 0
+                return (
+                    featureFlag &&
+                    isV1FeatureFlagConfig(featureFlag.filters) &&
+                    featureFlag.filters.aggregation_group_type_index == null &&
+                    variants.length === 0
+                )
             },
         ],
         hasSurveys: [
@@ -4676,6 +6012,10 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 )
             },
         ],
+        deletedCohortFilters: [
+            (s) => [s.featureFlag],
+            (featureFlag: FeatureFlagType): CohortPropertyFilter[] => deletedCohortFilters(featureFlag.filters),
+        ],
         isDraftExperiment: [
             (s) => [s.experiment],
             (experiment) => {
@@ -4692,11 +6032,18 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 return featureFlag?.filters?.groups?.flatMap((g) => g.properties ?? []) ?? []
             },
         ],
+        savedVariantKeys: [
+            (s) => [s.originalFeatureFlag],
+            (originalFeatureFlag: FeatureFlagType | null): string[] =>
+                originalFeatureFlag?.id
+                    ? (originalFeatureFlag.filters.multivariate?.variants ?? []).map(({ key }) => key)
+                    : [],
+        ],
         variantErrors: [
-            (s) => [s.variants],
-            (variants: MultivariateFlagVariant[]) => {
+            (s) => [s.variants, s.savedVariantKeys],
+            (variants: MultivariateFlagVariant[], savedVariantKeys: string[]) => {
                 const errors: VariantError[] = variants.map(({ key: variantKey }: MultivariateFlagVariant) => ({
-                    key: validateFeatureFlagVariantKey(variantKey),
+                    key: validateFeatureFlagVariantKey(variantKey, savedVariantKeys),
                 }))
                 return errors
             },
@@ -4836,17 +6183,17 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                 id: string
                 name: string
                 description: string
-                getValues: (flag: FeatureFlagType) => Partial<FeatureFlagType>
+                getValues: (filters: FeatureFlagFilters) => Partial<FeatureFlagType>
             }> => [
                 {
                     id: 'simple',
                     name: TEMPLATE_NAMES.simple,
                     description: 'On/off for all users',
-                    getValues: (flag) => ({
+                    getValues: (filters) => ({
                         key: 'my-feature',
                         is_remote_configuration: false,
                         filters: {
-                            ...flag.filters,
+                            ...filters,
                             multivariate: null,
                             groups: [{ properties: [], rollout_percentage: 0, variant: null }],
                         },
@@ -4856,11 +6203,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     id: 'targeted',
                     name: TEMPLATE_NAMES.targeted,
                     description: 'Release to specific users',
-                    getValues: (flag) => ({
+                    getValues: (filters) => ({
                         key: 'targeted-release',
                         is_remote_configuration: false,
                         filters: {
-                            ...flag.filters,
+                            ...filters,
                             multivariate: null,
                             groups: [
                                 {
@@ -4883,11 +6230,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     id: 'multivariate',
                     name: TEMPLATE_NAMES.multivariate,
                     description: 'Multiple variants',
-                    getValues: (flag) => ({
+                    getValues: (filters) => ({
                         key: 'multivariate-flag',
                         is_remote_configuration: false,
                         filters: {
-                            ...flag.filters,
+                            ...filters,
                             multivariate: {
                                 variants: [
                                     { key: 'control', rollout_percentage: 50 },
@@ -4902,11 +6249,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                     id: 'targeted-multivariate',
                     name: TEMPLATE_NAMES['targeted-multivariate'],
                     description: 'Variants for specific users',
-                    getValues: (flag) => ({
+                    getValues: (filters) => ({
                         key: 'targeted-multivariate',
                         is_remote_configuration: false,
                         filters: {
-                            ...flag.filters,
+                            ...filters,
                             multivariate: {
                                 variants: [
                                     { key: 'control', rollout_percentage: 50 },
@@ -4967,7 +6314,7 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             // because its listener calls `loadFeatureFlag()` whenever `editing === true` —
             // which would wipe the form on any re-push carrying `?edit=true`.
             // The `initial` mount must still run so first-load setup happens.
-            if (method === 'PUSH' && values.isFormDirty) {
+            if (method === 'PUSH' && (values.isFormDirty || values.rulesV2DraftDirty)) {
                 return
             }
 
@@ -5012,6 +6359,11 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
                         actions.loadFeatureFlag()
                         return
                     }
+                    // When there are properties, we load the feature flag (for prefilling a release condition)
+                    if (props.id === 'new' && searchParams.properties != null) {
+                        actions.loadFeatureFlag()
+                        return
+                    }
                     // When pushing to `/new` and the feature flag already has default tags loaded, do not load the flag again
                     if (props.id === 'new' && values.featureFlag.id == null && values.featureFlag.tags?.length > 0) {
                         return
@@ -5049,7 +6401,8 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             (router.values.searchParams.sourceId ||
                 router.values.searchParams.type ||
                 router.values.searchParams.template ||
-                router.values.searchParams.intent)
+                router.values.searchParams.intent ||
+                router.values.searchParams.properties)
         ) {
             actions.loadFeatureFlag()
             return
@@ -5078,5 +6431,12 @@ export const featureFlagLogic = kea<featureFlagLogicType>([
             // Load default evaluation contexts for new flags
             actions.loadFeatureFlag()
         }
+    }),
+
+    beforeUnmount(({ props, cache }) => {
+        // A notice that survives navigation has a button that reloads an unmounted logic.
+        dismissAgentNotices(props.id, cache)
+        dismissSaveConflictNotice(cache)
+        dismissBroadcastProgress(cache)
     }),
 ])

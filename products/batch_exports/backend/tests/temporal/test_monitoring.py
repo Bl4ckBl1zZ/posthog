@@ -1,3 +1,4 @@
+import re
 import uuid
 import datetime as dt
 
@@ -7,11 +8,10 @@ from unittest.mock import MagicMock, patch
 from django.conf import settings
 
 import pytest_asyncio
+from aioresponses import aioresponses
 from temporalio.common import RetryPolicy
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import UnsandboxedWorkflowRunner, Worker
-
-from posthog.temporal.tests.utils.models import acreate_batch_export, adelete_batch_export, afetch_batch_export_runs
 
 from products.batch_exports.backend.models.batch_export import BatchExportRun
 from products.batch_exports.backend.service import afetch_batch_export_runs_in_range
@@ -19,6 +19,7 @@ from products.batch_exports.backend.temporal.monitoring import (
     BatchExportMonitoringInputs,
     BatchExportMonitoringWorkflow,
     EventCount,
+    GetEventCountsInputs,
     _log_warning_for_missing_batch_export_runs,
     _log_warning_for_missing_events,
     datetime_to_str,
@@ -31,6 +32,11 @@ from products.batch_exports.backend.temporal.monitoring import (
 from products.batch_exports.backend.tests.temporal.utils.clickhouse import (
     create_clickhouse_tables_and_views,
     truncate_events,
+)
+from products.batch_exports.backend.tests.temporal.utils.models import (
+    acreate_batch_export,
+    adelete_batch_export,
+    afetch_batch_export_runs,
 )
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.django_db]
@@ -56,7 +62,7 @@ async def truncate(clickhouse_client):
 async def batch_export(ateam, temporal_client):
     """Provide a batch export for tests, not intended to be used."""
     destination_data = {
-        "type": "S3",
+        "type": "AwsS3",
         "config": {
             "bucket_name": "a-bucket",
             "region": "us-east-1",
@@ -256,6 +262,7 @@ async def test_monitoring_workflow_when_missing_batch_export_runs(
     assert len(runs) == 1
     for run in runs:
         assert run.data_interval_start is not None
+        assert run.data_interval_end is not None
         expected_missing_runs.append((run.data_interval_start, run.data_interval_end))
         await run.adelete()
 
@@ -315,6 +322,7 @@ async def test_monitoring_workflow_when_missing_events(
     for run in runs:
         if run.records_completed and run.records_completed > 1:
             assert run.data_interval_start is not None
+            assert run.data_interval_end is not None
             missing_events = run.records_completed // 2
             expected_missing_events.append(
                 EventCount(
@@ -333,6 +341,41 @@ async def test_monitoring_workflow_when_missing_events(
 
         # check that the warning was logged
         mock_log_warning.assert_called_once_with(batch_export.id, expected_missing_events)
+
+
+@pytest.mark.parametrize(
+    "batch_exports_url,expected_url",
+    [
+        ("http://batch-exports.example.com:8123/", "http://batch-exports.example.com:8123/"),
+        (None, "http://offline.example.com:8123/"),
+    ],
+    ids=["batch-exports-host", "no-batch-exports-host"],
+)
+async def test_get_clickhouse_event_counts_reads_the_host_that_stores_recent_events(
+    activity_environment, ateam, settings, batch_exports_url: str | None, expected_url: str
+):
+    settings.CLICKHOUSE_OFFLINE_HTTP_URL = "http://offline.example.com:8123/"
+    settings.CLICKHOUSE_EVENTS_OFFLINE_HOST = None
+    settings.CLICKHOUSE_BATCH_EXPORTS_HTTP_URL = batch_exports_url
+    settings.CLICKHOUSE_PASSWORD_FILE = None
+    inputs = GetEventCountsInputs(
+        team_id=ateam.pk,
+        interval="every 5 minutes",
+        overall_interval_start="2026-01-01 00:00:00",
+        overall_interval_end="2026-01-01 00:05:00",
+        exclude_events=[],
+        include_events=[],
+    )
+
+    with aioresponses() as responses:
+        responses.get(expected_url + "ping", body="Ok.")
+        responses.get(
+            re.compile(r"^" + re.escape(expected_url) + r"\?"), body="2026-01-01 00:00:00\t2026-01-01 00:05:00\t3\n"
+        )
+
+        counts = await activity_environment.run(get_clickhouse_event_counts, inputs)
+
+    assert counts == [EventCount(interval_start="2026-01-01 00:00:00", interval_end="2026-01-01 00:05:00", count=3)]
 
 
 def test_log_warning_for_missing_batch_export_runs():

@@ -15,6 +15,9 @@ pub const RUNS_DISCOVERED: &str = "seeder_runs_discovered_total";
 pub const BOUNDARY_ESTABLISHED: &str = "seeder_boundary_established_total";
 pub const BOUNDARY_CAS_LOST: &str = "seeder_boundary_cas_lost_total";
 pub const RUNS_WAITING_BOUNDARY: &str = "seeder_runs_waiting_boundary";
+/// Runs terminally failed during pinned-payload validation, labelled by `reason` (counter). For
+/// `uncovered_participation` the run's `error` column names the cohorts, why each cannot be seeded,
+/// and their dropped hashes.
 pub const RUN_VALIDATION_FAILURES: &str = "seeder_run_validation_failures_total";
 pub const TZ_FALLBACK: &str = "seeder_tz_fallback_total";
 pub const CONDITIONS_DROPPED: &str = "seeder_conditions_dropped_total";
@@ -28,9 +31,9 @@ pub const LOOKBACK_TRUNCATED: &str = "seeder_lookback_truncated_total";
 /// replica counts every run, because the once-per-run gate is process-local. The paired `info!` line
 /// carries one run's exact numbers.
 ///
-/// `team_id` names a team only while `REALTIME_COHORT_TEAM_ALLOWLIST` names few enough of them, and
-/// collapses to `other` otherwise. It is here because the question these counters answer is about
-/// one team's catalog; blended across teams they answer nobody's.
+/// `team_id` names a team only while `REALTIME_COHORT_TEAM_ALLOWLIST` names it and few enough other
+/// teams, and collapses to `other` otherwise. It is here because the question these counters answer
+/// is about one team's catalog; blended across teams they answer nobody's.
 pub const CONDITIONS_CLASSIFIED: &str = "seeder_conditions_classified_total";
 /// Conditions the static read could not narrow, labelled by a closed `reason`, the `op` that
 /// stopped it (`none` when no opcode did), and `team_id` (counter). Counted on the same
@@ -42,11 +45,12 @@ pub const CONDITIONS_CLASSIFIED: &str = "seeder_conditions_classified_total";
 /// `unsupported_op` bucket.
 pub const CONDITIONS_UNANALYZABLE: &str = "seeder_conditions_unanalyzable_total";
 /// Behavioral chunks by whether their scan narrowed, labelled by `outcome`
-/// (`projected`/`full_columns`) and `team_id` (counter). One increment per scanned chunk.
+/// (`projected`/`full_columns`), `table` (`events`/`flag_evaluations`) and `team_id` (counter). One
+/// increment per table a scanned chunk reads.
 ///
-/// `full_columns` is the fail-closed arm: at least one condition active on that chunk reads a whole
-/// object or escaped the static analysis, so the scan selects every column. A team sitting at
-/// `full_columns` is the signal to read the run's census for which event names block it.
+/// `full_columns` is the fail-closed arm: at least one condition active on that chunk's table
+/// reads a whole object or escaped the static analysis, so the scan selects every column. A team
+/// sitting at `full_columns` is the signal to read the run's census for which event names block it.
 pub const CHUNKS_PROJECTED: &str = "seeder_chunks_projected_total";
 /// Shadow-compare verdicts per chunk, labelled by closed `result`
 /// (`match`/`diff`/`error`/`no_rows`/`not_projected`) and `team_id` (counter). Emitted only while
@@ -79,13 +83,22 @@ pub const SHADOW_COMPARE_DURATION_SECONDS: &str = "seeder_shadow_compare_duratio
 /// over-count `sql::render_blob` documents, which lands in `result="diff"` indistinguishably.
 pub const SHADOW_COMPARE_LEGACY_SKIPPED: &str = "seeder_shadow_compare_legacy_skipped_total";
 /// Top-level JSON keys a narrowed scan rebuilds one blob from, labelled by `blob`
-/// (`properties`/`person_properties`) and `team_id` (histogram). Zero means the blob is not read at
-/// all and the scan selects an empty literal for it.
+/// (`properties`/`person_properties`), `table` and `team_id` (histogram). Zero means the blob is
+/// not read at all and the scan selects an empty literal for it.
 ///
 /// A blob some condition needs whole takes no sample: there is no key count to report for it, and a
 /// sentinel would be indistinguishable from a real reading. Those show up as decoded bytes that do
 /// not fall — read this against `seeder_scan_decoded_bytes_total{kind="behavioral"}`.
 pub const PROJECTION_KEYS: &str = "seeder_projection_keys";
+/// Behavioral chunks by row filter `outcome` (`none`/`materialized`/`properties_blob`/`too_long`),
+/// `table` and `team_id` (counter), one increment per table a scanned chunk reads. Only
+/// `materialized` saves ClickHouse reads. `properties_blob` saves the transfer and evaluation of
+/// rows no condition matches.
+pub const SCAN_ROW_FILTER: &str = "seeder_scan_row_filter_total";
+/// Behavioral chunks by where the scan reads `properties` from, labelled by `source`
+/// (`whole`/`empty`/`columns`/`rebuilt_*`), `table` and `team_id` (counter), one increment per
+/// table a scanned chunk reads.
+pub const SCAN_PROPERTIES_SOURCE: &str = "seeder_scan_properties_source_total";
 pub const CHUNKS_PLANNED: &str = "seeder_chunks_planned_total";
 pub const CHUNKS_CLAIMED: &str = "seeder_chunks_claimed_total";
 pub const CHUNKS_RECLAIMED: &str = "seeder_chunks_reclaimed_total";
@@ -98,6 +111,15 @@ pub const CHUNKS_POISONED: &str = "seeder_chunks_poisoned_total";
 /// blocking every future run for that cohort. The paired `warn!` carries the chunk and its error,
 /// which is what an operator reads once this counter points them at a run.
 pub const RUNS_FAILED_EXHAUSTED_CHUNKS: &str = "seeder_runs_failed_exhausted_chunks_total";
+/// Failed chunks ClickHouse refused for lack of resources, by `kind` and `code` (counter). A
+/// response ClickHouse cut mid-stream carries no code and counts as `code="response_cut"`.
+pub const CLICKHOUSE_RESOURCE_ERRORS: &str = "seeder_clickhouse_resource_errors_total";
+/// Run breaker openings, by `kind` (counter).
+pub const RUN_BREAKER_TRIPS: &str = "seeder_run_breaker_trips_total";
+/// Runs failed at the breaker trip limit, by `kind` (counter).
+pub const RUNS_FAILED_BREAKER: &str = "seeder_runs_failed_breaker_total";
+/// Eligible runs whose breaker is not closed, by `kind` (gauge).
+pub const RUN_BREAKERS_OPEN: &str = "seeder_run_breakers_open";
 pub const CHUNK_SCAN_DURATION_SECONDS: &str = "seeder_chunk_scan_duration_seconds";
 /// Compressed bytes a scan cursor read off the wire, labelled by `kind` (counter). Paired with
 /// [`SCAN_DECODED_BYTES`], it tells a slow scan that moved a lot of data apart from one that moved
@@ -105,12 +127,20 @@ pub const CHUNK_SCAN_DURATION_SECONDS: &str = "seeder_chunk_scan_duration_second
 pub const SCAN_RECEIVED_BYTES: &str = "seeder_scan_received_bytes_total";
 /// Decompressed bytes a scan cursor produced, labelled by `kind` (counter).
 pub const SCAN_DECODED_BYTES: &str = "seeder_scan_decoded_bytes_total";
+pub const CLICKHOUSE_PASSWORD_FALLBACK: &str = "seeder_clickhouse_password_fallback_total";
 pub const ROWS_SCANNED: &str = "seeder_rows_scanned_total";
 pub const EVENTS_SKIPPED: &str = "seeder_events_skipped_total";
 pub const CONDITIONS_EVALUATED: &str = "seeder_conditions_evaluated_total";
 pub const HOGVM_ERRORS: &str = "seeder_hogvm_errors_total";
 pub const AGGREGATE_ENTRIES: &str = "seeder_aggregate_entries";
 pub const TILES_PRODUCED: &str = "seeder_tiles_produced_total";
+/// Behavioral tiles not sent because their run already recorded a newer day for the same person
+/// and condition (counter).
+pub const TILES_SKIPPED: &str = "seeder_tiles_skipped_total";
+/// (person, condition) pairs all newest-day indexes hold together (gauge). At
+/// `SEEDER_NEWEST_DAY_INDEX_MAX_ENTRIES` the budget is full, and tiles for new pairs are sent for
+/// every day.
+pub const NEWEST_DAY_INDEX_ENTRIES: &str = "seeder_newest_day_index_entries";
 pub const TILE_PRODUCE_QUEUE_FULL: &str = "seeder_tile_produce_queue_full_total";
 pub const TILE_PRODUCE_ERRORS: &str = "seeder_tile_produce_errors_total";
 pub const PRODUCE_ACK_SECONDS: &str = "seeder_produce_ack_seconds";
@@ -121,7 +151,6 @@ pub const RUN_CHUNKS_REMAINING: &str = "seeder_run_chunks_remaining";
 pub const RUNS_WITHOUT_CHUNKS: &str = "seeder_runs_without_chunks";
 pub const WINDOW_DAYS_MISMATCH: &str = "seeder_window_days_mismatch_total";
 pub const RUNS_PLANNING_STAMPED: &str = "seeder_runs_planning_stamped_total";
-pub const RUNS_PLANNING_WITHHELD: &str = "seeder_runs_planning_withheld_total";
 /// Reconcile dispatch attempts, labelled by bounded `outcome` and the run's `kind` (counter).
 pub const RECONCILE_DISPATCHES: &str = "seeder_reconcile_dispatches_total";
 /// Dispatch claims lost to a concurrent writer, labelled by the run's `kind` (counter).
@@ -150,6 +179,8 @@ pub const RECONCILE_COHORTS_PARTIAL: &str = "seeder_reconcile_cohorts_partial_to
 /// Cohort participations short of their markers with the pinned shape unchanged — the retryable
 /// half of the split — labelled by the run's `kind` (counter).
 pub const RECONCILE_COHORTS_SHORTFALL: &str = "seeder_reconcile_cohorts_shortfall_total";
+/// Participations superseded by a withheld marker, labelled by `kind` and `reason` (counter).
+pub const RECONCILE_COHORTS_WITHHELD: &str = "seeder_reconcile_cohorts_withheld_total";
 /// Runs that settled without a single marker — the shape a processor that cannot decode the
 /// tile's kind produces — labelled by the run's `kind` (counter).
 pub const RECONCILE_ZERO_MARKER_RUNS: &str = "seeder_reconcile_zero_marker_runs_total";
@@ -169,6 +200,23 @@ pub const PERSONS_SCANNED: &str = "seeder_persons_scanned_total";
 pub const PERSON_SEEDS_PRODUCED: &str = "seeder_person_seeds_produced_total";
 pub const PERSON_NONMATCHERS_SKIPPED: &str = "seeder_person_nonmatchers_skipped_total";
 pub const PERSON_ROWS_SKIPPED: &str = "seeder_person_rows_skipped_total";
+/// Scanned persons the fold declined to seed because their leaf truths cannot move a participating
+/// cohort's verdict, labelled by `reason`. Distinct from [`PERSON_NONMATCHERS_SKIPPED`], which keeps
+/// counting only the all-false rows.
+///
+/// Counts the fold's share of the saving only, and **falls** when the scan filter is doing its job:
+/// a row ClickHouse drops never reaches the fold, so it increments neither this nor
+/// [`PERSONS_SCANNED`]. Read it beside [`PERSON_SCAN_FILTER`], which is what separates "this run
+/// cannot be filtered, so the fold prunes" from "the filter applied, so there was little left to
+/// prune". A run reading zero on both is a run that pruned nothing.
+pub const PERSON_ROWS_PRUNED: &str = "seeder_person_rows_pruned_total";
+/// The one `reason` [`PERSON_ROWS_PRUNED`] carries today. A second one joins `prime_zero_series`.
+pub const PRUNE_REASON_IRRELEVANT: &str = "irrelevant";
+/// Conditions decided from the run's cached vacuous verdict rather than by running the VM. Read
+/// against `persons_scanned × conditions` to see how much of the per-row VM cost is gone.
+pub const PERSON_CONDITIONS_SHORTCUT: &str = "seeder_person_conditions_shortcut_total";
+/// One per person chunk, labelled by what became of the run's key filter on it.
+pub const PERSON_SCAN_FILTER: &str = "seeder_person_scan_filter_total";
 pub const PERSON_HOGVM_ERRORS: &str = "seeder_person_hogvm_errors_total";
 pub const PERSON_BOUNDARIES_PLANNED: &str = "seeder_person_boundaries_planned_total";
 /// One run's person planning pass, end to end: the ClickHouse boundaries scan plus the Postgres
@@ -193,15 +241,17 @@ const UNLABELLED_TEAM: &str = "other";
 
 /// The team a metric belongs to, as a label value.
 ///
-/// A team gets its own series only while `REALTIME_COHORT_TEAM_ALLOWLIST` names few enough of them.
-/// The allowlist does not bound this on its own: it accepts `all` (which a set-but-empty variable
-/// also parses to) and ranges of up to 100,000 ids, and the recorder never evicts a series, so a
-/// wide rollout would retain one per team that ever seeded. The label exists because these series
-/// answer questions about one team's catalog and scans, which a blended counter cannot; the paired
-/// log lines carry the exact team either way, so collapsing costs the dashboard, not the answer.
+/// A team gets its own series only while `REALTIME_COHORT_TEAM_ALLOWLIST` names it and few enough
+/// other teams. The allowlist does not bound this on its own: it accepts `all` (which a set-but-empty
+/// variable also parses to) and ranges of up to 100,000 ids, and the recorder never evicts a series,
+/// so a wide rollout would retain one per team that ever seeded. Teams that only the access record
+/// grants share the collapsed label too, because grants have no such bound. The label exists
+/// because these series answer questions about one team's catalog and scans, which a blended
+/// counter cannot; the paired log lines carry the exact team either way, so collapsing costs the
+/// dashboard, not the answer.
 pub fn team_label(allowlist: &TeamAllowlist, team_id: TeamId) -> Arc<str> {
     match allowlist {
-        TeamAllowlist::Only(ids) if ids.len() <= MAX_LABELLED_TEAMS => {
+        TeamAllowlist::Only(ids) if ids.len() <= MAX_LABELLED_TEAMS && ids.contains(&team_id.0) => {
             Arc::from(team_id.0.to_string().as_str())
         }
         TeamAllowlist::Only(_) | TeamAllowlist::All => Arc::from(UNLABELLED_TEAM),
@@ -483,6 +533,8 @@ mod tests {
     fn only_a_narrow_allowlist_names_teams_in_a_per_team_label() {
         let narrow = TeamAllowlist::Only(HashSet::from([2, 7]));
         assert_eq!(&*team_label(&narrow, TeamId(2)), "2");
+        // A team outside the env list, which only the access record can have granted.
+        assert_eq!(&*team_label(&narrow, TeamId(3)), UNLABELLED_TEAM);
 
         let wide = TeamAllowlist::Only((0..=MAX_LABELLED_TEAMS as i32).collect());
         assert_eq!(&*team_label(&wide, TeamId(2)), UNLABELLED_TEAM);

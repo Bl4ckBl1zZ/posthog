@@ -6,10 +6,343 @@ import {
   CloudUsageLimitError,
   DESKTOP_BILLING_LIMIT_ERROR_CODE,
   PostHogAPIClient,
+  ScoutRequestError,
   SESSION_LOGS_PAGE_TIMEOUT_MS,
 } from "./posthog-client";
 
 describe("PostHogAPIClient", () => {
+  it.each([
+    ["getGithubRepositories", "timeout", "headers"],
+    ["getGithubRepositories", "timeout", "body"],
+    ["getGithubRepositories", "cancel", "headers"],
+    ["getGithubRepositories", "cancel", "body"],
+    ["refreshGithubRepositories", "timeout", "headers"],
+    ["refreshGithubRepositories", "timeout", "body"],
+    ["refreshGithubRepositories", "cancel", "headers"],
+    ["refreshGithubRepositories", "cancel", "body"],
+  ] as const)(
+    "aborts %s on %s while waiting for %s",
+    async (method, reason, stage) => {
+      vi.useFakeTimers();
+      try {
+        let markStarted!: (signal: AbortSignal) => void;
+        const started = new Promise<AbortSignal>((resolve) => {
+          markStarted = resolve;
+        });
+        const fetch = vi.fn(
+          (_url: string | URL | Request, init?: RequestInit) => {
+            const pending = new Promise<never>((_resolve, reject) => {
+              const signal = init?.signal ?? new AbortController().signal;
+              signal.addEventListener("abort", () => reject(signal.reason), {
+                once: true,
+              });
+              markStarted(signal);
+            });
+            if (stage === "headers") return pending;
+            const response = new Response();
+            vi.spyOn(response, "json").mockReturnValue(pending);
+            return Promise.resolve(response);
+          },
+        );
+        const client = new PostHogAPIClient(
+          "https://example.com",
+          async () => "test-token",
+          async () => "test-token",
+          42,
+          { fetch },
+        );
+        const controller = new AbortController();
+        const result = expect(
+          client[method](1, controller.signal),
+        ).rejects.toThrow("abort");
+        const signal = await started;
+        if (reason === "timeout") {
+          await vi.runAllTimersAsync();
+        } else {
+          controller.abort();
+        }
+        expect(signal.aborted).toBe(true);
+        await result;
+        expect(fetch).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it("loads every GitHub repository page when the total duration exceeds one page timeout", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetch = vi.fn(
+        (input: string | URL | Request, init?: RequestInit) =>
+          new Promise<Response>((resolve, reject) => {
+            const offset = new URL(String(input)).searchParams.get("offset");
+            const timer = setTimeout(
+              () =>
+                resolve(
+                  new Response(
+                    JSON.stringify({
+                      repositories: [
+                        offset === "0" ? "example/first" : "example/second",
+                      ],
+                      has_more: offset === "0",
+                    }),
+                  ),
+                ),
+              10_000,
+            );
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                clearTimeout(timer);
+                reject(init.signal?.reason);
+              },
+              { once: true },
+            );
+          }),
+      );
+      const client = new PostHogAPIClient(
+        "https://example.com",
+        async () => "test-token",
+        async () => "test-token",
+        42,
+        { fetch },
+      );
+      const pending = client.getGithubRepositories(1).then(
+        (repositories) => ({ repositories }),
+        (error: unknown) => ({ error }),
+      );
+
+      await vi.advanceTimersByTimeAsync(20_000);
+
+      expect(await pending).toEqual({
+        repositories: ["example/first", "example/second"],
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["implementation", "discussion"] as const)(
+    "creates a report %s without client repository credentials",
+    async (relationship) => {
+      const fetch = vi
+        .fn()
+        .mockResolvedValue(
+          new Response(JSON.stringify({ id: "task-1" }), { status: 201 }),
+        );
+      const client = new PostHogAPIClient(
+        "https://app.posthog.test",
+        async () => "token",
+        async () => "token",
+        42,
+        { fetch },
+      );
+
+      await client.createSignalReportTask({
+        reportId: "report-1",
+        relationship,
+        description: "Read the report evidence",
+        title: "Review report",
+        question: "  What caused this?  ",
+      });
+
+      expect(fetch).toHaveBeenCalledOnce();
+      const [url, request] = fetch.mock.calls[0];
+      expect((url as URL).pathname).toBe("/api/projects/42/tasks/");
+      expect(request.method).toBe("POST");
+      expect(
+        (request.headers as Headers).get("X-PostHog-Client-Provenance"),
+      ).toBe("posthog_desktop");
+      expect(JSON.parse(request.body)).toEqual({
+        description: "Read the report evidence",
+        title: "Review report",
+        origin_product: "signal_report",
+        signal_report: "report-1",
+        signal_report_task_relationship: relationship,
+        ...(relationship === "discussion"
+          ? { signal_report_discussion_question: "What caused this?" }
+          : {}),
+      });
+    },
+  );
+
+  it.each([
+    { provenance: "posthog_mobile", action: "creates" },
+    { provenance: "posthog_web", action: "creates" },
+    { provenance: "posthog_mobile", action: "warms" },
+    { provenance: "posthog_web", action: "warms" },
+    { provenance: "posthog_desktop", action: "sends a turn to" },
+    { provenance: "posthog_web", action: "sends a turn to" },
+  ] as const)(
+    "sends $provenance provenance when it $action a task",
+    async ({ provenance, action }) => {
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            id: "task-1",
+            task_id: "task-1",
+            run_id: "run-1",
+          }),
+          { status: 201 },
+        ),
+      );
+      const client = new PostHogAPIClient(
+        "https://app.posthog.test",
+        async () => "token",
+        async () => "token",
+        42,
+        { fetch, taskClientProvenance: provenance },
+      );
+
+      if (action === "creates") {
+        await client.createTask({ description: "Create a task" });
+      } else if (action === "sends a turn to") {
+        await client.sendCloudRunCommand("task-1", "run-1", "user_message", {
+          content: "Continue",
+        });
+      } else {
+        await client.warmTask({ repository: null, github_integration: null });
+      }
+
+      const request = fetch.mock.calls[0]?.[1];
+      expect(
+        (request?.headers as Headers).get("X-PostHog-Client-Provenance"),
+      ).toBe(provenance);
+    },
+  );
+
+  it("shows the setup dependency error returned by the server", async () => {
+    const detail =
+      "The workflow action is unavailable. Sync templates and retry setup.";
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ detail }), { status: 503 }),
+      );
+    const client = new PostHogAPIClient(
+      "https://example.com",
+      async () => "token",
+      async () => "token",
+      42,
+      { fetch },
+    );
+
+    await expect(
+      client.setupTaskChannel("channel-1", {
+        kind: "goal",
+        goal: {
+          statement: "Improve activation",
+          direction: "at_least",
+          period: "week",
+        },
+      }),
+    ).rejects.toThrow(new Error(detail));
+  });
+  it.each([{}, { task_id: 123 }, { task_id: "invalid" }])(
+    "rejects an invalid setup response: %j",
+    async (body) => {
+      const fetch = vi
+        .fn()
+        .mockResolvedValue(new Response(JSON.stringify(body), { status: 201 }));
+      const client = new PostHogAPIClient(
+        "https://example.com",
+        async () => "token",
+        async () => "token",
+        42,
+        { fetch },
+      );
+      await expect(
+        client.setupTaskChannel("channel-1", {
+          kind: "feature",
+          feature: { name: "Search" },
+        }),
+      ).rejects.toThrow();
+    },
+  );
+
+  it("returns the validated setup task", async () => {
+    const body = { task_id: "0198cf5c-67dd-7000-8000-000000000001" };
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response(JSON.stringify(body), { status: 201 }));
+    const client = new PostHogAPIClient(
+      "https://example.com",
+      async () => "token",
+      async () => "token",
+      42,
+      { fetch },
+    );
+    await expect(
+      client.setupTaskChannel("channel-1", {
+        kind: "feature",
+        feature: { name: "Search" },
+      }),
+    ).resolves.toEqual(body);
+  });
+
+  describe("Desktop beta terms", () => {
+    it.each([
+      [
+        "checks acceptance",
+        "get",
+        (client: PostHogAPIClient) => client.areDesktopBetaTermsAccepted(),
+      ],
+      [
+        "accepts terms",
+        "post",
+        (client: PostHogAPIClient) => client.acceptDesktopBetaTerms(),
+      ],
+    ] as const)(
+      "%s through the selected project",
+      async (_name, method, request) => {
+        const fetch = vi
+          .fn()
+          .mockResolvedValue(
+            new Response(
+              JSON.stringify({ is_desktop_beta_terms_accepted: true }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            ),
+          );
+        const client = new PostHogAPIClient(
+          "https://app.posthog.test",
+          async () => "token",
+          async () => "token",
+          42,
+          { fetch },
+        );
+
+        await request(client);
+
+        expect(fetch).toHaveBeenCalledOnce();
+        expect((fetch.mock.calls[0][0] as URL).pathname).toBe(
+          "/api/projects/42/desktop_beta_terms/",
+        );
+        expect(fetch.mock.calls[0][1]).toMatchObject({
+          method: method.toUpperCase(),
+        });
+      },
+    );
+  });
+
+  it("sends the selected scout to the runs endpoint", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response("[]", { status: 200 }));
+    const client = new PostHogAPIClient(
+      "https://app.posthog.test",
+      async () => "token",
+      async () => "token",
+      42,
+      { fetch },
+    );
+
+    await client.listScoutRuns(42, { skill_name: "signals-scout-example" });
+
+    const url = fetch.mock.calls[0][0] as URL;
+    expect(url.pathname).toBe("/api/projects/42/signals/scout/runs/");
+    expect(url.searchParams.get("skill_name")).toBe("signals-scout-example");
+  });
   describe("updateTaskChannelAutoArchive", () => {
     it("rejects a successful response that did not save the setting", async () => {
       const fetch = vi.fn().mockResolvedValue(
@@ -61,6 +394,75 @@ describe("PostHogAPIClient", () => {
       expect(error).toBeInstanceOf(Error);
       expect((error as Error).message).toBe(
         "Limit must be above current spend.",
+      );
+    });
+  });
+
+  describe("getLlmSkillByName", () => {
+    // The endpoint pages a body over 8,000 characters, so a single request
+    // returns instructions that stop mid-skill.
+    it("follows body_next_offset until the whole body is fetched", async () => {
+      const body = `${"x".repeat(8000)}final instruction`;
+      const fetch = vi.fn().mockImplementation((url: URL) => {
+        const offset = Number(url.searchParams.get("body_offset") ?? "0");
+        const page = body.slice(offset, offset + 8000);
+        const next = offset + 8000 < body.length ? offset + 8000 : null;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              name: "pr-shepherd",
+              version: 3,
+              body: page,
+              body_total_length: body.length,
+              body_next_offset: next,
+              files: [],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      });
+      const client = new PostHogAPIClient(
+        "https://app.posthog.test",
+        async () => "token",
+        async () => "token",
+        42,
+        { fetch },
+      );
+
+      const skill = await client.getLlmSkillByName("pr-shepherd");
+
+      expect(skill.body).toBe(body);
+      // The continuation pins the version, so a publish between pages cannot
+      // splice two bodies together.
+      const second = fetch.mock.calls[1][0] as URL;
+      expect(second.searchParams.get("body_offset")).toBe("8000");
+      expect(second.searchParams.get("version")).toBe("3");
+    });
+
+    it("rejects a body that arrives shorter than the server reports", async () => {
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            name: "pr-shepherd",
+            version: 3,
+            body: "# Body",
+            body_total_length: 9689,
+            body_next_offset: null,
+            files: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      const client = new PostHogAPIClient(
+        "https://app.posthog.test",
+        async () => "token",
+        async () => "token",
+        42,
+        { fetch },
+      );
+
+      await expect(client.getLlmSkillByName("pr-shepherd")).rejects.toThrow(
+        "got 6 of 9689 characters",
       );
     });
   });
@@ -137,6 +539,39 @@ describe("PostHogAPIClient", () => {
     });
   });
 
+  describe("getInsightSummary", () => {
+    it("reads the insight from cache and falls back to its derived name", async () => {
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            id: 1,
+            short_id: "sdyR2Pn8",
+            name: "",
+            derived_name: "Pageview count",
+            description: "",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+      const client = new PostHogAPIClient(
+        "https://app.posthog.test",
+        async () => "token",
+        async () => "token",
+        42,
+        { fetch },
+      );
+
+      await expect(client.getInsightSummary("sdyR2Pn8")).resolves.toEqual({
+        name: "Pageview count",
+        description: null,
+      });
+      const url = fetch.mock.calls[0][0] as URL;
+      expect(url.pathname).toBe("/api/projects/42/insights/sdyR2Pn8/");
+      expect(url.searchParams.get("basic")).toBe("true");
+      expect(url.searchParams.get("refresh")).toBe("force_cache");
+    });
+  });
+
   describe("getEvidencePreview", () => {
     it("retrieves an Inbox report from the signals endpoint", async () => {
       const fetch = vi.fn().mockResolvedValue(
@@ -196,7 +631,6 @@ describe("PostHogAPIClient", () => {
             confidence_interval: [0.01, 0.39],
           },
         ],
-        significance_code: "significant",
         is_cached: true,
         last_refresh: new Date().toISOString(),
       };
@@ -401,6 +835,34 @@ describe("PostHogAPIClient", () => {
     });
   });
 
+  it.each([
+    {
+      sources: ["posthog_desktop", "slack"],
+      sent: ["posthog_desktop", "slack"],
+    },
+    { sources: [], sent: [] },
+  ])("sends task list sources $sources as $sent", async ({ sources, sent }) => {
+    const fetch = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ results: [], count: 0 }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      }),
+    );
+    const client = new PostHogAPIClient(
+      "https://app.posthog.test",
+      async () => "token",
+      async () => "token",
+      42,
+      { fetch },
+    );
+
+    await client.getTasksPage({ sources });
+
+    const url = fetch.mock.calls[0][0] as URL;
+    expect(url.pathname).toBe("/api/projects/42/tasks/");
+    expect(url.searchParams.getAll("sources")).toEqual(sent);
+  });
+
   it("fetches later task pages before reporting complete results", async () => {
     const client = new PostHogAPIClient(
       "https://app.posthog.test",
@@ -479,6 +941,7 @@ describe("PostHogAPIClient", () => {
     ["pinned", { pinned: true }, "pinned", "true"],
     ["commented-by", { commentedBy: 17 }, "commented_by", "17"],
     ["mentions", { mentions: 19 }, "mentions", "19"],
+    ["basic summary", { basic: true }, "basic", "true"],
   ])("sends the %s task-list filter", async (_name, options, param, value) => {
     const fetch = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ results: [], count: 0 }), {
@@ -499,6 +962,29 @@ describe("PostHogAPIClient", () => {
     expect(url.pathname).toBe("/api/projects/42/tasks/");
     expect(url.searchParams.get(param)).toBe(value);
   });
+
+  it.each([undefined, { basic: false }])(
+    "omits basic unless the caller asks for the summary payload (%o)",
+    async (options) => {
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ results: [], count: 0 }), {
+          status: 200,
+        }),
+      );
+      const client = new PostHogAPIClient(
+        "https://app.posthog.test",
+        async () => "token",
+        async () => "token",
+        42,
+        { fetch },
+      );
+
+      await client.getTasksPage(options);
+
+      const url = fetch.mock.calls[0][0] as URL;
+      expect(url.searchParams.has("basic")).toBe(false);
+    },
+  );
 
   it.each([
     "user_message",
@@ -669,25 +1155,21 @@ describe("PostHogAPIClient", () => {
     expect(request.body).toBe(JSON.stringify({}));
   });
 
-  it("builds cloud task config from the authenticated gateway catalog", async () => {
+  it("builds cloud task config from the Django model catalog", async () => {
     const fetch = vi.fn().mockResolvedValue(
       new Response(
         JSON.stringify({
-          data: [
+          models: [
             {
-              id: "claude-opus-4-8",
-              owned_by: "anthropic",
-              context_window: 200000,
-              supports_streaming: true,
-              supports_vision: true,
+              runtime_adapter: "claude",
+              model: "claude-opus-4-8",
+              context_window: 1000000,
               allowed: true,
             },
             {
-              id: "claude-fable-5",
-              owned_by: "anthropic",
-              context_window: 200000,
-              supports_streaming: true,
-              supports_vision: true,
+              runtime_adapter: "claude",
+              model: "claude-fable-5",
+              context_window: 1000000,
               allowed: false,
             },
           ],
@@ -706,14 +1188,9 @@ describe("PostHogAPIClient", () => {
     const options = await client.getCloudTaskConfigOptions("claude");
 
     expect(fetch).toHaveBeenCalledWith(
-      new URL("https://gateway.eu.posthog.com/posthog_code/v1/models"),
-      expect.objectContaining({
-        method: "GET",
-        headers: expect.any(Headers),
-      }),
+      new URL("https://eu.posthog.com/api/projects/123/tasks/models/"),
+      expect.objectContaining({ method: "GET" }),
     );
-    const requestHeaders = fetch.mock.calls[0]?.[1]?.headers as Headers;
-    expect(requestHeaders.get("X-PostHog-Project-Id")).toBe("123");
     expect(options.find((option) => option.category === "model")).toMatchObject(
       {
         currentValue: "claude-opus-4-8",
@@ -899,38 +1376,46 @@ describe("PostHogAPIClient", () => {
     );
   });
 
-  it("omits the permission mode when no adapter is set", async () => {
-    const client = new PostHogAPIClient(
-      "http://localhost:8000",
-      async () => "token",
-      async () => "token",
-      123,
-    );
+  it.each([false, true])(
+    "omits the permission mode when no adapter is set (Pi: %s)",
+    async (piRuntime) => {
+      const client = new PostHogAPIClient(
+        "http://localhost:8000",
+        async () => "token",
+        async () => "token",
+        123,
+      );
 
-    const post = vi.fn().mockResolvedValue({
-      id: "task-123",
-      title: "Task",
-      description: "Task",
-      created_at: "2026-04-14T00:00:00Z",
-      updated_at: "2026-04-14T00:00:00Z",
-      origin_product: "user_created",
-    });
+      const post = vi.fn().mockResolvedValue({
+        id: "task-123",
+        title: "Task",
+        description: "Task",
+        created_at: "2026-04-14T00:00:00Z",
+        updated_at: "2026-04-14T00:00:00Z",
+        origin_product: "user_created",
+      });
 
-    (client as unknown as { api: { post: typeof post } }).api = { post };
+      (client as unknown as { api: { post: typeof post } }).api = { post };
 
-    await client.runTaskInCloud("task-123", "feature/no-adapter", {
-      initialPermissionMode: "plan",
-    });
+      await client.runTaskInCloud("task-123", "feature/no-adapter", {
+        initialPermissionMode: "plan",
+        piRuntime,
+        claudeModelAccess: "own-subscription",
+      });
 
-    expect(post).toHaveBeenCalledWith(
-      "/api/projects/{project_id}/tasks/{id}/run/",
-      expect.objectContaining({
-        body: expect.not.objectContaining({
-          initial_permission_mode: expect.anything(),
+      expect(post).toHaveBeenCalledWith(
+        "/api/projects/{project_id}/tasks/{id}/run/",
+        expect.objectContaining({
+          body: expect.not.objectContaining({
+            initial_permission_mode: expect.anything(),
+          }),
         }),
-      }),
-    );
-  });
+      );
+      expect(post.mock.calls[0][1].body.claude_model_access).toBe(
+        piRuntime ? undefined : "own-subscription",
+      );
+    },
+  );
 
   it.each([true, false])("forwards auto publish %s", async (autoPublish) => {
     const client = new PostHogAPIClient(
@@ -1200,35 +1685,43 @@ describe("PostHogAPIClient", () => {
     });
   });
 
-  it("omits the permission mode from created task runs without an adapter", async () => {
-    const fetch = vi.fn().mockResolvedValue({
-      ok: true,
-      json: async () => ({ id: "run-123", environment: "cloud" }),
-    });
-    const client = new PostHogAPIClient(
-      "http://localhost:8000",
-      async () => "token",
-      async () => "token",
-      123,
-    );
+  it.each([false, true])(
+    "omits the permission mode from created task runs without an adapter (Pi: %s)",
+    async (piRuntime) => {
+      const fetch = vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({ id: "run-123", environment: "cloud" }),
+      });
+      const client = new PostHogAPIClient(
+        "http://localhost:8000",
+        async () => "token",
+        async () => "token",
+        123,
+      );
 
-    (
-      client as unknown as {
-        api: { baseUrl: string; fetcher: { fetch: typeof fetch } };
-      }
-    ).api = {
-      baseUrl: "http://localhost:8000",
-      fetcher: { fetch },
-    };
+      (
+        client as unknown as {
+          api: { baseUrl: string; fetcher: { fetch: typeof fetch } };
+        }
+      ).api = {
+        baseUrl: "http://localhost:8000",
+        fetcher: { fetch },
+      };
 
-    await client.createTaskRun("task-123", {
-      environment: "cloud",
-      initialPermissionMode: "plan",
-    });
+      await client.createTaskRun("task-123", {
+        environment: "cloud",
+        initialPermissionMode: "plan",
+        piRuntime,
+        claudeModelAccess: "own-subscription",
+      });
 
-    const body = JSON.parse(fetch.mock.calls[0][0].overrides.body as string);
-    expect(body).not.toHaveProperty("initial_permission_mode");
-  });
+      const body = JSON.parse(fetch.mock.calls[0][0].overrides.body as string);
+      expect(body).not.toHaveProperty("initial_permission_mode");
+      expect(body.claude_model_access).toBe(
+        piRuntime ? undefined : "own-subscription",
+      );
+    },
+  );
 
   it("omits the permission mode when none is selected", async () => {
     const client = new PostHogAPIClient(
@@ -1486,6 +1979,35 @@ describe("PostHogAPIClient", () => {
     );
   });
 
+  it("reads only the run's own log through the log entries endpoint", async () => {
+    const fetch = vi.fn(async ({ url }: { url: URL }) =>
+      url.pathname ===
+        "/api/projects/123/tasks/task-123/runs/run-123/log_entries/" &&
+      url.searchParams.get("scope") === "run"
+        ? new Response('{"line":1}\n')
+        : new Response("", { status: 404 }),
+    );
+    const client = new PostHogAPIClient(
+      "http://localhost:8000",
+      async () => "token",
+      async () => "token",
+      123,
+    );
+
+    (
+      client as unknown as {
+        api: { baseUrl: string; fetcher: { fetch: typeof fetch } };
+      }
+    ).api = {
+      baseUrl: "http://localhost:8000",
+      fetcher: { fetch },
+    };
+
+    await expect(client.getTaskRunLog("task-123", "run-123")).resolves.toBe(
+      '{"line":1}\n',
+    );
+  });
+
   it("presigns a task run artifact for preview", async () => {
     const fetch = vi.fn().mockResolvedValue({
       ok: true,
@@ -1617,6 +2139,7 @@ describe("PostHogAPIClient", () => {
               runtime_adapter: null,
               model: null,
               reasoning_effort: null,
+              initial_permission_mode: null,
             }),
           },
         }),
@@ -1638,6 +2161,7 @@ describe("PostHogAPIClient", () => {
         runtime_adapter: "codex",
         model: "gpt-5.5",
         reasoning_effort: "high",
+        initial_permission_mode: "auto",
       });
 
       expect(fetch).toHaveBeenCalledWith(
@@ -1650,6 +2174,7 @@ describe("PostHogAPIClient", () => {
               runtime_adapter: "codex",
               model: "gpt-5.5",
               reasoning_effort: "high",
+              initial_permission_mode: "auto",
             }),
           },
         }),
@@ -1681,6 +2206,7 @@ describe("PostHogAPIClient", () => {
               runtime_adapter: null,
               model: null,
               reasoning_effort: null,
+              initial_permission_mode: null,
               sandbox_environment_id: "environment-123",
               custom_image_id: "image-123",
             }),
@@ -1712,6 +2238,7 @@ describe("PostHogAPIClient", () => {
               runtime_adapter: null,
               model: null,
               reasoning_effort: null,
+              initial_permission_mode: null,
             }),
           },
         }),
@@ -1738,6 +2265,7 @@ describe("PostHogAPIClient", () => {
               runtime_adapter: null,
               model: null,
               reasoning_effort: null,
+              initial_permission_mode: null,
             }),
           },
         }),
@@ -1825,6 +2353,7 @@ describe("PostHogAPIClient", () => {
 
       await expect(
         client.getSignalReports({
+          sort: "recommended",
           actionability: "immediately_actionable,requires_human_input",
           count_only: true,
         }),
@@ -1832,30 +2361,12 @@ describe("PostHogAPIClient", () => {
 
       const request = fetch.mock.calls[0]?.[0] as { url: URL };
       expect(request.url.toString()).toBe(
-        "http://localhost:8000/api/projects/123/signals/reports/?actionability=immediately_actionable%2Crequires_human_input&count_only=true",
+        "http://localhost:8000/api/projects/123/signals/reports/?sort=recommended&actionability=immediately_actionable%2Crequires_human_input&count_only=true",
       );
     });
   });
 
   describe("getSignalReport", () => {
-    function makeClient(fetch: ReturnType<typeof vi.fn>) {
-      const client = new PostHogAPIClient(
-        "http://localhost:8000",
-        async () => "token",
-        async () => "token",
-        123,
-      );
-      (
-        client as unknown as {
-          api: { baseUrl: string; fetcher: { fetch: typeof fetch } };
-        }
-      ).api = {
-        baseUrl: "http://localhost:8000",
-        fetcher: { fetch },
-      };
-      return client;
-    }
-
     it("returns the parsed report on success", async () => {
       const fetch = vi.fn().mockResolvedValue({
         json: async () => ({ id: "abc", title: "hi" }),
@@ -2004,25 +2515,41 @@ describe("PostHogAPIClient", () => {
     });
   });
 
-  describe("clearTaskRunConversation", () => {
-    function makeClient(fetch: ReturnType<typeof vi.fn>) {
-      const client = new PostHogAPIClient(
-        "http://localhost:8000",
-        async () => "token",
-        async () => "token",
-        123,
-      );
-      (
-        client as unknown as {
-          api: { baseUrl: string; fetcher: { fetch: typeof fetch } };
-        }
-      ).api = {
-        baseUrl: "http://localhost:8000",
-        fetcher: { fetch },
-      };
-      return client;
-    }
+  function makeClient(fetch: ReturnType<typeof vi.fn>) {
+    const client = new PostHogAPIClient(
+      "http://localhost:8000",
+      async () => "token",
+      async () => "token",
+      123,
+    );
+    (
+      client as unknown as {
+        api: { baseUrl: string; fetcher: { fetch: typeof fetch } };
+      }
+    ).api = {
+      baseUrl: "http://localhost:8000",
+      fetcher: { fetch },
+    };
+    return client;
+  }
 
+  describe("heartbeatTaskRun", () => {
+    it("posts to the run's heartbeat endpoint", async () => {
+      const fetch = vi.fn().mockResolvedValue(undefined);
+      const client = makeClient(fetch);
+
+      await client.heartbeatTaskRun("task-1", "run-1");
+
+      const path = "/api/projects/123/tasks/task-1/runs/run-1/heartbeat/";
+      expect(fetch).toHaveBeenCalledWith({
+        method: "post",
+        url: new URL(`http://localhost:8000${path}`),
+        path,
+      });
+    });
+  });
+
+  describe("clearTaskRunConversation", () => {
     it("surfaces the backend's clean error message", async () => {
       const fetch = vi
         .fn()
@@ -2076,10 +2603,10 @@ describe("PostHogAPIClient", () => {
       return client;
     }
 
-    function page(results: object[], next: string | null = null) {
+    function page(results: object[], count: number = results.length) {
       return {
         ok: true,
-        json: async () => ({ count: 0, previous: null, next, results }),
+        json: async () => ({ count, previous: null, next: null, results }),
       };
     }
 
@@ -2097,46 +2624,53 @@ describe("PostHogAPIClient", () => {
       expect(fetch).not.toHaveBeenCalled();
     });
 
-    it("returns single-page results without further requests", async () => {
+    it("requests the max page size and stops when one page covers the count", async () => {
       const fetch = buildFetchForPages(page([{ id: "a" }]));
       await expect(buildClient(fetch).getTaskSummaries(["a"])).resolves.toEqual(
         [{ id: "a" }],
       );
       expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0][0]).toMatchObject({
+        method: "post",
+        path: `${SUMMARIES_PATH}?limit=100&offset=0`,
+      });
     });
 
     it.each([
+      {},
+      { pr_url: null, pr_state: null },
       {
-        name: "same-host next URL",
-        nextUrl: `http://localhost:8000${SUMMARIES_PATH}?limit=2&offset=2`,
-        expectedSecondPath: `${SUMMARIES_PATH}?limit=2&offset=2`,
+        pr_url: "https://github.com/example/project/pull/1",
+        pr_state: "merged",
       },
-      {
-        name: "cross-host next URL (proxy variance)",
-        nextUrl: `https://internal.posthog.example${SUMMARIES_PATH}?limit=1&offset=1`,
-        expectedSecondPath: `${SUMMARIES_PATH}?limit=1&offset=1`,
-      },
-    ])(
-      "follows the next cursor across pages and merges results: $name",
-      async ({ nextUrl, expectedSecondPath }) => {
-        const fetch = buildFetchForPages(
-          page([{ id: "a" }, { id: "b" }], nextUrl),
-          page([{ id: "c" }]),
-        );
-        await expect(
-          buildClient(fetch).getTaskSummaries(["a", "b", "c"]),
-        ).resolves.toEqual([{ id: "a" }, { id: "b" }, { id: "c" }]);
-        expect(fetch).toHaveBeenCalledTimes(2);
-        expect(fetch.mock.calls[0][0]).toMatchObject({
-          method: "post",
-          path: SUMMARIES_PATH,
-        });
-        expect(fetch.mock.calls[1][0]).toMatchObject({
-          method: "post",
-          path: expectedSecondPath,
-        });
-      },
-    );
+    ])("preserves optional PR fields in task summaries: %j", async (fields) => {
+      const summary = {
+        id: "task-1",
+        latest_run: { id: "run-1", status: "completed", ...fields },
+      };
+      const fetch = buildFetchForPages(page([summary]));
+      const summaries = await buildClient(fetch).getTaskSummaries([summary.id]);
+      expect(summaries).toEqual([summary]);
+      expect(summaries[0].latest_run?.pr_url).toBe(fields.pr_url);
+      expect(summaries[0].latest_run?.pr_state).toBe(fields.pr_state);
+    });
+
+    it("fetches remaining pages by offset from count, not by walking next", async () => {
+      const fetch = buildFetchForPages(
+        page([{ id: "a" }], 250),
+        page([{ id: "b" }]),
+        page([{ id: "c" }]),
+      );
+      await expect(
+        buildClient(fetch).getTaskSummaries(["a", "b", "c"]),
+      ).resolves.toEqual([{ id: "a" }, { id: "b" }, { id: "c" }]);
+      expect(fetch).toHaveBeenCalledTimes(3);
+      expect(fetch.mock.calls.map((call) => call[0].path)).toEqual([
+        `${SUMMARIES_PATH}?limit=100&offset=0`,
+        `${SUMMARIES_PATH}?limit=100&offset=100`,
+        `${SUMMARIES_PATH}?limit=100&offset=200`,
+      ]);
+    });
 
     it("throws when the server responds non-OK", async () => {
       const fetch = vi
@@ -2147,18 +2681,27 @@ describe("PostHogAPIClient", () => {
       );
     });
 
-    it("returns partial results when MAX_PAGES is exceeded", async () => {
-      const fetch = vi
-        .fn()
-        .mockResolvedValue(
-          page(
-            [{ id: "x" }],
-            `http://localhost:8000${SUMMARIES_PATH}?offset=1`,
-          ),
-        );
+    it("caps at MAX_PAGES when the count is unbounded", async () => {
+      const fetch = vi.fn().mockResolvedValue(page([{ id: "x" }], 1_000_000));
       const result = await buildClient(fetch).getTaskSummaries(["a"]);
       expect(fetch).toHaveBeenCalledTimes(50);
       expect(result.length).toBe(50);
+    });
+
+    it("caps how many page fetches are in flight at once", async () => {
+      let inFlight = 0;
+      let maxInFlight = 0;
+      const fetch = vi.fn().mockImplementation(async () => {
+        inFlight++;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        await Promise.resolve();
+        inFlight--;
+        return page([{ id: "x" }], 2000);
+      });
+      await buildClient(fetch).getTaskSummaries(["a"]);
+      // 20 pages (count 2000 / 100), fetched in bounded batches, never all at once.
+      expect(fetch).toHaveBeenCalledTimes(20);
+      expect(maxInFlight).toBeLessThanOrEqual(6);
     });
   });
 
@@ -2216,24 +2759,6 @@ describe("PostHogAPIClient", () => {
   });
 
   describe("getSignalReportArtefacts", () => {
-    function makeClient(fetch: ReturnType<typeof vi.fn>) {
-      const client = new PostHogAPIClient(
-        "http://localhost:8000",
-        async () => "token",
-        async () => "token",
-        123,
-      );
-      (
-        client as unknown as {
-          api: { baseUrl: string; fetcher: { fetch: typeof fetch } };
-        }
-      ).api = {
-        baseUrl: "http://localhost:8000",
-        fetcher: { fetch },
-      };
-      return client;
-    }
-
     // One row per backend ArtefactType (products/signals/backend/models.py),
     // content shapes mirroring artefact_schemas.py / real API payloads.
     const ROWS = [
@@ -2365,6 +2890,61 @@ describe("PostHogAPIClient", () => {
         task_id: "t1",
         created_by: null,
       },
+      {
+        id: "a15",
+        type: "work_claim",
+        content: { display_name: "Ada" },
+        created_at: "2026-06-01T00:00:14Z",
+      },
+      {
+        id: "a16",
+        type: "work_release",
+        content: { reason: "taken_over" },
+        created_at: "2026-06-01T00:00:15Z",
+      },
+      {
+        id: "a17",
+        type: "ranking_score",
+        content: {
+          scored_at: "2026-06-01T00:00:16Z",
+          manifest_version: "12",
+          served_key: "report_embeddings@2026-05-31",
+          results: {
+            "signal_counts@2026-05-31": {
+              status: "skipped",
+              roles: ["challenger"],
+              skip_reason: "missing report vector",
+              scores: {},
+            },
+            "report_embeddings@2026-05-31": {
+              status: "scored",
+              roles: ["served"],
+              scores: { pr_merged: 0.52, action: 0.78, refund: 0.04 },
+              lifts: { action: 1.3 },
+              metadata: {
+                heads: [
+                  {
+                    head: "action",
+                    readable: true,
+                    refit_classification_threshold: 0.6,
+                  },
+                  {
+                    head: "pr_merged",
+                    readable: true,
+                    refit_classification_threshold: 0.2,
+                  },
+                  {
+                    head: "refund",
+                    readable: false,
+                    refit_classification_threshold: 0,
+                  },
+                ],
+              },
+            },
+          },
+        },
+        created_at: "2026-06-01T00:00:16Z",
+      },
     ];
 
     it("normalizes every backend artefact type without dropping rows", async () => {
@@ -2381,6 +2961,32 @@ describe("PostHogAPIClient", () => {
       expect(results.map((a) => a.id)).toEqual(ROWS.map((r) => r.id));
       expect(results.map((a) => a.type)).toEqual(ROWS.map((r) => r.type));
       expect(results.every((a) => !a.degraded)).toBe(true);
+      expect(results.at(-1)?.content).toEqual({
+        scored_at: "2026-06-01T00:00:16Z",
+        manifest_version: "12",
+        served: {
+          key: "report_embeddings@2026-05-31",
+          roles: ["served"],
+          status: "scored",
+          skip_reason: null,
+          // Stored lifts win, older rows derive lift from a positive base rate,
+          // and a head without one sorts last.
+          heads: [
+            { name: "pr_merged", probability: 0.52, lift: 2.6, readable: true },
+            { name: "action", probability: 0.78, lift: 1.3, readable: true },
+            { name: "refund", probability: 0.04, lift: null, readable: false },
+          ],
+        },
+        challengers: [
+          {
+            key: "signal_counts@2026-05-31",
+            roles: ["challenger"],
+            status: "skipped",
+            skip_reason: "missing report vector",
+            heads: [],
+          },
+        ],
+      });
     });
 
     it("keeps rows whose content does not match the type's shape as degraded previews", async () => {
@@ -2407,6 +3013,13 @@ describe("PostHogAPIClient", () => {
           content: {},
           created_at: "2026-06-01T00:00:02Z",
         },
+        // served model missing from the results
+        {
+          id: "bad4",
+          type: "ranking_score",
+          content: { served_key: "gone@1", results: {} },
+          created_at: "2026-06-01T00:00:03Z",
+        },
       ];
       const fetch = vi.fn().mockResolvedValue({
         ok: true,
@@ -2416,7 +3029,12 @@ describe("PostHogAPIClient", () => {
 
       const { results } = await client.getSignalReportArtefacts("r1");
 
-      expect(results.map((a) => a.id)).toEqual(["bad1", "bad2", "bad3"]);
+      expect(results.map((a) => a.id)).toEqual([
+        "bad1",
+        "bad2",
+        "bad3",
+        "bad4",
+      ]);
       expect(results.every((a) => a.degraded)).toBe(true);
       expect(results[0].type).toBe("commit");
       expect((results[1].content as { content: string }).content).toBe(
@@ -2428,14 +3046,20 @@ describe("PostHogAPIClient", () => {
 
     // A resolve stores its rationale as a `dismissal` artefact, so resolve-only
     // reasons must normalize as dismissals rather than degrade to a raw preview.
-    it.each([["fixed_outside_posthog"], ["pr_merged"]])(
+    it.each([["fixed_outside_posthog"], ["pr_merged"], ["no_action_needed"]])(
       "keeps a resolve reason %s as a dismissal row",
       async (reason) => {
         const rows = [
           {
             id: "d1",
             type: "dismissal",
-            content: { reason, note: "", user_id: 1, user_uuid: null },
+            content: {
+              state: "resolved",
+              reason,
+              note: "",
+              user_id: 1,
+              user_uuid: null,
+            },
             created_at: "2026-06-01T00:00:00Z",
           },
         ];
@@ -2451,6 +3075,9 @@ describe("PostHogAPIClient", () => {
         expect(results[0].type).toBe("dismissal");
         expect(results[0].degraded).toBeFalsy();
         expect((results[0].content as { reason: string }).reason).toBe(reason);
+        expect((results[0].content as { state: string }).state).toBe(
+          "resolved",
+        );
       },
     );
 
@@ -2503,16 +3130,21 @@ describe("PostHogAPIClient", () => {
 
     it.each([
       {
-        name: "PUTs the full-replacement content and returns the parsed artefact",
+        name: "adds only the target and keeps the full list for older servers",
+        edit: { action: "add" as const, targets: [{ user_uuid: "uuid-1" }] },
         input: [{ github_login: "octocat" }, { user_uuid: "uuid-1" }],
         responseContent: [OCTOCAT_REVIEWER],
       },
       {
-        name: "sends an empty content array when clearing reviewers",
+        name: "removes only the target with an empty legacy fallback",
+        edit: {
+          action: "remove" as const,
+          targets: [{ github_login: "octocat" }],
+        },
         input: [],
         responseContent: [],
       },
-    ])("$name", async ({ input, responseContent }) => {
+    ])("$name", async ({ input, responseContent, edit }) => {
       const fetch = vi.fn().mockResolvedValue({
         ok: true,
         json: async () => ({
@@ -2528,6 +3160,7 @@ describe("PostHogAPIClient", () => {
         "report-1",
         "art-1",
         input,
+        edit,
       );
 
       expect(result.type).toBe("suggested_reviewers");
@@ -2536,7 +3169,7 @@ describe("PostHogAPIClient", () => {
         expect.objectContaining({
           method: "put",
           path: ARTEFACT_PATH,
-          overrides: { body: JSON.stringify({ content: input }) },
+          overrides: { body: JSON.stringify({ content: input, ...edit }) },
         }),
       );
     });
@@ -2550,7 +3183,10 @@ describe("PostHogAPIClient", () => {
       const client = makeClient(fetch);
 
       await expect(
-        client.updateSignalReportArtefact("report-1", "art-1", []),
+        client.updateSignalReportArtefact("report-1", "art-1", [], {
+          action: "remove",
+          targets: [{ github_login: "octocat" }],
+        }),
       ).rejects.toThrow("Only suggested_reviewers");
     });
 
@@ -2567,7 +3203,10 @@ describe("PostHogAPIClient", () => {
       const client = makeClient(fetch);
 
       await expect(
-        client.updateSignalReportArtefact("report-1", "art-1", []),
+        client.updateSignalReportArtefact("report-1", "art-1", [], {
+          action: "remove",
+          targets: [{ github_login: "octocat" }],
+        }),
       ).rejects.toThrow("Unexpected response");
     });
 
@@ -2584,13 +3223,18 @@ describe("PostHogAPIClient", () => {
       });
       const client = makeClient(fetch);
 
-      await client.setSignalReportReviewers("report-1", content);
+      await client.setSignalReportReviewers("report-1", content, {
+        action: "add",
+        targets: content,
+      });
 
       expect(fetch).toHaveBeenCalledWith(
         expect.objectContaining({
           method: "put",
           path: "/api/projects/123/signals/reports/report-1/reviewers/",
-          overrides: { body: JSON.stringify({ content }) },
+          overrides: {
+            body: JSON.stringify({ content, action: "add", targets: content }),
+          },
         }),
       );
     });
@@ -2731,19 +3375,15 @@ describe("PostHogAPIClient", () => {
       }));
     }
 
-    function page(
-      entries: unknown[],
-      hasMore: boolean,
-      matchingCount?: number,
-    ) {
-      const headers = new Headers({ "X-Has-More": String(hasMore) });
-      if (matchingCount !== undefined) {
-        headers.set("X-Matching-Count", String(matchingCount));
-      }
+    function page(entries: unknown[], offset: number, count: number) {
       return {
         ok: true,
-        json: async () => entries,
-        headers,
+        text: async () =>
+          entries.map((entry) => JSON.stringify(entry)).join("\n"),
+        headers: new Headers({
+          "X-Log-Offset": String(offset),
+          "X-Log-Count": String(count),
+        }),
       };
     }
 
@@ -2768,7 +3408,7 @@ describe("PostHogAPIClient", () => {
         expectedLimit: "100",
       },
     ])("$name", async ({ options, expectedLimit }) => {
-      const fetch = vi.fn().mockResolvedValue(page(makeEntries(3, "a"), false));
+      const fetch = vi.fn().mockResolvedValue(page(makeEntries(3, "a"), 0, 3));
       const client = makeClient(fetch);
 
       const result = (
@@ -2777,17 +3417,21 @@ describe("PostHogAPIClient", () => {
 
       expect(result).toHaveLength(3);
       expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch.mock.calls[0][0].path).toBe(
+        "/api/projects/123/tasks/task-1/runs/run-1/log_entries/",
+      );
       expect(requestedParams(fetch.mock.calls[0][0])).toEqual({
         limit: expectedLimit,
+        start: "0",
       });
     });
 
-    it("paginates until X-Has-More is false, advancing offset by entries actually returned", async () => {
+    it("paginates until the matching count is read, advancing start by entries actually returned", async () => {
       const fetch = vi
         .fn()
-        .mockResolvedValueOnce(page(makeEntries(120, "a"), true))
-        .mockResolvedValueOnce(page(makeEntries(80, "b"), true))
-        .mockResolvedValueOnce(page(makeEntries(10, "c"), false));
+        .mockResolvedValueOnce(page(makeEntries(120, "a"), 0, 210))
+        .mockResolvedValueOnce(page(makeEntries(80, "b"), 120, 210))
+        .mockResolvedValueOnce(page(makeEntries(10, "c"), 200, 210));
       const client = makeClient(fetch);
 
       const result = (
@@ -2800,19 +3444,19 @@ describe("PostHogAPIClient", () => {
       expect(fetch).toHaveBeenCalledTimes(3);
       expect(requestedParams(fetch.mock.calls[1][0])).toEqual({
         limit: "5000",
-        offset: "120",
+        start: "120",
       });
       expect(requestedParams(fetch.mock.calls[2][0])).toEqual({
         limit: "5000",
-        offset: "200",
+        start: "200",
       });
     });
 
     it("stops at the requested total limit even when more pages remain", async () => {
       const fetch = vi
         .fn()
-        .mockResolvedValueOnce(page(makeEntries(5000, "a"), true))
-        .mockResolvedValueOnce(page(makeEntries(1000, "b"), true));
+        .mockResolvedValueOnce(page(makeEntries(5000, "a"), 0, 6000))
+        .mockResolvedValueOnce(page(makeEntries(1000, "b"), 5000, 7000));
       const client = makeClient(fetch);
 
       const result = (
@@ -2825,15 +3469,15 @@ describe("PostHogAPIClient", () => {
       expect(fetch).toHaveBeenCalledTimes(2);
       expect(requestedParams(fetch.mock.calls[1][0])).toEqual({
         limit: "1000",
-        offset: "5000",
+        start: "5000",
       });
     });
 
     it("forwards the after cursor on every page", async () => {
       const fetch = vi
         .fn()
-        .mockResolvedValueOnce(page(makeEntries(10, "a"), true))
-        .mockResolvedValueOnce(page(makeEntries(5, "b"), false));
+        .mockResolvedValueOnce(page(makeEntries(10, "a"), 0, 15))
+        .mockResolvedValueOnce(page(makeEntries(5, "b"), 10, 15));
       const client = makeClient(fetch);
 
       await client.getTaskRunSessionLogsResult("task-1", "run-1", {
@@ -2843,11 +3487,12 @@ describe("PostHogAPIClient", () => {
 
       expect(requestedParams(fetch.mock.calls[0][0])).toEqual({
         limit: "5000",
+        start: "0",
         after: "2026-07-01T00:00:00Z",
       });
       expect(requestedParams(fetch.mock.calls[1][0])).toEqual({
         limit: "5000",
-        offset: "10",
+        start: "10",
         after: "2026-07-01T00:00:00Z",
       });
     });
@@ -2855,9 +3500,9 @@ describe("PostHogAPIClient", () => {
     it("fetches the newest entries when the log exceeds the requested cap", async () => {
       const fetch = vi
         .fn()
-        .mockResolvedValueOnce(page(makeEntries(5000, "head"), true, 9000))
-        .mockResolvedValueOnce(page(makeEntries(5000, "tail-a"), true, 9000))
-        .mockResolvedValueOnce(page(makeEntries(1000, "tail-b"), false, 9000));
+        .mockResolvedValueOnce(page(makeEntries(5000, "head"), 0, 9000))
+        .mockResolvedValueOnce(page(makeEntries(5000, "tail-a"), 3000, 9000))
+        .mockResolvedValueOnce(page(makeEntries(1000, "tail-b"), 8000, 9000));
       const client = makeClient(fetch);
 
       const result = await client.getTaskRunSessionLogsResult(
@@ -2876,18 +3521,18 @@ describe("PostHogAPIClient", () => {
       expect(fetch).toHaveBeenCalledTimes(3);
       expect(requestedParams(fetch.mock.calls[1][0])).toEqual({
         limit: "5000",
-        offset: "3000",
+        start: "3000",
       });
       expect(requestedParams(fetch.mock.calls[2][0])).toEqual({
         limit: "1000",
-        offset: "8000",
+        start: "8000",
       });
     });
 
     it("does not refetch when the matching count equals the cap", async () => {
       const fetch = vi
         .fn()
-        .mockResolvedValue(page(makeEntries(5000, "a"), false, 5000));
+        .mockResolvedValue(page(makeEntries(5000, "a"), 0, 5000));
       const client = makeClient(fetch);
 
       const result = await client.getTaskRunSessionLogsResult(
@@ -2904,9 +3549,9 @@ describe("PostHogAPIClient", () => {
     it("retries a rejected page fetch once and keeps paginating", async () => {
       const fetch = vi
         .fn()
-        .mockResolvedValueOnce(page(makeEntries(50, "a"), true))
+        .mockResolvedValueOnce(page(makeEntries(50, "a"), 0, 60))
         .mockRejectedValueOnce(new Error("socket hang up"))
-        .mockResolvedValueOnce(page(makeEntries(10, "b"), false));
+        .mockResolvedValueOnce(page(makeEntries(10, "b"), 50, 60));
       const client = makeClient(fetch);
 
       const result = await client.getTaskRunSessionLogsResult(
@@ -2924,11 +3569,10 @@ describe("PostHogAPIClient", () => {
       ).toBeInstanceOf(AbortSignal);
     });
 
-    it("reports a null matching count when the header is absent", async () => {
+    it("treats a page without a matching count as the final page", async () => {
       const fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => makeEntries(10, "a"),
-        headers: new Headers({ "X-Has-More": "true" }),
+        ...page(makeEntries(10, "a"), 0, 0),
+        headers: new Headers({ "X-Log-Offset": "0" }),
       });
       const client = makeClient(fetch);
 
@@ -2936,8 +3580,23 @@ describe("PostHogAPIClient", () => {
         limit: 10,
       });
 
-      expect(result.matchingCount).toBeNull();
-      expect(result.hasMore).toBe(true);
+      expect(result).toEqual({
+        entries: makeEntries(10, "a"),
+        hasMore: false,
+        matchingCount: null,
+      });
+    });
+
+    it("rejects a page that has no offset", async () => {
+      const fetch = vi.fn().mockResolvedValue({
+        ...page(makeEntries(10, "a"), 0, 10),
+        headers: new Headers(),
+      });
+      const client = makeClient(fetch);
+
+      await expect(
+        client.getTaskRunSessionLogsPage("task-1", "run-1", { limit: 1 }),
+      ).rejects.toThrow();
     });
 
     it("does not retry a definite client error", async () => {
@@ -2957,7 +3616,7 @@ describe("PostHogAPIClient", () => {
     it("gives up after a second rejection on the same page", async () => {
       const fetch = vi
         .fn()
-        .mockResolvedValueOnce(page(makeEntries(50, "a"), true))
+        .mockResolvedValueOnce(page(makeEntries(50, "a"), 0, 100))
         .mockRejectedValue(new Error("socket hang up"));
       const client = makeClient(fetch);
 
@@ -2977,12 +3636,12 @@ describe("PostHogAPIClient", () => {
         .fn()
         .mockResolvedValueOnce({
           ok: true,
-          json: async () => {
+          text: async () => {
             throw new Error("terminated");
           },
-          headers: new Headers({ "X-Has-More": "true" }),
+          headers: new Headers(),
         })
-        .mockResolvedValueOnce(page(makeEntries(10, "a"), false));
+        .mockResolvedValueOnce(page(makeEntries(10, "a"), 0, 10));
       const client = makeClient(fetch);
 
       const result = await client.getTaskRunSessionLogsResult(
@@ -3004,13 +3663,13 @@ describe("PostHogAPIClient", () => {
           .mockImplementation((call: { overrides: { signal: AbortSignal } }) =>
             Promise.resolve({
               ok: true,
-              json: () =>
+              text: () =>
                 new Promise((_resolve, reject) => {
                   call.overrides.signal.addEventListener("abort", () =>
                     reject(call.overrides.signal.reason),
                   );
                 }),
-              headers: new Headers({ "X-Has-More": "false" }),
+              headers: new Headers(),
             }),
           );
         const client = makeClient(fetch);
@@ -3031,53 +3690,51 @@ describe("PostHogAPIClient", () => {
       }
     });
 
-    it("marks entries collected before a failed page as incomplete", async () => {
-      const fetch = vi
-        .fn()
-        .mockResolvedValueOnce(page(makeEntries(50, "a"), true))
-        .mockResolvedValueOnce({
+    it.each([
+      {
+        name: "a server error",
+        response: {
           ok: false,
           status: 500,
           statusText: "Internal Server Error",
           headers: new Headers(),
+        },
+      },
+      {
+        name: "a page that does not start where it was asked to",
+        response: page(makeEntries(100, "a"), 0, 100),
+      },
+      {
+        name: "a page with a line that is not JSON",
+        response: { ...page([], 50, 100), text: async () => '{"type":' },
+      },
+    ])(
+      "marks entries collected before $name as incomplete",
+      async ({ response }) => {
+        const fetch = vi
+          .fn()
+          .mockResolvedValueOnce(page(makeEntries(50, "a"), 0, 100))
+          .mockResolvedValueOnce(response);
+        const client = makeClient(fetch);
+
+        const result = await client.getTaskRunSessionLogsResult(
+          "task-1",
+          "run-1",
+          { limit: 100000 },
+        );
+
+        expect(result).toEqual({
+          entries: expect.any(Array),
+          complete: false,
+          truncatedHeadCount: 0,
         });
-      const client = makeClient(fetch);
-
-      const result = await client.getTaskRunSessionLogsResult(
-        "task-1",
-        "run-1",
-        { limit: 100000 },
-      );
-
-      expect(result).toEqual({
-        entries: expect.any(Array),
-        complete: false,
-        truncatedHeadCount: 0,
-      });
-      expect(result.entries).toHaveLength(50);
-      expect(fetch).toHaveBeenCalledTimes(2);
-    });
-
-    it("treats a missing X-Has-More header as the final page", async () => {
-      const fetch = vi.fn().mockResolvedValue({
-        ok: true,
-        json: async () => makeEntries(10, "a"),
-        headers: new Headers(),
-      });
-      const client = makeClient(fetch);
-
-      const result = (
-        await client.getTaskRunSessionLogsResult("task-1", "run-1", {
-          limit: 100000,
-        })
-      ).entries;
-
-      expect(result).toHaveLength(10);
-      expect(fetch).toHaveBeenCalledTimes(1);
-    });
+        expect(result.entries).toHaveLength(50);
+        expect(fetch).toHaveBeenCalledTimes(2);
+      },
+    );
 
     it("stops on an empty page even if the server claims more", async () => {
-      const fetch = vi.fn().mockResolvedValue(page([], true));
+      const fetch = vi.fn().mockResolvedValue(page([], 0, 5));
       const client = makeClient(fetch);
 
       const result = (
@@ -3155,5 +3812,83 @@ describe("PostHogAPIClient", () => {
         "Failed request: [500]",
       );
     });
+  });
+});
+
+describe("manual scout run refusals", () => {
+  it.each([403, 409, 429])(
+    "preserves HTTP status %s from the production fetcher",
+    async (status) => {
+      const fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ detail: "Run request refused." }), {
+          status,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      const client = new PostHogAPIClient(
+        "https://example.com",
+        async () => "test-token",
+        async () => "test-token",
+        42,
+        { fetch },
+      );
+      const error = await client
+        .runScoutNow(42, "config-1")
+        .catch((value: unknown) => value);
+      expect(error).toBeInstanceOf(ScoutRequestError);
+      expect(error).toMatchObject({ status });
+    },
+  );
+});
+
+describe("report read sync", () => {
+  it("batches simultaneous report reads and resolves duplicate callers", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(
+        new Response(
+          JSON.stringify({ states: { first: true, second: false } }),
+          { headers: { "Content-Type": "application/json" } },
+        ),
+      );
+    const client = new PostHogAPIClient(
+      "https://example.com",
+      async () => "test-token",
+      async () => "test-token",
+      1,
+      { fetch },
+    );
+    expect(
+      await Promise.all([
+        client.getReportReadState("first"),
+        client.getReportReadState("second"),
+        client.getReportReadState("first"),
+      ]),
+    ).toEqual([true, false, true]);
+    expect(fetch).toHaveBeenCalledOnce();
+    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({
+      report_ids: ["first", "second"],
+    });
+  });
+
+  it("rejects every waiting caller when read sync fails", async () => {
+    const fetch = vi
+      .fn()
+      .mockResolvedValue(new Response("Unavailable", { status: 503 }));
+    const client = new PostHogAPIClient(
+      "https://example.com",
+      async () => "test-token",
+      async () => "test-token",
+      1,
+      { fetch },
+    );
+    const outcomes = await Promise.allSettled([
+      client.getReportReadState("first"),
+      client.getReportReadState("second"),
+    ]);
+    expect(outcomes.map((outcome) => outcome.status)).toEqual([
+      "rejected",
+      "rejected",
+    ]);
   });
 });

@@ -4,6 +4,8 @@ from posthog.test.base import BaseTest
 
 from django.utils import timezone
 
+from parameterized import parameterized
+
 from posthog.models.comment import Comment
 from posthog.models.integration import Integration
 from posthog.models.team import Team
@@ -127,6 +129,16 @@ class TestEmailThreadAccountLinks(BaseTest):
         self.thread.message_count = 2
         self.thread.preview = "Reply update"
         self.thread.save(update_fields=["last_message_at", "message_count", "preview", "updated_at"])
+        EmailThreadParticipant.objects.for_team(self.team.id).create(
+            team=self.team,
+            thread=self.thread,
+            email="teammate@example.com",
+            display_name="Teammate",
+            kind=EmailThreadParticipantKind.INTERNAL,
+        )
+        self.message.cc_recipients = [{"name": "Teammate", "email": "Teammate@example.com"}]
+        self.message.save(update_fields=["cc_recipients"])
+        EmailThreadParticipant.objects.for_team(self.team.id).filter(email="csm@example.com").delete()
 
         summaries, count = list_account_email_threads(self.team.id, "account-1")
         message_page = list_account_email_thread_messages(self.team.id, "account-1", str(self.thread.id))
@@ -138,6 +150,10 @@ class TestEmailThreadAccountLinks(BaseTest):
         assert summaries[0].last_message.sender.email == "csm@example.com"
         assert summaries[0].last_message.sent_at == reply_sent_at
         assert summaries[0].last_message.direction == "outbound"
+        assert [(sender.email, sender.display_name, sender.kind) for sender in summaries[0].senders] == [
+            ("csm@example.com", "CSM", "internal"),
+            ("customer@example.com", "Customer", "customer"),
+        ]
         assert message_page is not None
         messages, message_count = message_page
         assert message_count == 2
@@ -162,6 +178,94 @@ class TestEmailThreadAccountLinks(BaseTest):
         assert remaining.account_external_id == "renamed-group-2"
         assert remaining.match_source == "organization_member"
         assert list_account_email_thread_messages(self.team.id, "account-1", str(self.thread.id)) is None
+
+    @parameterized.expand(
+        [
+            ("known_email", ["customer@example.com"], [], True),
+            ("email_domain", [], ["example.com"], True),
+            ("either_field", ["customer@other.example.com"], ["example.com"], True),
+            ("different_domain", [], ["other.example.com"], False),
+            ("internal_participant", ["csm@example.com"], [], False),
+            ("empty_fields", [], [], False),
+        ]
+    )
+    def test_filters_matching_threads_by_customer_email_properties(
+        self, _name: str, emails: list[str], domains: list[str], expected_match: bool
+    ) -> None:
+        other_team = Team.objects.create(organization=self.organization)
+        other_thread = EmailThread.objects.for_team(other_team.id).create(
+            team=other_team,
+            canonical_thread_key="<other-team-thread@example.com>",
+            subject="Other team",
+        )
+        EmailThreadParticipant.objects.for_team(other_team.id).create(
+            team=other_team,
+            thread=other_thread,
+            email="customer@example.com",
+            kind=EmailThreadParticipantKind.CUSTOMER,
+        )
+
+        threads = list_email_threads_for_account_matching(
+            self.team.id, participant_emails=emails, participant_domains=domains
+        )
+
+        assert [thread.id for thread in threads] == ([str(self.thread.id)] if expected_match else [])
+        assert (
+            list_email_threads_for_account_matching(
+                self.team.id,
+                participant_emails=emails,
+                participant_domains=domains,
+                after_id=str(self.thread.id),
+            )
+            == []
+        )
+
+    @parameterized.expand([("known_email",), ("email_domain",)])
+    def test_property_replacement_preserves_identity_links(self, property_source: str) -> None:
+        replace_email_thread_account_links(
+            self.team.id,
+            str(self.thread.id),
+            [
+                EmailThreadAccountLinkInput(account_id=account_id, account_external_id=account_id, match_source=source)
+                for account_id, source in (
+                    ("removed-property-account", property_source),
+                    ("group-account", "person_group"),
+                    ("member-account", "organization_member"),
+                )
+            ],
+        )
+
+        replace_email_thread_account_links(
+            self.team.id,
+            str(self.thread.id),
+            [
+                EmailThreadAccountLinkInput(
+                    account_id=account_id, account_external_id=account_id, match_source=property_source
+                )
+                for account_id in ("new-property-account", "group-account")
+            ],
+            match_sources=["known_email", "email_domain"],
+        )
+
+        assert set(
+            EmailThreadAccountLink.objects.for_team(self.team.id)
+            .filter(thread=self.thread)
+            .values_list("account_id", "match_source")
+        ) == {
+            ("new-property-account", property_source),
+            ("group-account", "person_group"),
+            ("member-account", "organization_member"),
+        }
+
+        replace_email_thread_account_links(
+            self.team.id, str(self.thread.id), [], match_sources=["known_email", "email_domain"]
+        )
+
+        assert set(
+            EmailThreadAccountLink.objects.for_team(self.team.id)
+            .filter(thread=self.thread)
+            .values_list("account_id", "match_source")
+        ) == {("group-account", "person_group"), ("member-account", "organization_member")}
 
     def test_resolves_one_gmail_owner_across_integrations(self) -> None:
         first_integration = Integration.objects.create(

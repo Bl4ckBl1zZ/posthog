@@ -4,6 +4,7 @@ import asyncio
 import datetime as dt
 import dataclasses
 import collections.abc
+from string import Template
 from zoneinfo import ZoneInfo
 
 from django.conf import settings
@@ -13,7 +14,6 @@ from structlog.contextvars import bind_contextvars
 from temporalio import activity, exceptions, workflow
 from temporalio.common import RetryPolicy
 
-from posthog.cdp.internal_events import InternalEventEvent, create_internal_event, internal_event_to_dict
 from posthog.kafka_client.routing import async_producer_scope
 from posthog.kafka_client.topics import KAFKA_APP_METRICS2, KAFKA_CDP_INTERNAL_EVENTS
 from posthog.models.team.team import Team
@@ -24,7 +24,11 @@ from posthog.tasks.email import get_members_to_notify_for_pipeline_error, send_b
 from posthog.temporal.common.clickhouse import ClickHouseClient
 from posthog.temporal.common.client import connect
 from posthog.temporal.common.logger import get_logger, get_write_only_logger
+from posthog.usage_ingestion.client import UsageRecord, areport_usage
 
+from products.batch_exports.backend.billing import is_billable_run
+from products.batch_exports.backend.events_table import exports_feature_flag_called_events
+from products.batch_exports.backend.facade.enums import BatchExportRunStatus
 from products.batch_exports.backend.models.batch_export import BatchExport, BatchExportRun
 from products.batch_exports.backend.service import (
     BackfillDetails,
@@ -34,7 +38,7 @@ from products.batch_exports.backend.service import (
     apause_batch_export,
     cancel_running_batch_export_backfill,
     create_batch_export_run,
-    running_backfills_for_batch_export,
+    get_backfills_for_batch_export,
     update_batch_export_run,
 )
 from products.batch_exports.backend.temporal.metrics import get_export_finished_metric, get_export_started_metric
@@ -45,8 +49,11 @@ from products.batch_exports.backend.temporal.sql.events import (
     SELECT_FROM_EVENTS_VIEW,
     SELECT_FROM_EVENTS_VIEW_BACKFILL,
     SELECT_FROM_EVENTS_VIEW_RECENT,
-    SELECT_FROM_EVENTS_VIEW_UNBOUNDED,
+    build_select_list,
+    native_events_export_query,
+    native_recent_events_export_query,
 )
+from products.cdp.backend.internal_events import InternalEventEvent, create_internal_event, internal_event_to_dict
 from products.notifications.backend.facade.api import (
     NotificationData,
     NotificationType,
@@ -70,14 +77,14 @@ AsyncRecordsGenerator = collections.abc.AsyncGenerator[pa.RecordBatch]
 KafkaPayload = dict[str, typing.Any]
 
 
-def _notify_run_failure(batch_export_run_id: str | UUIDT) -> None:
+def _notify_run_failure(batch_export_run_id: str | UUIDT, team_id: int) -> None:
     """Fan out failure notifications across every channel for a failed run.
 
     Both channels swallow their own exceptions, so this helper itself never raises.
     """
     email_sent = False
     try:
-        send_batch_export_run_failure(batch_export_run_id)
+        send_batch_export_run_failure(batch_export_run_id, team_id)
         email_sent = True
     except Exception:
         LOGGER.exception(
@@ -143,6 +150,13 @@ def _dispatch_batch_export_failure_realtime(batch_export_run_id: str | UUIDT) ->
         )
 
 
+def with_inserted_at_field(fields: list[BatchExportField]) -> list[BatchExportField]:
+    """The fields, with an `_inserted_at` field added unless one already has that alias."""
+    if any(field["alias"] == "_inserted_at" for field in fields):
+        return fields
+    return [*fields, BatchExportField(expression="_inserted_at", alias="_inserted_at")]
+
+
 def default_fields() -> list[BatchExportField]:
     """Return list of default batch export Fields."""
     return [
@@ -160,6 +174,7 @@ def default_fields() -> list[BatchExportField]:
             alias="set_once",
         ),
         BatchExportField(expression="person_properties", alias="person_properties"),
+        BatchExportField(expression="person_id", alias="person_id"),
     ]
 
 
@@ -178,6 +193,7 @@ def events_model_default_fields() -> list[BatchExportField]:
         BatchExportField(expression="properties", alias="properties"),
         BatchExportField(expression="distinct_id", alias="distinct_id"),
         BatchExportField(expression="person_properties", alias="person_properties"),
+        BatchExportField(expression="person_id", alias="person_id"),
     ]
 
 
@@ -195,6 +211,92 @@ class TaskNotDoneError(Exception):
         super().__init__(f"Expected task '{task}' to be done by now")
 
 
+def select_events_query_template(
+    *,
+    team_id: int,
+    interval_start: str | None,
+    interval_end: str,
+    is_backfill: bool = False,
+    backfill_details: BackfillDetails | None = None,
+) -> Template:
+    start_at = dt.datetime.fromisoformat(interval_start) if interval_start is not None else None
+    end_at = dt.datetime.fromisoformat(interval_end)
+
+    # TODO: this can be simplified once all backfill inputs are migrated
+    is_backfill = (backfill_details is not None) or is_backfill
+    is_5_min_batch_export = start_at is not None and (end_at - start_at) == dt.timedelta(seconds=300)
+
+    # for 5 min batch exports we query the events_recent table, which is known to have zero replication lag, but
+    # may not be able to handle the load from all batch exports
+    if is_5_min_batch_export and not is_backfill:
+        return SELECT_FROM_EVENTS_VIEW_RECENT
+    # for other batch exports that should use `events_recent` we use the `distributed_events_recent` table
+    # which is a distributed table that sits in front of the `events_recent` table
+    if use_distributed_events_recent_table(
+        is_backfill=is_backfill, backfill_details=backfill_details, data_interval_start=start_at
+    ):
+        return SELECT_FROM_DISTRIBUTED_EVENTS_RECENT
+    if is_backfill:
+        return SELECT_FROM_EVENTS_VIEW_BACKFILL
+    return SELECT_FROM_EVENTS_VIEW
+
+
+def reads_recent_events_table(
+    *,
+    team_id: int,
+    interval_start: str | None,
+    interval_end: str,
+    use_new_events_schema: bool,
+    is_backfill: bool = False,
+    backfill_details: BackfillDetails | None = None,
+) -> bool:
+    """Whether `iter_records` reads a recent events table, which the batch exports cluster stores."""
+    if use_new_events_schema:
+        start_at = dt.datetime.fromisoformat(interval_start) if interval_start is not None else None
+        return use_distributed_events_recent_table(
+            is_backfill=(backfill_details is not None) or is_backfill,
+            backfill_details=backfill_details,
+            data_interval_start=start_at,
+        )
+    template = select_events_query_template(
+        team_id=team_id,
+        interval_start=interval_start,
+        interval_end=interval_end,
+        is_backfill=is_backfill,
+        backfill_details=backfill_details,
+    )
+    return template in (SELECT_FROM_EVENTS_VIEW_RECENT, SELECT_FROM_DISTRIBUTED_EVENTS_RECENT)
+
+
+def _build_new_events_records_query(
+    *,
+    team_id: int,
+    interval_start: str | None,
+    fields: list[BatchExportField],
+    filters_str: str,
+    is_backfill: bool,
+    backfill_details: BackfillDetails | None,
+    reads_typed_columns: bool,
+) -> str:
+    """The `iter_records` query on the new events tables, which `events_json_recent` serves for the ranges it holds."""
+    start_at = dt.datetime.fromisoformat(interval_start) if interval_start is not None else None
+    # TODO: this can be simplified once all backfill inputs are migrated
+    is_backfill = (backfill_details is not None) or is_backfill
+    order = "ORDER BY _inserted_at, event"
+
+    if use_distributed_events_recent_table(
+        is_backfill=is_backfill, backfill_details=backfill_details, data_interval_start=start_at
+    ):
+        return native_recent_events_export_query(
+            fields,
+            filters_str,
+            includes_feature_flag_called=exports_feature_flag_called_events(team_id),
+            reads_typed_columns=reads_typed_columns,
+            order=order,
+        )
+    return native_events_export_query(fields, filters_str, order=order)
+
+
 def iter_records(
     client: ClickHouseClient,
     team_id: int,
@@ -207,6 +309,9 @@ def iter_records(
     extra_query_parameters: dict[str, typing.Any] | None = None,
     is_backfill: bool = False,
     backfill_details: BackfillDetails | None = None,
+    *,
+    use_new_events_schema: bool,
+    reads_typed_columns: bool = False,
 ) -> RecordsGenerator:
     """Iterate over Arrow batch records for a batch export.
 
@@ -222,6 +327,8 @@ def iter_records(
         fields: The fields that will be queried from ClickHouse. Will call default_fields if not set.
         extra_query_parameters: A dictionary of additional query parameters to pass to the query execution.
             Useful if fields contains any fields with placeholders.
+        reads_typed_columns: Whether the fields or filters read the typed JSON columns of the new events schema.
+            On `events_json_recent`, such a query reads through `typed_events_json_recent`.
 
     Returns:
         A generator that yields tuples of batch records as Python dictionaries and their schema.
@@ -243,15 +350,7 @@ def iter_records(
     else:
         events_to_include_array = []
 
-    if fields is None:
-        query_fields = ",".join(f"{field['expression']} AS {field['alias']}" for field in default_fields())
-    else:
-        if "_inserted_at" not in [field["alias"] for field in fields]:
-            control_fields = [BatchExportField(expression="_inserted_at", alias="_inserted_at")]
-        else:
-            control_fields = []
-
-        query_fields = ",".join(f"{field['expression']} AS {field['alias']}" for field in fields + control_fields)
+    select_fields = default_fields() if fields is None else with_inserted_at_field(fields)
 
     base_query_parameters = {
         "team_id": team_id,
@@ -261,42 +360,36 @@ def iter_records(
         "include_events": events_to_include_array,
     }
 
-    start_at = dt.datetime.fromisoformat(interval_start) if interval_start is not None else None
-    end_at = dt.datetime.fromisoformat(interval_end)
-
-    # TODO: this can be simplified once all backfill inputs are migrated
-    is_backfill = (backfill_details is not None) or is_backfill
-
-    if start_at:
-        is_5_min_batch_export = (end_at - start_at) == dt.timedelta(seconds=300)
+    if use_new_events_schema:
+        query_str = _build_new_events_records_query(
+            team_id=team_id,
+            interval_start=interval_start,
+            fields=select_fields,
+            filters_str=filters_str or "",
+            is_backfill=is_backfill,
+            backfill_details=backfill_details,
+            reads_typed_columns=reads_typed_columns,
+        )
     else:
-        is_5_min_batch_export = False
+        query = select_events_query_template(
+            team_id=team_id,
+            interval_start=interval_start,
+            interval_end=interval_end,
+            is_backfill=is_backfill,
+            backfill_details=backfill_details,
+        )
 
-    # for 5 min batch exports we query the events_recent table, which is known to have zero replication lag, but
-    # may not be able to handle the load from all batch exports
-    if is_5_min_batch_export and not is_backfill:
-        query = SELECT_FROM_EVENTS_VIEW_RECENT
-    # for other batch exports that should use `events_recent` we use the `distributed_events_recent` table
-    # which is a distributed table that sits in front of the `events_recent` table
-    elif use_distributed_events_recent_table(
-        is_backfill=is_backfill, backfill_details=backfill_details, data_interval_start=start_at
-    ):
-        query = SELECT_FROM_DISTRIBUTED_EVENTS_RECENT
-    elif str(team_id) in settings.UNCONSTRAINED_TIMESTAMP_TEAM_IDS:
-        query = SELECT_FROM_EVENTS_VIEW_UNBOUNDED
-    elif is_backfill:
-        query = SELECT_FROM_EVENTS_VIEW_BACKFILL
-    else:
-        query = SELECT_FROM_EVENTS_VIEW
-        lookback_days = settings.OVERRIDE_TIMESTAMP_TEAM_IDS.get(team_id, settings.DEFAULT_TIMESTAMP_LOOKBACK_DAYS)
-        base_query_parameters["lookback_days"] = lookback_days
+        if query is SELECT_FROM_EVENTS_VIEW:
+            base_query_parameters["lookback_days"] = settings.OVERRIDE_TIMESTAMP_TEAM_IDS.get(
+                team_id, settings.DEFAULT_TIMESTAMP_LOOKBACK_DAYS
+            )
 
-    if filters_str:
-        filters_str = f"AND {filters_str}"
-
-    query_str = query.safe_substitute(
-        fields=query_fields, filters=filters_str or "", order="ORDER BY _inserted_at, event"
-    )
+        query_fields = build_select_list(select_fields)
+        if filters_str:
+            filters_str = f"AND {filters_str}"
+        query_str = query.safe_substitute(
+            fields=query_fields, filters=filters_str or "", order="ORDER BY _inserted_at, event"
+        )
 
     if extra_query_parameters is not None:
         query_parameters = base_query_parameters | extra_query_parameters
@@ -615,6 +708,29 @@ async def finish_batch_export_run(inputs: FinishBatchExportRunInputs) -> None:
         **update_params,
     )
 
+    # The run is already written, so nothing here must fail the activity
+    try:
+        if (
+            batch_export_run.status == BatchExportRun.Status.COMPLETED
+            and batch_export_run.records_completed
+            and is_billable_run(batch_export_run)
+        ):
+            await areport_usage(
+                [
+                    UsageRecord(
+                        record_id=str(batch_export_run.id),
+                        producer_id="batch-exports",
+                        team_id=inputs.team_id,
+                        usage_key="batch_export_rows",
+                        unit="rows",
+                        quantity=batch_export_run.records_completed,
+                    )
+                ],
+                site="batch_exports",
+            )
+    except Exception:
+        LOGGER.exception("batch_export_run.usage_collection_failed", batch_export_run_id=inputs.id)
+
     if batch_export_run.status == BatchExportRun.Status.FAILED_RETRYABLE:
         # We should never get here as we do not have a retry limit.
         # So, users should never be asked to retry for things we can retry ourselves.
@@ -627,7 +743,7 @@ async def finish_batch_export_run(inputs: FinishBatchExportRunInputs) -> None:
         )
 
     elif batch_export_run.status == BatchExportRun.Status.FAILED:
-        await database_sync_to_async(_notify_run_failure)(inputs.id)
+        await database_sync_to_async(_notify_run_failure)(inputs.id, inputs.team_id)
 
         external_logger.error(
             "Batch export for range %s - %s failed with a non-recoverable error: %s",
@@ -732,13 +848,13 @@ async def try_cancel_running_backfills(batch_export_id: str) -> int | None:
 
 
 def make_internal_events_payload(
-    status: BatchExportRun.Status | str,
+    status: BatchExportRunStatus | str,
     team_id: int,
     batch_export_id: str,
     batch_export_run_id: str,
     batch_export_name: str,
     data_interval_start: dt.datetime | None,
-    data_interval_end: dt.datetime,
+    data_interval_end: dt.datetime | None,
     destination_type: str,
     rows_exported: int,
     error: str | None,
@@ -755,7 +871,7 @@ def make_internal_events_payload(
         "batch_export_run_id": batch_export_run_id,
         "batch_export_name": batch_export_name,
         "data_interval_start": data_interval_start.isoformat() if data_interval_start is not None else None,
-        "data_interval_end": data_interval_end.isoformat(),
+        "data_interval_end": data_interval_end.isoformat() if data_interval_end is not None else None,
         "destination_type": destination_type,
     }
 
@@ -810,7 +926,7 @@ def make_internal_events_payload(
 
 
 def make_app_metrics_payloads(
-    status: BatchExportRun.Status | str,
+    status: BatchExportRunStatus | str,
     team_id: int,
     batch_export_id: str,
     batch_export_run_id: str,
@@ -948,7 +1064,7 @@ async def cancel_running_backfills(batch_export_id: str) -> int:
 
     total_cancelled = 0
 
-    async for backfill in running_backfills_for_batch_export(uuid.UUID(batch_export_id)):
+    async for backfill in get_backfills_for_batch_export(uuid.UUID(batch_export_id)):
         await cancel_running_batch_export_backfill(client, backfill)
 
         total_cancelled += 1

@@ -1,11 +1,12 @@
-import type { SourceFieldConfig } from '~/queries/schema/schema-general'
 import type { ExternalDataSource, ExternalDataSourceSchema } from '~/types'
 
-import { clampSyncFrequency } from 'products/data_warehouse/frontend/utils'
+import type { SourceFieldConfig } from 'products/data_warehouse/frontend/types'
+import { allowedCdcSyncFrequencies, clampSyncFrequency } from 'products/data_warehouse/frontend/utils'
 
 import {
     buildBulkEnablePayloads,
-    clonePayloadPreservingFiles,
+    bulkSyncMethodDisabledReason,
+    bulkSyncMethodOptions,
     effectiveLookbackDays,
     isSensitiveCredentialField,
     removeEmptySensitiveValues,
@@ -196,25 +197,6 @@ describe('removeEmptySensitiveValues', () => {
     })
 })
 
-describe('clonePayloadPreservingFiles', () => {
-    it('preserves File instances in nested payloads', () => {
-        const keyFile = new File(['{"project_id":"my-project"}'], 'service-account.json', {
-            type: 'application/json',
-        })
-        const payload = {
-            key_file: [keyFile],
-            config: { use_custom_region: { enabled: true, region: 'us-east1' } },
-        }
-
-        const cloned = clonePayloadPreservingFiles(payload) as Record<string, any>
-
-        expect(cloned).not.toBe(payload)
-        expect(cloned.config).not.toBe(payload.config)
-        expect(cloned.key_file[0]).toBeInstanceOf(File)
-        expect(cloned.key_file[0]).toBe(keyFile)
-    })
-})
-
 describe('schemasEligibleForSync', () => {
     it('keeps only schemas that are enabled with a sync method', () => {
         const schemas = [
@@ -228,6 +210,58 @@ describe('schemasEligibleForSync', () => {
 
     it('returns an empty list when nothing is eligible', () => {
         expect(schemasEligibleForSync([makeSchema({ sync_type: null, should_sync: true })])).toEqual([])
+    })
+})
+
+describe('bulkSyncMethodDisabledReason', () => {
+    it.each([
+        ['full_refresh' as const, [{ sync_type: 'incremental' }], undefined],
+        ['append' as const, [{ sync_type: 'incremental', incremental_field: 'updated_at' }], undefined],
+        [
+            'append' as const,
+            [{ sync_type: 'incremental', incremental_field: 'updated_at' }, { sync_type: 'full_refresh' }],
+            'Append needs an incremental field, which some selected tables have not got',
+        ],
+        [
+            'full_refresh' as const,
+            [{ sync_type: 'incremental' }, { sync_type: 'cdc' }],
+            'Deselect the CDC and webhook tables first',
+        ],
+        ['full_refresh' as const, [{ sync_type: 'webhook' }], 'Deselect the CDC and webhook tables first'],
+        [
+            'xmin' as const,
+            [
+                { sync_type: 'incremental', primary_key_columns: ['id'] },
+                { sync_type: 'full_refresh', primary_key_columns: ['id'] },
+            ],
+            undefined,
+        ],
+        [
+            'xmin' as const,
+            [{ sync_type: 'incremental', primary_key_columns: ['id'] }, { sync_type: 'full_refresh' }],
+            'xmin needs a primary key, which some selected tables have not got',
+        ],
+        [
+            'xmin' as const,
+            [{ sync_type: 'full_refresh', primary_key_columns: [] }],
+            'xmin needs a primary key, which some selected tables have not got',
+        ],
+        ['xmin' as const, [{ sync_type: 'xmin', primary_key_columns: null }], undefined],
+        [
+            'xmin' as const,
+            [{ sync_type: 'cdc', primary_key_columns: ['id'] }],
+            'Deselect the CDC and webhook tables first',
+        ],
+    ])('%s over %j', (syncType, overrides, expected) => {
+        const schemas = overrides.map((override) => makeSchema(override as Partial<ExternalDataSourceSchema>))
+        expect(bulkSyncMethodDisabledReason(schemas, syncType)).toEqual(expected)
+    })
+
+    it.each([
+        [true, ['full_refresh', 'append', 'xmin']],
+        [false, ['full_refresh', 'append']],
+    ])('offers xmin in the bulk menu only when the source supports it (supportsXmin=%s)', (supportsXmin, expected) => {
+        expect(bulkSyncMethodOptions(supportsXmin)).toEqual(expected)
     })
 })
 
@@ -278,11 +312,18 @@ describe('effectiveLookbackDays', () => {
     })
 })
 
-describe('clampSyncFrequency', () => {
+describe('sync frequency limits', () => {
     it('floors every schema at 5 minutes, CDC included', () => {
         expect(clampSyncFrequency('1min')).toBe('5min')
         expect(clampSyncFrequency('5min')).toBe('5min')
         expect(clampSyncFrequency('1hour')).toBe('1hour')
+    })
+
+    it('offers a CDC table nothing slower than weekly, which the API rejects', () => {
+        const options = allowedCdcSyncFrequencies()
+        expect(options).toContain('7day')
+        expect(options).not.toContain('30day')
+        expect(options).not.toContain('1min')
     })
 })
 
@@ -298,6 +339,35 @@ describe('buildBulkEnablePayloads', () => {
         expect(payloads).toEqual([
             { id: 'configured', should_sync: true },
             { id: 'unconfigured', should_sync: true, apply_sync_defaults: true },
+        ])
+    })
+
+    it('gives pending migrated tables the frequency picked in the confirm dialog, and only them', () => {
+        const payloads = buildBulkEnablePayloads(
+            [
+                makeSchema({
+                    id: 'migrated',
+                    should_sync: false,
+                    sync_type: 'full_refresh',
+                    sync_frequency: '6hour',
+                    pending_self_managed_table: true,
+                }),
+                makeSchema({
+                    id: 'migrated-unconfigured',
+                    should_sync: false,
+                    sync_type: null,
+                    pending_self_managed_table: true,
+                }),
+                makeSchema({ id: 'regular', should_sync: false, sync_type: 'full_refresh', sync_frequency: '6hour' }),
+            ],
+            '24hour'
+        )
+        // Without the frequency the migrated table keeps the 6 hour default nobody chose, and each
+        // full refresh bills every row again.
+        expect(payloads).toEqual([
+            { id: 'migrated', should_sync: true, sync_frequency: '24hour' },
+            { id: 'migrated-unconfigured', should_sync: true, apply_sync_defaults: true, sync_frequency: '24hour' },
+            { id: 'regular', should_sync: true },
         ])
     })
 })

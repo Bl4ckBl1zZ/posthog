@@ -22,6 +22,7 @@ from posthog.api.services.query import ExecutionMode
 from posthog.caching.insight_result import InsightResult
 from posthog.tasks.alerts.detector import MAX_DETECTOR_BREAKDOWN_VALUES
 
+from products.alerts.backend.evaluation.contract import AlertExtractionError
 from products.alerts.backend.evaluation.detector import (
     evaluate_with_detector,
     extract_detector_series,
@@ -35,7 +36,6 @@ from products.product_analytics.backend.facade.models import Insight
 def _make_trend_result(label: str, data: list[float], breakdown_value: str = "") -> dict[str, Any]:
     days = [f"2024-06-{i + 1:02d}" for i in range(len(data))]
     return {
-        "action": {},
         "actions": [],
         "count": sum(data),
         "data": data,
@@ -49,7 +49,6 @@ def _make_trend_result(label: str, data: list[float], breakdown_value: str = "")
         "compare": False,
         "persons_urls": [],
         "persons": {},
-        "filter": {},
     }
 
 
@@ -72,6 +71,7 @@ def _make_query_without_breakdown() -> TrendsQuery:
 
 def _make_alert(team: MagicMock, detector_config: dict[str, Any], series_index: int = 0) -> MagicMock:
     alert = MagicMock(spec=AlertConfiguration)
+    alert.evaluation_delay_intervals = 0
     alert.id = "test-alert-id"
     alert.team = team
     alert.config = {"type": "TrendsAlertConfig", "series_index": series_index}
@@ -107,6 +107,7 @@ class TestCheckTrendsAlertWithDetectorBreakdowns:
         team = MagicMock()
         alert = _make_alert(team, ZSCORE_DETECTOR_CONFIG)
         insight = MagicMock(spec=Insight)
+        insight.id = 7
         query = _make_query_with_breakdown()
 
         result = check_detector_alert(alert, insight, query)
@@ -115,7 +116,12 @@ class TestCheckTrendsAlertWithDetectorBreakdowns:
         assert "staking" in result.breaches[0]
         assert "Anomaly detected" in result.breaches[0]
         # "staking" is at index 1 in the breakdown results
-        assert result.triggered_metadata == {"series_index": 1}
+        assert result.triggered_metadata == {
+            "detector_type": "zscore",
+            "series_index": 1,
+            "breakdown_label": "staking",
+            "insight_id": 7,
+        }
 
     @patch("products.alerts.backend.evaluation.detector.calculate_for_query_based_insight")
     def test_does_not_fire_when_all_breakdowns_are_normal(self, mock_calc: MagicMock) -> None:
@@ -220,8 +226,10 @@ class TestCheckTrendsAlertWithDetectorBreakdowns:
 
         assert result.breaches is not None and len(result.breaches) > 0
         assert "Anomaly detected" in result.breaches[0]
-        # Non-breakdown alerts should not set triggered_metadata
-        assert result.triggered_metadata is None
+        # A non-breakdown check records what produced it and nothing about the fit.
+        assert result.triggered_metadata is not None
+        assert result.triggered_metadata["detector_type"] == "zscore"
+        assert result.triggered_metadata["series_index"] == 0
 
     @patch("products.alerts.backend.evaluation.detector.calculate_for_query_based_insight")
     def test_breakdown_result_includes_anomaly_scores(self, mock_calc: MagicMock) -> None:
@@ -312,12 +320,12 @@ class TestCheckTrendsAlertWithDetectorBreakdowns:
         # A detector_config on a kind without a detector extractor (here, funnels) is rejected loudly
         # via the DETECTOR_EXTRACTORS miss, not silently routed to the threshold path.
         alert = _make_alert(MagicMock(), ZSCORE_DETECTOR_CONFIG)
-        with pytest.raises(NotImplementedError):
+        with pytest.raises(AlertExtractionError, match="type this alert can't check"):
             check_detector_alert(alert, MagicMock(spec=Insight), {"kind": kind})
 
 
 class TestSimulateDetectorBreakdowns:
-    @patch("products.alerts.backend.evaluation.detector.upgrade_query")
+    @patch("products.alerts.backend.evaluation.detector.upgrade_insight")
     @patch("products.alerts.backend.evaluation.detector.calculate_for_query_based_insight")
     def test_returns_breakdown_results(self, mock_calc: MagicMock, _mock_upgrade: MagicMock) -> None:
         mock_calc.return_value = InsightResult(
@@ -349,7 +357,7 @@ class TestSimulateDetectorBreakdowns:
         # Aggregated totals (each series has 1 point dropped for the incomplete current interval)
         assert result["total_points"] == (len(STABLE_DATA) - 1) + (len(ANOMALOUS_DATA) - 1)
 
-    @patch("products.alerts.backend.evaluation.detector.upgrade_query")
+    @patch("products.alerts.backend.evaluation.detector.upgrade_insight")
     @patch("products.alerts.backend.evaluation.detector.calculate_for_query_based_insight")
     def test_non_breakdown_has_no_breakdown_results(self, mock_calc: MagicMock, _mock_upgrade: MagicMock) -> None:
         mock_calc.return_value = InsightResult(
@@ -375,7 +383,7 @@ class TestSimulateDetectorBreakdowns:
 
         assert "breakdown_results" not in result
 
-    @patch("products.alerts.backend.evaluation.detector.upgrade_query")
+    @patch("products.alerts.backend.evaluation.detector.upgrade_insight")
     @patch("products.alerts.backend.evaluation.detector.calculate_for_query_based_insight")
     def test_caps_breakdown_simulations(self, mock_calc: MagicMock, _mock_upgrade: MagicMock) -> None:
         breakdown_results = [
@@ -404,7 +412,7 @@ class TestSimulateDetectorBreakdowns:
 
         assert len(result["breakdown_results"]) == MAX_DETECTOR_BREAKDOWN_VALUES
 
-    @patch("products.alerts.backend.evaluation.detector.upgrade_query")
+    @patch("products.alerts.backend.evaluation.detector.upgrade_insight")
     @patch("products.alerts.backend.evaluation.hogql.calculate_for_query_based_insight")
     def test_simulates_a_hogql_insight_through_the_registry(
         self, mock_calc: MagicMock, _mock_upgrade: MagicMock
@@ -412,7 +420,7 @@ class TestSimulateDetectorBreakdowns:
         # Exercises the HogQLDetectorExtractor.simulate() dispatch route end-to-end: a HOG_QL_QUERY
         # insight resolves to the SQL extractor via DETECTOR_EXTRACTORS and scores its own rows.
         rows = [[v] for v in [*([10.0, 11.0, 10.0, 9.0] * 10), 500.0]]  # 41 single-column rows, spike last
-        mock_calc.return_value = MagicMock(result=rows, columns=["value"])
+        mock_calc.return_value = MagicMock(result=rows, columns=["value"], has_more=False)
 
         insight = MagicMock(spec=Insight)
         insight.query = {"kind": "HogQLQuery", "query": "SELECT value FROM events"}

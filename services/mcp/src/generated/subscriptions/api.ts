@@ -3,7 +3,7 @@
  * MCP service uses these Zod schemas for generated tool handlers.
  * To regenerate: hogli build:openapi
  *
- * PostHog API - MCP 8 enabled ops
+ * PostHog API - MCP 9 enabled ops
  * OpenAPI spec version: 1.0.0
  */
 import * as zod from 'zod'
@@ -16,6 +16,8 @@ export const SubscriptionsListParams = () => zod.object({
         ),
 })
 
+export const subscriptionsListQueryLimitMax = 1000
+
 export const SubscriptionsListQueryParams = () => zod.object({
     created_by: zod.string().optional().describe('Filter by creator user UUID.'),
     dashboard: zod.number().optional().describe('Filter by dashboard ID.'),
@@ -25,7 +27,11 @@ export const SubscriptionsListQueryParams = () => zod.object({
         .describe('Filter to subscriptions on insights that are tiles of the given dashboard ID.'),
     insight: zod.number().optional().describe('Filter by insight ID.'),
     insights: zod.string().optional().describe('Filter by a comma-separated list of insight IDs.'),
-    limit: zod.number().optional().describe('Number of results to return per page.'),
+    limit: zod
+        .number()
+        .max(subscriptionsListQueryLimitMax)
+        .optional()
+        .describe('Number of results to return per page.'),
     offset: zod.number().optional().describe('The initial index from which to return the results.'),
     ordering: zod.string().optional().describe('Which field to use when ordering the results.'),
     resource_type: zod
@@ -65,6 +71,12 @@ export const subscriptionsCreateBodyTitleMax = 100
 
 export const subscriptionsCreateBodySummaryPromptGuideMax = 500
 
+export const subscriptionsCreateBodyDeliveryConfigOneImageSizeOneWidthMin = 320
+export const subscriptionsCreateBodyDeliveryConfigOneImageSizeOneWidthMax = 4000
+
+export const subscriptionsCreateBodyDeliveryConfigOneImageSizeOneHeightMin = 200
+export const subscriptionsCreateBodyDeliveryConfigOneImageSizeOneHeightMax = 5000
+
 export const subscriptionsCreateBodyDeliveryConfigOnePostAllInsightsInMainMessageDefault = false
 
 export const SubscriptionsCreateBody = () => zod
@@ -81,7 +93,7 @@ export const SubscriptionsCreateBody = () => zod
             .array(zod.number())
             .optional()
             .describe(
-                'List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 10.'
+                'List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 20.'
             ),
         prompt: zod
             .string()
@@ -221,16 +233,65 @@ export const SubscriptionsCreateBody = () => zod
             ),
         delivery_config: zod
             .object({
+                image_size: zod
+                    .object({
+                        width: zod
+                            .number()
+                            .min(subscriptionsCreateBodyDeliveryConfigOneImageSizeOneWidthMin)
+                            .max(subscriptionsCreateBodyDeliveryConfigOneImageSizeOneWidthMax)
+                            .nullish()
+                            .describe(
+                                'Output width in pixels, from 320 to 4000. Omit or use null for automatic width.'
+                            ),
+                        height: zod
+                            .number()
+                            .min(subscriptionsCreateBodyDeliveryConfigOneImageSizeOneHeightMin)
+                            .max(subscriptionsCreateBodyDeliveryConfigOneImageSizeOneHeightMax)
+                            .nullish()
+                            .describe(
+                                'Output height in pixels, from 200 to 5000. Omit or use null for automatic height. Content fits inside the requested size without stretching or cropping.'
+                            ),
+                    })
+                    .optional()
+                    .describe(
+                        'PNG size for each image in an insight or dashboard subscription. Omit for automatic sizing.'
+                    ),
                 post_all_insights_in_main_message: zod
                     .boolean()
                     .default(subscriptionsCreateBodyDeliveryConfigOnePostAllInsightsInMainMessageDefault)
                     .describe(
-                        'Slack only: when true, upload all insight images together in the main Slack message instead of posting the first image in the main message and the rest as threaded replies. Defaults to false.'
+                        "Slack subscriptions only. Insight and dashboard subscriptions: when true, upload all insight images together in the main Slack message instead of posting the first image in the main message and the rest as threaded replies. Prompt subscriptions: when true, post the chart images in the main message with the summary; when false, post them in the first thread reply. Defaults to false. The request is rejected when target_type is not 'slack', or when an insight or dashboard subscription's Slack integration does not hold the files:write permission. Omit it unless the user asks for all images or charts in the main message."
+                    ),
+                include_images: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include generated chart images. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
+                    ),
+                include_feedback: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include report feedback links. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
+                    ),
+                include_manage_link: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include a link to manage the subscription. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
+                    ),
+                include_posthog_hint: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include PostHog product guidance. Defaults to true when omitted. Only a Slack report renders the guidance. Email and Microsoft Teams reports leave it out and accept the option without an error, unlike post_all_insights_in_main_message. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
                     ),
             })
             .describe('Typed view over the Subscription.delivery_config JSON blob.')
             .optional()
-            .describe('Per-delivery rendering options. Each option documents which delivery targets it applies to.'),
+            .describe(
+                "Per-delivery rendering options. Every option applies to one subscription kind or delivery target only, and each option's own description says where it applies and whether a mismatch is rejected or ignored. Omit this field unless the user asks for one of the options."
+            ),
     })
     .describe('Standard Subscription serializer.')
 
@@ -270,6 +331,12 @@ export const subscriptionsPartialUpdateBodyTitleMax = 100
 
 export const subscriptionsPartialUpdateBodySummaryPromptGuideMax = 500
 
+export const subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneWidthMin = 320
+export const subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneWidthMax = 4000
+
+export const subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneHeightMin = 200
+export const subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneHeightMax = 5000
+
 export const subscriptionsPartialUpdateBodyDeliveryConfigOnePostAllInsightsInMainMessageDefault = false
 
 export const SubscriptionsPartialUpdateBody = () => zod
@@ -286,7 +353,7 @@ export const SubscriptionsPartialUpdateBody = () => zod
             .array(zod.number())
             .optional()
             .describe(
-                'List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 10.'
+                'List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 20.'
             ),
         prompt: zod
             .string()
@@ -425,16 +492,65 @@ export const SubscriptionsPartialUpdateBody = () => zod
             ),
         delivery_config: zod
             .object({
+                image_size: zod
+                    .object({
+                        width: zod
+                            .number()
+                            .min(subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneWidthMin)
+                            .max(subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneWidthMax)
+                            .nullish()
+                            .describe(
+                                'Output width in pixels, from 320 to 4000. Omit or use null for automatic width.'
+                            ),
+                        height: zod
+                            .number()
+                            .min(subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneHeightMin)
+                            .max(subscriptionsPartialUpdateBodyDeliveryConfigOneImageSizeOneHeightMax)
+                            .nullish()
+                            .describe(
+                                'Output height in pixels, from 200 to 5000. Omit or use null for automatic height. Content fits inside the requested size without stretching or cropping.'
+                            ),
+                    })
+                    .optional()
+                    .describe(
+                        'PNG size for each image in an insight or dashboard subscription. Omit for automatic sizing.'
+                    ),
                 post_all_insights_in_main_message: zod
                     .boolean()
                     .default(subscriptionsPartialUpdateBodyDeliveryConfigOnePostAllInsightsInMainMessageDefault)
                     .describe(
-                        'Slack only: when true, upload all insight images together in the main Slack message instead of posting the first image in the main message and the rest as threaded replies. Defaults to false.'
+                        "Slack subscriptions only. Insight and dashboard subscriptions: when true, upload all insight images together in the main Slack message instead of posting the first image in the main message and the rest as threaded replies. Prompt subscriptions: when true, post the chart images in the main message with the summary; when false, post them in the first thread reply. Defaults to false. The request is rejected when target_type is not 'slack', or when an insight or dashboard subscription's Slack integration does not hold the files:write permission. Omit it unless the user asks for all images or charts in the main message."
+                    ),
+                include_images: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include generated chart images. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
+                    ),
+                include_feedback: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include report feedback links. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
+                    ),
+                include_manage_link: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include a link to manage the subscription. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
+                    ),
+                include_posthog_hint: zod
+                    .boolean()
+                    .optional()
+                    .describe(
+                        'Prompt subscriptions only: include PostHog product guidance. Defaults to true when omitted. Only a Slack report renders the guidance. Email and Microsoft Teams reports leave it out and accept the option without an error, unlike post_all_insights_in_main_message. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that.'
                     ),
             })
             .describe('Typed view over the Subscription.delivery_config JSON blob.')
             .optional()
-            .describe('Per-delivery rendering options. Each option documents which delivery targets it applies to.'),
+            .describe(
+                "Per-delivery rendering options. Every option applies to one subscription kind or delivery target only, and each option's own description says where it applies and whether a mismatch is rejected or ignored. Omit this field unless the user asks for one of the options."
+            ),
     })
     .describe('Standard Subscription serializer.')
 
@@ -492,4 +608,34 @@ export const SubscriptionsDeliveriesRetrieveParams = () => zod.object({
             "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
         ),
     subscription_id: zod.number(),
+})
+
+/**
+ * Completed deliveries that include an AI summary, across every active subscription on one insight or dashboard, newest first. Requires viewer access to the insight or dashboard.
+ * @summary List AI summaries for an insight or dashboard
+ */
+export const SubscriptionsSummariesListParams = () => zod.object({
+    project_id: zod
+        .string()
+        .describe(
+            "Project ID of the project you're trying to access. To find the ID of the project, make a call to \/api\/projects\/."
+        ),
+})
+
+export const SubscriptionsSummariesListQueryParams = () => zod.object({
+    cursor: zod.string().optional().describe('The pagination cursor value.'),
+    dashboard: zod
+        .number()
+        .min(1)
+        .optional()
+        .describe(
+            'Dashboard ID. Returns summaries from the subscriptions on this dashboard. Set either dashboard or insight.'
+        ),
+    insight: zod
+        .number()
+        .min(1)
+        .optional()
+        .describe(
+            'Insight ID. Returns summaries from the subscriptions on this insight. Set either insight or dashboard.'
+        ),
 })

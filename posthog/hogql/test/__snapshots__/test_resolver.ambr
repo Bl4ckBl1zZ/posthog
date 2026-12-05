@@ -22,7 +22,9 @@
                     name: "$group_0"
                     table_type: {
                       table: {
+                        asterisk_traversers: [],
                         description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                        events_retention_field: "timestamp",
                         fields: {
                           $group_0: {
                             description: None,
@@ -62,6 +64,10 @@
                           },
                           $virt_is_bot: {
                             description: None,
+                            hidden: False
+                          },
+                          $virt_mcp_harness: {
+                            description: "MCP client label computed from this event's client identity signals.",
                             hidden: False
                           },
                           $virt_traffic_category: {
@@ -246,7 +252,9 @@
                           }
                         },
                         hidden: False,
+                        inherit_profile_spill: False,
                         name: None,
+                        person_id_pushdown_default: False,
                         top_level_settings: None,
                         workload: None
                       }
@@ -377,11 +385,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -430,7 +440,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -453,11 +465,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -506,7 +520,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -529,11 +545,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -582,7 +600,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -605,11 +625,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -658,7 +680,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -681,11 +705,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -734,7 +760,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -757,11 +785,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -810,7 +840,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -833,11 +865,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -886,7 +920,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -909,11 +945,13 @@
                         field: "fingerprint_issue_state"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "fingerprint"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                             fields: {
                               assigned_role_id: {
@@ -962,7 +1000,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -1731,11 +1771,13 @@
                                 field: "override"
                                 lazy_join: {
                                   description: None,
+                                  extra_from_fields: [],
                                   from_field: [
                                     "distinct_id"
                                   ],
                                   hidden: False,
                                   join_table: {
+                                    asterisk_traversers: [],
                                     description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                     fields: {
                                       distinct_id: {
@@ -1756,7 +1798,9 @@
                                       }
                                     },
                                     hidden: False,
+                                    inherit_profile_spill: False,
                                     name: None,
+                                    person_id_pushdown_default: False,
                                     top_level_settings: None,
                                     workload: None
                                   },
@@ -1817,11 +1861,13 @@
                         field: "override"
                         lazy_join: {
                           description: None,
+                          extra_from_fields: [],
                           from_field: [
                             "distinct_id"
                           ],
                           hidden: False,
                           join_table: {
+                            asterisk_traversers: [],
                             description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                             fields: {
                               distinct_id: {
@@ -1842,7 +1888,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           },
@@ -2021,6 +2069,7 @@
                     from_asterisk: False
                     start: 7
                     type: {
+                      as_json: False
                       chain: [
                         "$exception_issue_id"
                       ]
@@ -2028,6 +2077,7 @@
                         name: "properties"
                         table_type: <recursion ...>
                       }
+                      joined_subquery_json_text: False
                     }
                   }
                   from_asterisk: False
@@ -2281,7 +2331,9 @@
             name: "uuid"
             table_type: {
               table: {
+                asterisk_traversers: [],
                 description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                events_retention_field: "timestamp",
                 fields: {
                   $group_0: {
                     description: None,
@@ -2321,6 +2373,10 @@
                   },
                   $virt_is_bot: {
                     description: None,
+                    hidden: False
+                  },
+                  $virt_mcp_harness: {
+                    description: "MCP client label computed from this event's client identity signals.",
                     hidden: False
                   },
                   $virt_traffic_category: {
@@ -2509,7 +2565,9 @@
                   }
                 },
                 hidden: False,
+                inherit_profile_spill: False,
                 name: None,
+                person_id_pushdown_default: False,
                 top_level_settings: None,
                 workload: None
               }
@@ -2716,11 +2774,13 @@
                             field: "override"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "distinct_id"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                 fields: {
                                   distinct_id: {
@@ -2741,7 +2801,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -2805,11 +2867,13 @@
                     field: "override"
                     lazy_join: {
                       description: None,
+                      extra_from_fields: [],
                       from_field: [
                         "distinct_id"
                       ],
                       hidden: False,
                       join_table: {
+                        asterisk_traversers: [],
                         description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                         fields: {
                           distinct_id: {
@@ -2830,7 +2894,9 @@
                           }
                         },
                         hidden: False,
+                        inherit_profile_spill: False,
                         name: None,
+                        person_id_pushdown_default: False,
                         top_level_settings: None,
                         workload: None
                       },
@@ -3083,6 +3149,7 @@
                 from_asterisk: False
                 start: 7
                 type: {
+                  as_json: False
                   chain: [
                     "$exception_issue_id"
                   ]
@@ -3090,6 +3157,7 @@
                     name: "properties"
                     table_type: <recursion ...>
                   }
+                  joined_subquery_json_text: False
                 }
               }
               from_asterisk: False
@@ -3141,11 +3209,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3194,7 +3264,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3236,11 +3308,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3289,7 +3363,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3331,11 +3407,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3384,7 +3462,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3426,11 +3506,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3479,7 +3561,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3521,11 +3605,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3574,7 +3660,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3616,11 +3704,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3669,7 +3759,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3711,11 +3803,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3764,7 +3858,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3806,11 +3902,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -3859,7 +3957,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -3957,6 +4057,7 @@
               alias: "e"
               table_type: {
                 table: {
+                  asterisk_traversers: [],
                   description: "Aggregated metadata for session recordings (counts, URLs, console/activity stats); one row per session. Holds metadata only, not the recording snapshots. Join to events/persons via `session_id`/`distinct_id`.",
                   fields: {
                     active_milliseconds: {
@@ -4079,17 +4180,15 @@
                       description: "Earliest snapshot timestamp across the session (in UTC).",
                       hidden: False
                     },
-                    surfacing_score: {
-                      description: "AI-computed score ranking how worth surfacing the recording is.",
-                      hidden: False
-                    },
                     team_id: {
                       description: None,
                       hidden: False
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 }
@@ -4505,26 +4604,6 @@
         }
       },
       {
-        alias: "surfacing_score"
-        expr: {
-          chain: [
-            "e",
-            "surfacing_score"
-          ]
-          from_asterisk: True
-          type: {
-            name: "surfacing_score"
-            table_type: <recursion ...>
-          }
-        }
-        from_asterisk: False
-        hidden: True
-        type: {
-          alias: "surfacing_score"
-          type: <recursion ...>
-        }
-      },
-      {
         alias: "start_time"
         expr: {
           chain: [
@@ -4586,6 +4665,7 @@
                     alias: "s"
                     table_type: {
                       table: {
+                        asterisk_traversers: [],
                         description: "Aggregated user sessions (one row per session), with entry/exit URLs, attribution, and duration. Join from events via `events.$session_id = sessions.session_id`.",
                         fields: {
                           $autocapture_count: {
@@ -4786,7 +4866,9 @@
                           }
                         },
                         hidden: False,
+                        inherit_profile_spill: False,
                         name: None,
+                        person_id_pushdown_default: False,
                         top_level_settings: None,
                         workload: None
                       }
@@ -4873,8 +4955,7 @@
         size: <recursion ...>,
         snapshot_library: <recursion ...>,
         snapshot_source: <recursion ...>,
-        start_time: <recursion ...>,
-        surfacing_score: <recursion ...>
+        start_time: <recursion ...>
       }
       ctes: {}
       is_lambda_type: False
@@ -5268,7 +5349,9 @@
                         name: "$group_0"
                         table_type: {
                           table: {
+                            asterisk_traversers: [],
                             description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                            events_retention_field: "timestamp",
                             fields: {
                               $group_0: {
                                 description: None,
@@ -5308,6 +5391,10 @@
                               },
                               $virt_is_bot: {
                                 description: None,
+                                hidden: False
+                              },
+                              $virt_mcp_harness: {
+                                description: "MCP client label computed from this event's client identity signals.",
                                 hidden: False
                               },
                               $virt_traffic_category: {
@@ -5492,7 +5579,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           }
@@ -5623,11 +5712,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -5676,7 +5767,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -5699,11 +5792,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -5752,7 +5847,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -5775,11 +5872,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -5828,7 +5927,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -5851,11 +5952,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -5904,7 +6007,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -5927,11 +6032,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -5980,7 +6087,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6003,11 +6112,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -6056,7 +6167,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6079,11 +6192,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -6132,7 +6247,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6155,11 +6272,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -6208,7 +6327,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6290,7 +6411,9 @@
                         name: "$group_0"
                         table_type: {
                           table: {
+                            asterisk_traversers: [],
                             description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                            events_retention_field: "timestamp",
                             fields: {
                               $group_0: {
                                 description: None,
@@ -6330,6 +6453,10 @@
                               },
                               $virt_is_bot: {
                                 description: None,
+                                hidden: False
+                              },
+                              $virt_mcp_harness: {
+                                description: "MCP client label computed from this event's client identity signals.",
                                 hidden: False
                               },
                               $virt_traffic_category: {
@@ -6514,7 +6641,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           }
@@ -6645,11 +6774,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -6698,7 +6829,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6721,11 +6854,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -6774,7 +6909,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6797,11 +6934,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -6850,7 +6989,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6873,11 +7014,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -6926,7 +7069,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -6949,11 +7094,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -7002,7 +7149,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -7025,11 +7174,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -7078,7 +7229,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -7101,11 +7254,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -7154,7 +7309,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -7177,11 +7334,13 @@
                             field: "fingerprint_issue_state"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "fingerprint"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                                 fields: {
                                   assigned_role_id: {
@@ -7230,7 +7389,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -8002,11 +8163,13 @@
                                   field: "override"
                                   lazy_join: {
                                     description: None,
+                                    extra_from_fields: [],
                                     from_field: [
                                       "distinct_id"
                                     ],
                                     hidden: False,
                                     join_table: {
+                                      asterisk_traversers: [],
                                       description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                       fields: {
                                         distinct_id: {
@@ -8027,7 +8190,9 @@
                                         }
                                       },
                                       hidden: False,
+                                      inherit_profile_spill: False,
                                       name: None,
+                                      person_id_pushdown_default: False,
                                       top_level_settings: None,
                                       workload: None
                                     },
@@ -8088,11 +8253,13 @@
                           field: "override"
                           lazy_join: {
                             description: None,
+                            extra_from_fields: [],
                             from_field: [
                               "distinct_id"
                             ],
                             hidden: False,
                             join_table: {
+                              asterisk_traversers: [],
                               description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                               fields: {
                                 distinct_id: {
@@ -8113,7 +8280,9 @@
                                 }
                               },
                               hidden: False,
+                              inherit_profile_spill: False,
                               name: None,
+                              person_id_pushdown_default: False,
                               top_level_settings: None,
                               workload: None
                             },
@@ -8292,6 +8461,7 @@
                       from_asterisk: False
                       start: 7
                       type: {
+                        as_json: False
                         chain: [
                           "$exception_issue_id"
                         ]
@@ -8299,6 +8469,7 @@
                           name: "properties"
                           table_type: <recursion ...>
                         }
+                        joined_subquery_json_text: False
                       }
                     }
                     from_asterisk: False
@@ -8648,11 +8819,13 @@
                                       field: "override"
                                       lazy_join: {
                                         description: None,
+                                        extra_from_fields: [],
                                         from_field: [
                                           "distinct_id"
                                         ],
                                         hidden: False,
                                         join_table: {
+                                          asterisk_traversers: [],
                                           description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                           fields: {
                                             distinct_id: {
@@ -8673,7 +8846,9 @@
                                             }
                                           },
                                           hidden: False,
+                                          inherit_profile_spill: False,
                                           name: None,
+                                          person_id_pushdown_default: False,
                                           top_level_settings: None,
                                           workload: None
                                         },
@@ -8734,11 +8909,13 @@
                               field: "override"
                               lazy_join: {
                                 description: None,
+                                extra_from_fields: [],
                                 from_field: [
                                   "distinct_id"
                                 ],
                                 hidden: False,
                                 join_table: {
+                                  asterisk_traversers: [],
                                   description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                   fields: {
                                     distinct_id: {
@@ -8759,7 +8936,9 @@
                                     }
                                   },
                                   hidden: False,
+                                  inherit_profile_spill: False,
                                   name: None,
+                                  person_id_pushdown_default: False,
                                   top_level_settings: None,
                                   workload: None
                                 },
@@ -8938,6 +9117,7 @@
                           from_asterisk: False
                           start: 7
                           type: {
+                            as_json: False
                             chain: [
                               "$exception_issue_id"
                             ]
@@ -8945,6 +9125,7 @@
                               name: "properties"
                               table_type: <recursion ...>
                             }
+                            joined_subquery_json_text: False
                           }
                         }
                         from_asterisk: False
@@ -9433,7 +9614,9 @@
             name: "uuid"
             table_type: {
               table: {
+                asterisk_traversers: [],
                 description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                events_retention_field: "timestamp",
                 fields: {
                   $group_0: {
                     description: None,
@@ -9473,6 +9656,10 @@
                   },
                   $virt_is_bot: {
                     description: None,
+                    hidden: False
+                  },
+                  $virt_mcp_harness: {
+                    description: "MCP client label computed from this event's client identity signals.",
                     hidden: False
                   },
                   $virt_traffic_category: {
@@ -9657,7 +9844,9 @@
                   }
                 },
                 hidden: False,
+                inherit_profile_spill: False,
                 name: None,
+                person_id_pushdown_default: False,
                 top_level_settings: None,
                 workload: None
               }
@@ -9864,11 +10053,13 @@
                             field: "override"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "distinct_id"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                 fields: {
                                   distinct_id: {
@@ -9889,7 +10080,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -9953,11 +10146,13 @@
                     field: "override"
                     lazy_join: {
                       description: None,
+                      extra_from_fields: [],
                       from_field: [
                         "distinct_id"
                       ],
                       hidden: False,
                       join_table: {
+                        asterisk_traversers: [],
                         description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                         fields: {
                           distinct_id: {
@@ -9978,7 +10173,9 @@
                           }
                         },
                         hidden: False,
+                        inherit_profile_spill: False,
                         name: None,
+                        person_id_pushdown_default: False,
                         top_level_settings: None,
                         workload: None
                       },
@@ -10231,6 +10428,7 @@
                 from_asterisk: False
                 start: 7
                 type: {
+                  as_json: False
                   chain: [
                     "$exception_issue_id"
                   ]
@@ -10238,6 +10436,7 @@
                     name: "properties"
                     table_type: <recursion ...>
                   }
+                  joined_subquery_json_text: False
                 }
               }
               from_asterisk: False
@@ -10289,11 +10488,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -10342,7 +10543,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -10384,11 +10587,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -10437,7 +10642,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -10479,11 +10686,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -10532,7 +10741,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -10574,11 +10785,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -10627,7 +10840,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -10669,11 +10884,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -10722,7 +10939,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -10764,11 +10983,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -10817,7 +11038,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -10859,11 +11082,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -10912,7 +11137,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -10954,11 +11181,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -11007,7 +11236,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -11104,7 +11335,9 @@
               alias: "e"
               table_type: {
                 table: {
+                  asterisk_traversers: [],
                   description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                  events_retention_field: "timestamp",
                   fields: {
                     $group_0: {
                       description: None,
@@ -11144,6 +11377,10 @@
                     },
                     $virt_is_bot: {
                       description: None,
+                      hidden: False
+                    },
+                    $virt_mcp_harness: {
+                      description: "MCP client label computed from this event's client identity signals.",
                       hidden: False
                     },
                     $virt_traffic_category: {
@@ -11328,7 +11565,9 @@
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 }
@@ -11536,11 +11775,13 @@
                             field: "override"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "distinct_id"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                 fields: {
                                   distinct_id: {
@@ -11561,7 +11802,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -11625,11 +11868,13 @@
                     field: "override"
                     lazy_join: {
                       description: None,
+                      extra_from_fields: [],
                       from_field: [
                         "distinct_id"
                       ],
                       hidden: False,
                       join_table: {
+                        asterisk_traversers: [],
                         description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                         fields: {
                           distinct_id: {
@@ -11650,7 +11895,9 @@
                           }
                         },
                         hidden: False,
+                        inherit_profile_spill: False,
                         name: None,
+                        person_id_pushdown_default: False,
                         top_level_settings: None,
                         workload: None
                       },
@@ -11903,6 +12150,7 @@
                 from_asterisk: False
                 start: 7
                 type: {
+                  as_json: False
                   chain: [
                     "$exception_issue_id"
                   ]
@@ -11910,6 +12158,7 @@
                     name: "properties"
                     table_type: <recursion ...>
                   }
+                  joined_subquery_json_text: False
                 }
               }
               from_asterisk: False
@@ -11961,11 +12210,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12014,7 +12265,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12056,11 +12309,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12109,7 +12364,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12151,11 +12408,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12204,7 +12463,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12246,11 +12507,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12299,7 +12562,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12341,11 +12606,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12394,7 +12661,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12436,11 +12705,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12489,7 +12760,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12531,11 +12804,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12584,7 +12859,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12626,11 +12903,13 @@
                 field: "fingerprint_issue_state"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "fingerprint"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated latest issue state for each exception fingerprint; join exception events to their issue via `events.properties.$exception_fingerprint`. One row per fingerprint.",
                     fields: {
                       assigned_role_id: {
@@ -12679,7 +12958,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -12777,7 +13058,9 @@
                 name: "timestamp"
                 table_type: {
                   table: {
+                    asterisk_traversers: [],
                     description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                    events_retention_field: "timestamp",
                     fields: {
                       $group_0: {
                         description: None,
@@ -12817,6 +13100,10 @@
                       },
                       $virt_is_bot: {
                         description: None,
+                        hidden: False
+                      },
+                      $virt_mcp_harness: {
+                        description: "MCP client label computed from this event's client identity signals.",
                         hidden: False
                       },
                       $virt_traffic_category: {
@@ -13001,7 +13288,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   }
@@ -13077,7 +13366,9 @@
                 alias: "e"
                 table_type: {
                   table: {
+                    asterisk_traversers: [],
                     description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                    events_retention_field: "timestamp",
                     fields: {
                       $group_0: {
                         description: None,
@@ -13117,6 +13408,10 @@
                       },
                       $virt_is_bot: {
                         description: None,
+                        hidden: False
+                      },
+                      $virt_mcp_harness: {
+                        description: "MCP client label computed from this event's client identity signals.",
                         hidden: False
                       },
                       $virt_traffic_category: {
@@ -13305,7 +13600,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   }
@@ -13342,6 +13639,7 @@
                 alias: "p"
                 table_type: {
                   table: {
+                    asterisk_traversers: [],
                     description: "Deduplicated people in the project, with their latest properties. One row per person.",
                     fields: {
                       $virt_initial_channel_type: {
@@ -13398,8 +13696,12 @@
                       }
                     },
                     filter: None,
+                    filter_positions: (),
+                    filter_source_length: 0,
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   }
@@ -13724,7 +14026,9 @@
             name: "event"
             table_type: {
               table: {
+                asterisk_traversers: [],
                 description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                events_retention_field: "timestamp",
                 fields: {
                   $group_0: {
                     description: None,
@@ -13764,6 +14068,10 @@
                   },
                   $virt_is_bot: {
                     description: None,
+                    hidden: False
+                  },
+                  $virt_mcp_harness: {
+                    description: "MCP client label computed from this event's client identity signals.",
                     hidden: False
                   },
                   $virt_traffic_category: {
@@ -13948,7 +14256,9 @@
                   }
                 },
                 hidden: False,
+                inherit_profile_spill: False,
                 name: None,
+                person_id_pushdown_default: False,
                 top_level_settings: None,
                 workload: None
               }
@@ -14060,7 +14370,9 @@
               alias: "e"
               table_type: {
                 table: {
+                  asterisk_traversers: [],
                   description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                  events_retention_field: "timestamp",
                   fields: {
                     $group_0: {
                       description: None,
@@ -14100,6 +14412,10 @@
                     },
                     $virt_is_bot: {
                       description: None,
+                      hidden: False
+                    },
+                    $virt_mcp_harness: {
+                      description: "MCP client label computed from this event's client identity signals.",
                       hidden: False
                     },
                     $virt_traffic_category: {
@@ -14284,7 +14600,9 @@
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 }
@@ -14400,7 +14718,9 @@
                 alias: "e"
                 table_type: {
                   table: {
+                    asterisk_traversers: [],
                     description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                    events_retention_field: "timestamp",
                     fields: {
                       $group_0: {
                         description: None,
@@ -14440,6 +14760,10 @@
                       },
                       $virt_is_bot: {
                         description: None,
+                        hidden: False
+                      },
+                      $virt_mcp_harness: {
+                        description: "MCP client label computed from this event's client identity signals.",
                         hidden: False
                       },
                       $virt_traffic_category: {
@@ -14624,7 +14948,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   }
@@ -14780,7 +15106,9 @@
                         name: "event"
                         table_type: {
                           table: {
+                            asterisk_traversers: [],
                             description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                            events_retention_field: "timestamp",
                             fields: {
                               $group_0: {
                                 description: None,
@@ -14820,6 +15148,10 @@
                               },
                               $virt_is_bot: {
                                 description: None,
+                                hidden: False
+                              },
+                              $virt_mcp_harness: {
+                                description: "MCP client label computed from this event's client identity signals.",
                                 hidden: False
                               },
                               $virt_traffic_category: {
@@ -15004,7 +15336,9 @@
                               }
                             },
                             hidden: False,
+                            inherit_profile_spill: False,
                             name: None,
+                            person_id_pushdown_default: False,
                             top_level_settings: None,
                             workload: None
                           }
@@ -15166,7 +15500,9 @@
             name: "event"
             table_type: {
               table: {
+                asterisk_traversers: [],
                 description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                events_retention_field: "timestamp",
                 fields: {
                   $group_0: {
                     description: None,
@@ -15206,6 +15542,10 @@
                   },
                   $virt_is_bot: {
                     description: None,
+                    hidden: False
+                  },
+                  $virt_mcp_harness: {
+                    description: "MCP client label computed from this event's client identity signals.",
                     hidden: False
                   },
                   $virt_traffic_category: {
@@ -15390,7 +15730,9 @@
                   }
                 },
                 hidden: False,
+                inherit_profile_spill: False,
                 name: None,
+                person_id_pushdown_default: False,
                 top_level_settings: None,
                 workload: None
               }
@@ -15419,6 +15761,7 @@
               field: "person"
               lazy_join: {
                 description: None,
+                extra_from_fields: [],
                 from_field: [
                   "person_id"
                 ],
@@ -15432,11 +15775,13 @@
                 field: "pdi"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "distinct_id"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Maps client-side distinct IDs to resolved person IDs. One row per distinct_id; join to `persons` via the `person` field or `person_id`.",
                     fields: {
                       distinct_id: {
@@ -15457,7 +15802,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -15521,7 +15868,9 @@
               alias: "e"
               table_type: {
                 table: {
+                  asterisk_traversers: [],
                   description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                  events_retention_field: "timestamp",
                   fields: {
                     $group_0: {
                       description: None,
@@ -15561,6 +15910,10 @@
                     },
                     $virt_is_bot: {
                       description: None,
+                      hidden: False
+                    },
+                    $virt_mcp_harness: {
+                      description: "MCP client label computed from this event's client identity signals.",
                       hidden: False
                     },
                     $virt_traffic_category: {
@@ -15745,7 +16098,9 @@
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 }
@@ -15776,6 +16131,7 @@
               field: "person"
               lazy_join: {
                 description: None,
+                extra_from_fields: [],
                 from_field: [
                   "person_id"
                 ],
@@ -15789,11 +16145,13 @@
                 field: "pdi"
                 lazy_join: {
                   description: None,
+                  extra_from_fields: [],
                   from_field: [
                     "distinct_id"
                   ],
                   hidden: False,
                   join_table: {
+                    asterisk_traversers: [],
                     description: "Maps client-side distinct IDs to resolved person IDs. One row per distinct_id; join to `persons` via the `person` field or `person_id`.",
                     fields: {
                       distinct_id: {
@@ -15814,7 +16172,9 @@
                       }
                     },
                     hidden: False,
+                    inherit_profile_spill: False,
                     name: None,
+                    person_id_pushdown_default: False,
                     top_level_settings: None,
                     workload: None
                   },
@@ -15877,7 +16237,9 @@
             name: "event"
             table_type: {
               table: {
+                asterisk_traversers: [],
                 description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                events_retention_field: "timestamp",
                 fields: {
                   $group_0: {
                     description: None,
@@ -15917,6 +16279,10 @@
                   },
                   $virt_is_bot: {
                     description: None,
+                    hidden: False
+                  },
+                  $virt_mcp_harness: {
+                    description: "MCP client label computed from this event's client identity signals.",
                     hidden: False
                   },
                   $virt_traffic_category: {
@@ -16101,7 +16467,9 @@
                   }
                 },
                 hidden: False,
+                inherit_profile_spill: False,
                 name: None,
+                person_id_pushdown_default: False,
                 top_level_settings: None,
                 workload: None
               }
@@ -16129,11 +16497,13 @@
               field: "pdi"
               lazy_join: {
                 description: None,
+                extra_from_fields: [],
                 from_field: [
                   "distinct_id"
                 ],
                 hidden: False,
                 join_table: {
+                  asterisk_traversers: [],
                   description: "Maps client-side distinct IDs to resolved person IDs. One row per distinct_id; join to `persons` via the `person` field or `person_id`.",
                   fields: {
                     distinct_id: {
@@ -16154,7 +16524,9 @@
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 },
@@ -16217,7 +16589,9 @@
               alias: "e"
               table_type: {
                 table: {
+                  asterisk_traversers: [],
                   description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                  events_retention_field: "timestamp",
                   fields: {
                     $group_0: {
                       description: None,
@@ -16257,6 +16631,10 @@
                     },
                     $virt_is_bot: {
                       description: None,
+                      hidden: False
+                    },
+                    $virt_mcp_harness: {
+                      description: "MCP client label computed from this event's client identity signals.",
                       hidden: False
                     },
                     $virt_traffic_category: {
@@ -16441,7 +16819,9 @@
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 }
@@ -16471,11 +16851,13 @@
               field: "pdi"
               lazy_join: {
                 description: None,
+                extra_from_fields: [],
                 from_field: [
                   "distinct_id"
                 ],
                 hidden: False,
                 join_table: {
+                  asterisk_traversers: [],
                   description: "Maps client-side distinct IDs to resolved person IDs. One row per distinct_id; join to `persons` via the `person` field or `person_id`.",
                   fields: {
                     distinct_id: {
@@ -16496,7 +16878,9 @@
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 },
@@ -16558,6 +16942,7 @@
             name: "distinct_id"
             table_type: {
               table: {
+                asterisk_traversers: [],
                 description: "Maps client-side distinct IDs to resolved person IDs. One row per distinct_id; join to `persons` via the `person` field or `person_id`.",
                 fields: {
                   distinct_id: {
@@ -16578,7 +16963,9 @@
                   }
                 },
                 hidden: False,
+                inherit_profile_spill: False,
                 name: None,
+                person_id_pushdown_default: False,
                 top_level_settings: None,
                 workload: None
               }
@@ -16606,6 +16993,7 @@
               field: "person"
               lazy_join: {
                 description: None,
+                extra_from_fields: [],
                 from_field: [
                   "person_id"
                 ],
@@ -16669,7 +17057,9 @@
               name: "event"
               table_type: {
                 table: {
+                  asterisk_traversers: [],
                   description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                  events_retention_field: "timestamp",
                   fields: {
                     $group_0: {
                       description: None,
@@ -16709,6 +17099,10 @@
                     },
                     $virt_is_bot: {
                       description: None,
+                      hidden: False
+                    },
+                    $virt_mcp_harness: {
+                      description: "MCP client label computed from this event's client identity signals.",
                       hidden: False
                     },
                     $virt_traffic_category: {
@@ -16893,7 +17287,9 @@
                     }
                   },
                   hidden: False,
+                  inherit_profile_spill: False,
                   name: None,
+                  person_id_pushdown_default: False,
                   top_level_settings: None,
                   workload: None
                 }
@@ -16966,7 +17362,9 @@
                   name: "event"
                   table_type: {
                     table: {
+                      asterisk_traversers: [],
                       description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                      events_retention_field: "timestamp",
                       fields: {
                         $group_0: {
                           description: None,
@@ -17006,6 +17404,10 @@
                         },
                         $virt_is_bot: {
                           description: None,
+                          hidden: False
+                        },
+                        $virt_mcp_harness: {
+                          description: "MCP client label computed from this event's client identity signals.",
                           hidden: False
                         },
                         $virt_traffic_category: {
@@ -17190,7 +17592,9 @@
                         }
                       },
                       hidden: False,
+                      inherit_profile_spill: False,
                       name: None,
+                      person_id_pushdown_default: False,
                       top_level_settings: None,
                       workload: None
                     }
@@ -17285,7 +17689,9 @@
             name: "event"
             table_type: {
               table: {
+                asterisk_traversers: [],
                 description: "Every analytics event captured for the project. The central fact table for product analytics.",
+                events_retention_field: "timestamp",
                 fields: {
                   $group_0: {
                     description: None,
@@ -17325,6 +17731,10 @@
                   },
                   $virt_is_bot: {
                     description: None,
+                    hidden: False
+                  },
+                  $virt_mcp_harness: {
+                    description: "MCP client label computed from this event's client identity signals.",
                     hidden: False
                   },
                   $virt_traffic_category: {
@@ -17509,7 +17919,9 @@
                   }
                 },
                 hidden: False,
+                inherit_profile_spill: False,
                 name: None,
+                person_id_pushdown_default: False,
                 top_level_settings: None,
                 workload: None
               }
@@ -17545,11 +17957,13 @@
                             field: "override"
                             lazy_join: {
                               description: None,
+                              extra_from_fields: [],
                               from_field: [
                                 "distinct_id"
                               ],
                               hidden: False,
                               join_table: {
+                                asterisk_traversers: [],
                                 description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                                 fields: {
                                   distinct_id: {
@@ -17570,7 +17984,9 @@
                                   }
                                 },
                                 hidden: False,
+                                inherit_profile_spill: False,
                                 name: None,
+                                person_id_pushdown_default: False,
                                 top_level_settings: None,
                                 workload: None
                               },
@@ -17634,11 +18050,13 @@
                     field: "override"
                     lazy_join: {
                       description: None,
+                      extra_from_fields: [],
                       from_field: [
                         "distinct_id"
                       ],
                       hidden: False,
                       join_table: {
+                        asterisk_traversers: [],
                         description: "Records distinct IDs whose person mapping was corrected after ingestion (e.g. identify or person merges). One row per overridden distinct_id; used to remap events to the right person at query time.",
                         fields: {
                           distinct_id: {
@@ -17659,7 +18077,9 @@
                           }
                         },
                         hidden: False,
+                        inherit_profile_spill: False,
                         name: None,
+                        person_id_pushdown_default: False,
                         top_level_settings: None,
                         workload: None
                       },

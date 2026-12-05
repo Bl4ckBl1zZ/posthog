@@ -216,6 +216,7 @@ GITHUB_ENDPOINTS: dict[str, GithubEndpointConfig] = {
         path="/repos/{repository}/stargazers",
         partition_key="starred_at",
         incremental_fields=[],  # No incremental support
+        should_sync_default=False,
     ),
     "releases": GithubEndpointConfig(
         name="releases",
@@ -252,8 +253,10 @@ GITHUB_ENDPOINTS: dict[str, GithubEndpointConfig] = {
         sort_mode="desc",  # API always returns newest-first; sort/direction are ignored
         response_data_path="workflow_runs",
         # workflow_run carries updated_at, which GitHub bumps on every status change — the natural
-        # recency key so a completed run is never frozen by a stale earlier webhook event.
-        version_keys=["updated_at"],
+        # recency key so a completed run is never frozen by a stale earlier webhook event. A re-run
+        # keeps the run id and raises run_attempt, which ranks first: the new attempt's first event
+        # can share its second with the previous attempt's completion, and must still win.
+        version_keys=["run_attempt", "updated_at"],
         # Webhook-only marker, like workflow_jobs and reviews: the webhook is the source of truth.
         # initial_lookback_days == 0 makes source.py report this schema as webhook_only, activates
         # webhook mode from the first sync (skips the initial_sync_complete gate in github.py), and
@@ -370,7 +373,7 @@ GITHUB_ENDPOINTS: dict[str, GithubEndpointConfig] = {
         # rollbacks and auto_inactive transitions, leaving a superseded deployment looking current.
         # Each sync therefore chases the webhook drain with a bounded reconciliation fan-out over
         # deployments created in the last 30 days; the updated_at recency skip keeps that to
-        # parents that actually gained a status since the child watermark.
+        # parents that actually gained a status since the previous successful sync started.
         initial_lookback_days=0,
         webhook_reconcile_lookback_days=30,
         # Statuses stop arriving within hours of the deployment, and 500 spans over a day even on a
@@ -599,6 +602,7 @@ GITHUB_ENDPOINTS: dict[str, GithubEndpointConfig] = {
         path="/repos/{repository}/subscribers",
         incremental_fields=[],
         param_style="plain",
+        should_sync_default=False,
     ),
     "forks": GithubEndpointConfig(
         name="forks",
@@ -928,6 +932,14 @@ ENDPOINT_REQUIRED_PERMISSION: dict[str, str] = {
 # those wordings would match no key and the job would retry a denial forever instead of disabling
 # the schema.
 GRANT_DENIAL_PREFIX = "GitHub can't read this table"
+
+COLLABORATOR_ONLY_ENDPOINTS: frozenset[str] = frozenset({"stargazers", "subscribers"})
+
+# GitHub's permission tables for fine-grained tokens and GitHub Apps list both endpoints under
+# Contents: write, so an admin's token with Contents: read still gets "Resource not accessible".
+# Not an ENDPOINT_REQUIRED_PERMISSION entry: the picker checks only that the grant key is held,
+# and every connection holds contents, so the entry would never flag a gap.
+COLLABORATOR_ONLY_GRANT = "Contents: read and write"
 
 # What to ask for, as (name on a fine-grained token or app installation, scope on a classic token).
 # The three name the same grant differently, so the message carries both rather than making the

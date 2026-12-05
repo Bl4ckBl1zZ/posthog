@@ -31,6 +31,8 @@ const heatmapsEvents = (): ToolBase<ReturnType<typeof HeatmapsEventsSchema>, Sch
                 limit: params.limit,
                 offset: params.offset,
                 points: params.points,
+                timestamp_from: params.timestamp_from,
+                timestamp_to: params.timestamp_to,
                 type: params.type,
                 url_exact: params.url_exact,
                 url_pattern: params.url_pattern,
@@ -68,6 +70,8 @@ const heatmapsList = (): ToolBase<
                 hide_zero_coordinates: params.hide_zero_coordinates,
                 limit: params.limit,
                 offset: params.offset,
+                timestamp_from: params.timestamp_from,
+                timestamp_to: params.timestamp_to,
                 type: params.type,
                 url_exact: params.url_exact,
                 url_pattern: params.url_pattern,
@@ -237,6 +241,77 @@ const heatmapsSavedUpdate = (): ToolBase<
     },
 })
 
+const WebAnalyticsBotRulesCreateSchema = () => {
+    const WebAnalyticsBotRulesCreateBody = orvalSchemas.WebAnalyticsBotRulesCreateBody()
+    return WebAnalyticsBotRulesCreateBody
+}
+
+const webAnalyticsBotRulesCreate = (): ToolBase<
+    ReturnType<typeof WebAnalyticsBotRulesCreateSchema>,
+    Schemas.WebAnalyticsBotRule
+> => ({
+    name: 'web-analytics-bot-rules-create',
+    schema: WebAnalyticsBotRulesCreateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof WebAnalyticsBotRulesCreateSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.name !== undefined) {
+            body['name'] = params.name
+        }
+        if (params.category !== undefined) {
+            body['category'] = params.category
+        }
+        if (params.combiner !== undefined) {
+            body['combiner'] = params.combiner
+        }
+        if (params.items !== undefined) {
+            body['items'] = params.items
+        }
+        const result = await context.api.request<Schemas.WebAnalyticsBotRule>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/web_analytics_bot_rules/`,
+            body,
+        })
+        return result
+    },
+})
+
+const WebAnalyticsBotRulesDestroySchema = () => {
+    const WebAnalyticsBotRulesDestroyParams = orvalSchemas.WebAnalyticsBotRulesDestroyParams()
+    return WebAnalyticsBotRulesDestroyParams.omit({ project_id: true })
+}
+
+const webAnalyticsBotRulesDestroy = (): ToolBase<ReturnType<typeof WebAnalyticsBotRulesDestroySchema>, unknown> => ({
+    name: 'web-analytics-bot-rules-destroy',
+    schema: WebAnalyticsBotRulesDestroySchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof WebAnalyticsBotRulesDestroySchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const result = await context.api.request<unknown>({
+            method: 'DELETE',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/web_analytics_bot_rules/${encodeURIComponent(String(params.id))}/`,
+        })
+        return result
+    },
+})
+
+const WebAnalyticsBotRulesListSchema = () => z.object({})
+
+const webAnalyticsBotRulesList = (): ToolBase<
+    ReturnType<typeof WebAnalyticsBotRulesListSchema>,
+    WithPostHogUrl<Schemas.WebAnalyticsBotRule[]>
+> => ({
+    name: 'web-analytics-bot-rules-list',
+    schema: WebAnalyticsBotRulesListSchema(),
+    handler: async (context: Context, _params: z.infer<ReturnType<typeof WebAnalyticsBotRulesListSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const result = await context.api.request<Schemas.WebAnalyticsBotRule[]>({
+            method: 'GET',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/web_analytics_bot_rules/`,
+        })
+        return await withPostHogUrl(context, result, '/web')
+    },
+})
+
 const WebAnalyticsPathCleaningSuggestionsApplySchema = () => {
     const WebAnalyticsPathCleaningSuggestionsApplyParams = orvalSchemas.WebAnalyticsPathCleaningSuggestionsApplyParams()
     return WebAnalyticsPathCleaningSuggestionsApplyParams.omit({ project_id: true })
@@ -325,31 +400,6 @@ const CompareFilter = z.object({
 
 const integer = z.coerce.number().int()
 
-const ActionConversionGoal = z.object({
-    actionId: integer,
-})
-
-const CustomEventConversionGoal = z.object({
-    customEventName: z.string(),
-})
-
-const WebAnalyticsConversionGoal = z.union([ActionConversionGoal, CustomEventConversionGoal])
-
-const AssistantDateRange = z.object({
-    date_from: z.string().describe('ISO8601 date string.'),
-    date_to: z.string().nullable().describe('ISO8601 date string.').optional(),
-})
-
-const AssistantDurationRange = z.object({
-    date_from: z
-        .string()
-        .describe(
-            "Duration in the past. Supported units are: `h` (hour), `d` (day), `w` (week), `m` (month), `y` (year), `all` (all time). Use the `Start` suffix to define the exact left date boundary. Examples: `-1d` last day from now, `-180d` last 180 days from now, `mStart` this month start, `-1dStart` yesterday's start."
-        ),
-})
-
-const AssistantDateRangeFilter = z.union([AssistantDateRange, AssistantDurationRange])
-
 const PropertyOperator = z.enum([
     'exact',
     'is_not',
@@ -377,6 +427,7 @@ const PropertyOperator = z.enum([
     'in',
     'not_in',
     'is_cleaned_path_exact',
+    'is_cleaned_path_not_exact',
     'flag_evaluates_to',
     'semver_eq',
     'semver_neq',
@@ -420,6 +471,14 @@ const SessionPropertyFilter = z.object({
 })
 
 const CohortPropertyFilter = z.object({
+    cohort_deleted: z.coerce
+        .boolean()
+        .describe('Set by the feature flag API when the cohort is deleted or does not exist.')
+        .optional(),
+    cohort_missing: z.coerce
+        .boolean()
+        .describe('Set by the feature flag API when the cohort does not exist, so it cannot be restored.')
+        .optional(),
     cohort_name: z.string().optional(),
     key: z.literal('id').default('id'),
     label: z.string().optional(),
@@ -436,6 +495,39 @@ const WebAnalyticsPropertyFilter = z.union([
 ])
 
 const WebAnalyticsPropertyFilters = z.array(WebAnalyticsPropertyFilter)
+
+const ActionConversionGoal = z.object({
+    actionId: integer,
+    properties: WebAnalyticsPropertyFilters.optional(),
+})
+
+const CustomEventConversionGoal = z.object({
+    customEventName: z.string(),
+    properties: WebAnalyticsPropertyFilters.optional(),
+})
+
+const WebAnalyticsConversionGoal = z.union([ActionConversionGoal, CustomEventConversionGoal])
+
+const AssistantDateRange = z.object({
+    date_from: z.string().describe('ISO8601 date string.'),
+    date_to: z
+        .string()
+        .nullable()
+        .describe(
+            'ISO8601 date string. A calendar day without a time (`2026-09-01`) is inclusive to the last moment of that day.'
+        )
+        .optional(),
+})
+
+const AssistantDurationRange = z.object({
+    date_from: z
+        .string()
+        .describe(
+            "Duration in the past. Supported units are: `h` (hour), `d` (day), `w` (week), `m` (month), `y` (year), `all` (all time). Use the `Start` suffix to define the exact left date boundary. Examples: `-1d` last day from now, `-180d` last 180 days from now, `mStart` this month start, `-1dStart` yesterday's start."
+        ),
+})
+
+const AssistantDateRangeFilter = z.union([AssistantDateRange, AssistantDurationRange])
 
 const AssistantWebOverviewQuery = z.object({
     compareFilter: CompareFilter.describe(
@@ -493,6 +585,7 @@ const WebStatsBreakdown = z.enum([
     'FirstPageviewUTMContent',
     'FirstPageviewUTMSourceMediumCampaign',
     'Browser',
+    'InAppBrowser',
     'OS',
     'Viewport',
     'DeviceType',
@@ -578,8 +671,10 @@ const AssistantWebVitalsPathBreakdownQuery = z.object({
     ).optional(),
     doPathCleaning: z.coerce
         .boolean()
-        .describe("Apply the team's path-cleaning rules to the returned paths.")
-        .default(false)
+        .describe(
+            "Apply the team's path-cleaning rules to the returned paths, so `/project/123/settings` and `/project/456/settings` roll up into one row. On by default, like the Web vitals tab; a team with no rules sees raw paths either way."
+        )
+        .default(true)
         .optional(),
     filterTestAccounts: z.coerce
         .boolean()
@@ -590,6 +685,11 @@ const AssistantWebVitalsPathBreakdownQuery = z.object({
     metric: WebVitalsMetric.describe(
         'Required. Which Core Web Vital to break down by: `LCP` (load, ms), `INP` (interactivity, ms), `CLS` (layout stability, unitless score), or `FCP` (first paint, ms).'
     ),
+    minSamples: positive_integer
+        .describe(
+            'Drop pages with fewer than this many samples in the period. Each row carries its `count`; set this (e.g. 50 or 100 on a busy site) so one-off slow loads on rarely visited pages do not fill the `poor` band ahead of real problems.'
+        )
+        .optional(),
     percentile: WebVitalsPercentile.describe(
         "Required. Percentile to aggregate each page's samples at. Use `p75` unless the user asks otherwise — the Google bands are defined at p75."
     ),
@@ -617,6 +717,9 @@ export const GENERATED_TOOLS: Record<string, () => ToolBase<ZodObjectAny>> = {
     'heatmaps-saved-list': heatmapsSavedList,
     'heatmaps-saved-regenerate': heatmapsSavedRegenerate,
     'heatmaps-saved-update': heatmapsSavedUpdate,
+    'web-analytics-bot-rules-create': webAnalyticsBotRulesCreate,
+    'web-analytics-bot-rules-destroy': webAnalyticsBotRulesDestroy,
+    'web-analytics-bot-rules-list': webAnalyticsBotRulesList,
     'web-analytics-path-cleaning-suggestions-apply': webAnalyticsPathCleaningSuggestionsApply,
     'web-analytics-path-cleaning-suggestions-generate': webAnalyticsPathCleaningSuggestionsGenerate,
     'web-analytics-weekly-digest': webAnalyticsWeeklyDigest,

@@ -1,32 +1,37 @@
-import asyncio
-from typing import Literal
+from typing import Literal, Self
 from urllib.parse import urlparse
 
 from django.conf import settings
 
 import structlog
+import posthoganalytics
 from langchain_core.output_parsers import SimpleJsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_core.runnables import RunnableConfig
 from langchain_openai import ChatOpenAI
 from pydantic import BaseModel, Field
 
-from posthog.api.embedding_worker import async_generate_embedding
+from posthog.event_usage import groups
+from posthog.models import User
+from posthog.models.team.team import Team
 from posthog.sync import database_sync_to_async
 
-from products.business_knowledge.backend.constants import BK_EMBEDDING_MODEL, BK_QUERY_EMBEDDING_TIMEOUT
-from products.business_knowledge.backend.logic import has_ready_sources, search_knowledge
+from products.business_knowledge.backend.facade.api import search_docs_library
+from products.business_knowledge.backend.facade.contracts import DocsLibraryOutcome, DocsPage
+from products.business_knowledge.backend.logic import RetrievalTrace, async_search_knowledge_for_team, has_ready_sources
 
+from ee.hogai.context.context import AssistantContextManager
 from ee.hogai.context.entity_search.context import EntityKind
 from ee.hogai.tool import MaxSubtool, MaxTool, ToolMessagesArtifact
 from ee.hogai.tool_errors import MaxToolAccessDeniedError, MaxToolFatalError, MaxToolRetryableError
 from ee.hogai.tools.full_text_search.tool import EntitySearchTool
-from ee.hogai.utils.feature_flags import has_business_knowledge_feature_flag
 from ee.hogai.utils.helpers import sanitize_for_system_reminder
+from ee.hogai.utils.types.base import AssistantState, NodePath
 
 logger = structlog.get_logger(__name__)
 
 SEARCH_TOOL_PROMPT = """
-Use this tool to search docs, insights, dashboards, cohorts, actions, experiments, feature flags, notebooks, and surveys in PostHog.
+Use this tool to search docs, insights, dashboards, cohorts, actions, experiments, feature flags, notebooks, surveys, and workflows in PostHog.
 
 If the user's question mentions multiple topics, search for each topic separately and combine the results.
 
@@ -118,19 +123,26 @@ class InkeepResponse(BaseModel):
 class SearchTool(MaxTool):
     name: Literal["search"] = "search"
     description: str = SEARCH_TOOL_PROMPT
-    context_prompt_template: str = "Searches documentation, insights, dashboards, cohorts, actions, experiments, feature flags, notebooks, and surveys in PostHog"
+    context_prompt_template: str = "Searches documentation, insights, dashboards, cohorts, actions, experiments, feature flags, notebooks, surveys, and workflows in PostHog"
     args_schema: type[BaseModel] = SearchToolArgs
 
     _has_business_knowledge: bool = False
 
     @classmethod
-    async def create_tool_class(cls, *, team, user, node_path=None, state=None, config=None, context_manager=None):
-        flag_enabled = await database_sync_to_async(has_business_knowledge_feature_flag)(team)
-        has_ready = flag_enabled and await database_sync_to_async(has_ready_sources)(team.id)
+    async def create_tool_class(
+        cls,
+        *,
+        team: Team,
+        user: User,
+        node_path: tuple[NodePath, ...] | None = None,
+        state: AssistantState | None = None,
+        config: RunnableConfig | None = None,
+        context_manager: AssistantContextManager | None = None,
+    ) -> Self:
+        has_ready = await database_sync_to_async(has_ready_sources)(team.id)
         logger.info(
             "search_tool_create",
             team_id=team.id,
-            flag_enabled=flag_enabled,
             has_ready_sources=has_ready,
         )
         instance = cls(
@@ -148,6 +160,9 @@ class SearchTool(MaxTool):
 
     async def _arun_impl(self, kind: str, query: str) -> tuple[str, ToolMessagesArtifact | None]:
         if kind == "docs":
+            library_response = await docs_library_response(self._team, query, surface="posthog_ai")
+            if library_response is not None:
+                return library_response, None
             if not settings.INKEEP_API_KEY:
                 raise MaxToolFatalError(
                     "Documentation search is not available: INKEEP_API_KEY environment variable is not configured. "
@@ -184,23 +199,20 @@ class SearchTool(MaxTool):
         return response, None
 
     async def _search_business_knowledge(self, query: str) -> str:
-        query_embedding = await self._get_query_embedding(query)
-        use_semantic = query_embedding is not None
-
-        # thread_sensitive=False: the hybrid path issues a ClickHouse query that
-        # can take seconds; the default shared sync thread would serialize all
-        # such calls and block other DB work. Run it on the general pool.
-        results = await database_sync_to_async(search_knowledge, thread_sensitive=False)(
-            self._team.id,
-            query,
-            use_semantic=use_semantic,
-            query_embedding=query_embedding,
-        )
+        results = await async_search_knowledge_for_team(self._team, query, trace=RetrievalTrace(surface="posthog_ai"))
+        try:
+            await database_sync_to_async(posthoganalytics.capture)(
+                distinct_id=str(self._team.uuid),
+                event="business knowledge searched",
+                properties={"result_count": len(results), "surface": "posthog_ai", "library_scoped": False},
+                groups=groups(team=self._team),
+            )
+        except Exception:
+            logger.warning("bk_search_capture_failed", team_id=self._team.id, exc_info=True)
         logger.info(
             "bk_search_results",
             team_id=self._team.id,
             result_count=len(results),
-            use_semantic=use_semantic,
         )
         if not results:
             return BK_SEARCH_NO_RESULTS_TEMPLATE
@@ -211,27 +223,12 @@ class SearchTool(MaxTool):
             source_name = sanitize_for_system_reminder(r.source_name)
             content = sanitize_for_system_reminder(r.content)
             handle = f"`[bk-doc={r.document_id} #{r.ordinal}]`"
-            chunks.append(f"# {source_name} — {heading} {handle}\n\n{content}")
+            url_line = f"\nURL: {sanitize_for_system_reminder(r.url)}" if r.url else ""
+            chunks.append(f"# {source_name} — {heading} {handle}{url_line}\n\n{content}")
 
         formatted = "\n\n---\n\n".join(chunks)
         header = BK_SEARCH_RESULTS_HEADER.format(count=len(results))
         return f"{header}\n\n{formatted}\n{BK_SEARCH_RESULTS_FOOTER}"
-
-    async def _get_query_embedding(self, query: str) -> list[float] | None:
-        """Embed the query with a tight timeout; returns None on failure (FTS fallback)."""
-        try:
-            response = await asyncio.wait_for(
-                async_generate_embedding(self._team, query, model=BK_EMBEDDING_MODEL),
-                timeout=BK_QUERY_EMBEDDING_TIMEOUT,
-            )
-            return response.embedding
-        except Exception:
-            logger.warning(
-                "bk_query_embedding_failed",
-                team_id=self._team.id,
-                exc_info=True,
-            )
-            return None
 
     @property
     def _fts_entities(self) -> list[str]:
@@ -279,7 +276,7 @@ def is_community_question_url(url: str) -> bool:
     return path == COMMUNITY_QUESTIONS_PATH or path.startswith(f"{COMMUNITY_QUESTIONS_PATH}/")
 
 
-async def perform_inkeep_docs_search(query: str, *, include_system_reminder: bool = True) -> str:
+async def _fetch_inkeep_payload(query: str) -> dict | None:
     model = ChatOpenAI(
         model="inkeep-rag",
         base_url="https://api.inkeep.com/v1/",
@@ -291,9 +288,59 @@ async def perform_inkeep_docs_search(query: str, *, include_system_reminder: boo
 
     prompt = ChatPromptTemplate.from_messages([("user", "{query}")])
     chain = prompt | model | SimpleJsonOutputParser()
-    rag_context_raw = await chain.ainvoke({"query": query})
+    return await chain.ainvoke({"query": query})
 
-    return format_inkeep_docs_response(rag_context_raw, include_system_reminder=include_system_reminder)
+
+async def perform_inkeep_docs_search(query: str, *, include_system_reminder: bool = True) -> str:
+    payload = await _fetch_inkeep_payload(query)
+    return format_inkeep_docs_response(payload, include_system_reminder=include_system_reminder)
+
+
+DOCS_LIBRARY_SEARCHED_EVENT = "docs library searched"
+DocsSearchSurface = Literal["posthog_ai", "mcp"]
+
+
+async def docs_library_response(
+    team: Team, query: str, *, surface: DocsSearchSurface, include_system_reminder: bool = True
+) -> str | None:
+    """The formatted docs library results, or None when the caller must search Inkeep."""
+    search = await search_docs_library(query=query, organization_id=str(team.organization_id))
+    # The library is editable content, so a page must not be able to close or open the reminder block.
+    pages = [
+        DocsPage(
+            title=sanitize_for_system_reminder(page.title),
+            url=sanitize_for_system_reminder(page.url),
+            text=sanitize_for_system_reminder(page.text),
+        )
+        for page in search.pages
+        if not is_community_question_url(page.url)
+    ]
+    if search.outcome != "off":
+        _capture_docs_library_searched(team, surface=surface, outcome=search.outcome, page_count=len(pages))
+    if not pages:
+        return None
+    return format_docs_pages(pages, include_system_reminder=include_system_reminder)
+
+
+def _capture_docs_library_searched(
+    team: Team, *, surface: DocsSearchSurface, outcome: DocsLibraryOutcome, page_count: int
+) -> None:
+    # The fallback is decided here, after the community question filter, so the event counts a library
+    # result that held only community questions as a fallback to Inkeep.
+    try:
+        posthoganalytics.capture(
+            distinct_id=str(team.uuid),
+            event=DOCS_LIBRARY_SEARCHED_EVENT,
+            properties={
+                "surface": surface,
+                "outcome": outcome,
+                "page_count": page_count,
+                "fell_back_to_inkeep": page_count == 0,
+            },
+            groups=groups(team=team),
+        )
+    except Exception:
+        logger.warning("docs_library_capture_failed", team_id=team.id, exc_info=True)
 
 
 def format_inkeep_docs_response(rag_context_raw: dict | None, *, include_system_reminder: bool = True) -> str:
@@ -301,19 +348,28 @@ def format_inkeep_docs_response(rag_context_raw: dict | None, *, include_system_
 
     Shared between the LangChain `InkeepDocsSearchTool` (which uses ChatOpenAI) and the
     typed `MCPToolsViewSet.docs_search` endpoint (which uses the plain openai client).
-
-    Community Questions are dropped here so the results match what the tool prompts promise.
     """
-    docs: list[str] = []
+    pages: list[DocsPage] = []
     if rag_context_raw and rag_context_raw.get("content"):
         rag_context = InkeepResponse.model_validate(rag_context_raw)
         for doc in rag_context.content:
             if doc.type != "document":
                 continue
-            if is_community_question_url(doc.url):
-                continue
             text = doc.source.content[0].text if doc.source.content else ""
-            docs.append(DOC_ITEM_TEMPLATE.format(title=doc.title, url=doc.url, text=text))
+            pages.append(DocsPage(title=doc.title, url=doc.url, text=text))
+    return format_docs_pages(pages, include_system_reminder=include_system_reminder)
+
+
+def format_docs_pages(pages: list[DocsPage], *, include_system_reminder: bool = True) -> str:
+    """Format documentation pages into the agent-facing markdown, whichever search found them.
+
+    Community Questions are dropped here so the results match what the tool prompts promise.
+    """
+    docs = [
+        DOC_ITEM_TEMPLATE.format(title=page.title, url=page.url, text=page.text)
+        for page in pages
+        if not is_community_question_url(page.url)
+    ]
 
     if not docs:
         return DOCS_SEARCH_NO_RESULTS_TEMPLATE if include_system_reminder else "No documentation found."

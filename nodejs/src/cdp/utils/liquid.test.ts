@@ -1,8 +1,53 @@
 import * as fs from 'fs'
 import * as path from 'path'
 
+import { parseJSON } from '../../common/utils/json-parse'
 import { HogFunctionInvocationGlobalsWithInputs } from '../types'
-import { LiquidRenderer } from './liquid'
+import {
+    LiquidCheckBudget,
+    LiquidCheckBudgetExceeded,
+    LiquidRenderBudget,
+    LiquidRenderer,
+    findLiquidTemplateError,
+} from './liquid'
+
+type PostmarkRenderCase = {
+    name: string
+    part: 'html' | 'subject' | 'text'
+    liquid: string
+    model: Record<string, unknown>
+    expected: string
+    posthog_renders?: string
+}
+
+// Expected outputs come from Mustachio 2.1, and test_postmark_import.py pins the converter's `liquid` to this file.
+const POSTMARK_RENDER_CASES: PostmarkRenderCase[] = parseJSON(
+    fs.readFileSync(
+        path.join(__dirname, '../../../../products/messaging/backend/tests/fixtures/postmark_render_cases.json'),
+        'utf8'
+    )
+)
+
+// .NET and LiquidJS write the same character with different HTML entities. Escaped characters stay escaped, so an
+// escaped quote or tag never equals a raw one.
+const ESCAPED_CHARACTERS: Record<string, string> = {
+    '<': '&lt;',
+    '>': '&gt;',
+    '&': '&amp;',
+    '"': '&quot;',
+    "'": '&#39;',
+}
+const NAMED_ENTITIES: Record<string, string> = { quot: '"', apos: "'", lt: '<', gt: '>', amp: '&' }
+const decodeEntityForms = (html: string): string =>
+    html.replace(/&(#x[0-9a-f]+|#\d+|quot|apos|lt|gt|amp);/gi, (_, entity: string) => {
+        const lower = entity.toLowerCase()
+        const character = lower.startsWith('#x')
+            ? String.fromCodePoint(parseInt(lower.slice(2), 16))
+            : lower.startsWith('#')
+              ? String.fromCodePoint(Number(lower.slice(1)))
+              : NAMED_ENTITIES[lower]
+        return ESCAPED_CHARACTERS[character] ?? character
+    })
 
 describe('LiquidRenderer', () => {
     let globals: HogFunctionInvocationGlobalsWithInputs
@@ -51,12 +96,187 @@ describe('LiquidRenderer', () => {
         }
     })
 
+    describe('templates imported from SendGrid', () => {
+        // Each `expected` is what Handlebars printed for `source`, and Python writes `liquid`, so this proves they agree.
+        const renders: { name: string; liquid: string; data: object; expected: string; text?: boolean }[] = parseJSON(
+            fs.readFileSync(
+                path.join(
+                    __dirname,
+                    '../../../../products/messaging/backend/tests/fixtures/sendgrid_template_renders.json'
+                ),
+                'utf8'
+            )
+        )
+        // Engines spell entities differently. Escaped characters stay escaped, so an escaped quote never equals a raw one.
+        const escapedCharacters: Record<string, string> = {
+            '<': '&lt;',
+            '>': '&gt;',
+            '&': '&amp;',
+            '"': '&quot;',
+            "'": '&#39;',
+            '=': '&#x3D;',
+            '`': '&#x60;',
+        }
+        const namedEntities: Record<string, string> = { quot: '"', apos: "'", lt: '<', gt: '>', amp: '&' }
+        const sameCharacters = (html: string): string =>
+            html.replace(/&(#x[0-9a-f]+|#\d+|quot|apos|lt|gt|amp);/gi, (_, entity: string) => {
+                const lower = entity.toLowerCase()
+                const character = lower.startsWith('#x')
+                    ? String.fromCodePoint(parseInt(lower.slice(2), 16))
+                    : lower.startsWith('#')
+                      ? String.fromCodePoint(Number(lower.slice(1)))
+                      : namedEntities[lower]
+                return escapedCharacters[character] ?? character
+            })
+
+        it.each(renders)('$name', ({ liquid, data, expected, text }) => {
+            const result = LiquidRenderer.renderWithHogFunctionGlobals(
+                liquid,
+                { ...globals, variables: data } as HogFunctionInvocationGlobalsWithInputs,
+                new LiquidRenderBudget(),
+                { escapeHtml: !text }
+            )
+            expect(sameCharacters(result)).toEqual(sameCharacters(expected))
+        })
+    })
+
+    describe('findLiquidTemplateError', () => {
+        it.each([
+            ['a string', '{{ event.event', 'Liquid template error: output "{{ event.event" not closed'],
+            [
+                'a nested dictionary value',
+                { a: { b: '{% invalid %}' } },
+                'Liquid template error at "a.b": tag "invalid" not found',
+            ],
+            ['an array item', { list: ['ok', '{% if x %}'] }, 'Liquid template error at "list[1]":'],
+            ['a key that holds a dot', { 'a.b': { c: '{% if %}' } }, `Liquid template error at "['a.b'].c":`],
+            [
+                'an early leaf inside an array wider than the node budget',
+                ['{% invalid %}', ...Array(100_005).fill(0)],
+                'Liquid template error at "[0]": tag "invalid" not found',
+            ],
+            [
+                'a template over the parse length limit',
+                { body: `{{ x }}${'a'.repeat(5_000_001)}` },
+                'parse length limit exceeded',
+            ],
+            ['an unclosed tag ahead of a large email body', `{{ person.name ${'a'.repeat(300_000)}`, 'not closed'],
+            [
+                'a malformed statement inside a liquid block on line 4',
+                'line1\nline2\n{% liquid\n  (unfinished)\n%}',
+                'line:4, col:3',
+            ],
+        ])('names the broken leaf in %s', (_name, value, expected) => {
+            expect(findLiquidTemplateError(value)).toContain(expected)
+        })
+
+        it.each([
+            ['valid templates at any depth', { a: { b: ['{{ event.event }}', '{% if person %}x{% endif %}'] } }],
+            ['values that are not strings', { count: 3, flag: true, none: null, list: [1, null] }],
+            ['tags the email editor encoded', '{{ event.properties[&quot;$current_url&quot;] }}'],
+            [
+                'a liquid block with non-breaking space, Mongolian vowel separator blank lines, and a closing trim marker up to the statement limit',
+                `{% liquid\n${'assign x = 1\n'.repeat(9_999)}\u00A0\n\u180E\n-%}`,
+            ],
+            ['a raw block with literal braces beyond the tag limit', `{% raw %}${'{{x}}'.repeat(10_001)}{% endraw %}`],
+            [
+                'a commented-out liquid block with unfinished syntax',
+                '{% comment %}{% liquid\n  (unfinished)\n%}{% endcomment %}',
+            ],
+            [
+                'a raw block inside a liquid block containing literal liquid syntax',
+                '{% liquid\nraw\nliquid (sample)\nendraw\n%}',
+            ],
+            [
+                'a large email body whose bytes sit outside its Liquid tags',
+                `<img src="data:image/png;base64,${'A'.repeat(1_500_000)}" />{{ person.name }}`,
+            ],
+        ])('accepts %s', (_name, value) => {
+            expect(findLiquidTemplateError(value)).toBeUndefined()
+        })
+
+        it.each([
+            ['more leaves than one request may walk', { list: Array(100_001).fill('a') }],
+            [
+                'an object wider than one request may walk',
+                { wide: Object.fromEntries(Array.from({ length: 100_001 }, (_, i) => [`k${i}`, 1])) },
+            ],
+            ['more characters than one request may parse', { a: 'a'.repeat(3_000_000), b: 'b'.repeat(3_000_000) }],
+            ['more tags than one request may parse', { body: '{{x}}'.repeat(10_001) }],
+            [
+                'more liquid statements than one request may parse',
+                { body: `{% liquid\n${'assign x = 1\n'.repeat(10_001)}%}` },
+            ],
+            [
+                'tags split across values over the request tag budget',
+                { a: '{{x}}'.repeat(6_000), b: '{{x}}'.repeat(6_000) },
+            ],
+            ['a single output tag with too many expression tokens', { body: `{{ ${'a '.repeat(100_001)}}}` }],
+            ['an output tag with an oversized quoted string literal', { body: `{{ "${'a'.repeat(250_000)}" }}` }],
+            [
+                'an output tag hiding a closer in quotes before many tokens',
+                { body: `{{ "}}" ${'a '.repeat(100_001)}}}` },
+            ],
+            ['a single block tag over the tag content budget', { body: `{% assign x = ${'a '.repeat(100_001)}%}` }],
+            [
+                'active tags following an endraw tag with trailing arguments',
+                { body: `{% raw %}{% endraw extra %}${'{{x}}'.repeat(10_001)}` },
+            ],
+            [
+                'nested liquid statements on a single line beyond the tag limit',
+                { body: `{% liquid\n${'liquid '.repeat(10_000)}echo x\n%}` },
+            ],
+            [
+                'nested liquid statements whose rescanned arguments exceed the tag content budget',
+                { body: `{% liquid\n${'liquid '.repeat(4)}echo '${'a'.repeat(70_000)}'\n%}` },
+            ],
+            [
+                'include partial filename containing more tags than the request budget',
+                { body: `{% include '${'{{a}}'.repeat(10_001)}' %}` },
+            ],
+            [
+                'render partial filename containing more tags than the request budget',
+                { body: `{% render '${'{{a}}'.repeat(10_001)}' %}` },
+            ],
+            [
+                'layout partial filename containing more tags than the request budget',
+                { body: `{% layout '${'{{a}}'.repeat(10_001)}' %}` },
+            ],
+            [
+                'valid tags counted before a tokenizer error plus tags in another value',
+                { a: `${'{{x}}'.repeat(6_000)}{{ unclosed`, b: '{{x}}'.repeat(5_000) },
+            ],
+            [
+                'more unclosed tags across separate values than the request tag budget',
+                Object.fromEntries(Array.from({ length: 10_001 }, (_, i) => [`k${i}`, '{{'])),
+            ],
+        ])('stops on %s across the values that share a budget', (_name, value) => {
+            const budget = new LiquidCheckBudget()
+            expect(() => Object.values(value).forEach((v) => findLiquidTemplateError(v, budget))).toThrow(
+                LiquidCheckBudgetExceeded
+            )
+        })
+    })
+
     describe('basic rendering', () => {
         it('renders simple variables', () => {
             const template = 'Hello {{ person.name }}!'
             const result = LiquidRenderer.renderWithHogFunctionGlobals(template, globals)
             expect(LiquidRenderer['_liquid']).toBeDefined()
             expect(result).toMatchInlineSnapshot(`"Hello test_person!"`)
+        })
+    })
+
+    describe('warehouse row record alias', () => {
+        it.each([
+            ['$warehouse_view_row', 'row@example.com'],
+            ['$warehouse_source_row', 'row@example.com'],
+            ['test_event', ''],
+        ])('renders {{ record.email }} for %s as "%s"', (eventName, expected) => {
+            globals.event.event = eventName
+            globals.event.properties = { email: 'row@example.com' }
+
+            expect(LiquidRenderer.renderWithHogFunctionGlobals('{{ record.email }}', globals)).toBe(expected)
         })
     })
 
@@ -98,6 +318,48 @@ describe('LiquidRenderer', () => {
             const result = LiquidRenderer.renderWithHogFunctionGlobals(template, globals)
             expect(result).toMatch(/^\d{8}$/)
         })
+
+        it.each([
+            ['{{ 1234.5 | currency: "USD" }}', '$1,234.50'],
+            ['{{ "500" | currency }}', '$500.00'],
+            ['{{ -20 | currency: "USD" }}', '-$20.00'],
+            ['{{ 1234.5 | currency: "EUR" }}', '€1,234.50'],
+            ['{{ 1234.5 | currency: "en-GB" }}', '£1,234.50'],
+            ['{{ 1234.5 | currency: "en", "EUR" }}', '€1,234.50'],
+            ['{{ 1234.5 | currency: "de-DE" }}', '1.234,50 €'],
+            ['{{ 10 | currency: "zz-QQ" }}', '10'],
+            ['{{ 10 | currency: "qxy-QQ", "USD" }}', '10'],
+            ['{{ 10 | currency: "en-us" }}', '$10.00'],
+            ['{{ missing | default: "ERROR" | currency: "USD" }}', 'ERROR'],
+            ['{{ missing | currency: "USD" }}', ''],
+            ['{{ 10 | currency: "not-a-code" }}', '10'],
+        ])('formats %s with the currency filter', (template, expected) => {
+            expect(LiquidRenderer.renderWithHogFunctionGlobals(template, globals)).toBe(expected)
+        })
+    })
+
+    describe('unsubscribe_url tag', () => {
+        const url = 'https://example.com/preferences?token=abc&team=1'
+        const escapedUrl = 'https://example.com/preferences?token=abc&amp;team=1'
+
+        // Each tag row sits next to the variable row it has to match.
+        it.each([
+            ['<a href="{{ unsubscribe_url }}">x</a>', true, url, `<a href="${escapedUrl}">x</a>`],
+            ['<a href="{% unsubscribe_url %}">x</a>', true, url, `<a href="${escapedUrl}">x</a>`],
+            ['<a href=" {%- unsubscribe_url -%} ">x</a>', true, url, `<a href="${escapedUrl}">x</a>`],
+            ['Unsubscribe: {{ unsubscribe_url }}', false, url, `Unsubscribe: ${url}`],
+            ['Unsubscribe: {% unsubscribe_url %}', false, url, `Unsubscribe: ${url}`],
+            ['<a href="{{ unsubscribe_url }}">x</a>', true, undefined, '<a href="">x</a>'],
+            ['<a href="{% unsubscribe_url %}">x</a>', true, undefined, '<a href="">x</a>'],
+        ])('renders %s with escapeHtml %s', (template, escapeHtml, unsubscribe_url, expected) => {
+            const result = LiquidRenderer.renderWithHogFunctionGlobals(
+                template,
+                { ...globals, unsubscribe_url },
+                undefined,
+                { escapeHtml }
+            )
+            expect(result).toBe(expected)
+        })
     })
 
     describe('HTML decoding', () => {
@@ -111,6 +373,15 @@ describe('LiquidRenderer', () => {
             const template = '{% if 1 &lt; 2 %}hello!{% endif %}'
             const result = LiquidRenderer.renderWithHogFunctionGlobals(template, globals)
             expect(result).toMatchInlineSnapshot(`"hello!"`)
+        })
+
+        it.each([
+            ['a link variable', '<a href="/?n={{%20person.name%20|%20url_encode%20}}">', '<a href="/?n=test_person">'],
+            ['a quoted string', '{{%20person.missing%20|%20default:%20&quot;a%20b&quot;%20}}', 'a%20b'],
+            ['a tag', '{%%20if%201%20&lt;%202%20%}yes{%%20endif%20%}', 'yes'],
+            ['a quoted string with an escaped quote', '{{%20&quot;a\\&quot;b%20c&quot;%20|%20size%20}}', '7'],
+        ])('reads spaces the email editor saved as %%20 in %s', (_, template, expected) => {
+            expect(LiquidRenderer.renderWithHogFunctionGlobals(template, globals)).toBe(expected)
         })
 
         it('preserves $ in template', () => {
@@ -250,6 +521,85 @@ describe('LiquidRenderer', () => {
         })
     })
 
+    describe('resource limits', () => {
+        it.each([
+            [
+                'exponential string growth',
+                "{% assign s = 'aaaaaaaa' %}{% for i in (1..40) %}{% assign s = s | append: s %}{% endfor %}{{ s | size }}",
+                'memory alloc limit exceeded',
+            ],
+            [
+                'CPU-bound nested loop',
+                '{% assign a = (1..100) %}{% for i in a %}{% for j in a %}{% for k in a %}{% for l in a %}{% endfor %}{% endfor %}{% endfor %}{% endfor %}',
+                'template render limit exceeded',
+            ],
+            ['oversized template source', '{{ person.name }}'.padEnd(6_000_000, ' '), 'parse length limit exceeded'],
+            [
+                'literal output amplification',
+                `{% for i in (1..1100) %}${'a'.repeat(10_000)}{% endfor %}`,
+                'liquid output limit exceeded',
+            ],
+        ])('rejects a template with %s instead of blocking the process', (_name, template, expectedError) => {
+            expect(() => LiquidRenderer.renderWithHogFunctionGlobals(template, globals)).toThrow(expectedError)
+        })
+
+        it('renders an email body whose size comes from an inlined image, not from tags', () => {
+            // Real bodies reach megabytes because a logo is inlined as a base64 data URI. They carry a
+            // handful of tags, so tightening the length caps toward the typical template breaks them.
+            const inlinedImage = `<img src="data:image/png;base64,${'A'.repeat(1_500_000)}" />`
+            const template = `<html>${inlinedImage}<p>Hello {{ person.name }}</p></html>`
+
+            const result = LiquidRenderer.renderWithHogFunctionGlobals(template, globals)
+
+            expect(result).toContain('Hello test_person')
+            expect(result.length).toBeGreaterThan(1_500_000)
+        })
+
+        it('rejects expression filters, which the render deadline cannot interrupt', () => {
+            const template = '{{ (1..3) | where_exp: "x", "x > 1" | size }}'
+            expect(() => LiquidRenderer.renderWithHogFunctionGlobals(template, globals)).toThrow(
+                'liquid filter where_exp is not supported'
+            )
+        })
+
+        it('decodes many unmatched openers in linear time', () => {
+            const template = '{{'.repeat(50_000)
+            const start = performance.now()
+            expect(() => LiquidRenderer.renderWithHogFunctionGlobals(template, globals)).toThrow('not closed')
+            expect(performance.now() - start).toBeLessThan(1000)
+        })
+
+        it('shares one budget across renders when given one', () => {
+            const budget = new LiquidRenderBudget()
+            const template = `{% for i in (1..600) %}${'a'.repeat(10_000)}{% endfor %}`
+            expect(LiquidRenderer.renderWithHogFunctionGlobals(template, globals, budget)).toHaveLength(6_000_000)
+            expect(() => LiquidRenderer.renderWithHogFunctionGlobals(template, globals, budget)).toThrow(
+                'liquid output limit exceeded'
+            )
+        })
+
+        it('renders normally after a rejected template', () => {
+            expect(() =>
+                LiquidRenderer.renderWithHogFunctionGlobals('{{ person.name }}'.padEnd(6_000_000, ' '), globals)
+            ).toThrow('parse length limit exceeded')
+            expect(LiquidRenderer.renderWithHogFunctionGlobals('Hello {{ person.name }}!', globals)).toBe(
+                'Hello test_person!'
+            )
+        })
+    })
+
+    describe('templates imported from Postmark', () => {
+        it.each(POSTMARK_RENDER_CASES.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+            const rendered = LiquidRenderer.renderWithHogFunctionGlobals(
+                c.liquid,
+                { variables: c.model } as unknown as HogFunctionInvocationGlobalsWithInputs,
+                undefined,
+                { escapeHtml: c.part === 'html' }
+            )
+            expect(decodeEntityForms(rendered)).toEqual(decodeEntityForms(c.posthog_renders ?? c.expected))
+        })
+    })
+
     describe('renderWithHogFunctionGlobals', () => {
         it('renders with hog function globals', () => {
             const template = 'Event: {{ event.event }}, Person: {{ person.name }}'
@@ -333,6 +683,63 @@ describe('LiquidRenderer', () => {
             }
             const result = LiquidRenderer.renderWithHogFunctionGlobals(template, globals)
             expect(result).toMatch(/^\d{8}$/)
+        })
+    })
+
+    // Written from real Handlebars and Go html/template output, and pinned to the Python converter by test_mailgun_import.py.
+    describe('templates imported from Mailgun', () => {
+        const cases: {
+            name: string
+            liquid: string
+            variables: Record<string, unknown>
+            expected: string
+            globals?: Record<string, unknown>
+            collapse_whitespace?: boolean
+        }[] = parseJSON(
+            fs.readFileSync(
+                path.join(
+                    __dirname,
+                    '../../../../products/messaging/backend/tests/fixtures/mailgun_template_renders.json'
+                ),
+                'utf8'
+            )
+        )
+        // Engines spell entities differently. Keep markup characters escaped so escaped text never equals real tags.
+        const markupEntities: Record<string, string> = {
+            '<': '&lt;',
+            '>': '&gt;',
+            '&': '&amp;',
+            '"': '&quot;',
+            "'": '&#39;',
+            '=': '&#x3D;',
+            '`': '&#x60;',
+        }
+        const namedEntities: Record<string, string> = { quot: '"', apos: "'", lt: '<', gt: '>', amp: '&' }
+        const decodeEntities = (text: string): string =>
+            text.replace(/&(#x[0-9a-f]+|#\d+|quot|apos|lt|gt|amp);/gi, (_, entity: string) => {
+                const lower = entity.toLowerCase()
+                const character = lower.startsWith('#x')
+                    ? String.fromCodePoint(parseInt(lower.slice(2), 16))
+                    : lower.startsWith('#')
+                      ? String.fromCodePoint(Number(lower.slice(1)))
+                      : namedEntities[lower]
+                return markupEntities[character] ?? character
+            })
+
+        it.each(cases.map((testCase) => [testCase.name, testCase] as const))('renders %s', (_name, testCase) => {
+            const rendered = decodeEntities(
+                LiquidRenderer.renderWithHogFunctionGlobals(testCase.liquid, {
+                    ...globals,
+                    variables: testCase.variables,
+                    ...testCase.globals,
+                } as HogFunctionInvocationGlobalsWithInputs)
+            )
+            const expected = decodeEntities(testCase.expected)
+            if (testCase.collapse_whitespace) {
+                expect(rendered.replace(/\s+/g, ' ')).toEqual(expected.replace(/\s+/g, ' '))
+            } else {
+                expect(rendered).toEqual(expected)
+            }
         })
     })
 })

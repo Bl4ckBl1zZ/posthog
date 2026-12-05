@@ -1,8 +1,12 @@
 from posthog.api import sharing
 from posthog.api.routing import RouterRegistry
-from posthog.settings import EE_AVAILABLE
 
-from products.dashboards.backend.api import dashboard, dashboard_saved_view, dashboard_templates
+from products.dashboards.backend.presentation.views import (
+    dashboard,
+    dashboard_templates,
+    dashboard_v2,
+    dashboard_v2_boards,
+)
 
 
 def register_routes(routers: RouterRegistry) -> None:
@@ -16,12 +20,14 @@ def register_routes(routers: RouterRegistry) -> None:
         "project_dashboard_templates",
         ["project_id"],
     )
+
     routers.projects.register(
-        r"dashboard_saved_views",
-        dashboard_saved_view.DashboardSavedViewViewSet,
-        "project_dashboard_saved_views",
+        r"dashboard_v2/boards",
+        dashboard_v2_boards.DashboardV2BoardViewSet,
+        "project_dashboard_v2_boards",
         ["team_id"],
     )
+    routers.projects.register(r"dashboard_v2", dashboard_v2.DashboardV2ViewSet, "project_dashboard_v2", ["team_id"])
 
     dashboards_router = routers.projects.register(
         r"dashboards", dashboard.DashboardsViewSet, "project_dashboards", ["team_id"]
@@ -35,16 +41,3 @@ def register_routes(routers: RouterRegistry) -> None:
         "project_dashboard_sharing",
         ["team_id", "dashboard_id"],
     )
-
-    # EE-only collaborator sub-route. Previously registered in ee/urls.py against
-    # the (now product-local) dashboards routers — co-locating it here removes
-    # ee/urls.py's coupling to dashboards' router handles.
-    if EE_AVAILABLE:
-        from ee.api import dashboard_collaborator
-
-        dashboards_router.register(
-            r"collaborators",
-            dashboard_collaborator.DashboardCollaboratorViewSet,
-            "project_dashboard_collaborators",
-            ["project_id", "dashboard_id"],
-        )

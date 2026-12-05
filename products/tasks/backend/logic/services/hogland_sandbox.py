@@ -45,11 +45,12 @@ from products.tasks.backend.logic.services.agent_server_launcher import AGENT_SE
 from products.tasks.backend.logic.services.agentsh import AGENTSH_DAEMON_PORT
 from products.tasks.backend.logic.services.cpu_billing import (
     CPU_BILLING_STATE_PATH,
+    CPU_STAT_PATH,
     build_sampler_start_command,
     compute_billed_cpu_usage_usec,
     parse_cpu_stat_usage_usec,
 )
-from products.tasks.backend.logic.services.sandbox import redact_sandbox_command
+from products.tasks.backend.logic.services.sandbox import redact_sandbox_command, sandbox_repo_path
 from products.tasks.backend.logic.services.sandbox_config import BURSTABLE_REQUEST_CPU_CORES
 
 from .sandbox import AgentServerResult, ExecutionResult, ExecutionStream, SandboxConfig, SandboxStatus, SandboxTemplate
@@ -62,19 +63,33 @@ logger = logging.getLogger(__name__)
 # instead of minting an immortal box.
 HOGLAND_TASKS_BOX_KIND = "agent"
 
-# Every template hogland supports maps to a global snapshot alias baked in CI
-# (the tasks golden-snapshot workflow). Only the plain default-template run is routed
+# Every template hogland supports maps to a global snapshot alias. No CI job bakes
+# these any more; the alias must already exist. Only the plain default-template run is routed
 # to hogland; anything else stays on Modal (see get_task_processing_context).
 TEMPLATE_TO_SNAPSHOT_ALIAS: dict[SandboxTemplate, str] = {
     SandboxTemplate.DEFAULT_BASE: "alias:posthog-tasks-default",
 }
 
+# The pluggable-memory golden (boot memory below the cap). A box restored from it
+# boots small and hot-adds guest
+# RAM up to the cap on demand. Selected per run by the tasks-hogland-hotplug-golden flag
+# (config.use_hotplug_golden); only the default template has a pluggable variant. The
+# alias must exist before the flag is enabled for a team.
+HOGLAND_HOTPLUG_SNAPSHOT_ALIAS = "alias:posthog-tasks-hotplug"
+
 # The golden snapshot (baked in CI) pins this machine shape. A hogland
 # restore must inherit-or-match it, so per-task overrides are ignored and the provisioned
 # box is always this size. Keep in sync with the shape the CI golden bake boots at.
 HOGLAND_GOLDEN_CPU_CORES = 4.0
-HOGLAND_GOLDEN_MEMORY_GB = 16.0
+HOGLAND_GOLDEN_MEMORY_GB = 20.0
 HOGLAND_GOLDEN_DISK_GB = 64.0
+
+# Hogland rejects a create whose tags carry a `key=value` entry longer than this. The
+# tag dict is shared with Modal, which has no such limit, so a task workflow id (a
+# dispatch prefix plus two uuids) overruns it on its own. Keep the head of an oversized
+# value: the ids it ends with already travel as their own task_id/task_run_id tags,
+# so what a long workflow id adds is the prefix in front of them.
+HOGLAND_MAX_TAG_LENGTH = 64
 
 # `create()` blocks until the box is running; a cold boot on a fresh Karpenter node
 # can take minutes, and `exec` calls legitimately run up to the caller's
@@ -93,6 +108,16 @@ _STATIC_BOX_ENV = {
     # Guards in /opt/posthog/bin must shadow the real git/gh.
     "PATH": "/opt/posthog/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 }
+
+
+def _to_box_tags(metadata: dict[str, str] | None) -> list[str]:
+    tags: list[str] = []
+    for key, value in (metadata or {}).items():
+        budget = HOGLAND_MAX_TAG_LENGTH - len(key) - 1
+        if budget <= 0:
+            continue
+        tags.append(f"{key}={value[:budget]}")
+    return tags
 
 
 @lru_cache(maxsize=4)
@@ -208,6 +233,9 @@ class HoglandSandbox(AgentServerLaunchMixin):
     def sandbox_url(self) -> str | None:
         return self._sandbox_url
 
+    def _sandbox_runtime(self) -> str | None:
+        return "hogland"
+
     @classmethod
     def create(cls, config: SandboxConfig) -> HoglandSandbox:
         snapshot_alias = TEMPLATE_TO_SNAPSHOT_ALIAS.get(config.template)
@@ -217,18 +245,28 @@ class HoglandSandbox(AgentServerLaunchMixin):
                 {"config_name": config.name, "template": config.template.value},
                 cause=RuntimeError(f"no hogland golden snapshot for template {config.template.value}"),
             )
-        if config.snapshot_id or config.snapshot_external_id:
+        if config.use_hotplug_golden and config.template == SandboxTemplate.DEFAULT_BASE:
+            snapshot_alias = HOGLAND_HOTPLUG_SNAPSHOT_ALIAS
+            logger.info(
+                "Hogland run provisioning from the pluggable-memory golden",
+                extra={"config_name": config.name, "snapshot_alias": snapshot_alias},
+            )
+        if config.snapshot_id or config.snapshot_external_id or config.resume_snapshot_external_id:
             # Backend resolution forces resume snapshots off for hogland runs; if an id
             # slips through anyway, cold-boot loudly rather than restoring the wrong thing.
             logger.warning(
                 "Hogland backend ignores resume snapshot; cold-booting from the golden image",
-                extra={"snapshot_id": config.snapshot_id, "snapshot_external_id": config.snapshot_external_id},
+                extra={
+                    "snapshot_id": config.snapshot_id,
+                    "snapshot_external_id": config.snapshot_external_id,
+                    "resume_snapshot_external_id": config.resume_snapshot_external_id,
+                },
             )
         config.snapshot_restored = False
         config.image_fallback = None
 
         env = {**_STATIC_BOX_ENV, **(config.environment_variables or {})}
-        tags = [f"{key}={value}" for key, value in (config.metadata or {}).items()]
+        tags = _to_box_tags(config.metadata)
 
         try:
             client = get_hogland_client()
@@ -415,8 +453,7 @@ class HoglandSandbox(AgentServerLaunchMixin):
         if not self.is_running():
             raise RuntimeError("Sandbox not in running state.")
 
-        org, repo = repository.lower().split("/")
-        repo_path = f"/tmp/workspace/repos/{org}/{repo}"
+        repo_path = sandbox_repo_path(repository)
 
         result = self.execute(f"cd {shlex.quote(repo_path)} && git status --porcelain")
         return not result.stdout.strip(), result.stdout
@@ -434,7 +471,7 @@ class HoglandSandbox(AgentServerLaunchMixin):
             cause=NotImplementedError("hogland resume snapshots"),
         )
 
-    def create_directory_snapshot(self, path: str) -> str:
+    def create_directory_snapshot(self, path: str, *, ttl_seconds: int) -> str:
         raise SnapshotCreationError(
             "Resume snapshots are not supported on the hogland backend yet",
             {"sandbox_id": self.id, "path": path},
@@ -447,7 +484,7 @@ class HoglandSandbox(AgentServerLaunchMixin):
     def read_cpu_usage_usec(self) -> int | None:
         # Must go through exec: hogpanion's file endpoint sets Content-Length from
         # stat(), and sysfs files stat as size 0, so read_file returns an empty body.
-        result = self.execute("cat /sys/fs/cgroup/cpu.stat", timeout_seconds=10)
+        result = self.execute(f"cat {CPU_STAT_PATH}", timeout_seconds=10)
         if result.exit_code != 0:
             return None
         return parse_cpu_stat_usage_usec(result.stdout)

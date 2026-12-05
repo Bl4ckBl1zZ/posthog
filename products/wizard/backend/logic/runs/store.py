@@ -1,4 +1,3 @@
-import logging
 from uuid import UUID
 
 from django.db import (
@@ -7,13 +6,19 @@ from django.db import (
 )
 from django.utils import timezone
 
+import structlog
+
+from posthog.paging import Page, PageRequest
+from posthog.queryset_paging import select_page
+
 from products.wizard.backend.facade.config import WIZARD_RUN_DEADLINE
 from products.wizard.backend.facade.contracts import (
     ListWizardRunsInput,
     WizardProgram,
+    WizardRunAppSelectionDTO,
     WizardRunCreationResult,
     WizardRunDTO,
-    WizardRunPage,
+    WizardRunTaskDTO,
     WizardWorkspace,
 )
 from products.wizard.backend.facade.enums import (
@@ -24,6 +29,7 @@ from products.wizard.backend.facade.enums import (
 )
 from products.wizard.backend.facade.errors import WizardRunNotFoundError
 from products.wizard.backend.logic.programs import program_to_mapping
+from products.wizard.backend.logic.runs.app_selection import selection_to_record
 from products.wizard.backend.logic.runs.config import (
     DISPATCH_RETRY_BASE_DELAY,
     DISPATCH_RETRY_MAX_ATTEMPTS,
@@ -31,13 +37,14 @@ from products.wizard.backend.logic.runs.config import (
 )
 from products.wizard.backend.logic.runs.diagnostics import error_message
 from products.wizard.backend.logic.runs.mappers import record_to_run, workspace_to_record
+from products.wizard.backend.logic.runs.pubsub import publish_run_update
 from products.wizard.backend.models import WizardRun
 
-logger = logging.getLogger(__name__)
+logger = structlog.get_logger(__name__)
 
 
 def _get_run_record(team_id: int, run_id: UUID) -> WizardRun:
-    run = WizardRun.objects.for_team(team_id).filter(id=run_id).first()
+    run = WizardRun.objects.for_team(team_id).select_related("created_by").filter(id=run_id).first()
 
     if run is None:
         raise WizardRunNotFoundError
@@ -107,6 +114,10 @@ def mark_cancellation_requested(team_id: int, run_id: UUID) -> None:
     WizardRun.objects.for_team(team_id).filter(id=run_id).update(cancellation_requested_at=timezone.now())
 
 
+def cancellation_requested(team_id: int, run_id: UUID) -> bool:
+    return _get_run_record(team_id, run_id).cancellation_requested_at is not None
+
+
 def mark_cancellation_dispatched(team_id: int, run_id: UUID) -> None:
     WizardRun.objects.for_team(team_id).filter(id=run_id).update(cancellation_dispatched_at=timezone.now())
 
@@ -122,6 +133,10 @@ def mark_dispatch_succeeded(team_id: int, run_id: UUID, workflow_id: str) -> Non
 
 
 def mark_dispatch_failed(team_id: int, run_id: UUID) -> bool:
+    """
+    Marks a dispatch attempt as failed and returns whether the run has exhausted its retry attempts.
+    """
+
     with database_transaction.atomic():
         run = WizardRun.objects.for_team(team_id).select_for_update().filter(id=run_id).first()
         if run is None:
@@ -150,6 +165,17 @@ def set_run_stage(team_id: int, run_id: UUID, stage: WizardRunStage) -> WizardRu
     run.stage = stage.value
     run.stage_started_at = timezone.now()
     run.save(update_fields=["stage", "stage_started_at", "updated_at"])
+    publish_run_update(team_id, run_id)
+
+    return record_to_run(run)
+
+
+def set_run_app_selection(team_id: int, run_id: UUID, selection: WizardRunAppSelectionDTO | None) -> WizardRunDTO:
+    run = _get_run_record(team_id, run_id)
+
+    run.app_selection = selection_to_record(selection) if selection is not None else None
+    run.save(update_fields=["app_selection", "updated_at"])
+    publish_run_update(team_id, run_id)
 
     return record_to_run(run)
 
@@ -166,19 +192,26 @@ def get_run_for_update(team_id: int, run_id: UUID) -> WizardRunDTO:
     return record_to_run(run)
 
 
-def list_runs(params: ListWizardRunsInput) -> WizardRunPage:
-    runs = WizardRun.objects.for_team(params.team_id).order_by("-created_at")
-    page = runs[params.offset : params.offset + params.limit]
+def list_runs(params: ListWizardRunsInput, page: PageRequest) -> Page[WizardRunDTO]:
+    runs = WizardRun.objects.for_team(params.team_id).select_related("created_by").order_by("-created_at")
+    if params.statuses:
+        runs = runs.filter(status__in=params.statuses)
+    if params.created_after is not None:
+        runs = runs.filter(created_at__gt=params.created_after)
+    if params.created_by_id is not None:
+        runs = runs.filter(created_by_id=params.created_by_id)
+    rows = select_page(runs, page)
     results: list[WizardRunDTO] = []
-    for run in page:
+    for run in rows.results:
         try:
             results.append(record_to_run(run))
         except ValueError:
             logger.exception(
                 "wizard_run_deserialization_failed",
-                extra={"team_id": params.team_id, "run_id": str(run.id)},
+                team_id=params.team_id,
+                run_id=str(run.id),
             )
-    return WizardRunPage(results=tuple(results), count=runs.count())
+    return Page(results=results, count=rows.count)
 
 
 def set_run_status(
@@ -207,5 +240,29 @@ def set_run_status(
         update_fields.extend(["finished_at", "stage", "stage_started_at"])
 
     run.save(update_fields=update_fields)
+    publish_run_update(team_id, run_id)
+
+    return record_to_run(run)
+
+
+def update_run_task_list(team_id: int, run_id: UUID, tasks: tuple[WizardRunTaskDTO, ...]) -> WizardRunDTO:
+    run = _get_run_record(team_id, run_id)
+
+    run.tasks_snapshot = [
+        {
+            "title": task.title,
+            "status": task.status.value,
+            "created_at": task.created_at.isoformat(),
+            "started_at": task.started_at.isoformat() if task.started_at else None,
+            "completed_at": task.completed_at.isoformat() if task.completed_at else None,
+            "failed_at": task.failed_at.isoformat() if task.failed_at else None,
+            "error_message": task.error_message,
+        }
+        for task in tasks
+    ]
+
+    run.tasks_snapshot_updated_at = timezone.now()
+    run.save(update_fields=["tasks_snapshot", "tasks_snapshot_updated_at", "updated_at"])
+    publish_run_update(team_id, run_id)
 
     return record_to_run(run)

@@ -1,9 +1,11 @@
 import {
     CostableJob,
+    OrderableWorkflowRow,
     RunCostSummary,
     computeFleetSummary,
     computeHealthSummary,
     isNoOpRun,
+    orderWorkflowHealthRows,
     summarizeRunCost,
 } from './runHealth'
 
@@ -50,7 +52,6 @@ describe('runHealth', () => {
             { conclusion: 'neutral', durationSeconds: 600, startedAt: at(13) },
             { conclusion: 'future_outcome', durationSeconds: 600, startedAt: at(14) },
         ])
-        expect(summary.completedRuns).toBe(6)
         expect(summary.conclusiveRuns).toBe(1)
         expect(summary.passedRuns).toBe(1)
         expect(summary.passRate).toBe(1)
@@ -75,8 +76,6 @@ describe('runHealth', () => {
             { conclusion: 'failure', durationSeconds: 240, startedAt: at(10), runAttempt: 2 },
             { conclusion: null, durationSeconds: null, startedAt: at(11), runAttempt: 1 },
         ])
-        expect(summary.completedRuns).toBe(2)
-        expect(summary.running).toBe(1)
         expect(summary.passRate).toBe(0.5)
         expect(summary.failures).toBe(1)
         expect(summary.reruns).toBe(1)
@@ -87,6 +86,7 @@ describe('runHealth', () => {
     it.each([
         ['seconds-long success (gate job, rest skipped) → no-op', 'success', 4, true],
         ['seconds-long skipped run → no-op', 'skipped', 2, true],
+        ['queued skipped run past the threshold → no-op', 'skipped', 30, true],
         ['seconds-long cancelled run (superseded) → no-op', 'cancelled', 3, true],
         ['seconds-long failure is signal, not noise → kept', 'failure', 4, false],
         ['seconds-long action_required needs attention → kept', 'action_required', 3, false],
@@ -97,8 +97,8 @@ describe('runHealth', () => {
     })
 
     it('keeps no-op runs in counts and pass rate but out of the duration percentiles', () => {
-        // A workflow dominated by no-op gate runs (e.g. a preview deploy that mostly decides "not
-        // eligible" in ~4s) must not read as having a ~4s median — that hides the real CI duration.
+        // A workflow dominated by no-op gate runs must not report their median, because that hides
+        // the real CI duration.
         const summary = computeHealthSummary([
             { conclusion: 'success', durationSeconds: 4, startedAt: at(9) },
             { conclusion: 'success', durationSeconds: 4, startedAt: at(10) },
@@ -109,13 +109,12 @@ describe('runHealth', () => {
         expect(summary.medianSeconds).toBe(600)
         expect(summary.p95Seconds).toBe(900)
         expect(summary.totalRuns).toBe(5)
-        expect(summary.completedRuns).toBe(5)
         expect(summary.passRate).toBe(1)
     })
 
     it('falls back to every duration when a workflow is legitimately all-fast', () => {
-        // An intentionally quick workflow (a guard check finishing in seconds) has no "real" runs by
-        // the no-op definition — its median must come from what it has, not read as missing.
+        // An intentionally quick workflow has no "real" runs by the no-op definition, so its median
+        // must come from the runs it has.
         const summary = computeHealthSummary([
             { conclusion: 'success', durationSeconds: 3, startedAt: at(9) },
             { conclusion: 'success', durationSeconds: 4, startedAt: at(10) },
@@ -125,8 +124,8 @@ describe('runHealth', () => {
     })
 
     it('lets a lone real duration win over no-op noise', () => {
-        // With exactly one real execution among gate runs, falling back to all durations would let
-        // the no-ops drown it (~4s median) — the single real sample is the honest answer.
+        // With one real execution among gate runs, a fallback to all durations would let the no-ops
+        // drown it.
         const summary = computeHealthSummary([
             { conclusion: 'success', durationSeconds: 4, startedAt: at(9) },
             { conclusion: 'success', durationSeconds: 4, startedAt: at(10) },
@@ -215,6 +214,36 @@ describe('runHealth', () => {
         expect(computeFleetSummary(rows).passRate).toBe(expected)
     })
 
+    it.each<[string, OrderableWorkflowRow[], string[]]>([
+        [
+            'merge-queue workflows first, then run count',
+            [
+                { workflowName: 'Docs', runCount: 900, mergeQueueRunCount: 0 },
+                { workflowName: 'Backend CI', runCount: 40, mergeQueueRunCount: 12 },
+                { workflowName: 'Frontend CI', runCount: 300, mergeQueueRunCount: 5 },
+            ],
+            ['Frontend CI', 'Backend CI', 'Docs'],
+        ],
+        [
+            'no gating rows leaves pure run-count order',
+            [
+                { workflowName: 'Docs', runCount: 90, mergeQueueRunCount: 0 },
+                { workflowName: 'Backend CI', runCount: 400, mergeQueueRunCount: 0 },
+            ],
+            ['Backend CI', 'Docs'],
+        ],
+        [
+            'equal run counts settle by name',
+            [
+                { workflowName: 'Zeta', runCount: 10, mergeQueueRunCount: 0 },
+                { workflowName: 'Alpha', runCount: 10, mergeQueueRunCount: 0 },
+            ],
+            ['Alpha', 'Zeta'],
+        ],
+    ])('orderWorkflowHealthRows: %s', (_name, rows, expected) => {
+        expect(orderWorkflowHealthRows(rows).map((row) => row.workflowName)).toEqual(expected)
+    })
+
     const job = (
         runner_provider: string,
         duration_seconds: number | null,
@@ -222,35 +251,32 @@ describe('runHealth', () => {
     ): CostableJob => ({ runner_provider, duration_seconds, estimated_cost_usd })
 
     it.each<[string, CostableJob[], RunCostSummary | null]>([
-        // Nothing billable (all free / unknown) → null so the caller omits the tile instead of showing $0.
+        // Null lets the caller omit the tile instead of showing $0.
         ['no billable jobs → null', [job('github_hosted', 600, null), job('unknown', 600, null)], null],
-        // Settled self-hosted jobs sum; free runners are ignored.
         [
             'sums settled self-hosted, ignores free',
             [job('self_hosted', 120, 0.5), job('self_hosted', 60, 0.25), job('github_hosted', 600, null)],
             { billableMinutes: 3, estimatedCostUsd: 0.75, unsettledJobs: 0 },
         ],
-        // A still-running (no duration) billable job is excluded from the total and counted as unsettled —
-        // counting it would understate $/min or report a bogus 0.
+        // A running billable job stays out of the total, because counting it would understate $/min or
+        // report a bogus 0.
         [
             'in-flight billable job is unsettled, not in the total',
             [job('self_hosted', 120, 0.5), job('self_hosted', null, null)],
             { billableMinutes: 2, estimatedCostUsd: 0.5, unsettledJobs: 1 },
         ],
-        // Every billable job still in flight → keep the tile (null value) plus the unsettled caveat.
         [
             'all in flight → null value, caveat only',
             [job('self_hosted', null, null)],
             { billableMinutes: null, estimatedCostUsd: null, unsettledJobs: 1 },
         ],
-        // A finished self-hosted job with no cost is an unpriced tier (non-Linux Depot), excluded — NOT
-        // unsettled. It must not keep the "unsettled job excluded" caveat alive on a completed run.
+        // A finished self-hosted job with no cost ran on an unpriced tier (non-Linux Depot). It must not
+        // keep the "unsettled job excluded" caveat alive on a completed run.
         [
             'finished uncostable self-hosted job is excluded, not unsettled',
             [job('self_hosted', 120, 0.5), job('self_hosted', 300, null)],
             { billableMinutes: 2, estimatedCostUsd: 0.5, unsettledJobs: 0 },
         ],
-        // Every billable job finished on an unpriced tier → nothing to show, omit the tile (no dangling "—").
         [
             'all billable jobs finished but unpriced → null',
             [job('self_hosted', 300, null), job('self_hosted', 120, null)],

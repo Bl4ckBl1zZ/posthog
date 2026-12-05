@@ -69,7 +69,7 @@ in `web-oauth-flow.ts`, dispatched in `main.tsx`), which must load the SPA to
 relay the code back to the opener tab. The app's own routes use hash history, so
 `/callback` is the only real path that needs the fallback.
 
-The build is code-split: vendor libraries into cacheable groups (`manualChunks`
+The build is code-split: vendor libraries into cacheable groups (`vendorChunkName`
 in `vite.config.ts`) and each route's component into its own lazy chunk (the
 TanStack Router plugin's `autoCodeSplitting`, mirroring `apps/code`), so a screen
 downloads only when navigated to. All emitted assets are content-hashed — serve
@@ -98,7 +98,7 @@ gated to non-dev (production) builds (`capture_exceptions` in
 ### OAuth redirect URI registration — required for sign-in
 
 The web host reuses the Code ("Array") OAuth application client ids
-(`packages/shared/src/oauth.ts`). Each region stores its app's `redirect_uris`
+(`packages/agent/packages/agent-contracts/src/oauth.ts`). Each region stores its app's `redirect_uris`
 as database rows (Django admin → OAuth applications), and they must include:
 
 - `https://<web-origin>/callback` for the deployed host. `http` is rejected for
@@ -111,8 +111,8 @@ as database rows (Django admin → OAuth applications), and they must include:
   sign in to the region, check whether the registered localhost URI is portless
   or pinned to `:8237`.
 
-A CIMD client (the `raycast_metadata.py` / `wizard_metadata.py` pattern in
-`posthog/api/oauth/`) is NOT suitable: CIMD registrations are capped to
+A CIMD client (like the first-party documents under
+`https://posthog.com/.well-known/oauth/<app>/client-metadata.json`) is NOT suitable: CIMD registrations are capped to
 unprivileged scopes, and Code requires `scope=*` like the desktop app.
 
 ### S3 artifact-bucket CORS — required for attachment uploads

@@ -9,11 +9,13 @@ import { PromiseScheduler } from '~/common/utils/promise-scheduler'
 import { TeamManager } from '~/common/utils/team-manager'
 import { UUIDT } from '~/common/utils/utils'
 import { ChunkProcessingStep } from '~/ingestion/framework/base-chunk-pipeline'
+import { BatchBudget } from '~/ingestion/framework/batch-budget'
 import { TopHogRegistry, countResult } from '~/ingestion/framework/extensions/tophog'
 import { createOkContext } from '~/ingestion/framework/helpers'
 import { PipelineResult, dlq, drop, isDropResult, isOkResult, ok, redirect } from '~/ingestion/framework/results'
 import { ProcessingStep } from '~/ingestion/framework/steps'
 import { PluginEvent } from '~/plugin-scaffold'
+import { getMetricValues, resetMetrics } from '~/tests/helpers/metrics'
 import { createTestTeam } from '~/tests/helpers/team'
 import { RecordedTopHogMetric, createRecordingTopHog } from '~/tests/helpers/tophog'
 import { EventHeaders, IncomingEvent, Team } from '~/types'
@@ -92,13 +94,14 @@ describe('CommonIngestionPipelineBuilder', () => {
     // so no batch result may ever surface any to the driver.
     const runPipeline = async (
         pipeline: {
-            feed: (batch: any[], batchContext: Record<never, never>) => Promise<{ ok: boolean }>
+            feed: (batch: any[], batchContext: Record<never, never>, budget?: BatchBudget) => Promise<{ ok: boolean }>
             next: () => Promise<{ elements: any[]; sideEffects?: Promise<unknown>[] } | null>
         },
-        messages: Message[]
+        messages: Message[],
+        budget?: BatchBudget
     ): Promise<{ elements: any[]; sideEffects?: Promise<unknown>[] }[]> => {
         const batch = messages.map((message) => createOkContext({ message }, { message }))
-        const feedResult = await pipeline.feed(batch, {})
+        const feedResult = await pipeline.feed(batch, {}, budget)
         expect(feedResult.ok).toBe(true)
 
         const batches = []
@@ -646,6 +649,41 @@ describe('CommonIngestionPipelineBuilder', () => {
         ])
     })
 
+    it.each([
+        ['inside a sequential block', false],
+        ['right after a chunk step', true],
+    ])(
+        'finishes an element that passed a timeoutBarrier %s when its budget then runs out',
+        async (_placement, afterChunkStep) => {
+            const log: string[] = []
+            const teamStage = newCommonIngestionPipeline<MessageOnly, MessageOnly>(config)
+                .parseHeaders()
+                .parseMessage()
+                .resolveTeam()
+            const pipeline = (
+                afterChunkStep
+                    ? teamStage.pipeChunk(teamLogChunkStep(log, 'prepare'))
+                    : teamStage.pipe(teamLogStep(log, 'prepare'))
+            )
+                .timeoutBarrier()
+                .pipe(function writeStep(input) {
+                    jest.advanceTimersByTime(1000)
+                    return Promise.resolve(ok(input))
+                })
+                .pipe(teamLogStep(log, 'emit'))
+                .build()
+
+            const batches = await runPipeline(
+                pipeline,
+                [createMessage('user-0')],
+                BatchBudget.softDeadline(Date.now() + 1000)
+            )
+
+            expect(log).toContain('emit:user-0')
+            expect(okValues(batches)).toHaveLength(1)
+        }
+    )
+
     it('fans out through the skeleton and hands the fanned-in value to subsequent team-aware steps', async () => {
         const log: string[] = []
         const merged: string[] = []
@@ -773,6 +811,25 @@ describe('CommonIngestionPipelineBuilder', () => {
         const elements = batches.flatMap((batch) => batch.elements)
         expect(isOkResult(elements[0].result)).toBe(true)
         expect(isDropResult(elements[1].result)).toBe(true)
+    })
+
+    it('records teams resolved through a team id sent as the token', async () => {
+        resetMetrics()
+        mockTeamManager.getTeamByToken.mockImplementation((token: string) =>
+            Promise.resolve(token === team.api_token || token === String(team.id) ? team : null)
+        )
+        const pipeline = newCommonIngestionPipeline<MessageOnly, MessageOnly>(config)
+            .parseHeaders()
+            .parseMessage()
+            .resolveTeam()
+            .build()
+
+        await runPipeline(pipeline, [createMessage('user-0'), createMessage('user-1', 'test_event', String(team.id))])
+
+        expect((topHogRecords.get('token_resolved_as_team_id') ?? []).map((r) => r.key)).toEqual([
+            { team_id: String(team.id) },
+        ])
+        expect(await getMetricValues('ingestion_token_resolved_as_team_id_total')).toEqual([{ labels: {}, value: 1 }])
     })
 
     it('records parse timing and message sizes for every parsed message', async () => {

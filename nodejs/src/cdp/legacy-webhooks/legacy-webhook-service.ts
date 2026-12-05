@@ -9,10 +9,11 @@ import { TeamManager } from '~/common/utils/team-manager'
 import { clickHouseTimestampSecondPrecisionToISO, clickHouseTimestampToISO } from '~/common/utils/utils'
 
 import { Action, Hook, HookPayload, PostIngestionEvent, RawClickHouseEvent, RawKafkaEvent, Team } from '../../types'
-import { counterParseError } from '../consumers/metrics'
+import { assertTeamId, readTeamIdHeader, skipIfMalformed } from '../consumers/message-parsing'
+import { counterTeamIdHeaderMismatch } from '../consumers/metrics'
 import { ActionManager } from '../legacy-webhooks/action-manager'
 import { ActionMatcher } from '../legacy-webhooks/action-matcher'
-import { cdpTrackedFetch } from '../utils/cdp-fetch'
+import { cdpTrackedFetch, loggableOrigin } from '../utils/cdp-fetch'
 
 export class LegacyWebhookService {
     protected actionManager: ActionManager
@@ -21,7 +22,8 @@ export class LegacyWebhookService {
     constructor(
         private postgres: PostgresRouter,
         private teamManager: TeamManager,
-        pubSub: PubSub
+        pubSub: PubSub,
+        private skipByTeamHeader = false
     ) {
         this.actionManager = new ActionManager(postgres, pubSub)
         this.actionMatcher = new ActionMatcher(this.actionManager)
@@ -63,7 +65,7 @@ export class LegacyWebhookService {
             data: convertToHookPayload(event),
         }
 
-        logger.debug('⚠️', `Firing webhook ${hook.target} for team ${team.id}`)
+        logger.debug('⚠️', `Firing webhook ${loggableOrigin(hook.target)} for team ${team.id}`)
 
         const response = await cdpTrackedFetch({
             url: hook.target,
@@ -73,6 +75,7 @@ export class LegacyWebhookService {
                 headers: { 'Content-Type': 'application/json' },
             },
             templateId: 'legacy-zapier-webhook',
+            teamId: team.id,
         })
 
         if (response.fetchError) {
@@ -93,29 +96,49 @@ export class LegacyWebhookService {
         )
     }
 
-    public async processBatch(messages: Message[]): Promise<{ backgroundTask: Promise<any> }> {
+    public async parseBatch(messages: Message[]): Promise<PostIngestionEvent[]> {
         const events: PostIngestionEvent[] = []
 
         await Promise.all(
             messages.map(async (message) => {
-                try {
-                    const clickHouseEvent = parseJSON(message.value!.toString()) as RawClickHouseEvent
+                // Few teams have webhooks, so most bodies are never needed.
+                const headerTeamId = this.skipByTeamHeader ? readTeamIdHeader(message) : null
+                if (headerTeamId !== null && !this.actionMatcher.hasWebhooks(headerTeamId)) {
+                    return
+                }
 
-                    if (
-                        !this.actionMatcher.hasWebhooks(clickHouseEvent.team_id) ||
-                        !(await this.teamManager.hasAvailableFeature(clickHouseEvent.team_id, 'zapier'))
-                    ) {
-                        return
-                    }
+                const clickHouseEvent = skipIfMalformed('Error parsing message', () =>
+                    assertTeamId(parseJSON(message.value!.toString()) as RawClickHouseEvent)
+                )
+                if (!clickHouseEvent) {
+                    return
+                }
+                if (headerTeamId !== null && clickHouseEvent.team_id !== headerTeamId) {
+                    counterTeamIdHeaderMismatch.inc()
+                    return
+                }
 
-                    events.push(convertToPostIngestionEvent(clickHouseEvent))
-                } catch (e) {
-                    logger.error('Error parsing message', e)
-                    counterParseError.labels({ error: e.message }).inc()
+                // Outside skipIfMalformed: a lookup error fails the batch, so the consumer reads the batch again.
+                if (
+                    !this.actionMatcher.hasWebhooks(clickHouseEvent.team_id) ||
+                    !(await this.teamManager.hasAvailableFeature(clickHouseEvent.team_id, 'zapier'))
+                ) {
+                    return
+                }
+
+                const event = skipIfMalformed('Error parsing message', () =>
+                    convertToPostIngestionEvent(clickHouseEvent)
+                )
+                if (event) {
+                    events.push(event)
                 }
             })
         )
 
+        return events
+    }
+
+    public processEvents(events: PostIngestionEvent[]): { backgroundTask: Promise<any> } {
         return { backgroundTask: Promise.all(events.map((event) => this.processEvent(event))) }
     }
 

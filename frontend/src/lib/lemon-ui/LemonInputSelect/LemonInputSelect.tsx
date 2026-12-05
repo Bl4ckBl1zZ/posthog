@@ -6,17 +6,18 @@ import { CSS } from '@dnd-kit/utilities'
 import clsx from 'clsx'
 import Fuse from 'fuse.js'
 import { CSSProperties, MouseEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { List } from 'react-window'
+import { List, useListRef } from 'react-window'
 
 import { IconCheck, IconPencil, IconX } from '@posthog/icons'
-import { LemonCheckbox, Tooltip } from '@posthog/lemon-ui'
 
 import { AutoSizer } from 'lib/components/AutoSizer'
-import { KeyboardShortcut } from 'lib/components/KeyboardShortcut/KeyboardShortcut'
 import { CLICK_OUTSIDE_BLOCK_CLASS } from 'lib/hooks/useOutsideClickHandler'
 import { SortableDragIcon } from 'lib/lemon-ui/icons'
+import { KeyboardShortcut } from 'lib/lemon-ui/KeyboardShortcut/KeyboardShortcut'
+import { LemonCheckbox } from 'lib/lemon-ui/LemonCheckbox'
 import { LemonSkeleton } from 'lib/lemon-ui/LemonSkeleton'
 import { LemonSnack } from 'lib/lemon-ui/LemonSnack/LemonSnack'
+import { Tooltip } from 'lib/lemon-ui/Tooltip'
 import { range } from 'lib/utils/arrays'
 import { createFuse } from 'lib/utils/fuseSearch'
 
@@ -131,7 +132,10 @@ export interface LemonInputSelectOption<T = string> {
     value?: T
 }
 
-export type LemonInputSelectAction = SideAction & Pick<LemonButtonPropsBase, 'children'>
+export type LemonInputSelectAction = SideAction &
+    Pick<LemonButtonPropsBase, 'children'> & {
+        closesDropdown?: boolean
+    }
 
 export type LemonInputSelectProps<T = string> = Pick<
     // NOTE: We explicitly pick rather than omit to ensure these components aren't used incorrectly
@@ -160,6 +164,8 @@ export type LemonInputSelectProps<T = string> = Pick<
     onBlur?: () => void
     onFocus?: () => void
     onInputChange?: (newValue: string) => void
+    /** Set on the inner input, so that a label with a matching `htmlFor` names it. */
+    id?: string
     'data-attr'?: string
     className?: string
     popoverClassName?: string
@@ -201,6 +207,7 @@ export function LemonInputSelect<T = string>({
     autoFocus = false,
     className,
     popoverClassName,
+    id,
     'data-attr': dataAttr,
     size = 'medium',
     transparentBackground,
@@ -221,9 +228,15 @@ export function LemonInputSelect<T = string>({
     const [showPopover, setShowPopover] = useState(false)
     const [inputValue, _setInputValue] = useState('')
     const [itemBeingEditedIndex, setItemBeingEditedIndex] = useState<number | null>(null)
+    // The key the current edit started from, so an edit that changes nothing commits it verbatim
+    const itemBeingEditedKey = useRef<string | null>(null)
     const popoverFocusRef = useRef<boolean>(false)
+    // Picking an option blurs the input synchronously, and the blur would otherwise commit the typed
+    // search text as a custom value before (or instead of) the option the user picked.
+    const blurringForSelectionRef = useRef<boolean>(false)
     const inputRef = useRef<HTMLInputElement>(null)
     const [selectedIndex, setSelectedIndex] = useState(0)
+    const listRef = useListRef(null)
     const [frozenOptions, setFrozenOptions] = useState<LemonInputSelectOption<T>[] | null>(null)
     const values = value ? value.slice() : []
     if (itemBeingEditedIndex !== null) {
@@ -333,7 +346,12 @@ export function LemonInputSelect<T = string>({
         const ret: LemonInputSelectOption<T>[] = []
         // Show the input value if custom values are allowed and it's not in the list
         if (inputValue && !stringKeys.includes(inputValue)) {
-            if (allowCustomValues && !optionMaps.keySet.has(inputValue)) {
+            const exactMatch = optionMaps.keyToOption.get(inputValue)
+            if (exactMatch) {
+                // Enter commits the first row. With disableFiltering the caller sets the order, so
+                // the option the person typed can be anywhere in the list unless it goes first.
+                ret.push(exactMatch)
+            } else if (allowCustomValues) {
                 const unescapedInputValue = inputValue.replaceAll('\\,', ',') // Transform escaped commas to plain commas
                 ret.push({ key: unescapedInputValue, label: unescapedInputValue, __isInput: true })
             }
@@ -357,8 +375,8 @@ export function LemonInputSelect<T = string>({
                 // We don't want to show the input-based option again. The check for __isInput covers the case the user types something that is already an option, but we want to keep the original option
                 continue
             }
-            if (mode === 'single' && values.length > 0 && option.key === getStringKey(values[0])) {
-                // In single-select mode, we've already added the selected value to the top earlier
+            if (ret[0]?.key === option.key) {
+                // We've already added this option to the top earlier
                 continue
             }
             ret.push(option)
@@ -396,6 +414,13 @@ export function LemonInputSelect<T = string>({
             setFrozenOptions(null)
         }
     }, [showPopover])
+
+    // A virtualized list renders only the rows in view, so arrow keys must scroll the highlight into it.
+    useEffect(() => {
+        if (virtualized && showPopover && selectedIndex >= 0 && selectedIndex < displayOptions.length) {
+            listRef.current?.scrollToRow({ index: selectedIndex, align: 'smart' })
+        }
+    }, [virtualized, showPopover, selectedIndex, displayOptions.length, listRef])
 
     // Close the popover when the control becomes disabled mid-interaction (e.g. a save kicked off
     // by selecting an option) — an open popover's options would otherwise stay clickable.
@@ -502,19 +527,23 @@ export function LemonInputSelect<T = string>({
                 }
                 setItemBeingEditedIndex(indexOfValue)
             }
+            itemBeingEditedKey.current = item
             _setInputValue(item)
             onInputChange?.(item)
             inputRef.current?.focus()
             return
         }
         setItemBeingEditedIndex(null)
+        itemBeingEditedKey.current = null
         if (mode === 'single') {
             setShowPopover(false)
             popoverFocusRef.current = false
             // Prevent propagating to Popover's onClickInside, which would set popoverFocusRef.current back to true
             popoverOptionClickEvent?.stopPropagation()
             // Remove focus from input after selecting an option, since in single mode that feels better UX-wise
+            blurringForSelectionRef.current = true
             inputRef.current?.blur()
+            blurringForSelectionRef.current = false
         }
 
         if (stringKeys.includes(item)) {
@@ -522,6 +551,8 @@ export function LemonInputSelect<T = string>({
             // (clicking an already selected item to toggle it off makes sense for multiple-select, not for single-select)
             if (mode !== 'single') {
                 _removeItem(item)
+            } else {
+                setInputValue('')
             }
         } else {
             _addItem(item, itemBeingEditedIndex)
@@ -542,8 +573,11 @@ export function LemonInputSelect<T = string>({
             // and then the click handler sees it already exists and removes it.
             return
         }
-        if (hasCustomValue) {
-            _onActionItem(inputValue.trim(), null)
+        if (hasCustomValue && !blurringForSelectionRef.current) {
+            // An edit the person did not change must commit the value as it was. Trimming here
+            // would drop whitespace they never typed, and a value can end in a space.
+            const editedKey = itemBeingEditedKey.current
+            _onActionItem(editedKey !== null && inputValue === editedKey ? editedKey : inputValue.trim(), null)
         } else {
             setInputValue('')
         }
@@ -573,6 +607,23 @@ export function LemonInputSelect<T = string>({
         }
     }
 
+    const _onBackspace = (e: React.KeyboardEvent<HTMLInputElement>): void => {
+        if (!inputValue) {
+            e.preventDefault()
+            const newValues = [...values]
+            newValues.pop()
+            onChange?.(newValues)
+        } else if (mode === 'single') {
+            // In single mode, "selected all + backspace" should clear the selection
+            const input = e.currentTarget
+            if (input.selectionStart === 0 && input.selectionEnd === input.value.length) {
+                e.preventDefault()
+                setInputValue('')
+                onChange?.([])
+            }
+        }
+    }
+
     const _onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>): void => {
         if (e.key === 'Enter') {
             e.preventDefault()
@@ -583,26 +634,17 @@ export function LemonInputSelect<T = string>({
             }
             e.currentTarget.blur()
         } else if (e.key === 'Backspace') {
-            if (!inputValue) {
-                e.preventDefault()
-                const newValues = [...values]
-                newValues.pop()
-                onChange?.(newValues)
-            } else if (mode === 'single') {
-                // In single mode, "selected all + backspace" should clear the selection
-                const input = e.currentTarget
-                if (input.selectionStart === 0 && input.selectionEnd === input.value.length) {
-                    e.preventDefault()
-                    setInputValue('')
-                    onChange?.([])
-                }
-            }
+            _onBackspace(e)
         } else if (e.key === 'ArrowDown') {
             e.preventDefault()
-            setSelectedIndex(Math.min(selectedIndex + 1, displayOptions.length - 1))
+            setSelectedIndex(Math.max(Math.min(selectedIndex + 1, displayOptions.length - 1), 0))
         } else if (e.key === 'ArrowUp') {
             e.preventDefault()
             setSelectedIndex(Math.max(selectedIndex - 1, 0))
+        } else if (e.key === 'Escape' && showPopover) {
+            e.stopPropagation()
+            popoverFocusRef.current = false
+            setShowPopover(false)
         }
     }
 
@@ -920,7 +962,15 @@ export function LemonInputSelect<T = string>({
                                 size="small"
                                 className="flex-1"
                                 disabledReason={action?.disabledReason}
-                                onClick={action?.onClick}
+                                onClick={(event) => {
+                                    if (action.closesDropdown) {
+                                        // Otherwise the dropdown's click handler marks it focused, and it reopens on blur.
+                                        event.stopPropagation()
+                                        popoverFocusRef.current = false
+                                        setShowPopover(false)
+                                    }
+                                    action.onClick?.(event)
+                                }}
                             >
                                 {action?.children}
                             </LemonButton>
@@ -934,6 +984,7 @@ export function LemonInputSelect<T = string>({
                                     renderProp={({ width }) =>
                                         width ? (
                                             <List<VirtualizedOptionRowProps<T>>
+                                                listRef={listRef}
                                                 style={{ width, height: virtualizedListHeight }}
                                                 rowCount={displayOptions.length}
                                                 overscanCount={100}
@@ -1039,6 +1090,7 @@ export function LemonInputSelect<T = string>({
             }
         >
             <LemonInput
+                id={id}
                 inputRef={inputRef}
                 placeholder={
                     displayMode === 'count'
@@ -1191,8 +1243,17 @@ function ValueSnacks<T = string>({
         })
     )
 
+    const optionsByKey = useMemo(() => {
+        const indexed = new Map<string, LemonInputSelectOption<T>>()
+        for (const option of options) {
+            if (!indexed.has(option.key)) {
+                indexed.set(option.key, option)
+            }
+        }
+        return indexed
+    }, [options])
     const content = values.map((value) => {
-        const option: LemonInputSelectOption<T> = options.find((option) => option.key === value) ?? {
+        const option: LemonInputSelectOption<T> = optionsByKey.get(value) ?? {
             key: value,
             label: value,
             labelComponent: null,

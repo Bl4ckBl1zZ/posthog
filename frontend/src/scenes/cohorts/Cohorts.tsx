@@ -3,13 +3,15 @@ import './Cohorts.scss'
 import { useActions, useValues } from 'kea'
 import { combineUrl, router } from 'kea-router'
 
-import { LemonBanner, LemonDialog, LemonInput, LemonSelect } from '@posthog/lemon-ui'
+import { LemonBanner, LemonInput, LemonSelect } from '@posthog/lemon-ui'
+import { Button } from '@posthog/quill'
 
 import { MemberSelect } from 'lib/components/MemberSelect'
 import { Shortcut } from 'lib/components/Shortcuts/Shortcut'
 import { keyBinds } from 'lib/components/Shortcuts/shortcuts'
 import ViewRecordingsPlaylistButton from 'lib/components/ViewRecordingButton/ViewRecordingsPlaylistButton'
 import { dayjs } from 'lib/dayjs'
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { LemonButton } from 'lib/lemon-ui/LemonButton'
 import { More } from 'lib/lemon-ui/LemonButton/More'
 import { LemonDivider } from 'lib/lemon-ui/LemonDivider'
@@ -18,14 +20,14 @@ import { createdAtColumn, createdByColumn } from 'lib/lemon-ui/LemonTable/column
 import { LemonTableLink } from 'lib/lemon-ui/LemonTable/LemonTableLink'
 import { Spinner } from 'lib/lemon-ui/Spinner/Spinner'
 import { getAccessControlDisabledReason } from 'lib/utils/accessControlUtils'
+import { PeopleSceneHeader } from 'scenes/activity/PeopleSceneHeader'
 import { cohortsSceneLogic } from 'scenes/cohorts/cohortsSceneLogic'
-import { PersonsManagementSceneTabs } from 'scenes/persons-management/PersonsManagementSceneTabs'
+import { openDeleteCohortDialog } from 'scenes/cohorts/DeleteCohortDialog'
 import { sceneConfigurations } from 'scenes/scenes'
 import { Scene, SceneExport } from 'scenes/sceneTypes'
 import { urls } from 'scenes/urls'
 
 import { SceneContent } from '~/layout/scenes/components/SceneContent'
-import { SceneTitleSection } from '~/layout/scenes/components/SceneTitleSection'
 import { ProductKey } from '~/queries/schema/schema-general'
 import {
     AccessControlLevel,
@@ -37,6 +39,10 @@ import {
 } from '~/types'
 
 import { cohortsEmptyState } from 'products/cohorts/frontend/emptyState/cohortsEmptyState'
+import { CohortRealtimeTag } from 'products/cohorts/frontend/realtime/CohortRealtimeTag'
+import { RealtimeCohortsJoinBanner } from 'products/cohorts/frontend/realtime/RealtimeCohortsJoinBanner'
+import { RealtimeCohortsWaitlistBanner } from 'products/cohorts/frontend/realtime/RealtimeCohortsWaitlistBanner'
+import { useRealtimeCohortsServing } from 'products/cohorts/frontend/realtime/useRealtimeCohortsServing'
 
 export const scene: SceneExport = {
     component: Cohorts,
@@ -46,11 +52,20 @@ export const scene: SceneExport = {
 }
 
 export function Cohorts(): JSX.Element {
-    const { cohorts, cohortsLoading, pagination, cohortFilters, cohortSorting, cohortsLoadError } =
-        useValues(cohortsSceneLogic)
-    const { deleteCohort, exportCohortPersons, setCohortFilters, setCohortSorting, loadCohorts } =
+    const {
+        cohorts,
+        cohortsLoading,
+        pagination,
+        cohortFilters,
+        cohortSorting,
+        cohortsLoadError,
+        cohortIdsTurningOnRealtime,
+    } = useValues(cohortsSceneLogic)
+    const { deleteCohort, exportCohortPersons, setCohortFilters, setCohortSorting, loadCohorts, turnOnRealtime } =
         useActions(cohortsSceneLogic)
     const { searchParams } = useValues(router)
+    const realtimeTargetingEnabled = useRealtimeCohortsServing()
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     // Creating an export requires editor access to the export resource.
     const exportAccessControlDisabledReason = getAccessControlDisabledReason(
@@ -64,15 +79,20 @@ export function Cohorts(): JSX.Element {
             dataIndex: 'name',
             width: '30%',
             sorter: (a, b) => (a.name || '').localeCompare(b.name || ''),
-            render: function Render(name, { id, description }) {
+            render: function Render(name, { id, description, realtime }) {
                 return (
-                    <>
-                        <LemonTableLink
-                            to={combineUrl(urls.cohort(id), searchParams).url}
-                            title={name ? <>{name}</> : 'Untitled'}
-                            description={description}
-                        />
-                    </>
+                    <LemonTableLink
+                        to={combineUrl(urls.cohort(id), searchParams).url}
+                        // In the title rather than beside the link, so a row with a description
+                        // keeps the state on the name's line instead of wrapping under it.
+                        title={
+                            <>
+                                {name || 'Untitled'}
+                                <CohortRealtimeTag realtime={realtime} />
+                            </>
+                        }
+                        description={description}
+                    />
                 )
             },
         },
@@ -89,8 +109,9 @@ export function Cohorts(): JSX.Element {
         createdAtColumn<CohortType>() as LemonTableColumn<CohortType, keyof CohortType | undefined>,
         {
             title: 'Last calculated',
-            tooltip:
-                'PostHog calculates what users belong to each cohort. This is then used when filtering on cohorts in the Trends page etc. Calculating happens every 24 hours, or whenever a cohort is updated',
+            tooltip: realtimeTargetingEnabled
+                ? 'When PostHog last worked out who belongs to this cohort. That count is what insights, breakdowns and the people list use, and it is recalculated once a day and whenever the cohort is edited.'
+                : 'PostHog calculates what users belong to each cohort. This is then used when filtering on cohorts in the Trends page etc. Calculating happens every 24 hours, or whenever a cohort is updated',
             render: function RenderCalculation(_: any, cohort: CohortType) {
                 if (cohort.is_static) {
                     return <>N/A</>
@@ -115,6 +136,17 @@ export function Cohorts(): JSX.Element {
                                 <LemonButton to={urls.cohort(cohort.id)} fullWidth>
                                     Edit
                                 </LemonButton>
+                                {cohortId !== null && cohort.realtime?.state === 'off' && !cohort.realtime.reason && (
+                                    <LemonButton
+                                        onClick={() => turnOnRealtime(cohortId, cohort.name)}
+                                        loading={cohortIdsTurningOnRealtime.includes(cohortId)}
+                                        fullWidth
+                                        // pinned: data-attr, because autocapture insights find the click by it
+                                        data-attr="cohorts-list-turn-on-realtime"
+                                    >
+                                        Turn on real-time
+                                    </LemonButton>
+                                )}
                                 {cohortId && (
                                     <ViewRecordingsPlaylistButton
                                         filters={{
@@ -167,21 +199,11 @@ export function Cohorts(): JSX.Element {
                                 <LemonButton
                                     status="danger"
                                     onClick={() => {
-                                        LemonDialog.open({
-                                            title: 'Delete cohort?',
-                                            description: `Are you sure you want to delete "${cohort.name}"?`,
-                                            primaryButton: {
-                                                children: 'Delete',
-                                                status: 'danger',
-                                                onClick: () =>
-                                                    deleteCohort({ id: cohort.id, name: cohort.name, deleted: true }),
-                                                size: 'small',
-                                            },
-                                            secondaryButton: {
-                                                children: 'Cancel',
-                                                type: 'tertiary',
-                                                size: 'small',
-                                            },
+                                        openDeleteCohortDialog({
+                                            cohortId: cohort.id,
+                                            cohortName: cohort.name,
+                                            onConfirm: () =>
+                                                deleteCohort({ id: cohort.id, name: cohort.name, deleted: true }),
                                         })
                                     }}
                                     fullWidth
@@ -264,9 +286,8 @@ export function Cohorts(): JSX.Element {
 
     return (
         <SceneContent>
-            <PersonsManagementSceneTabs tabKey="cohorts" />
-
-            <SceneTitleSection
+            <PeopleSceneHeader
+                activeKey="cohorts"
                 name={sceneConfigurations[Scene.Cohorts].name}
                 description={sceneConfigurations[Scene.Cohorts].description}
                 resourceType={{
@@ -280,18 +301,32 @@ export function Cohorts(): JSX.Element {
                         interaction="click"
                         scope={Scene.Cohorts}
                     >
-                        <LemonButton
-                            type="primary"
-                            size="small"
-                            data-attr="new-cohort"
-                            onClick={() => router.actions.push(urls.cohort('new'))}
-                            tooltip="New cohort"
-                        >
-                            New cohort
-                        </LemonButton>
+                        {todayRailNav ? (
+                            <Button
+                                variant="primary"
+                                data-attr="new-cohort"
+                                onClick={() => router.actions.push(urls.cohort('new'))}
+                                tooltip="New cohort"
+                            >
+                                New cohort
+                            </Button>
+                        ) : (
+                            <LemonButton
+                                type="primary"
+                                size="small"
+                                data-attr="new-cohort"
+                                onClick={() => router.actions.push(urls.cohort('new'))}
+                                tooltip="New cohort"
+                            >
+                                New cohort
+                            </LemonButton>
+                        )}
                     </Shortcut>
                 }
             />
+
+            <RealtimeCohortsWaitlistBanner />
+            <RealtimeCohortsJoinBanner />
 
             <div>{filtersSection}</div>
             <LemonTable

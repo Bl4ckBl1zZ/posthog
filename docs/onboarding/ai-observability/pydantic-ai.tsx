@@ -1,7 +1,10 @@
-import { OnboardingComponentsContext, createInstallation } from 'scenes/onboarding/shared/OnboardingDocsContentWrapper'
+import {
+    OnboardingComponentsContext,
+    createInstallation,
+} from 'scenes/settings/environment/OnboardingDocsContentWrapper'
 
 import { StepDefinition } from '../steps'
-import { getOtelSessionIdStep } from './_snippets/otel-session-id'
+import { getOtelRequestContextStep } from './_snippets/otel-request-context'
 
 export const getPydanticAISteps = (ctx: OnboardingComponentsContext): StepDefinition[] => {
     const { CodeBlock, CalloutBox, Markdown, Blockquote, dedent, snippets } = ctx
@@ -29,7 +32,7 @@ export const getPydanticAISteps = (ctx: OnboardingComponentsContext): StepDefini
                     <CodeBlock
                         language="bash"
                         code={dedent`
-                            pip install "pydantic-ai[openai]" opentelemetry-sdk "posthog[otel]"
+                            pip install "pydantic-ai[openai]" opentelemetry-sdk "posthog[otel]~=8.0"
                         `}
                     />
                 </>
@@ -84,7 +87,8 @@ export const getPydanticAISteps = (ctx: OnboardingComponentsContext): StepDefini
                 <>
                     <Markdown>
                         Create a Pydantic AI agent and run it. PostHog automatically captures an `$ai_generation` event
-                        for each LLM call via the OTel instrumentation.
+                        for each LLM call via the OTel instrumentation. Tool calls appear as `$ai_span` events, with
+                        arguments and results available in the Conversation view.
                     </Markdown>
 
                     <CodeBlock
@@ -103,9 +107,10 @@ export const getPydanticAISteps = (ctx: OnboardingComponentsContext): StepDefini
 
                     <Blockquote>
                         <Markdown>
-                            **Note:** If you want to capture LLM events anonymously, omit the `posthog.distinct_id`
-                            resource attribute. See our docs on [anonymous vs identified
-                            events](https://posthog.com/docs/data/anonymous-vs-identified-events) to learn more.
+                            **Note:** To capture LLM events anonymously, omit the `posthog.distinct_id` resource
+                            attribute and don't set a distinct ID in the PostHog context. See our docs on [anonymous vs
+                            identified events](https://posthog.com/docs/data/anonymous-vs-identified-events) to learn
+                            more.
                         </Markdown>
                     </Blockquote>
 
@@ -119,7 +124,7 @@ export const getPydanticAISteps = (ctx: OnboardingComponentsContext): StepDefini
                 </>
             ),
         },
-        getOtelSessionIdStep(ctx, { languages: ['Python'] }),
+        getOtelRequestContextStep(ctx, { languages: ['Python'] }),
     ]
 }
 

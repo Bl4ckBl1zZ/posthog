@@ -21,6 +21,17 @@ const HogFlowOutputVariableSchema = z.object({
 // type identical to the object schema's, so downstream field access still narrows.
 const legacyStringOutputVariable = z.string().transform((key): z.infer<typeof HogFlowOutputVariableSchema> => ({ key }))
 
+const SandboxEmailValueSchema = z
+    .object({
+        to: z.object({ email: z.string(), name: z.string().optional() }).strict(),
+        subject: z.string(),
+        preheader: z.string().optional(),
+        text: z.string().optional(),
+        html: z.string().optional(),
+        design: z.any().optional(),
+    })
+    .strict()
+
 const _commonActionFields = {
     id: z.string(),
     name: z.string(),
@@ -69,6 +80,15 @@ const HogFlowTriggerSchema = z.discriminatedUnion('type', [
     z.object({
         type: z.literal('schedule'),
     }),
+    // A transactional email: Django's send endpoint runs the workflow once per call.
+    z.object({
+        type: z.literal('api'),
+    }),
+    z.object({
+        type: z.literal('cohort'),
+        cohort_id: z.number(),
+        transition: z.enum(['entered', 'left']),
+    }),
     z.object({
         type: z.literal('batch'),
         filters: z.object({
@@ -77,6 +97,7 @@ const HogFlowTriggerSchema = z.discriminatedUnion('type', [
             properties: z.array(z.any()),
             filter_test_accounts: z.boolean().optional(),
             tag_names: z.array(z.string()).optional(),
+            assignment_status: z.enum(['all', 'assigned', 'unassigned']).optional(),
             assigned_to_user_ids: z.array(z.number()).optional(),
             all_roles_unassigned: z.boolean().optional(),
         }),
@@ -133,7 +154,6 @@ export const HogFlowActionSchema = z.discriminatedUnion('type', [
                     name: z.string().optional(), // Custom name for the condition
                 })
             ),
-            delay_duration: z.string().optional(),
         }),
     }),
     z.object({
@@ -214,7 +234,7 @@ export const HogFlowActionSchema = z.discriminatedUnion('type', [
                 z.literal('any'),
                 z.literal('weekday'),
                 z.literal('weekend'),
-                z.array(z.enum(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'])),
+                z.array(z.enum(['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'])).min(1),
             ]),
             // time can be "any", or a time range [start, end]
             time: z.union([
@@ -234,11 +254,51 @@ export const HogFlowActionSchema = z.discriminatedUnion('type', [
             // When false, no open pixel is injected, links are not rewritten, and the send uses the
             // untracked SES configuration set. Absent/true means tracked (existing behavior).
             tracking_enabled: z.boolean().optional(),
+            // Set from a transactional template marked sensitive: the stored asset keeps a placeholder instead
+            // of the body, events keep no subject, clicked links keep only their origin, and the run
+            // snapshot keeps no variables.
+            sensitive: z.boolean().optional(),
+            click_tracking_enabled: z.boolean().optional(),
+            // When true, links get utm_source, utm_medium and utm_campaign tags they don't already carry.
+            utm_tags_enabled: z.boolean().optional(),
+            // When false, tracked links in this email don't get the run id that connects a click to the
+            // session it starts. Absent/true leaves that to the team setting.
+            run_link_tag_enabled: z.boolean().optional(),
+            // When true, a marketing send ignores the team's frequency cap and takes no slot under it. Opt-outs
+            // and unsubscribe headers still apply. For product email that is marketing in form but must not
+            // crowd out, or be crowded out by, other marketing email.
+            skip_frequency_cap: z.boolean().optional(),
+            // Liquid templates that replace the default tag values. An empty value keeps the default.
+            utm_params: z
+                .object({
+                    utm_source: z.string().optional(),
+                    utm_medium: z.string().optional(),
+                    utm_campaign: z.string().optional(),
+                    utm_content: z.string().optional(),
+                })
+                .optional(),
             template_uuid: z.string().optional(), // May be used later to specify a specific template version
+            template_key: z.string().optional(),
             template_id: z.literal('template-email'),
             inputs: z.record(z.string(), CyclotronInputSchema),
             mappings: z.array(CyclotronInputMappingSchema).optional(),
         }),
+    }),
+
+    z.object({
+        ..._commonActionFields,
+        type: z.literal('email_sandbox'),
+        config: z
+            .object({
+                message_category_id: z.string().optional(),
+                message_category_type: z.enum(['marketing', 'transactional']).optional(),
+                inputs: z
+                    .object({
+                        email: CyclotronInputSchema.extend({ value: SandboxEmailValueSchema }),
+                    })
+                    .strict(),
+            })
+            .strict(),
     }),
 
     // CDP functions
@@ -268,10 +328,13 @@ export const HogFlowActionSchema = z.discriminatedUnion('type', [
         ..._commonActionFields,
         type: z.literal('function_push'),
         config: z.object({
-            message_category_id: z.string().uuid().optional(),
+            message_category_id: z.string().optional(),
             message_category_type: z.enum(['marketing', 'transactional']).optional(),
-            template_uuid: z.string().uuid().optional(),
+            template_uuid: z.string().optional(),
             template_id: z.literal('template-native-push'),
+            // When true, the stored asset keeps a placeholder instead of the notification's content, and the
+            // run snapshot keeps no variables.
+            sensitive: z.boolean().optional(),
             inputs: z.record(z.string(), CyclotronInputSchema),
             mappings: z.array(CyclotronInputMappingSchema).optional(),
         }),
@@ -293,6 +356,14 @@ const HogFlowEdgeSchema = z.object({
     index: z.number().optional(),
 })
 
+// Optional masking config for the trigger, allows HogFlows to be rate limited per distinct ID or other property
+const HogFlowTriggerMaskingSchema = z.object({
+    ttl: z.number().nullable(),
+    hash: z.string(),
+    bytecode: z.array(z.union([z.string(), z.number()])),
+    threshold: z.number().nullable(),
+})
+
 export const HogFlowSchema = z.object({
     id: z.string(),
     team_id: z.number(),
@@ -300,19 +371,11 @@ export const HogFlowSchema = z.object({
     name: z.string(),
     status: z.enum(['active', 'draft', 'archived']),
     trigger: HogFlowTriggerSchema,
-    // Optional masking config for the trigger, allows HogFlows to be rate limited per distinct ID or other property
-    trigger_masking: z
-        .object({
-            ttl: z.number().nullable(),
-            hash: z.string(),
-            bytecode: z.array(z.union([z.string(), z.number()])),
-            threshold: z.number().nullable(),
-        })
-        .optional()
-        .nullable(),
+    trigger_masking: HogFlowTriggerMaskingSchema.optional().nullable(),
     conversion: z
         .object({
-            window_minutes: z.number().nullable(),
+            // Preferred form, matching how delay steps express a duration: `7d`, `12h`, `90d`.
+            window: z.string().nullable().optional(),
             filters: z.any(),
             bytecode: z.array(z.union([z.string(), z.number()])),
             events: z
@@ -334,6 +397,15 @@ export const HogFlowSchema = z.object({
     // User-configured email pacing for deliverability. The email worker holds this flow's sends
     // under the limit by rescheduling over-limit sends, never dropping them.
     email_sending_rate_limit: HogFlowEmailSendingRateLimitSchema.optional().nullable(),
+    // Set when PostHog paused this flow's email automatically because its spam complaint or hard
+    // bounce rate breached a threshold. Non-null means the email service skips every send for this
+    // flow, including test sends. Same value shapes as `updated_at`: pg returns a Date, fixtures
+    // use epoch millis or an ISO string.
+    email_sending_paused_at: z.union([z.number(), z.string(), z.date()]).optional().nullable(),
+    email_sending_paused_reason: z.string().optional().nullable(),
+    // "auto" (deliverability detector) or "staff". Staff pauses are not customer-resumable, so the
+    // skip log tells the customer to contact support instead of pointing at the resume button.
+    email_sending_paused_by: z.string().optional().nullable(),
     actions: z.array(HogFlowActionSchema),
     // Secret function inputs, split out of `actions` and stored Fernet-encrypted at rest, keyed by
     // action id then input key. Decrypted by the manager and merged back into `action.config.inputs`

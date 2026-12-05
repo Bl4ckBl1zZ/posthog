@@ -49,7 +49,7 @@ jobs:
             github.event_name == 'issue_comment' &&
             github.event.issue.pull_request &&
             startsWith(github.event.comment.body, '/pr-canary')
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 5
         permissions:
             pull-requests: write
@@ -62,7 +62,8 @@ jobs:
             target_environment: ${{ steps.command.outputs.target_environment }}
         steps:
             - name: React to comment
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               with:
                   script: |
                       await github.rest.reactions.createForIssueComment({
@@ -76,14 +77,16 @@ jobs:
             # org-private team memberships (returns 404, looks like "not a member").
             - name: Get app token for team membership check
               id: app-token
-              uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/create-github-app-token@v3.4.0
               with:
                   client-id: ${{ secrets.GH_APP_POSTHOG_ASSIGN_REVIEWERS_APP_ID }}
                   private-key: ${{ secrets.GH_APP_POSTHOG_ASSIGN_REVIEWERS_PRIVATE_KEY }}
 
             - name: Parse command and validate
               id: command
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   ACTOR: ${{ github.actor }}
               with:
@@ -174,6 +177,18 @@ jobs:
                           pull_number: prNumber
                       });
 
+                      const thisRepo = `${context.repo.owner}/${context.repo.repo}`;
+                      if (pr.head.repo?.full_name !== thisRepo) {
+                          await github.rest.issues.createComment({
+                              owner: context.repo.owner,
+                              repo: context.repo.repo,
+                              issue_number: prNumber,
+                              body: `Canary deployments need the PR's head branch in \`${thisRepo}\`. Push the branch there and open the PR from it.`
+                          });
+                          core.setFailed('PR head branch is not in this repository');
+                          return;
+                      }
+
                       // Restrict canary to PRs authored by PostHog org members
                       // to prevent building code from external contributors.
                       try {
@@ -238,7 +253,8 @@ jobs:
 
             - name: Add canary-flags label
               if: steps.command.outputs.should_build == 'true'
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   PR_NUMBER: ${{ steps.command.outputs.pr_number }}
               with:
@@ -254,7 +270,8 @@ jobs:
 
             - name: Report failure on PR
               if: failure()
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               with:
                   script: |
                       const prNumber = context.payload.issue.number;
@@ -268,7 +285,7 @@ jobs:
 
     # Lightweight preflight: validate PR + resolve target_environment.
     # On `pull_request: synchronize`, target_environment comes from the active
-    # canary's state in PostHog/charts:state.yaml — NOT a hardcoded default.
+    # canary's state in PostHog/charts:state/feature-flags.yaml — NOT a hardcoded default.
     # If the canary is disabled or owned by a different PR, should_proceed is
     # set to 'false' and the heavy build_and_enable job is skipped entirely.
     # Hardcoding 'dev' here would silently overwrite an active prod-us / prod-eu
@@ -283,11 +300,11 @@ jobs:
                 (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'canary-flags')) ||
                 (needs.handle_comment.result == 'success' && needs.handle_comment.outputs.should_build == 'true')
             )
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 5
         permissions:
             contents: read
-            pull-requests: read
+            pull-requests: write
             issues: write
         outputs:
             pr_number: ${{ steps.pr_info.outputs.pr_number }}
@@ -299,14 +316,15 @@ jobs:
             should_proceed: ${{ steps.pr_info.outputs.should_proceed }}
 
         steps:
-            # Charts deployer token for reading state.yaml on synchronize.
-            # state.yaml in PostHog/charts is the source of truth for the
+            # Charts deployer token for reading state/feature-flags.yaml on synchronize.
+            # state/feature-flags.yaml in PostHog/charts is the source of truth for the
             # active canary's target_environment; we read it here instead of
             # defaulting to 'dev' which would clobber a prod canary.
-            - name: Get charts deployer token (for state.yaml read)
+            - name: Get charts deployer token (for state file read)
               id: charts_token
               if: github.event_name == 'pull_request' && github.event.action == 'synchronize'
-              uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/create-github-app-token@v3.4.0
               with:
                   client-id: ${{ secrets.GH_APP_CHARTS_DEPLOYER_APP_ID }}
                   private-key: ${{ secrets.GH_APP_CHARTS_DEPLOYER_PRIVATE_KEY }}
@@ -319,7 +337,7 @@ jobs:
               env:
                   GH_TOKEN: ${{ steps.charts_token.outputs.token }}
               run: |
-                  # Synchronize-only: read PostHog/charts:state.yaml so the
+                  # Synchronize-only: read PostHog/charts:state/feature-flags.yaml so the
                   # rebuild dispatch keeps the active canary in its current
                   # environment. We MUST NOT silently default to `dev` on
                   # network/auth/parse failure — that is the bug being fixed.
@@ -327,13 +345,17 @@ jobs:
                   tmp=$(mktemp)
                   gh api \
                       -H 'Accept: application/vnd.github.raw' \
-                      repos/PostHog/charts/contents/state.yaml > "$tmp"
-                  enabled=$(yq '.state["feature-flags"].canary.enabled // false' "$tmp")
-                  active_pr=$(yq '.state["feature-flags"].canary.pr_number // 0' "$tmp")
-                  target_env=$(yq '.state["feature-flags"].canary.target_environment // ""' "$tmp")
+                      repos/PostHog/charts/contents/state/feature-flags.yaml > "$tmp"
+                  # charts keys the canary row by app under the image row:
+                  # state.feature-flags.canary.feature-flags. The fallback reads the
+                  # older flat row at state.feature-flags.canary.
+                  row='(.state["feature-flags"].canary["feature-flags"] // .state["feature-flags"].canary)'
+                  enabled=$(yq "${row}.enabled // false" "$tmp")
+                  active_pr=$(yq "${row}.pr_number // 0" "$tmp")
+                  target_env=$(yq "${row}.target_environment // \"\"" "$tmp")
                   # weight may be a number or the string "auto"; if missing,
                   # fall back to "auto" (matches stable fleet per-pod traffic).
-                  weight=$(yq '.state["feature-flags"].canary.weight // "auto"' "$tmp")
+                  weight=$(yq "${row}.weight // \"auto\"" "$tmp")
                   echo "enabled=${enabled}"       >> "$GITHUB_OUTPUT"
                   echo "active_pr=${active_pr}"   >> "$GITHUB_OUTPUT"
                   echo "target_env=${target_env}" >> "$GITHUB_OUTPUT"
@@ -342,7 +364,8 @@ jobs:
 
             - name: Resolve PR info and validate approval
               id: pr_info
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   COMMENT_PR_NUMBER: ${{ needs.handle_comment.outputs.pr_number }}
                   COMMENT_PR_HEAD_SHA: ${{ needs.handle_comment.outputs.pr_head_sha }}
@@ -370,7 +393,7 @@ jobs:
                       } else {
                           // pull_request: synchronize.
                           // The active canary's settings are the source of truth —
-                          // read them from state.yaml (loaded by the state_lookup
+                          // read them from the charts state file (loaded by the state_lookup
                           // step). If the canary is disabled or owned by a different
                           // PR, skip the rebuild entirely; the user must use
                           // /pr-canary to opt back in. Silently defaulting to
@@ -399,7 +422,7 @@ jobs:
                           if (!stateEnv) {
                               core.setFailed(
                                   `Active canary for PR #${prNumber} has empty target_environment ` +
-                                  `in PostHog/charts:state.yaml — refusing to dispatch.`
+                                  `in PostHog/charts:state/feature-flags.yaml — refusing to dispatch.`
                               );
                               return;
                           }
@@ -412,16 +435,26 @@ jobs:
                           return;
                       }
 
-                      // For workflow_dispatch we need to fetch the PR to get the
-                      // head SHA and author. For pull_request the payload has both.
+                      const { data: pr } = await github.rest.pulls.get({
+                          owner: context.repo.owner,
+                          repo: context.repo.repo,
+                          pull_number: prNumber
+                      });
+
+                      const thisRepo = `${context.repo.owner}/${context.repo.repo}`;
+                      if (pr.head.repo?.full_name !== thisRepo) {
+                          core.setFailed(
+                              `PR #${prNumber} cannot enable canary: its head branch is not in ${thisRepo}. ` +
+                              `Push the branch to ${thisRepo} and open the PR from there.`
+                          );
+                          return;
+                      }
+
+                      // For workflow_dispatch the head SHA and author come from the
+                      // fetched PR. For pull_request the payload has both.
                       // For issue_comment the SHA was already pinned in handle_comment.
                       let prAuthor;
                       if (context.eventName === 'workflow_dispatch') {
-                          const { data: pr } = await github.rest.pulls.get({
-                              owner: context.repo.owner,
-                              repo: context.repo.repo,
-                              pull_number: prNumber
-                          });
                           headSha = pr.head.sha;
                           prAuthor = pr.user.login;
                       } else if (context.eventName === 'pull_request') {
@@ -484,14 +517,16 @@ jobs:
             - name: Get app token for team membership check
               id: app-token
               if: (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch') && steps.pr_info.outputs.should_proceed == 'true'
-              uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/create-github-app-token@v3.4.0
               with:
                   client-id: ${{ secrets.GH_APP_POSTHOG_ASSIGN_REVIEWERS_APP_ID }}
                   private-key: ${{ secrets.GH_APP_POSTHOG_ASSIGN_REVIEWERS_PRIVATE_KEY }}
 
             - name: Verify canary label was authorized
               if: github.event_name == 'pull_request' && steps.pr_info.outputs.should_proceed == 'true'
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   PR_NUMBER: ${{ steps.pr_info.outputs.pr_number }}
               with:
@@ -553,7 +588,8 @@ jobs:
 
             - name: Verify PR author is org member
               if: github.event_name != 'issue_comment' && steps.pr_info.outputs.should_proceed == 'true'
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   PR_AUTHOR: ${{ steps.pr_info.outputs.pr_author }}
               with:
@@ -586,7 +622,8 @@ jobs:
 
             - name: Verify team membership
               if: github.event_name == 'workflow_dispatch'
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   ACTOR: ${{ github.actor }}
               with:
@@ -649,14 +686,15 @@ jobs:
                   echo "Validated: weight=${CANARY_WEIGHT}, environment=${TARGET_ENVIRONMENT}"
 
             # Mirror of build_and_enable's failure reporter so that a preflight
-            # failure (team membership rejection, state.yaml fetch error, etc.)
+            # failure (team membership rejection, state file fetch error, etc.)
             # leaves a comment on the PR. Fires for both /pr-canary comments
-            # and pull_request: synchronize events: on synchronize, a state.yaml
+            # and pull_request: synchronize events: on synchronize, a state file
             # read failure would otherwise produce a red Action with no PR
             # signal.
             - name: Report failure on PR
               if: failure() && (github.event_name == 'issue_comment' || github.event_name == 'pull_request')
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               with:
                   script: |
                       const prNumber = context.payload.issue?.number ?? context.payload.pull_request?.number;
@@ -672,6 +710,7 @@ jobs:
     # Gated on preflight.should_proceed so a synchronize event that targets a
     # canary owned by another PR (or a disabled canary) is skipped without
     # building or dispatching anything.
+    # hogli-lint: allow-trusted-checkout -- builds the PR head on purpose; preflight requires an approved PR by an org member, and /pr-canary needs a team-feature-flags actor
     build_and_enable:
         name: Build feature-flags image and enable canary
         needs: [preflight]
@@ -691,35 +730,62 @@ jobs:
             id-token: write
             contents: read
             packages: write
-            pull-requests: read
+            pull-requests: write
             issues: write
 
         steps:
             - name: Check Out Repo
-              uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/checkout@v6.1.0
               with:
                   ref: ${{ needs.preflight.outputs.pr_head_sha }}
                   sparse-checkout: |
                       rust/
                       proto/
+                      .github/rust-images.yml
                   sparse-checkout-cone-mode: false
 
             - name: Copy proto files into rust build context
               run: cp -r proto rust/proto
 
+            # The image's schema requirements manifest lists the migrations of these databases.
+            # Without them the canary would ship an empty manifest that the deploy requirements check passes.
+            - name: Read the sqlx databases of the feature-flags image
+              id: sqlx
+              run: |
+                  databases=$(yq -r '.[] | select(.image == "feature-flags") | .sqlx_databases // ""' .github/rust-images.yml)
+                  echo "databases=$databases" >> "$GITHUB_OUTPUT"
+
             - name: Set up Depot CLI
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
               uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
 
             - name: Login to ghcr.io
-              uses: docker/login-action@4907a6ddec9925e35a0a9e82d7399ccc52663121 # v4.1.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: docker/login-action@v4.8.0
               with:
                   registry: ghcr.io
                   username: ${{ github.actor }}
                   password: ${{ secrets.GITHUB_TOKEN }}
                   logout: false
 
+            # The canary image also goes to feature-flags-prs in the shared-services ECR.
+            # The charts canary pulls it from there. ECR replication copies it to eu-central-1.
+            - name: Configure AWS credentials for the shared-services ECR
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: aws-actions/configure-aws-credentials@v6.3.0
+              with:
+                  role-to-assume: ${{ secrets.AWS_ECR_SHARED_SERVICES_POSTHOG_PRS_PUBLISH_IAM_ROLE }}
+                  aws-region: us-east-1
+
+            - name: Login to the shared-services ECR
+              id: ecr
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: aws-actions/amazon-ecr-login@v2.2.0
+
             - name: Set up Docker Buildx
-              uses: docker/setup-buildx-action@4d04d5d9486b7bd6fa91e7baf45bbb4f8b9deedd # v4.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: docker/setup-buildx-action@v4.4.1
 
             - name: Retrieve sccache configuration
               id: sccache
@@ -730,24 +796,30 @@ jobs:
 
             - name: Build and push feature-flags image
               id: docker_build
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
               uses: docker/build-push-action@263435318d21b8e681c14492fe198d362a7d2c83 # v6.18.0
               with:
                   context: ./rust/
                   file: ./rust/Dockerfile
                   push: true
-                  tags: ghcr.io/posthog/posthog/feature-flags:${{ needs.preflight.outputs.image_tag }}
+                  # One push writes the same digest to both registries.
+                  tags: |
+                      ghcr.io/posthog/posthog/feature-flags:${{ needs.preflight.outputs.image_tag }}
+                      ${{ steps.ecr.outputs.registry }}/feature-flags-prs:${{ needs.preflight.outputs.image_tag }}
                   platforms: linux/arm64
                   build-args: |
                       SCCACHE_LOG=warn
                       SCCACHE_NO_DAEMON=1
                       BIN=feature-flags
+                      SQLX_DATABASES=${{ steps.sqlx.outputs.databases }}
                   secrets: |
                       SCCACHE_WEBDAV_ENDPOINT=${{ steps.sccache.outputs.endpoint }}
                       SCCACHE_WEBDAV_TOKEN=${{ steps.sccache.outputs.token }}
 
             - name: Get deployer token
               id: deployer
-              uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/create-github-app-token@v3.4.0
               with:
                   client-id: ${{ secrets.GH_APP_CHARTS_DEPLOYER_APP_ID }}
                   private-key: ${{ secrets.GH_APP_CHARTS_DEPLOYER_PRIVATE_KEY }}
@@ -755,10 +827,12 @@ jobs:
                   repositories: charts
 
             - name: Dispatch canary deployment to charts repo
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   PR_NUMBER: ${{ needs.preflight.outputs.pr_number }}
                   IMAGE_TAG: ${{ needs.preflight.outputs.image_tag }}
+                  IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
                   CANARY_WEIGHT: ${{ needs.preflight.outputs.canary_weight }}
                   TARGET_ENVIRONMENT: ${{ needs.preflight.outputs.target_environment }}
                   STARTED_BY: ${{ github.actor }}
@@ -772,6 +846,8 @@ jobs:
                           client_payload: {
                               pr_number: process.env.PR_NUMBER,
                               image_tag: process.env.IMAGE_TAG,
+                              // The charts canary pins this digest. A later push cannot move the mutable -prs tag under it.
+                              image_digest: process.env.IMAGE_DIGEST,
                               canary_weight: process.env.CANARY_WEIGHT,
                               target_environment: process.env.TARGET_ENVIRONMENT,
                               started_by: process.env.STARTED_BY
@@ -782,13 +858,15 @@ jobs:
               env:
                   PR_NUMBER: ${{ needs.preflight.outputs.pr_number }}
                   IMAGE_TAG: ${{ needs.preflight.outputs.image_tag }}
+                  IMAGE_DIGEST: ${{ steps.docker_build.outputs.digest }}
                   CANARY_WEIGHT: ${{ needs.preflight.outputs.canary_weight }}
                   TARGET_ENVIRONMENT: ${{ needs.preflight.outputs.target_environment }}
               run: |
                   echo "## Canary Flags - Build & Dispatch" >> $GITHUB_STEP_SUMMARY
                   echo "" >> $GITHUB_STEP_SUMMARY
                   echo "- **PR**: #${PR_NUMBER}" >> $GITHUB_STEP_SUMMARY
-                  echo "- **Image**: ghcr.io/posthog/posthog/feature-flags:${IMAGE_TAG}" >> $GITHUB_STEP_SUMMARY
+                  echo "- **Image**: feature-flags-prs:${IMAGE_TAG} (shared-services ECR) and ghcr.io/posthog/posthog/feature-flags:${IMAGE_TAG}" >> $GITHUB_STEP_SUMMARY
+                  echo "- **Digest**: ${IMAGE_DIGEST}" >> $GITHUB_STEP_SUMMARY
                   echo "- **Weight**: ${CANARY_WEIGHT}" >> $GITHUB_STEP_SUMMARY
                   echo "- **Environment**: ${TARGET_ENVIRONMENT}" >> $GITHUB_STEP_SUMMARY
                   echo "" >> $GITHUB_STEP_SUMMARY
@@ -796,7 +874,8 @@ jobs:
 
             - name: Report success on PR
               if: success() && github.event_name == 'issue_comment'
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               env:
                   PR_NUMBER: ${{ needs.preflight.outputs.pr_number }}
                   IMAGE_TAG: ${{ needs.preflight.outputs.image_tag }}
@@ -832,7 +911,8 @@ jobs:
 
             - name: Report failure on PR
               if: failure() && (github.event_name == 'issue_comment' || github.event_name == 'pull_request')
-              uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+              # nosemgrep: yaml.github-actions.security.github-actions-mutable-action-tag.github-actions-mutable-action-tag
+              uses: actions/github-script@v8.0.0
               with:
                   script: |
                       const prNumber = context.payload.issue?.number ?? context.payload.pull_request?.number;

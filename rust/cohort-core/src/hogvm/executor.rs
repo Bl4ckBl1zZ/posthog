@@ -5,7 +5,7 @@
 //! The hot path reuses one [`CohortEvaluator`] per event: the STL context and globals are set once
 //! and only the program is swapped per condition, amortizing the context build across all conditions.
 
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 use dashmap::DashSet;
 use hogvm::{sync_execute, ExecutionContext, Program, VmError};
@@ -13,6 +13,7 @@ use metrics::counter;
 use serde_json::Value;
 use tracing::info;
 
+use crate::hogvm::ConditionProgram;
 use crate::metrics::{STAGE1_HOGVM_ERROR, STAGE1_HOGVM_UNKNOWN_FUNCTION};
 
 /// Unknown-native function names already logged once. Bounded by the HogQL native surface
@@ -33,9 +34,14 @@ const COHORT_HOGVM_MAX_STEPS: usize = 131_072;
 /// Build the cohort evaluator's [`ExecutionContext`]: coercing comparisons plus the raised
 /// stack/step ceilings. Both construction sites route through this so production and the parity path
 /// share identical limits — a large `IN`-list must not overflow in one and succeed in the other.
+///
+/// Boolean text equality matches legacy, which reads an untyped or String-typed property such as
+/// `$feature/<flag>` as text. A change here that can flip a verdict must raise `EVALUATOR_VERSION`
+/// in [`crate::fingerprint`].
 fn cohort_execution_context(program: Program) -> ExecutionContext {
     ExecutionContext::with_defaults(program)
         .with_coercing_comparisons()
+        .with_boolean_text_equality()
         .with_max_stack_depth(COHORT_HOGVM_MAX_STACK_DEPTH)
         .with_max_steps(COHORT_HOGVM_MAX_STEPS)
 }
@@ -126,24 +132,20 @@ impl CohortEvaluator {
         self.context.set_globals(globals);
     }
 
-    /// Evaluate one condition's bytecode against the current globals, coercing failures and non-bool
-    /// results to `false`. Self-counting (the processor's hot path): a VM error or unknown-function
-    /// call increments a per-class `STAGE1_HOGVM_*` metric (keeping a genuinely failing cohort
-    /// observable); a non-bool result is coerced to `false` with no metric. `bytecode` must be
-    /// `RETURN`-terminated (the loader appends it).
-    pub fn evaluate(&mut self, bytecode: Arc<Vec<Value>>) -> bool {
-        outcome_to_bool(self.evaluate_detailed(bytecode))
+    /// Evaluate one condition against the current globals, coercing failures and non-bool results
+    /// to `false`. Self-counting (the processor's hot path): a VM error or unknown-function call
+    /// increments a per-class `STAGE1_HOGVM_*` metric (keeping a genuinely failing cohort
+    /// observable); a non-bool result is coerced to `false` with no metric.
+    pub fn evaluate(&mut self, condition: &ConditionProgram) -> bool {
+        outcome_to_bool(self.evaluate_detailed(condition))
     }
 
     /// As [`Self::evaluate`] but returns the detailed [`EvalOutcome`] and emits no metric — the
     /// caller owns classification (the seeder's bring-your-own-metrics path).
-    pub fn evaluate_detailed(&mut self, bytecode: Arc<Vec<Value>>) -> EvalOutcome {
-        // `from_shared` clones the `Arc`, not the opcode vector, so swapping programs is just a refcount bump.
-        let program = match Program::from_shared(bytecode) {
-            Ok(program) => program,
-            Err(error) => return classify_failure(error),
-        };
-        self.context.set_program(program);
+    pub fn evaluate_detailed(&mut self, condition: &ConditionProgram) -> EvalOutcome {
+        // Cloning a loaded program is two refcount bumps: the header is already validated and the
+        // tokens already decoded, so swapping conditions never re-decodes.
+        self.context.set_program(condition.program().clone());
         run(&self.context)
     }
 }
@@ -260,11 +262,16 @@ mod tests {
     const OP_GET_GLOBAL: i64 = 1;
     const OP_CALL_GLOBAL: i64 = 2;
     const OP_EQ: i64 = 11;
+    const OP_NOT_EQ: i64 = 12;
     const OP_GT: i64 = 13;
     const OP_LT: i64 = 15;
+    const OP_GT_EQ: i64 = 14;
+    const OP_LT_EQ: i64 = 16;
+    const OP_ARRAY: i64 = 43;
     const OP_TRUE: i64 = 29;
     const OP_FALSE: i64 = 30;
     const OP_IN: i64 = 21;
+    const OP_NOT_IN: i64 = 22;
     const OP_INTEGER: i64 = 33;
     const OP_STRING: i64 = 32;
     // Fixtures terminate explicitly with RETURN, mirroring what the catalog loader stores.
@@ -360,6 +367,17 @@ mod tests {
         assert!(!evaluate(&[], json!({})));
     }
 
+    fn push_event_property(key: &str) -> Vec<Value> {
+        vec![
+            json!(OP_STRING),
+            json!(key),
+            json!(OP_STRING),
+            json!("properties"),
+            json!(OP_GET_GLOBAL),
+            json!(2),
+        ]
+    }
+
     /// Build opcodes to read `person.properties.<key>`. GET_GLOBAL consumes path segments in
     /// reverse push order.
     fn push_person_property(key: &str) -> Vec<Value> {
@@ -408,6 +426,47 @@ mod tests {
         assert!(!evaluate(&bc, json!({ "person": { "properties": {} } })));
     }
 
+    /// Real compiled bytecode from the `isnull_numeric_gte_match` parity fixture, whose Python
+    /// oracle recorded `true`. Stored as compiled, without the loader's trailing `RETURN`, and
+    /// branch-lowered — the compiler rewrites `>=` into an `if`, so it exercises jumps the
+    /// hand-built fixtures above do not.
+    fn corpus_isnull_numeric_gte() -> Vec<Value> {
+        vec![
+            json!("_H"),
+            json!(1),
+            json!(32),
+            json!("$screen_height"),
+            json!(32),
+            json!("properties"),
+            json!(1),
+            json!(2),
+            json!(2),
+            json!("isNull"),
+            json!(1),
+            json!(33),
+            json!(500),
+            json!(2),
+            json!("isNull"),
+            json!(1),
+            json!(4),
+            json!(2),
+            json!(40),
+            json!(3),
+            json!(30),
+            json!(39),
+            json!(9),
+            json!(33),
+            json!(500),
+            json!(32),
+            json!("$screen_height"),
+            json!(32),
+            json!("properties"),
+            json!(1),
+            json!(2),
+            json!(14),
+        ]
+    }
+
     #[test]
     fn reused_evaluator_matches_a_fresh_context_per_eval() {
         // Interleave programs and globals so a stale-globals or un-swapped-program leak would diverge
@@ -426,27 +485,63 @@ mod tests {
             bc.extend_from_slice(&[json!(OP_GT), json!(OP_RETURN)]);
             bc
         };
+        let corpus = corpus_isnull_numeric_gte();
         let g_match = json!({ "person": { "properties": { "email": "a@b.com", "bc_num": 20 } } });
         let g_miss = json!({ "person": { "properties": { "email": "x@y.com", "bc_num": 5 } } });
+        let g_screen = json!({ "properties": { "$screen_height": 800 } });
 
-        let cases: [(&Vec<Value>, &Value); 5] = [
+        let cases: [(&Vec<Value>, &Value); 6] = [
             (&email_eq, &g_match),
             (&num_gt, &g_match),
             (&email_eq, &g_miss),
             (&num_gt, &g_miss),
             (&email_eq, &g_match),
+            (&corpus, &g_screen),
         ];
 
         let mut evaluator = CohortEvaluator::new();
-        for (bytecode, globals) in cases {
+        for (stored, globals) in cases {
+            let condition = ConditionProgram::from_stored(stored).expect("a valid header loads");
             evaluator.set_globals(globals.clone());
-            let reused = evaluator.evaluate(Arc::new(bytecode.clone()));
-            let fresh = evaluate(bytecode, globals.clone());
+            let reused = evaluator.evaluate(&condition);
+            let fresh = evaluate(condition.tokens(), globals.clone());
             assert_eq!(
                 reused, fresh,
                 "reused evaluator diverged from a fresh per-eval context",
             );
         }
+
+        // The corpus case also carries an oracle verdict, so the reused path is pinned to an answer
+        // rather than only to the free function agreeing with it.
+        evaluator.set_globals(g_screen.clone());
+        assert!(
+            evaluator
+                .evaluate(&ConditionProgram::from_stored(&corpus).expect("a valid header loads")),
+            "the `isnull_numeric_gte_match` fixture's oracle verdict is true",
+        );
+    }
+
+    #[test]
+    fn evaluate_runs_the_conditions_own_decoded_tokens() {
+        // The context must borrow the condition's already-decoded token vector, not a fresh decode
+        // of its JSON. With `Program`'s fields private, slice identity is the only public probe.
+        let stored = [header(), vec![json!(OP_TRUE), json!(OP_RETURN)]].concat();
+        let condition = ConditionProgram::from_stored(&stored).expect("a valid header loads");
+
+        let mut evaluator = CohortEvaluator::new();
+        evaluator.set_globals(json!({}));
+        assert!(evaluator.evaluate(&condition));
+
+        let running = evaluator
+            .context
+            .chunk_tokens(&None)
+            .expect("the root chunk is always resolvable");
+        // Two empty slices can compare pointer-equal, so prove the comparison has something to bite on.
+        assert!(!running.is_empty());
+        assert!(
+            std::ptr::eq(running, condition.program().body_tokens()),
+            "the evaluator re-decoded the condition instead of reusing its tokens",
+        );
     }
 
     #[test]
@@ -464,6 +559,171 @@ mod tests {
         assert!(!evaluate(&bc, globals(json!(5))));
         assert!(evaluate(&bc, globals(json!("20"))));
         assert!(!evaluate(&bc, globals(json!("05"))));
+    }
+
+    /// `sortableSemver` returns a numeric array, so a semver filter orders two arrays. ClickHouse
+    /// orders them lexicographically with a shorter prefix first.
+    #[test]
+    fn semver_filters_order_arrays_like_clickhouse() {
+        let semver = |version: &str| {
+            vec![
+                json!(OP_STRING),
+                json!(version),
+                json!(OP_CALL_GLOBAL),
+                json!("sortableSemver"),
+                json!(1),
+            ]
+        };
+        let compare = |op: i64, left: &str, right: &str| {
+            let mut bc = header();
+            bc.extend(semver(right));
+            bc.extend(semver(left));
+            bc.extend([json!(op), json!(OP_RETURN)]);
+            outcome_to_bool_matched(evaluate_detailed(&bc, json!({})))
+        };
+        let cases = [
+            (OP_GT, "2.0.0", "1.9.9", true),
+            (OP_GT, "1.9.9", "2.0.0", false),
+            (OP_GT_EQ, "2.0.0", "2.0.0", true),
+            (OP_LT, "2.9.0", "2.10.0", true),
+            (OP_LT, "2.10.0", "2.10.0", false),
+            (OP_LT_EQ, "2.10.0", "2.10.0", true),
+            (OP_LT_EQ, "2.10.1", "2.10.0", false),
+        ];
+        for (op, left, right, expected) in cases {
+            assert_eq!(
+                compare(op, left, right),
+                expected,
+                "op {op}: {left} vs {right}"
+            );
+        }
+    }
+
+    /// ClickHouse orders arrays lexicographically, a shorter prefix first.
+    #[test]
+    fn arrays_of_different_length_order_with_the_shorter_prefix_first() {
+        let array = |items: &[i64]| {
+            let mut bc: Vec<Value> = items
+                .iter()
+                .flat_map(|n| [json!(OP_INTEGER), json!(n)])
+                .collect();
+            bc.extend([json!(OP_ARRAY), json!(items.len())]);
+            bc
+        };
+        let compare = |op: i64, left: &[i64], right: &[i64]| {
+            let mut bc = header();
+            bc.extend(array(right));
+            bc.extend(array(left));
+            bc.extend([json!(op), json!(OP_RETURN)]);
+            outcome_to_bool_matched(evaluate_detailed(&bc, json!({})))
+        };
+        assert!(compare(OP_LT, &[1, 2], &[1, 2, 0]));
+        assert!(compare(OP_GT, &[1, 2, 0], &[1, 2]));
+        assert!(!compare(OP_GT_EQ, &[1, 2], &[1, 2, 0]));
+        assert!(compare(OP_GT, &[2], &[1, 9, 9]));
+    }
+
+    #[test]
+    fn ordering_arrays_with_a_non_number_is_a_type_error() {
+        let mut bc = header();
+        bc.extend([json!(OP_STRING), json!("a"), json!(OP_ARRAY), json!(1)]);
+        bc.extend([json!(OP_INTEGER), json!(1), json!(OP_ARRAY), json!(1)]);
+        bc.extend([json!(OP_GT), json!(OP_RETURN)]);
+        assert!(matches!(
+            evaluate_detailed(&bc, json!({})),
+            EvalOutcome::VmError(VmError::InvalidValue(..))
+        ));
+    }
+
+    fn outcome_to_bool_matched(outcome: EvalOutcome) -> bool {
+        match outcome {
+            EvalOutcome::Matched(matched) => matched,
+            other => panic!("expected a verdict, got {other:?}"),
+        }
+    }
+
+    /// The expected answers are legacy ClickHouse's: it reads `$feature/<flag>` as text, and a
+    /// Boolean-typed property through a case-sensitive `transform` of that text.
+    #[test]
+    fn a_boolean_property_equals_a_string_only_as_its_text() {
+        let flag = push_event_property("$feature/flag");
+        let verdict = |bytecode: &[Value], value: Value| match evaluate_detailed(
+            bytecode,
+            json!({ "properties": { "$feature/flag": value } }),
+        ) {
+            EvalOutcome::Matched(matched) => matched,
+            other => panic!("{other:?}"),
+        };
+        let string = |value: &str| vec![json!(OP_STRING), json!(value)];
+        let control_or_test = [string("control"), string("test")].concat();
+        let tuple = [control_or_test, vec![json!(OP_TUPLE), json!(2)]].concat();
+        let true_or_control = [
+            string("true"),
+            string("control"),
+            vec![json!(OP_TUPLE), json!(2)],
+        ]
+        .concat();
+        let true_constant = vec![json!(OP_TRUE)];
+        let cases = [
+            (
+                "off == 'variant'",
+                json!(false),
+                string("variant"),
+                OP_EQ,
+                false,
+            ),
+            (
+                "off != 'variant'",
+                json!(false),
+                string("variant"),
+                OP_NOT_EQ,
+                true,
+            ),
+            (
+                "off in (control, test)",
+                json!(false),
+                tuple.clone(),
+                OP_IN,
+                false,
+            ),
+            (
+                "off not in (control, test)",
+                json!(false),
+                tuple,
+                OP_NOT_IN,
+                true,
+            ),
+            (
+                "on in (true, control)",
+                json!(true),
+                true_or_control,
+                OP_IN,
+                true,
+            ),
+            ("on == 'true'", json!(true), string("true"), OP_EQ, true),
+            ("on == 'True'", json!(true), string("True"), OP_EQ, false),
+            (
+                "'true' == true",
+                json!("true"),
+                true_constant.clone(),
+                OP_EQ,
+                true,
+            ),
+            ("'True' == true", json!("True"), true_constant, OP_EQ, false),
+        ];
+        for (label, value, right, op, expected) in cases {
+            // The compiler emits a comparison as `right, left, op`.
+            let bytecode = [
+                header(),
+                right,
+                flag.clone(),
+                vec![json!(op), json!(OP_RETURN)],
+            ]
+            .concat();
+            assert_eq!(verdict(&bytecode, value), expected, "{label}");
+        }
+        let bare_read = [header(), flag, vec![json!(OP_RETURN)]].concat();
+        assert!(verdict(&bare_read, json!(true)));
     }
 
     /// `header + N×(OP_INTEGER, i) + OP_TUPLE N` — the exact shape a `person.properties.X IN (...)`
@@ -502,8 +762,9 @@ mod tests {
         // Fix, reused-evaluator site (production hot path): likewise no overflow.
         let mut evaluator = CohortEvaluator::new();
         evaluator.set_globals(json!({}));
+        let condition = ConditionProgram::from_stored(&prog).expect("a valid header loads");
         assert!(matches!(
-            evaluator.evaluate_detailed(Arc::new(prog)),
+            evaluator.evaluate_detailed(&condition),
             EvalOutcome::Matched(_)
         ));
     }

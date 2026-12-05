@@ -1,26 +1,37 @@
 import { useActions, useValues } from 'kea'
 import React from 'react'
 
-import * as magnifyingGlassPng from '@posthog/brand/hoggies/png/magnifying-glass-1'
+import * as magnifyingGlassPng from '@posthog/brand/hoggies/png/magnifying-glass'
 import { IconChevronLeft, IconChevronRight } from '@posthog/icons'
-import { LemonButton, LemonCheckbox, LemonSkeleton, Link } from '@posthog/lemon-ui'
+import { LemonButton, LemonCheckbox, LemonSkeleton, LemonTag, Link } from '@posthog/lemon-ui'
 import { PostHogCaptureOnViewed } from '@posthog/react'
 
 import { pngHoggie } from 'lib/brand/hoggies'
-import { KeyboardShortcut } from 'lib/components/KeyboardShortcut/KeyboardShortcut'
+import { NotFound } from 'lib/components/NotFound'
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { useKeyboardHotkeys } from 'lib/hooks/useKeyboardHotkeys'
+import { KeyboardShortcut } from 'lib/lemon-ui/KeyboardShortcut/KeyboardShortcut'
 import { LemonBanner } from 'lib/lemon-ui/LemonBanner'
 import { Spinner } from 'lib/lemon-ui/Spinner/Spinner'
 import { SceneExport } from 'scenes/sceneTypes'
+import { urls } from 'scenes/urls'
 
 import { SceneContent } from '~/layout/scenes/components/SceneContent'
-import { SceneTitleSection } from '~/layout/scenes/components/SceneTitleSection'
 
+import { CleanQuarantinedSnapshots } from '../components/CleanQuarantinedSnapshots'
+import { CleanQuarantinedToggle } from '../components/CleanQuarantinedToggle'
+import { OlderRunBanner } from '../components/OlderRunBanner'
+import { ReviewDecisionsSummary } from '../components/ReviewDecisionsSummary'
 import { SnapshotChangeBadge, hasSnapshotChangeBadge } from '../components/SnapshotChangeBadge'
 import { SnapshotDiffViewer } from '../components/SnapshotDiffViewer'
 import { SnapshotStatusIndicator } from '../components/SnapshotStatusIndicator'
+import { VisualReviewSceneTitle } from '../components/VisualReviewSceneTitle'
 import { VisualReviewTabs } from '../components/VisualReviewTabs'
+import { VisualReviewTrail } from '../components/VisualReviewTrail'
 import type { SnapshotApi } from '../generated/api.schemas'
+import { repoFullNameFromParams, runPath, splitRepoFullName } from '../lib/repoPaths'
+import { type DecisionFilter, type FinalizeButtonCopy, countChanges, personName } from '../lib/reviewDecisions'
+import { QuillFinalizeRunActions } from './QuillFinalizeRunActions'
 import { VisualReviewRunSceneLogicProps, visualReviewRunSceneLogic } from './visualReviewRunSceneLogic'
 
 const HedgehogMagnifyingGlass = pngHoggie(magnifyingGlassPng)
@@ -28,9 +39,39 @@ const HedgehogMagnifyingGlass = pngHoggie(magnifyingGlassPng)
 export const scene: SceneExport = {
     component: VisualReviewRunScene,
     logic: visualReviewRunSceneLogic,
-    paramsToProps: ({ params: { runId } }): VisualReviewRunSceneLogicProps => ({
+    paramsToProps: ({ params: { repoOwner, repoName, runId } }): VisualReviewRunSceneLogicProps => ({
         runId: runId || '',
+        repoFullName: repoFullNameFromParams(repoOwner, repoName),
     }),
+}
+
+/** The repository title, the tabs with Runs active, and the trail from the runs list to this run. */
+function RunSceneHeader({
+    repoFullName,
+    branch,
+    actions,
+}: {
+    repoFullName: string | null
+    branch: string | null
+    actions?: JSX.Element
+}): JSX.Element {
+    return (
+        <>
+            {repoFullName && <VisualReviewSceneTitle repoFullName={repoFullName} activeTab="runs" actions={actions} />}
+            {repoFullName && <VisualReviewTabs activeKey="runs" repoFullName={repoFullName} />}
+            <VisualReviewTrail
+                crumbs={[
+                    {
+                        label: 'Runs',
+                        to: repoFullName
+                            ? urls.visualReviewRepoRuns(...splitRepoFullName(repoFullName))
+                            : urls.visualReviewRuns(),
+                    },
+                    ...(branch ? [{ label: branch }] : []),
+                ]}
+            />
+        </>
+    )
 }
 
 function SnapshotThumbnail({
@@ -55,7 +96,10 @@ function SnapshotThumbnail({
     const isTheme = theme === 'dark' || theme === 'light'
     const shortName = parts.length > 1 ? parts.slice(1, isTheme ? -1 : undefined).join(' · ') : snapshot.identifier
 
-    const isReviewed = snapshot.review_state === 'approved' || snapshot.review_state === 'tolerated'
+    const isReviewed =
+        snapshot.review_state === 'approved' ||
+        snapshot.review_state === 'tolerated' ||
+        snapshot.review_state === 'rejected'
     const showBadge = isReviewed || isQuarantined
     // True iff the SnapshotChangeBadge will actually render. Mirrors
     // its visibility predicate so we don't show "hasDiff = true but
@@ -86,23 +130,31 @@ function SnapshotThumbnail({
                                 ? 'bg-warning'
                                 : snapshot.review_state === 'approved'
                                   ? 'bg-success'
-                                  : 'bg-muted'
+                                  : snapshot.review_state === 'rejected'
+                                    ? 'bg-danger'
+                                    : 'bg-muted'
                         }`}
                         // eslint-disable-next-line react/forbid-dom-props
                         style={{ clipPath: 'polygon(0 0, 100% 0, 100% 100%)' }}
                     />
                     <span className="absolute top-[3px] right-[3px] z-10 text-white text-[10px] leading-none font-bold">
-                        {isQuarantined ? 'Q' : snapshot.review_state === 'approved' ? '✓' : '~'}
+                        {isQuarantined
+                            ? 'Q'
+                            : snapshot.review_state === 'approved'
+                              ? '✓'
+                              : snapshot.review_state === 'rejected'
+                                ? '✕'
+                                : '~'}
                     </span>
                 </>
             )}
-            <div className="w-[125px] h-[86px] rounded-sm overflow-hidden bg-bg-3000 relative">
+            <div className="w-[84px] h-[58px] rounded-sm overflow-hidden bg-bg-3000 relative">
                 {imgSrc ? (
                     <img
                         src={imgSrc}
                         alt=""
-                        width={125}
-                        height={86}
+                        width={84}
+                        height={58}
                         loading="lazy"
                         decoding="async"
                         className={`w-full h-full object-contain ${isQuarantined ? 'grayscale opacity-40' : ''}`}
@@ -119,7 +171,7 @@ function SnapshotThumbnail({
                     </span>
                 )}
             </div>
-            <div className="flex items-center gap-1 max-w-[130px] w-full">
+            <div className="flex items-center gap-1 max-w-[87px] w-full">
                 {hasDiff ? (
                     <SnapshotChangeBadge snapshot={snapshot} size="small" />
                 ) : (
@@ -159,6 +211,31 @@ function QuarantinedThumbnailsToggle({
         >
             {label}
         </button>
+    )
+}
+
+const DECISION_FILTER_LABELS: Record<DecisionFilter, string> = {
+    earlier: 'accepted on earlier commits',
+    rejected: 'rejected',
+    agent: 'accepted by an agent',
+}
+
+function DecisionFilterNotice({
+    filter,
+    count,
+    onClear,
+}: {
+    filter: DecisionFilter
+    count: number
+    onClear: () => void
+}): JSX.Element {
+    return (
+        <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2 text-xs text-secondary">
+            <span>{`Showing ${countChanges(count)} ${DECISION_FILTER_LABELS[filter]}.`}</span>
+            <Link onClick={onClear} data-attr="visual-review-clear-decision-filter">
+                Show all
+            </Link>
+        </div>
     )
 }
 
@@ -217,50 +294,89 @@ export function VisualReviewRunScene(): JSX.Element {
         run,
         snapshots,
         snapshotsLoading,
+        deepLinkedSnapshotLoading,
         selectedSnapshot,
+        selectedSnapshotId,
         sortedChangedSnapshots,
         toleratedHashes,
         toleratedHashesLoading,
+        recentTolerations,
         quarantinedIdentifiers,
         quarantinedIdentifierSet,
         showQuarantinedThumbnails,
+        cleanQuarantinedSnapshots,
+        cleanQuarantinedGroups,
+        showCleanQuarantined,
+        quarantinedRunSnapshotsLoading,
+        quarantinedRunSnapshotsLoadFailed,
+        quarantineLiftsLoading,
+        quarantineLiftsLoadFailed,
+        quarantinedIdentifiersLoading,
+        quarantinedIdentifiersLoadFailed,
         repoFullName,
         isFinalizing,
-        isApprovingSnapshot,
+        decidingAction,
         isRecomputing,
+        isRequestingLift,
+        isCancellingLift,
+        selectedLiftRequest,
+        selectedLiftOnMergeDisabledReason,
         isRunInProgress,
         isRunProcessing,
         isReportingOnly,
         failedThumbnails,
         thumbnailBasePath,
         addImagesToComment,
+        runNotFound,
+        decidesByPullRequest,
+        olderRunSituation,
+        decisionsLockedReason,
+        pullRequestClosed,
+        isHeadRun,
+        finalizeButton,
+        rejectionSummary,
+        filteredChangedSnapshots,
+        decisionFilter,
+        currentUserId,
+        selectedHeadPictureLine,
     } = useValues(visualReviewRunSceneLogic)
     const {
         setSelectedSnapshotId,
         finalizeRun,
         approveSnapshot,
+        rejectSnapshot,
+        clearSnapshotDecision,
+        setDecisionFilter,
         markAsTolerated,
         quarantineSnapshot,
         unquarantineSnapshot,
+        requestLiftOnMerge,
+        cancelLiftOnMerge,
         recomputeRun,
         markThumbnailFailed,
         toggleQuarantinedThumbnails,
+        toggleCleanQuarantined,
         setAddImagesToComment,
     } = useActions(visualReviewRunSceneLogic)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
-    // Navigation — use changed snapshots when there are changes, otherwise all snapshots
-    const navSnapshots = sortedChangedSnapshots.length > 0 ? sortedChangedSnapshots : snapshots
-
-    const quarantinedNavCount = navSnapshots.filter((s: SnapshotApi) =>
+    const quarantinedNavCount = filteredChangedSnapshots.filter((s: SnapshotApi) =>
         quarantinedIdentifierSet.has(s.identifier)
     ).length
+    // A rejected quarantined story still blocks finalize, so the rejection filter shows it.
     const isHiddenQuarantined = (s: SnapshotApi): boolean =>
-        quarantinedIdentifierSet.has(s.identifier) && s.id !== selectedSnapshot?.id
+        quarantinedIdentifierSet.has(s.identifier) && s.id !== selectedSnapshot?.id && decisionFilter !== 'rejected'
     const visibleNavSnapshots = showQuarantinedThumbnails
-        ? navSnapshots
-        : navSnapshots.filter((s: SnapshotApi) => !isHiddenQuarantined(s))
-    const hiddenQuarantinedCount = navSnapshots.length - visibleNavSnapshots.length
+        ? filteredChangedSnapshots
+        : filteredChangedSnapshots.filter((s: SnapshotApi) => !isHiddenQuarantined(s))
+    const hiddenQuarantinedCount = filteredChangedSnapshots.length - visibleNavSnapshots.length
     const showQuarantinedToggle = quarantinedNavCount > 0 && (hiddenQuarantinedCount > 0 || showQuarantinedThumbnails)
+    // Stays out of view until the quarantined stories load, so the footer never offers an empty list.
+    const showCleanQuarantinedToggle =
+        !isReportingOnly &&
+        !quarantinedRunSnapshotsLoading &&
+        (quarantinedRunSnapshotsLoadFailed || cleanQuarantinedSnapshots.length > 0)
+    const showFooterToggles = showQuarantinedToggle || showCleanQuarantinedToggle
 
     // Navigate over what's actually visible — when quarantined items are hidden, next/previous
     // must skip them rather than selecting a hidden quarantined snapshot.
@@ -293,9 +409,14 @@ export function VisualReviewRunScene(): JSX.Element {
     // Show skeleton only on initial load — once `run` is populated, keep showing it
     // even while a background refetch is in flight (e.g. after approve/tolerate),
     // otherwise the whole scene flashes to skeleton on every mutation.
+    if (runNotFound) {
+        return <NotFound object="visual review run" />
+    }
+
     if (!run) {
         return (
             <SceneContent>
+                <RunSceneHeader repoFullName={repoFullName} branch={null} />
                 <div className="space-y-4 py-4">
                     <LemonSkeleton className="h-8 w-1/3" />
                     <div className="flex gap-2">
@@ -313,7 +434,7 @@ export function VisualReviewRunScene(): JSX.Element {
     if (isRunInProgress) {
         return (
             <SceneContent>
-                <SceneTitleSection name={run.branch} resourceType={{ type: 'visual_review' }} />
+                <RunSceneHeader repoFullName={repoFullName} branch={run.branch} />
                 <RunInProgressEmptyState
                     isProcessing={isRunProcessing}
                     createdAt={run.created_at}
@@ -326,7 +447,7 @@ export function VisualReviewRunScene(): JSX.Element {
     if (run.status === 'failed') {
         return (
             <SceneContent>
-                <SceneTitleSection name={run.branch} resourceType={{ type: 'visual_review' }} />
+                <RunSceneHeader repoFullName={repoFullName} branch={run.branch} />
                 <LemonBanner type="error">
                     This run failed to process.{run.error_message ? ` ${run.error_message}` : ''} Check the CI logs for
                     details, or rerun the job to try again.
@@ -337,13 +458,13 @@ export function VisualReviewRunScene(): JSX.Element {
 
     const initialSnapshotsLoading = snapshotsLoading && snapshots.length === 0
 
-    // Review summary (from loaded snapshots — paginated but covers actionable ones first)
     // Quarantined snapshots don't need review — exclude from pending count
     const reviewPending = snapshots.filter(
         (s: SnapshotApi) =>
             s.result !== 'unchanged' && s.review_state === 'pending' && !quarantinedIdentifierSet.has(s.identifier)
     ).length
     const reviewApproved = snapshots.filter((s: SnapshotApi) => s.review_state === 'approved').length
+    const reviewRejected = snapshots.filter((s: SnapshotApi) => s.review_state === 'rejected').length
     const reviewTolerated = snapshots.filter((s: SnapshotApi) => s.review_state === 'tolerated').length
 
     // Diff summary (server-side counts)
@@ -370,7 +491,8 @@ export function VisualReviewRunScene(): JSX.Element {
                     s.review_state === 'approved'
             )
 
-    const hasMore = diffChanged + diffNew + diffRemoved > reviewPending + reviewApproved + reviewTolerated
+    const hasMore =
+        diffChanged + diffNew + diffRemoved > reviewPending + reviewApproved + reviewRejected + reviewTolerated
 
     // Re-trigger calls the GitHub API `/actions/jobs/{job_id}/rerun`; the backend needs both the
     // job ID and the workflow run ID (it binds the rerun to the originating run), wired in via
@@ -387,75 +509,170 @@ export function VisualReviewRunScene(): JSX.Element {
         }
     }
 
+    // In ledger mode only the pull request's newest run takes a finalize, and its review progress drives the button.
+    const progress = run.progress
+    const showLedgerFinalize =
+        decidesByPullRequest &&
+        isHeadRun &&
+        !pullRequestClosed &&
+        !run.approved &&
+        !!progress &&
+        // Progress counts an accepted quarantined change as resolved, but finalize still records its picture.
+        (progress.approved + progress.rejected + progress.needs_review > 0 || reviewApproved > 0)
+    const showYamlFinalize =
+        !decidesByPullRequest &&
+        !isReportingOnly &&
+        !run.approved &&
+        !run.is_stale &&
+        (reviewPending > 0 || reviewApproved > 0)
+    const finalizeButtonCopy: FinalizeButtonCopy | null = showLedgerFinalize
+        ? finalizeButton
+        : showYamlFinalize
+          ? {
+                label: reviewPending > 0 ? `Accept ${reviewPending} and finalize` : 'Finalize run',
+                note: null,
+                tooltip: null,
+                disabledReason: null,
+            }
+          : null
+    const showAgentAccepts =
+        showLedgerFinalize &&
+        !!progress &&
+        progress.approved_via_mcp > 0 &&
+        progress.needs_review === 0 &&
+        progress.rejected === 0
+
     return (
         <SceneContent>
-            <SceneTitleSection
-                name={run.branch}
-                resourceType={{ type: 'visual_review' }}
+            <RunSceneHeader
+                repoFullName={repoFullName}
+                branch={run.branch}
                 actions={
-                    !isReportingOnly && !run.approved && !run.is_stale && (reviewPending > 0 || reviewApproved > 0) ? (
-                        <div className="flex items-center gap-2">
-                            <LemonCheckbox
-                                checked={addImagesToComment}
-                                onChange={setAddImagesToComment}
-                                disabledReason={isFinalizing ? 'Finalizing…' : undefined}
-                                label="Add snapshots to the PR comment"
-                                info="The PR comment is always posted; tick this to attach the before/after snapshot images to it. Remembered for next time."
-                                data-attr="visual-review-add-images-to-comment"
+                    finalizeButtonCopy ? (
+                        todayRailNav ? (
+                            <QuillFinalizeRunActions
+                                addImagesToComment={addImagesToComment}
+                                setAddImagesToComment={setAddImagesToComment}
+                                isFinalizing={isFinalizing}
+                                finalizeRun={finalizeRun}
+                                button={finalizeButtonCopy}
+                                onShowAgentAccepts={showAgentAccepts ? () => setDecisionFilter('agent') : undefined}
                             />
-                            <LemonButton
-                                type="primary"
-                                onClick={finalizeRun}
-                                loading={isFinalizing}
-                                data-attr="visual-review-finalize-run"
-                            >
-                                {reviewPending > 0 ? `Approve ${reviewPending} and finalize` : 'Finalize run'}
-                            </LemonButton>
-                        </div>
+                        ) : (
+                            <div className="flex flex-wrap items-center gap-2">
+                                <LemonCheckbox
+                                    checked={addImagesToComment}
+                                    onChange={setAddImagesToComment}
+                                    disabledReason={isFinalizing ? 'Finalizing…' : undefined}
+                                    label="Add snapshots to the PR comment"
+                                    info="The PR comment is always posted; tick this to attach the before/after snapshot images to it. Remembered for next time."
+                                    data-attr="visual-review-add-images-to-comment"
+                                />
+                                {finalizeButtonCopy.note && (
+                                    <span className="flex items-center gap-1 text-xs text-secondary">
+                                        <span data-attr="visual-review-finalize-progress">
+                                            {finalizeButtonCopy.note}
+                                        </span>
+                                        {showAgentAccepts && (
+                                            <Link
+                                                onClick={() => setDecisionFilter('agent')}
+                                                data-attr="visual-review-show-agent-accepts"
+                                            >
+                                                Show them
+                                            </Link>
+                                        )}
+                                    </span>
+                                )}
+                                <LemonButton
+                                    type="primary"
+                                    onClick={finalizeRun}
+                                    loading={isFinalizing}
+                                    tooltip={finalizeButtonCopy.tooltip ?? undefined}
+                                    disabledReason={finalizeButtonCopy.disabledReason ?? undefined}
+                                    data-attr="visual-review-finalize-run"
+                                >
+                                    {isFinalizing ? 'Finalizing…' : finalizeButtonCopy.label}
+                                </LemonButton>
+                            </div>
+                        )
+                    ) : decidesByPullRequest && run.approved ? (
+                        <LemonTag type="success" size="medium" data-attr="visual-review-finalized-by">
+                            Finalized by {personName(run.approved_by)}
+                        </LemonTag>
                     ) : undefined
                 }
             />
-            <VisualReviewTabs activeKey="runs" repoId={run.repo_id} />
 
             {isReportingOnly && (
                 <LemonBanner type="info" className="mb-4">
-                    Tracking-only run — this is a push to the default branch, so there's nothing to approve. Visual
-                    changes are recorded for history and reported to GitHub as a non-blocking status.
+                    Tracking-only run, so there's nothing to approve. Default-branch pushes and merge-queue runs record
+                    visual changes for history. A merge-queue run that finds a change nobody approved stops the merge.
                 </LemonBanner>
             )}
 
-            {run.is_stale && (
+            {decidesByPullRequest && pullRequestClosed ? (
                 <LemonBanner type="warning" className="mb-4">
-                    This run has been superseded by a newer run.{' '}
-                    {run.superseded_by_id && (
-                        <Link to={`/visual_review/runs/${run.superseded_by_id}`} className="font-semibold">
-                            View latest run
-                        </Link>
-                    )}
+                    {decisionsLockedReason}
+                </LemonBanner>
+            ) : olderRunSituation && run.head_run ? (
+                <OlderRunBanner
+                    situation={olderRunSituation}
+                    headRun={run.head_run}
+                    prNumber={run.pr_number}
+                    commitSha={run.commit_sha}
+                    headRunUrl={runPath(run.head_run.id, repoFullName ?? undefined)}
+                />
+            ) : (
+                run.is_stale && (
+                    <LemonBanner type="warning" className="mb-4">
+                        This run has been superseded by a newer run.{' '}
+                        {run.superseded_by_id && (
+                            <Link
+                                to={runPath(run.superseded_by_id, repoFullName ?? undefined)}
+                                className="font-semibold"
+                            >
+                                View latest run
+                            </Link>
+                        )}
+                    </LemonBanner>
+                )
+            )}
+
+            {run.stale_approval_count > 0 && (
+                <LemonBanner type="warning" className="mb-4">
+                    {`The baseline of ${run.stale_approval_count} accepted ${run.stale_approval_count === 1 ? 'snapshot' : 'snapshots'} changed after ${run.stale_approval_count === 1 ? 'it was' : 'they were'} accepted. Update the branch from the default branch to get a new run, then review it.`}
                 </LemonBanner>
             )}
 
-            {!isReportingOnly && allChangesResolved && reviewApproved === 0 && !ciRetriggerUnavailableReason && (
-                <LemonBanner
-                    type="info"
-                    className="mb-4"
-                    action={{
-                        children: 'Re-trigger CI',
-                        loading: isRecomputing,
-                        onClick: recomputeRun,
-                        'data-attr': 'visual-review-recompute-run',
-                    }}
-                >
-                    All changes are resolved by tolerating or quarantining — re-trigger to update the commit status and
-                    pass the gate. (No baseline commit needed; approved changes are shipped via Finalize run.)
-                </LemonBanner>
+            {!isReportingOnly &&
+                run.gate !== 'commit_status' &&
+                allChangesResolved &&
+                reviewApproved === 0 &&
+                !ciRetriggerUnavailableReason && (
+                    <LemonBanner
+                        type="info"
+                        className="mb-4"
+                        action={{
+                            children: 'Re-trigger CI',
+                            loading: isRecomputing,
+                            onClick: recomputeRun,
+                            'data-attr': 'visual-review-recompute-run',
+                        }}
+                    >
+                        All changes are resolved by tolerating or quarantining — re-trigger to update the commit status
+                        and pass the gate. (No baseline commit needed; approved changes are shipped via Finalize run.)
+                    </LemonBanner>
+                )}
+
+            {isHeadRun && !run.approved && progress && (
+                <ReviewDecisionsSummary progress={progress} rejections={rejectionSummary} onShow={setDecisionFilter} />
             )}
 
             {/* Snapshots panel — thumbnail strip as nav, diff viewer as body */}
             <div className="border rounded-lg overflow-hidden">
                 {/* Header: summary + thumbnail strip */}
                 <div className="bg-bg-light border-b">
-                    <div className="flex items-center justify-between px-3 pt-3 pb-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-3 pb-2">
                         {initialSnapshotsLoading ? (
                             <>
                                 <LemonSkeleton className="h-4 w-40" />
@@ -464,7 +681,7 @@ export function VisualReviewRunScene(): JSX.Element {
                         ) : (
                             <>
                                 {/* Review summary (left) — what humans decided */}
-                                <span className="text-xs text-muted flex items-center gap-1.5">
+                                <span className="text-xs text-muted flex flex-wrap items-center gap-1.5">
                                     <span className="font-semibold text-default">Review</span>
                                     {[
                                         reviewPending > 0 && (
@@ -475,7 +692,12 @@ export function VisualReviewRunScene(): JSX.Element {
                                         ),
                                         reviewApproved > 0 && (
                                             <span key="appr" className="text-success">
-                                                {reviewApproved} approved
+                                                {reviewApproved} accepted
+                                            </span>
+                                        ),
+                                        reviewRejected > 0 && (
+                                            <span key="rej" className="text-danger">
+                                                {reviewRejected} rejected
                                             </span>
                                         ),
                                         reviewTolerated > 0 && <span key="tol">{reviewTolerated} tolerated</span>,
@@ -487,7 +709,7 @@ export function VisualReviewRunScene(): JSX.Element {
                                         )}
                                 </span>
                                 {/* Diff summary (right) — what the system found */}
-                                <span className="text-xs text-muted flex items-center gap-1.5">
+                                <span className="text-xs text-muted flex flex-wrap items-center gap-1.5">
                                     <span className="font-semibold text-default">Diff</span>
                                     {[
                                         diffChanged > 0 && (
@@ -517,7 +739,15 @@ export function VisualReviewRunScene(): JSX.Element {
                         )}
                     </div>
 
-                    {navSnapshots.length > 0 && (
+                    {decisionFilter && (
+                        <DecisionFilterNotice
+                            filter={decisionFilter}
+                            count={filteredChangedSnapshots.length}
+                            onClear={() => setDecisionFilter(null)}
+                        />
+                    )}
+
+                    {sortedChangedSnapshots.length > 0 && (
                         <div className="flex gap-1.5 overflow-x-auto px-3 pb-3">
                             {visibleNavSnapshots.map((snapshot: SnapshotApi) => {
                                 const hasThumbnail = thumbnailBasePath && !failedThumbnails.has(snapshot.identifier)
@@ -542,18 +772,31 @@ export function VisualReviewRunScene(): JSX.Element {
                     )}
 
                     {/* Pagination — below thumbnails, right-aligned */}
-                    {(showQuarantinedToggle || navSnapshots.length > 1) && (
+                    {(showFooterToggles || sortedChangedSnapshots.length > 1) && (
                         <div
-                            className={`flex items-center gap-2 px-3 pb-2 ${
-                                showQuarantinedToggle ? 'justify-between' : 'justify-end'
+                            className={`flex flex-wrap items-center gap-2 px-3 pb-2 ${
+                                showFooterToggles ? 'justify-between' : 'justify-end'
                             }`}
                         >
-                            {showQuarantinedToggle && (
-                                <QuarantinedThumbnailsToggle
-                                    hiddenCount={hiddenQuarantinedCount}
-                                    isExpanded={showQuarantinedThumbnails}
-                                    onClick={toggleQuarantinedThumbnails}
-                                />
+                            {showFooterToggles && (
+                                <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+                                    {showQuarantinedToggle && (
+                                        <QuarantinedThumbnailsToggle
+                                            hiddenCount={hiddenQuarantinedCount}
+                                            isExpanded={showQuarantinedThumbnails}
+                                            onClick={toggleQuarantinedThumbnails}
+                                        />
+                                    )}
+                                    {showQuarantinedToggle && showCleanQuarantinedToggle && <span>·</span>}
+                                    {showCleanQuarantinedToggle && (
+                                        <CleanQuarantinedToggle
+                                            cleanCount={cleanQuarantinedSnapshots.length}
+                                            loadFailed={quarantinedRunSnapshotsLoadFailed}
+                                            isExpanded={showCleanQuarantined}
+                                            onClick={toggleCleanQuarantined}
+                                        />
+                                    )}
+                                </div>
                             )}
                             {visibleNavSnapshots.length > 1 && (
                                 <div className="flex items-center gap-2">
@@ -586,6 +829,22 @@ export function VisualReviewRunScene(): JSX.Element {
                             )}
                         </div>
                     )}
+
+                    {showCleanQuarantinedToggle &&
+                        showCleanQuarantined &&
+                        // A failed reload keeps the previous rows, which no longer describe this run.
+                        !quarantinedRunSnapshotsLoadFailed &&
+                        run.pr_number != null && (
+                            <CleanQuarantinedSnapshots
+                                groups={cleanQuarantinedGroups}
+                                prNumber={run.pr_number}
+                                // The groups read both lists, so either one still loading or failed leaves them unknown.
+                                liftsLoading={quarantineLiftsLoading || quarantinedIdentifiersLoading}
+                                liftsLoadFailed={quarantineLiftsLoadFailed || quarantinedIdentifiersLoadFailed}
+                                selectedSnapshotId={selectedSnapshotId}
+                                onSelect={setSelectedSnapshotId}
+                            />
+                        )}
                 </div>
 
                 {/* Body: diff viewer */}
@@ -593,10 +852,27 @@ export function VisualReviewRunScene(): JSX.Element {
                     {selectedSnapshot ? (
                         <SnapshotDiffViewer
                             snapshot={selectedSnapshot}
+                            reviewDecisions={
+                                decidesByPullRequest
+                                    ? {
+                                          finalized: run.approved,
+                                          currentUserId,
+                                          lockedReason: decisionsLockedReason,
+                                          decidingAction,
+                                          headPictureLine: selectedHeadPictureLine,
+                                          onAccept: (overrideRejection) =>
+                                              approveSnapshot(selectedSnapshot, overrideRejection),
+                                          onReject: (reason) => rejectSnapshot(selectedSnapshot, reason),
+                                          onUndo: (overrideRejection) =>
+                                              clearSnapshotDecision(selectedSnapshot, overrideRejection),
+                                      }
+                                    : null
+                            }
                             toleratedHashes={toleratedHashes}
                             toleratedHashesLoading={toleratedHashesLoading}
+                            recentTolerations={recentTolerations}
                             onApprove={handleApproveSnapshot}
-                            isApproving={isApprovingSnapshot}
+                            isApproving={decidingAction === 'accept'}
                             onMarkTolerated={() => markAsTolerated(selectedSnapshot)}
                             quarantineEntry={
                                 quarantinedIdentifiers.find(
@@ -606,13 +882,20 @@ export function VisualReviewRunScene(): JSX.Element {
                                         (!q.expires_at || new Date(q.expires_at) > new Date())
                                 ) ?? null
                             }
-                            onQuarantine={(reason, identifiers, expiresAt, sourceRunId) =>
-                                quarantineSnapshot(reason, identifiers, expiresAt, sourceRunId)
+                            onQuarantine={(reason, identifiers, expiresAt, sourceRunId, notifyOwners) =>
+                                quarantineSnapshot(reason, identifiers, expiresAt, sourceRunId, notifyOwners)
                             }
                             onUnquarantine={() => unquarantineSnapshot(selectedSnapshot)}
+                            liftRequest={selectedLiftRequest}
+                            liftOnMergeDisabledReason={selectedLiftOnMergeDisabledReason}
+                            isRequestingLift={isRequestingLift}
+                            isCancellingLift={isCancellingLift}
+                            onRequestLiftOnMerge={
+                                isReportingOnly ? undefined : () => requestLiftOnMerge(selectedSnapshot)
+                            }
+                            onCancelLiftOnMerge={cancelLiftOnMerge}
                             commitSha={run.commit_sha}
                             prNumber={run.pr_number}
-                            repoId={run.repo_id}
                             repoFullName={repoFullName}
                             runType={run.run_type}
                             githubRunId={(run.metadata?.github_run_id as string) || null}
@@ -628,10 +911,15 @@ export function VisualReviewRunScene(): JSX.Element {
                                 (!allChangesResolved ? 'Re-trigger would not change the outcome' : undefined)
                             }
                         />
-                    ) : snapshotsLoading ? (
+                    ) : snapshotsLoading || deepLinkedSnapshotLoading ? (
                         <div className="space-y-3 py-4">
                             <LemonSkeleton className="h-6 w-1/4" />
                             <LemonSkeleton className="h-48 w-full" />
+                        </div>
+                    ) : selectedSnapshotId ? (
+                        <div className="text-center text-muted py-8">
+                            Couldn't load this snapshot. It may not belong to this run. Pick a snapshot from the list
+                            above, or reload the page.
                         </div>
                     ) : sortedChangedSnapshots.length > 0 ? (
                         <div className="text-center text-muted py-8">Select a snapshot to view details</div>

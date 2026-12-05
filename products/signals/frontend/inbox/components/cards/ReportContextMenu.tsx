@@ -1,15 +1,19 @@
-import { useActions } from 'kea'
+import { useActions, useValues } from 'kea'
 import { router } from 'kea-router'
-import { Fragment, ReactNode, useRef } from 'react'
+import { ReactNode, useRef } from 'react'
 
+import { canResolveReport, hasOpenImplementationPr } from '@posthog/agent-contracts/signal-report-state'
 import {
     IconArrowUpRight,
+    IconCheckbox,
     IconCheckCircle,
     IconChevronRight,
     IconCopy,
     IconExternal,
     IconHide,
+    IconLeave,
     IconPeople,
+    IconPerson,
     IconPullRequest,
     IconUndo,
 } from '@posthog/icons'
@@ -27,9 +31,12 @@ import {
     ContextMenuTrigger,
 } from 'lib/ui/ContextMenu/ContextMenu'
 import { copyToClipboard } from 'lib/utils/copyToClipboard'
+import { userLogic } from 'scenes/userLogic'
 
 import { captureInboxReportAction } from '../../inboxAnalytics'
 import { inboxTaskKickoffLogic } from '../../inboxTaskKickoffLogic'
+import { inboxFiltersLogic } from '../../logics/inboxFiltersLogic'
+import { reportGithubAccessLogic } from '../../logics/reportGithubAccessLogic'
 import { reportListLogic, sectionListLogicProps } from '../../logics/reportListLogic'
 import { InboxReportSectionKey, SignalReport, SignalReportStatus } from '../../types'
 import {
@@ -37,24 +44,34 @@ import {
     DismissalFeedback,
     DismissalReasonValue,
     RESOLVE_REASON_OPTIONS,
+    STOP_MONITORING_REASON_OPTIONS,
     ResolveReasonValue,
 } from '../../utils/dismissalReasons'
 import { inboxReportDetailUrl } from '../../utils/inboxReportUrls'
-import { canCreateImplementationPr, canResolveReport, hasOpenImplementationPr } from '../../utils/reportActions'
+import {
+    canCreateImplementationPr,
+    canUnassignMe,
+    implementationClaimDisabledReason,
+    implementationClaimStep,
+} from '../../utils/reportActions'
+import { isReportClaimable, reportClaimant, teammateClaimHolder } from '../../utils/reportClaim'
 import { displayConventionalCommitTitle } from '../../utils/reportPresentation'
+import { reviewerRemovalReasonOptions } from '../../utils/reviewerRemovalReasons'
 import { ReviewerSearchList } from '../detail/ReviewerSearchList'
 import { openDismissReportDialog } from '../shell/DismissReportDialog'
 import { openResolveReportDialog } from '../shell/ResolveReportDialog'
+import { openTakeOverReportDialog } from '../shell/TakeOverReportDialog'
+import { ReasonSubmenuItems } from './ReasonSubmenuItems'
+import { useReportCardSelection } from './useReportCardSelection'
 
 /**
  * Right-click menu on a report row in the flat inbox list: the report's major actions without
- * opening its detail. Create PR, Resolve, Dismiss, and Reviewers follow the same eligibility rules
+ * opening its detail. Claim, Create PR, Resolve, Dismiss, and Reviewers follow the same eligibility rules
  * as the detail pane (`utils/reportActions.ts`); a dismissed row offers Restore instead. Resolve
  * and Dismiss nest their canonical reasons, and picking one applies immediately through the owning
- * section's list logic, except "Something else…", which opens the existing dialog to collect the
- * note that reason needs, and "wrong repository", whose dialog asks which repository it should have
- * been. Rows with no action (resolved, refunded) render without a menu, so the
- * browser's own menu still works there. On rows with a menu the trigger suppresses that native
+ * section's list logic. The dialog stays available for a note, a corrected repository, or an open
+ * implementation PR warning. Rows with no action (resolved, refunded) render without a menu, so
+ * the browser's own menu still works there. On rows with a menu the trigger suppresses that native
  * menu over the row's link, so the standard link actions return as an explicit section at the
  * bottom (open, open in new tab, copy link).
  */
@@ -89,8 +106,8 @@ export function ReportContextMenu({
             <ContextMenuContent
                 loop
                 className="min-w-48"
-                // The "Something else…" dialogs autofocus their note field, and the menu closes on
-                // the same click. Its closing focus restore runs after the dialog opens and would
+                // The verdict dialogs autofocus their first field, and the menu closes on the same
+                // click. Its closing focus restore runs after the dialog opens and would
                 // pull focus back to the row, so skip the restore for exactly that close.
                 onCloseAutoFocus={(event) => {
                     if (openedDialogRef.current) {
@@ -123,26 +140,77 @@ function ReportContextMenuItems({
     /** Tells the menu a dialog is opening, so its close skips the focus restore. */
     onOpenDialog: () => void
 }): JSX.Element {
-    const { dismissReport, resolveReport, restoreReport } = useActions(
+    const { dismissReport, resolveReport, restoreReport, setReportClaimed, unassignMe } = useActions(
         reportListLogic(sectionListLogicProps(sectionKey))
     )
+    const { isScopedToMe } = useValues(inboxFiltersLogic)
+    const { claimSavingReportIds } = useValues(reportListLogic(sectionListLogicProps(sectionKey)))
+    const { user } = useValues(userLogic)
     // Kept mounted by `ReportsTab` beyond this menu's lifetime, so the create-PR listener survives
     // the menu closing on click.
-    const { createPrFromReport } = useActions(inboxTaskKickoffLogic)
-
+    const { implementReport } = useActions(inboxTaskKickoffLogic)
+    const { createPrDisabledReason: globalPrDisabledReason } = useValues(inboxTaskKickoffLogic)
+    const { disabledReason: githubDisabledReason } = useValues(reportGithubAccessLogic({ report }))
+    const createPrDisabledReason =
+        globalPrDisabledReason ?? githubDisabledReason ?? implementationClaimDisabledReason(report, user?.uuid)
     const reportTitle = displayConventionalCommitTitle(report.title, 'Untitled report')
+    const hasOpenPr = hasOpenImplementationPr(report)
+    const { isSelected, toggle: toggleSelection } = useReportCardSelection(report.id, true)
 
-    const resolveWithReason = (reason: ResolveReasonValue, note: string): void => {
-        // pinned: `dismissal_reason` is the persisted field the reason lands in, for both verdicts.
-        // Only the structured reason — the free-form note can carry proprietary text.
-        captureInboxReportAction({
-            report,
-            actionType: 'resolve',
-            surface: 'context_menu',
-            extra: { dismissal_reason: reason },
-        })
-        resolveReport(report.id, reason, note)
-    }
+    // The row's own selection gestures (hold, Shift-click) are easy to miss, so the menu names
+    // the feature outright.
+    const selectItem = (
+        <ContextMenuItem asChild>
+            <ButtonPrimitive
+                menuItem
+                onClick={() => toggleSelection('context_menu')}
+                data-attr="inbox-report-context-menu-select"
+            >
+                <IconCheckbox />
+                {isSelected ? 'Deselect' : 'Select'}
+            </ButtonPrimitive>
+        </ContextMenuItem>
+    )
+
+    const currentUserUuid = user?.uuid ?? null
+    const claimant = reportClaimant(report)
+    const isMyClaim = !!claimant && claimant.uuid === currentUserUuid
+    const teammate = teammateClaimHolder(report, currentUserUuid)
+    const claimSaving = claimSavingReportIds.includes(report.id)
+
+    const claimItem = teammate ? (
+        <ContextMenuItem asChild disabled={claimSaving}>
+            <ButtonPrimitive
+                menuItem
+                onClick={() => {
+                    onOpenDialog()
+                    openTakeOverReportDialog({
+                        report,
+                        surface: 'context_menu',
+                        holder: teammate,
+                        onConfirm: () => setReportClaimed(report, true, 'context_menu', true),
+                    })
+                }}
+                disabledReasons={claimSaving ? { 'Updating…': true } : undefined}
+                data-attr="inbox-report-context-menu-takeover"
+            >
+                <IconPerson />
+                Take over claim
+            </ButtonPrimitive>
+        </ContextMenuItem>
+    ) : claimant || isReportClaimable(report, currentUserUuid) ? (
+        <ContextMenuItem asChild disabled={claimSaving}>
+            <ButtonPrimitive
+                menuItem
+                onClick={() => setReportClaimed(report, !isMyClaim, 'context_menu')}
+                disabledReasons={claimSaving ? { 'Updating…': true } : undefined}
+                data-attr={isMyClaim ? 'inbox-report-context-menu-unclaim' : 'inbox-report-context-menu-claim'}
+            >
+                <IconPerson />
+                {isMyClaim ? 'Unclaim' : 'Claim'}
+            </ButtonPrimitive>
+        </ContextMenuItem>
+    ) : null
 
     const dismissWith = (dismissal: DismissalFeedback): void => {
         const { reason, note, correctedRepository } = dismissal
@@ -159,39 +227,51 @@ function ReportContextMenuItems({
         dismissReport(report.id, dismissal)
     }
 
-    // "Something else…" needs the note the other reasons don't, so it goes through the dialog. So does
-    // any reason while the report still has an open implementation PR: resolving or dismissing closes
-    // that PR, so the dialog's warning and its confirm step stand in for the instant apply. A wrong-repo
-    // dismissal goes through it too, so the person can name the repository it should have been.
-    const pickResolveReason = (reason: ResolveReasonValue): void => {
-        if (reason === 'other' || hasOpenImplementationPr(report)) {
-            onOpenDialog()
-            openResolveReportDialog({
-                reportTitle,
-                hasOpenPr: hasOpenImplementationPr(report),
-                initialReason: reason,
-                onConfirm: ({ reason, note }) => resolveWithReason(reason, note),
-            })
-            return
-        }
-        resolveWithReason(reason, '')
+    const resolveWith = (reason: ResolveReasonValue, note: string): void => {
+        // pinned: `dismissal_reason` is the persisted field the reason lands in, for both verdicts.
+        // Only the structured reason is safe for analytics because the note can contain private text.
+        captureInboxReportAction({
+            report,
+            actionType: 'resolve',
+            surface: 'context_menu',
+            extra: { dismissal_reason: reason },
+        })
+        resolveReport(report.id, reason, note)
+    }
+
+    const openDismissDialog = (initialReason?: DismissalReasonValue): void => {
+        onOpenDialog()
+        openDismissReportDialog({ reportTitle, hasOpenPr, initialReason, onConfirm: dismissWith })
+    }
+
+    const openResolveDialog = (initialReason?: ResolveReasonValue): void => {
+        onOpenDialog()
+        openResolveReportDialog({
+            reportTitle,
+            hasOpenPr,
+            isMonitoring: report.status === SignalReportStatus.MONITORING,
+            initialReason,
+            onConfirm: ({ reason, note }) => resolveWith(reason, note),
+        })
     }
 
     const pickDismissReason = (reason: DismissalReasonValue): void => {
-        if (reason === 'other' || reason === 'wrong_repo' || hasOpenImplementationPr(report)) {
-            onOpenDialog()
-            openDismissReportDialog({
-                reportTitle,
-                hasOpenPr: hasOpenImplementationPr(report),
-                initialReason: reason,
-                onConfirm: dismissWith,
-            })
+        if (reason === 'wrong_repo' || hasOpenPr) {
+            openDismissDialog(reason)
             return
         }
         dismissWith({ reason, note: '', correctedRepository: null })
     }
 
-    // The menu only mounts in the redesign flat list, whose rows link to the reports tab with no
+    const pickResolveReason = (reason: ResolveReasonValue): void => {
+        if (hasOpenPr) {
+            openResolveDialog(reason)
+            return
+        }
+        resolveWith(reason, '')
+    }
+
+    // The menu only mounts in the flat Reports list, whose rows link to the reports tab with no
     // back param, so the default detail URL is exactly the row's own href.
     const detailUrl = inboxReportDetailUrl(report.id)
 
@@ -238,20 +318,18 @@ function ReportContextMenuItems({
     )
 
     const onCreatePr = (): void => {
-        captureInboxReportAction({
-            report,
-            actionType: 'create_pr',
-            surface: 'context_menu',
-            extra: { has_feedback: false },
-        })
+        if (implementationClaimStep(report, user?.uuid).kind !== 'start') {
+            onOpenDialog()
+        }
         // Self-guards on AI consent (toast) and navigates to the created run.
-        createPrFromReport(report)
+        implementReport(report, undefined, 'context_menu')
     }
 
     if (isDismissed) {
         return (
             <>
                 <ContextMenuGroup>
+                    {selectItem}
                     <ContextMenuItem asChild>
                         <ButtonPrimitive
                             menuItem
@@ -271,12 +349,17 @@ function ReportContextMenuItems({
     return (
         <>
             <ContextMenuGroup>
+                {selectItem}
+                {claimItem}
                 {canCreateImplementationPr(report) && (
                     <>
-                        <ContextMenuItem asChild>
+                        <ContextMenuItem asChild disabled={!!createPrDisabledReason}>
                             <ButtonPrimitive
                                 menuItem
                                 onClick={onCreatePr}
+                                disabledReasons={
+                                    createPrDisabledReason ? { [createPrDisabledReason]: true } : undefined
+                                }
                                 data-attr="inbox-report-context-menu-create-pr"
                             >
                                 <IconPullRequest />
@@ -299,24 +382,17 @@ function ReportContextMenuItems({
                         {/* The base menu caps at 200px, which wraps the longer reason labels into the
                         buttons' fixed height. */}
                         <ContextMenuSubContent className="max-w-80">
-                            <ContextMenuGroup>
-                                {RESOLVE_REASON_OPTIONS.map((option) => (
-                                    <Fragment key={option.value}>
-                                        {/* The canned reasons apply instantly; "Something else…" opens
-                                        the note dialog, so it sits apart. */}
-                                        {option.value === 'other' && <ContextMenuSeparator />}
-                                        <ContextMenuItem asChild>
-                                            <ButtonPrimitive
-                                                menuItem
-                                                onClick={() => pickResolveReason(option.value)}
-                                                data-attr="inbox-report-context-menu-resolve-reason"
-                                            >
-                                                {option.label}
-                                            </ButtonPrimitive>
-                                        </ContextMenuItem>
-                                    </Fragment>
-                                ))}
-                            </ContextMenuGroup>
+                            <ReasonSubmenuItems
+                                options={
+                                    report.status === SignalReportStatus.MONITORING
+                                        ? STOP_MONITORING_REASON_OPTIONS
+                                        : RESOLVE_REASON_OPTIONS
+                                }
+                                noteTooltip="Resolve and write a note"
+                                dataAttrPrefix="inbox-report-context-menu-resolve"
+                                onPick={pickResolveReason}
+                                onPickWithNote={openResolveDialog}
+                            />
                         </ContextMenuSubContent>
                     </ContextMenuSub>
                 )}
@@ -329,22 +405,13 @@ function ReportContextMenuItems({
                         </ButtonPrimitive>
                     </ContextMenuSubTrigger>
                     <ContextMenuSubContent className="max-w-80">
-                        <ContextMenuGroup>
-                            {DISMISSAL_REASON_OPTIONS.map((option) => (
-                                <Fragment key={option.value}>
-                                    {option.value === 'other' && <ContextMenuSeparator />}
-                                    <ContextMenuItem asChild>
-                                        <ButtonPrimitive
-                                            menuItem
-                                            onClick={() => pickDismissReason(option.value)}
-                                            data-attr="inbox-report-context-menu-dismiss-reason"
-                                        >
-                                            {option.label}
-                                        </ButtonPrimitive>
-                                    </ContextMenuItem>
-                                </Fragment>
-                            ))}
-                        </ContextMenuGroup>
+                        <ReasonSubmenuItems
+                            options={DISMISSAL_REASON_OPTIONS}
+                            noteTooltip="Dismiss and write a note"
+                            dataAttrPrefix="inbox-report-context-menu-dismiss"
+                            onPick={pickDismissReason}
+                            onPickWithNote={openDismissDialog}
+                        />
                     </ContextMenuSubContent>
                 </ContextMenuSub>
                 <ContextMenuSub>
@@ -362,6 +429,44 @@ function ReportContextMenuItems({
                         <ReviewerSearchList report={report} surface="context_menu" />
                     </ContextMenuSubContent>
                 </ContextMenuSub>
+                {/* The picker removes without a reason, so the common case of stepping off gets its own
+                reasons, matching the reviewer menu in the detail pane. */}
+                {canUnassignMe(report, isScopedToMe) && (
+                    <ContextMenuSub>
+                        <ContextMenuSubTrigger asChild data-attr="inbox-report-context-menu-remove-yourself">
+                            <ButtonPrimitive menuItem>
+                                <IconLeave />
+                                Remove yourself
+                                <IconChevronRight className="ml-auto size-3" />
+                            </ButtonPrimitive>
+                        </ContextMenuSubTrigger>
+                        <ContextMenuSubContent className="max-w-80">
+                            <ContextMenuGroup>
+                                {reviewerRemovalReasonOptions(true).map((option) => (
+                                    <ContextMenuItem asChild key={option.value}>
+                                        <ButtonPrimitive
+                                            menuItem
+                                            onClick={() => unassignMe(report.id, 'context_menu', option.value)}
+                                            data-attr="inbox-report-context-menu-remove-yourself-reason"
+                                        >
+                                            {option.label}
+                                        </ButtonPrimitive>
+                                    </ContextMenuItem>
+                                ))}
+                                <ContextMenuSeparator />
+                                <ContextMenuItem asChild>
+                                    <ButtonPrimitive
+                                        menuItem
+                                        onClick={() => unassignMe(report.id, 'context_menu')}
+                                        data-attr="inbox-report-context-menu-remove-yourself-no-reason"
+                                    >
+                                        Without a reason
+                                    </ButtonPrimitive>
+                                </ContextMenuItem>
+                            </ContextMenuGroup>
+                        </ContextMenuSubContent>
+                    </ContextMenuSub>
+                )}
             </ContextMenuGroup>
             {browserLinkItems}
         </>

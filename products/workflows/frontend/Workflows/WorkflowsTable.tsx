@@ -1,11 +1,21 @@
 import { useActions, useValues } from 'kea'
 import { useMemo } from 'react'
 
-import { LemonCheckbox, LemonDivider, LemonInput, LemonSelect, LemonTag, Link, Tooltip } from '@posthog/lemon-ui'
+import {
+    LemonCheckbox,
+    LemonDivider,
+    LemonInput,
+    LemonSegmentedButton,
+    LemonSelect,
+    LemonTag,
+    Link,
+    Tooltip,
+} from '@posthog/lemon-ui'
 
 import { AccessControlAction } from 'lib/components/AccessControlAction'
 import { AppMetricsSparkline } from 'lib/components/AppMetrics/AppMetricsSparkline'
 import { MemberSelect } from 'lib/components/MemberSelect'
+import { TagSelect } from 'lib/components/TagSelect'
 import { useOnMountEffect } from 'lib/hooks/useOnMountEffect'
 import { LemonButton } from 'lib/lemon-ui/LemonButton'
 import { More } from 'lib/lemon-ui/LemonButton/More'
@@ -13,14 +23,22 @@ import { LemonTable, LemonTableColumn, LemonTableColumns } from 'lib/lemon-ui/Le
 import { updatedAtColumn } from 'lib/lemon-ui/LemonTable/columnUtils'
 import { LemonTableLink } from 'lib/lemon-ui/LemonTable/LemonTableLink'
 import { ProfilePicture } from 'lib/lemon-ui/ProfilePicture'
+import { accessLevelSatisfied } from 'lib/utils/accessControlUtils'
 import { capitalizeFirstLetter } from 'lib/utils/strings'
 import { urls } from 'scenes/urls'
 
 import { AccessControlLevel, AccessControlResourceType } from '~/types'
 
+import { isLiveOnSandboxSender } from '../Channels/sandboxSender'
+import { AutomationEmptyState } from '../setupGuide/AutomationEmptyState'
+import { AutomationSuggestionBanner } from '../setupGuide/AutomationSuggestionBanner'
+import { MessagingSetupReminderBanner } from '../setupGuide/MessagingSetupReminderBanner'
+import { confirmWorkflowStatusChange } from './confirmWorkflowStatusChange'
 import { getHogFlowStep } from './hogflows/steps/HogFlowSteps'
 import { HogFlow } from './hogflows/types'
+import { workflowSuggestionsAvailabilityLogic } from './suggestions/workflowSuggestionsAvailabilityLogic'
 import { workflowLogic } from './workflowLogic'
+import { findMatchingWorkflowSteps } from './workflowSearchMatches'
 import {
     WORKFLOW_TRIGGER_TYPE_OPTIONS,
     WorkflowStatusFilter,
@@ -28,6 +46,9 @@ import {
     WorkflowTypeFilter,
     workflowsLogic,
 } from './workflowsLogic'
+import { WorkflowStepMatches } from './WorkflowStepMatches'
+import { WorkflowTagsCell } from './WorkflowTagsCell'
+import { workflowListTag } from './workflowTypeFilters'
 
 const STATUS_CONFIG: Record<string, { label: string; type: 'success' | 'default' | 'muted' }> = {
     active: { label: 'Active', type: 'success' },
@@ -36,15 +57,15 @@ const STATUS_CONFIG: Record<string, { label: string; type: 'success' | 'default'
 }
 
 function WorkflowTypeTag({ workflow }: { workflow: HogFlow }): JSX.Element {
-    const hasMessagingAction = useMemo(() => {
-        // Keep in sync with MESSAGING_ACTION_TYPES in products/workflows/backend/models/hog_flow/hog_flow.py,
-        // which the list API's `type` filter uses - the tag and the filter must agree on what "Messaging" is.
-        return workflow.actions.some((action) => {
-            return ['function_email', 'function_sms', 'function_push'].includes(action.type)
-        })
-    }, [workflow.actions])
-
-    if (hasMessagingAction) {
+    const tag = workflowListTag(workflow)
+    if (tag === 'loop') {
+        return (
+            <Link to={urls.codeLoopLink(workflow.id)}>
+                <LemonTag type="highlight">Loop</LemonTag>
+            </Link>
+        )
+    }
+    if (tag === 'messaging') {
         return <LemonTag type="completion">Messaging</LemonTag>
     }
     return <LemonTag type="default">Automation</LemonTag>
@@ -98,6 +119,7 @@ function WorkflowActionsSummary({ workflow }: { workflow: HogFlow }): JSX.Elemen
 }
 
 export function WorkflowsTable(): JSX.Element {
+    const { suggestionsAvailable } = useValues(workflowSuggestionsAvailabilityLogic)
     const logic = workflowsLogic()
     const {
         workflowsLoading,
@@ -107,7 +129,16 @@ export function WorkflowsTable(): JSX.Element {
         selectedArchivedWorkflowIds,
         allArchivedSelected,
         selectedArchivedCount,
+        localWorkflowTags,
     } = useValues(logic)
+    // Only an unfiltered Automations tab is truly empty. With a search or filter, the plain message fits.
+    const showAutomationEmptyState =
+        filters.type === 'automation' &&
+        !filters.search &&
+        filters.createdBy === null &&
+        filters.status === 'all' &&
+        filters.triggerType === 'all' &&
+        filters.tags.length === 0
     const {
         loadWorkflows,
         toggleWorkflowStatus,
@@ -117,9 +148,12 @@ export function WorkflowsTable(): JSX.Element {
         deleteWorkflow,
         deleteSelectedWorkflows,
         setFilters,
+        selectTypeTab,
         toggleArchivedWorkflowSelection,
         selectAllArchivedWorkflows,
         clearArchivedWorkflowSelection,
+        updateWorkflowTags,
+        setTagsFilter,
     } = useActions(logic)
 
     useOnMountEffect(() => {
@@ -136,6 +170,12 @@ export function WorkflowsTable(): JSX.Element {
     })
 
     const isArchived = filters.status === 'archived'
+
+    const filterByTag = (tag: string): void => {
+        if (!filters.tags.includes(tag)) {
+            setTagsFilter([...filters.tags, tag], 'tag_click')
+        }
+    }
 
     const columns: LemonTableColumns<HogFlow> = [
         ...(isArchived
@@ -166,16 +206,68 @@ export function WorkflowsTable(): JSX.Element {
             key: 'name',
             sorter: (a, b) => (a.name || '').localeCompare(b.name || ''),
             render: (_, item) => {
-                return item.status === 'archived' ? (
-                    <Tooltip title="Restore this workflow to make changes">
-                        <span className="font-semibold text-sm text-muted">{item.name}</span>
-                    </Tooltip>
-                ) : (
-                    <LemonTableLink
-                        to={urls.workflow(item.id, 'workflow')}
-                        title={item.name}
-                        description={item.description}
-                        truncateDescription
+                const stepMatches = findMatchingWorkflowSteps(item, filters.search)
+                return (
+                    <div className="min-w-48">
+                        {item.status === 'archived' ? (
+                            <Tooltip title="Restore this workflow to make changes">
+                                <span className="font-semibold text-sm text-muted">{item.name}</span>
+                            </Tooltip>
+                        ) : (
+                            <LemonTableLink
+                                to={urls.workflow(
+                                    item.id,
+                                    item.status === 'active' && item.trigger?.type !== 'batch' ? 'overview' : 'workflow'
+                                )}
+                                title={
+                                    <span className="flex items-center gap-2 flex-wrap">
+                                        {item.name}
+                                        {suggestionsAvailable &&
+                                            item.status === 'active' &&
+                                            item.suggestions_enabled && (
+                                                // Reads only: the row link already renders an anchor, and an
+                                                // interactive element inside it is unreachable by keyboard.
+                                                <LemonTag
+                                                    type={item.pending_suggestions ? 'completion' : 'option'}
+                                                    data-attr="workflow-list-suggestions"
+                                                >
+                                                    {!item.pending_suggestions
+                                                        ? 'Self-driving'
+                                                        : item.pending_suggestions === 1
+                                                          ? '1 suggestion'
+                                                          : `${item.pending_suggestions} suggestions`}
+                                                </LemonTag>
+                                            )}
+                                    </span>
+                                }
+                                description={item.description}
+                                truncateDescription
+                            />
+                        )}
+                        {stepMatches.length > 0 && <WorkflowStepMatches workflow={item} matches={stepMatches} />}
+                    </div>
+                )
+            },
+        },
+        {
+            title: 'Tags',
+            key: 'tags',
+            render: (_, item) => {
+                const tags = localWorkflowTags[item.id] ?? item.tags ?? []
+                const canEdit =
+                    item.status !== 'archived' &&
+                    (!item.user_access_level ||
+                        accessLevelSatisfied(
+                            AccessControlResourceType.Workflow,
+                            item.user_access_level,
+                            AccessControlLevel.Editor
+                        ))
+                return (
+                    <WorkflowTagsCell
+                        tags={tags}
+                        canEdit={canEdit}
+                        onChange={(newTags) => updateWorkflowTags(item, newTags)}
+                        onTagClick={filterByTag}
                     />
                 )
             },
@@ -263,7 +355,21 @@ export function WorkflowsTable(): JSX.Element {
             width: 0,
             render: (_, item) => {
                 const config = STATUS_CONFIG[item.status] || STATUS_CONFIG.draft
-                return <LemonTag type={config.type}>{config.label}</LemonTag>
+                return (
+                    <div className="flex flex-wrap items-center gap-1">
+                        <LemonTag type={config.type}>{config.label}</LemonTag>
+                        {isLiveOnSandboxSender(item) && (
+                            <Tooltip title="Email steps on the PostHog test sender reach only verified members of your organization. To reach your users, set up your sending domain and switch those steps to it.">
+                                {/* Focusable so keyboard users can open the tooltip. */}
+                                <span tabIndex={0} className="inline-flex">
+                                    <LemonTag type="warning" data-attr="workflow-list-sandbox-sender">
+                                        Test sender
+                                    </LemonTag>
+                                </span>
+                            </Tooltip>
+                        )}
+                    </div>
+                )
             },
         },
         {
@@ -283,7 +389,15 @@ export function WorkflowsTable(): JSX.Element {
                                             data-attr="workflow-edit"
                                             fullWidth
                                             status={workflow.status === 'draft' ? 'default' : 'danger'}
-                                            onClick={() => toggleWorkflowStatus(workflow)}
+                                            onClick={() =>
+                                                confirmWorkflowStatusChange({
+                                                    workflowId: workflow.id,
+                                                    status: workflow.status === 'draft' ? 'active' : 'draft',
+                                                    trigger: workflow.trigger,
+                                                    surface: 'list',
+                                                    onConfirm: () => toggleWorkflowStatus(workflow),
+                                                })
+                                            }
                                             tooltip={
                                                 workflow.status === 'draft'
                                                     ? 'Enables the workflow to start sending messages'
@@ -347,6 +461,24 @@ export function WorkflowsTable(): JSX.Element {
     return (
         <div className="workflows-section" data-attr="workflows-table" data-loading={workflowsLoading}>
             <>
+                <MessagingSetupReminderBanner />
+                <div className="mb-3">
+                    <LemonSegmentedButton<WorkflowTypeFilter>
+                        size="small"
+                        value={filters.type}
+                        onChange={selectTypeTab}
+                        options={[
+                            { value: 'all', label: 'All', 'data-attr': 'workflows-type-tab-all' },
+                            { value: 'messaging', label: 'Messaging', 'data-attr': 'workflows-type-tab-messaging' },
+                            {
+                                value: 'automation',
+                                label: 'Automations',
+                                'data-attr': 'workflows-type-tab-automation',
+                            },
+                            { value: 'loop', label: 'Loops', 'data-attr': 'workflows-type-tab-loop' },
+                        ]}
+                    />
+                </div>
                 <div className="flex justify-between gap-2 flex-wrap mb-4">
                     <LemonInput
                         type="search"
@@ -371,20 +503,6 @@ export function WorkflowsTable(): JSX.Element {
                             value={filters.status}
                         />
                         <span className="ml-1">
-                            <b>Type</b>
-                        </span>
-                        <LemonSelect
-                            dropdownMatchSelectWidth={false}
-                            size="small"
-                            onChange={(value) => setFilters({ type: value as WorkflowTypeFilter })}
-                            options={[
-                                { label: 'All', value: 'all' },
-                                { label: 'Messaging', value: 'messaging' },
-                                { label: 'Automation', value: 'automation' },
-                            ]}
-                            value={filters.type}
-                        />
-                        <span className="ml-1">
                             <b>Trigger</b>
                         </span>
                         <LemonSelect
@@ -400,6 +518,16 @@ export function WorkflowsTable(): JSX.Element {
                         <MemberSelect
                             value={filters.createdBy}
                             onChange={(user) => setFilters({ createdBy: user?.uuid || null })}
+                        />
+                        <span className="ml-1">
+                            <b>Tags</b>
+                        </span>
+                        <TagSelect
+                            size="small"
+                            defaultLabel="Any tags"
+                            value={filters.tags}
+                            onChange={(tags) => setTagsFilter(tags, 'filter')}
+                            listDataAttr="workflows-tags-filter-list"
                         />
                     </div>
                 </div>
@@ -419,12 +547,14 @@ export function WorkflowsTable(): JSX.Element {
                     dataSource={workflows.results}
                     loading={workflowsLoading}
                     rowKey="id"
+                    rowClassName="group"
                     columns={columns}
                     defaultSorting={{ columnKey: 'updatedAt', order: 1 }}
                     pagination={pagination}
                     nouns={['workflow', 'workflows']}
-                    emptyState="No workflows matching filters"
+                    emptyState={showAutomationEmptyState ? <AutomationEmptyState /> : 'No workflows matching filters'}
                 />
+                <AutomationSuggestionBanner />
             </>
         </div>
     )

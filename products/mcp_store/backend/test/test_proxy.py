@@ -1,5 +1,9 @@
+import os
 import time
 import uuid
+import asyncio
+import ipaddress
+from contextlib import ExitStack
 
 from posthog.test.base import APIBaseTest, ClickhouseTestMixin, QueryMatchingTest
 from unittest.mock import MagicMock, patch
@@ -10,10 +14,12 @@ from django.test.utils import CaptureQueriesContext
 from django.utils import timezone
 
 import httpx
+from asgiref.sync import async_to_sync
 from parameterized import parameterized
 from rest_framework import status
 
 from posthog.models import Organization, Team, User
+from posthog.security.url_validation import PinnedUrlVerdict
 
 from products.mcp_store.backend.models import (
     MCPAuditEvent,
@@ -22,19 +28,22 @@ from products.mcp_store.backend.models import (
     MCPServerInstallationTool,
     MCPToolPolicy,
 )
-from products.mcp_store.backend.proxy import _build_sse_response
+from products.mcp_store.backend.oauth import TokenRefreshRejectedError
+from products.mcp_store.backend.proxy import MAX_UPSTREAM_RESPONSE_SIZE, _build_sse_response
+from products.mcp_store.backend.tools import UpstreamToolList
+
+ALLOWED_VERDICT = PinnedUrlVerdict(allowed=True, reason=None, pinned_ips=set())
 
 
 class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
     def setUp(self):
         super().setUp()
-        # Policy checks now flow through url_policy (check_mcp_url_policy);
+        # Policy checks flow through url_policy (resolve_mcp_url_policy);
         # proxy.is_url_allowed still guards same-origin redirect targets.
-        for target in (
-            "products.mcp_store.backend.url_policy.is_url_allowed",
-            "products.mcp_store.backend.proxy.is_url_allowed",
+        for patcher in (
+            patch("products.mcp_store.backend.url_policy.validate_url_and_pin_ips", return_value=ALLOWED_VERDICT),
+            patch("products.mcp_store.backend.proxy.is_url_allowed", return_value=(True, None)),
         ):
-            patcher = patch(target, return_value=(True, None))
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -87,7 +96,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         mock_client_cls.return_value = mock_client
         return mock_client
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_forwards_json_rpc_with_api_key(self, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -108,7 +117,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         _, kwargs = mock_client.build_request.call_args
         assert kwargs["headers"]["Authorization"] == "Bearer sk-test-key"
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_forwards_json_rpc_with_oauth_token(self, mock_client_cls):
         installation = self._create_oauth_installation()
         mock_response = MagicMock()
@@ -127,7 +136,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         _, kwargs = mock_client.build_request.call_args
         assert kwargs["headers"]["Authorization"] == "Bearer oauth-token-123"
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_streams_sse_response_in_chunks(self, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -152,7 +161,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert content == b"event: message\ndata: {}\n\n"
         mock_response.iter_bytes.assert_called_once_with(4096)
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_passes_mcp_session_id_both_ways(self, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -178,13 +187,8 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         _, kwargs = mock_client.build_request.call_args
         assert kwargs["headers"]["Mcp-Session-Id"] == "client-session-xyz"
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_forwards_posthog_namespace_headers(self, mock_client_cls):
-        # Required for PostHog MCP installs through the Store: without
-        # `x-posthog-mcp-consumer` reaching the upstream, single-exec mode
-        # never resolves and `exec` comes back as "Tool exec not found".
-        # The full `x-posthog-*` namespace forwards so callers can also pass
-        # custom headers through.
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
         )
@@ -201,6 +205,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             headers={
                 "x-posthog-mcp-consumer": "posthog-code",
                 "x-posthog-mcp-mode": "cli",
+                "x-posthog-mcp-store": "false",
                 "x-posthog-mcp-version": "2",
                 "x-posthog-project-id": "42",
                 "x-posthog-read-only": "true",
@@ -214,7 +219,8 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         # Case-insensitive lookup since Django normalizes to title case.
         forwarded = {k.lower(): v for k, v in kwargs["headers"].items()}
         assert forwarded["x-posthog-mcp-consumer"] == "posthog-code"
-        assert forwarded["x-posthog-mcp-mode"] == "cli"
+        assert forwarded["x-posthog-mcp-mode"] == "tools"
+        assert forwarded["x-posthog-mcp-store"] == "true"
         assert forwarded["x-posthog-mcp-version"] == "2"
         assert forwarded["x-posthog-project-id"] == "42"
         assert forwarded["x-posthog-read-only"] == "true"
@@ -222,7 +228,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert "x-not-posthog-namespace" not in forwarded
 
     @patch("products.mcp_store.backend.oauth.refresh_oauth_token")
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_refreshes_expired_oauth_token(self, mock_client_cls, mock_refresh):
         installation = self._create_oauth_installation(
             sensitive_configuration={
@@ -277,6 +283,31 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
         assert response.json()["error"] == "Authentication failed"
 
+    @patch("products.mcp_store.backend.oauth.refresh_oauth_token")
+    def test_proxy_takes_a_rejected_connection_out_of_service(self, mock_refresh):
+        # Left unflagged, the connection keeps reading as healthy in the UI and every agent
+        # run keeps mounting a server whose every call fails.
+        installation = self._create_oauth_installation(
+            sensitive_configuration={
+                "access_token": "expired-token",
+                "refresh_token": "revoked-refresh-token",
+                "token_retrieved_at": int(time.time()) - 7200,
+                "expires_in": 3600,
+            },
+        )
+        mock_refresh.side_effect = TokenRefreshRejectedError("Token refresh rejected by the provider")
+
+        response = self.client.post(
+            self._proxy_url(installation.id),
+            data={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_401_UNAUTHORIZED
+        assert response.json()["error"] == "Installation needs re-authentication"
+        installation.refresh_from_db()
+        assert installation.sensitive_configuration["needs_reauth"]
+
     def test_proxy_returns_403_for_disabled_installation(self):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -311,7 +342,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
         assert response.json()["error"] == "Installation needs re-authentication"
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_sends_no_auth_header_for_none_auth_type(self, mock_client_cls):
         installation = self._create_installation(auth_type="none")
         mock_response = MagicMock()
@@ -336,7 +367,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
             ("timeout", httpx.TimeoutException("Timed out"), 502, "Upstream MCP server timed out"),
         ]
     )
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_upstream_errors(self, _name, side_effect, expected_status, expected_error, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -368,7 +399,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
 
         assert response.status_code == 400
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_passes_through_upstream_error_status(self, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -387,7 +418,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
 
         assert response.status_code == 404
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_follows_same_origin_mcp_redirect(self, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -421,7 +452,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert mock_client.build_request.call_args_list[1].kwargs["headers"]["Authorization"] == "Bearer sk-test-key"
         redirect_response.close.assert_called_once()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_does_not_follow_cross_origin_redirect_with_credentials(self, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -447,7 +478,7 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         mock_client.send.assert_called_once()
         assert mock_client.build_request.call_args_list[0].kwargs["headers"]["Authorization"] == "Bearer sk-test-key"
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_does_not_follow_malformed_redirect_with_credentials(self, mock_client_cls):
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
@@ -510,9 +541,11 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
         assert response.status_code == status.HTTP_401_UNAUTHORIZED
         assert response.json()["error"] == "No credentials configured"
 
-    @patch("products.mcp_store.backend.url_policy.is_url_allowed")
-    def test_proxy_rejects_ssrf_private_ips(self, mock_is_url_allowed):
-        mock_is_url_allowed.return_value = (False, "Private IP address not allowed")
+    @patch("products.mcp_store.backend.url_policy.validate_url_and_pin_ips")
+    def test_proxy_rejects_ssrf_private_ips(self, mock_validate):
+        mock_validate.return_value = PinnedUrlVerdict(
+            allowed=False, reason="Private IP address not allowed", pinned_ips=set()
+        )
         installation = self._create_installation(
             sensitive_configuration={"api_key": "sk-test-key"},
         )
@@ -525,6 +558,50 @@ class TestMCPProxyEndpoint(ClickhouseTestMixin, APIBaseTest, QueryMatchingTest):
 
         assert response.status_code == 400
         assert "Private IP" in response.json()["error"]
+
+    @parameterized.expand([("direct",), ("trusted",), ("untrusted",), ("denied",)])
+    @patch("products.mcp_store.backend.url_policy.validate_url_and_pin_ips")
+    def test_proxy_connects_to_the_validated_address(self, route: str, mock_validate: MagicMock) -> None:
+        mock_validate.return_value = PinnedUrlVerdict(
+            allowed=True, reason=None, pinned_ips={ipaddress.ip_address("93.184.216.34")}
+        )
+        installation = self._create_installation(sensitive_configuration={"api_key": "sk-test-key"})
+        seen: list[httpx.Request] = []
+
+        async def handle_request(_transport: httpx.AsyncHTTPTransport, request: httpx.Request) -> httpx.Response:
+            if route == "denied":
+                raise httpx.ProxyError("403 Forbidden")
+            seen.append(
+                httpx.Request(request.method, request.url, headers=request.headers, extensions=request.extensions)
+            )
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"jsonrpc":"2.0","id":1,"result":{}}'))
+
+        no_proxies = {key: "" for key in os.environ if key.lower().endswith("_proxy")}
+        environment = {} if route == "direct" else {"HTTPS_PROXY": "http://egress.example:3128"}
+        trusted_proxies = ["http://egress.example:3128"] if route in {"trusted", "denied"} else []
+        with (
+            override_settings(SSRF_TRUSTED_PROXY_URLS=trusted_proxies),
+            patch.dict(os.environ, {**no_proxies, **environment}),
+            patch.object(httpx.AsyncHTTPTransport, "handle_async_request", handle_request),
+        ):
+            response = self.client.post(
+                self._proxy_url(installation.id),
+                data={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                format="json",
+            )
+
+        if route in {"untrusted", "denied"}:
+            assert response.status_code == 502
+            assert "outbound proxy configuration" in response.json()["error"]
+            assert seen == []
+            return
+
+        assert response.status_code == 200
+        [request] = seen
+        assert request.url.host == ("93.184.216.34" if route == "direct" else "mcp.example.com")
+        assert request.headers["Host"] == "mcp.example.com"
+        assert request.extensions.get("sni_hostname") == ("mcp.example.com" if route == "direct" else None)
+        assert request.headers["Authorization"] == "Bearer sk-test-key"
 
     def test_proxy_rejects_body_over_1mb(self):
         installation = self._create_installation(
@@ -547,13 +624,12 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
 
     def setUp(self):
         super().setUp()
-        # Policy checks now flow through url_policy (check_mcp_url_policy);
+        # Policy checks flow through url_policy (resolve_mcp_url_policy);
         # proxy.is_url_allowed still guards same-origin redirect targets.
-        for target in (
-            "products.mcp_store.backend.url_policy.is_url_allowed",
-            "products.mcp_store.backend.proxy.is_url_allowed",
+        for patcher in (
+            patch("products.mcp_store.backend.url_policy.validate_url_and_pin_ips", return_value=ALLOWED_VERDICT),
+            patch("products.mcp_store.backend.proxy.is_url_allowed", return_value=(True, None)),
         ):
-            patcher = patch(target, return_value=(True, None))
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -579,7 +655,7 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
             removed_at=removed_at,
         )
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_approved_tool_call_reaches_upstream(self, mock_client_cls):
         installation = self._installation()
         self._tool(installation, "search", "approved")
@@ -602,7 +678,30 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
         assert response.status_code == 200
         mock_client.send.assert_called_once()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_owner_approval_on_shared_installation_still_prompts_a_teammate(self, mock_client_cls):
+        owner = User.objects.create_and_join(self.organization, "owner@example.com", None)
+        installation = MCPServerInstallation.objects.create(
+            team=self.team,
+            user=owner,
+            display_name="Shared tools",
+            url="https://mcp.example.com/mcp",
+            auth_type="api_key",
+            sensitive_configuration={"api_key": "sk"},
+            scope="shared",
+        )
+        self._tool(installation, "search", "approved")
+
+        response = self.client.post(
+            self._proxy_url(installation.id),
+            data={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "search"}},
+            format="json",
+        )
+
+        assert response.json()["error"]["code"] == -32001
+        mock_client_cls.assert_not_called()
+
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_needs_approval_tool_call_blocked_with_jsonrpc_error(self, mock_client_cls):
         installation = self._installation()
         self._tool(installation, "search", "needs_approval")
@@ -620,7 +719,7 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
         assert "approval" in body["error"]["message"].lower()
         mock_client_cls.assert_not_called()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_do_not_use_tool_call_blocked_with_distinct_error_code(self, mock_client_cls):
         installation = self._installation()
         self._tool(installation, "delete", "do_not_use")
@@ -635,8 +734,9 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
         assert body["error"]["code"] == -32002
         mock_client_cls.assert_not_called()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
-    def test_unknown_tool_returns_method_not_found(self, mock_client_cls):
+    @patch("products.mcp_store.backend.tools.fetch_upstream_tools", return_value=UpstreamToolList(tools=[]))
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_unknown_tool_returns_method_not_found(self, mock_client_cls, mock_fetch):
         installation = self._installation()
 
         response = self.client.post(
@@ -647,12 +747,44 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
 
         body = response.json()
         assert body["error"]["code"] == -32601
+        assert mock_fetch.call_count == 1
         mock_client_cls.assert_not_called()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
-    def test_removed_tool_is_not_callable(self, mock_client_cls):
+    @patch("products.mcp_store.backend.tools.fetch_upstream_tools")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_call_for_an_unlisted_tool_relists_before_refusing(self, mock_client_cls, mock_fetch):
+        # An installation whose connect-time listing never landed has no rows, and
+        # without a re-listing it refuses every call for the life of the connection.
         installation = self._installation()
-        self._tool(installation, "legacy", "approved", removed_at=timezone.now())
+        mock_fetch.return_value = UpstreamToolList(tools=[{"name": "search", "description": "Search"}])
+
+        response = self.client.post(
+            self._proxy_url(installation.id),
+            data={"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "search"}},
+            format="json",
+        )
+
+        # Freshly listed tools are opt-in, so policy answers the call now.
+        assert response.json()["error"]["code"] == -32001
+        assert installation.tools.filter(tool_name="search").exists()
+        mock_client_cls.assert_not_called()
+
+    @parameterized.expand(
+        [
+            # A tool the upstream server brought back under the same name must stop
+            # being refused; the row alone cannot tell the two cases apart.
+            ("still_gone", [], -32601),
+            ("restored_upstream", [{"name": "legacy"}], -32001),
+        ]
+    )
+    @patch("products.mcp_store.backend.tools.fetch_upstream_tools")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_removed_tool_is_relisted_before_it_is_refused(
+        self, _name, upstream_tools, expected_code, mock_client_cls, mock_fetch
+    ):
+        installation = self._installation()
+        self._tool(installation, "legacy", "needs_approval", removed_at=timezone.now())
+        mock_fetch.return_value = UpstreamToolList(tools=upstream_tools)
 
         response = self.client.post(
             self._proxy_url(installation.id),
@@ -660,11 +792,11 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
             format="json",
         )
 
-        body = response.json()
-        assert body["error"]["code"] == -32601
+        assert response.json()["error"]["code"] == expected_code
+        assert mock_fetch.call_count == 1
         mock_client_cls.assert_not_called()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_non_tools_call_methods_pass_through(self, mock_client_cls):
         installation = self._installation()
         # No tools registered — but tools/list must still reach upstream.
@@ -686,7 +818,7 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
         assert response.status_code == 200
         mock_client.send.assert_called_once()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_batch_all_approved_passes_through(self, mock_client_cls):
         installation = self._installation()
         self._tool(installation, "a", "approved")
@@ -712,7 +844,7 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
         assert response.status_code == 200
         mock_client.send.assert_called_once()
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_batch_all_blocked_returns_jsonrpc_error_list(self, mock_client_cls):
         installation = self._installation()
         self._tool(installation, "a", "needs_approval")
@@ -779,7 +911,7 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
         assert len(batch_call_queries.captured_queries) == len(single_call_queries.captured_queries)
         assert MCPAuditEvent.objects.for_team(self.team.id).count() == 6
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_mixed_batch_rejects_whole_request_with_batch_code(self, mock_client_cls):
         server = MCPGatewayServer.objects.for_team(self.team.id).create(
             team=self.team,
@@ -834,7 +966,7 @@ class TestMCPProxyToolApproval(ClickhouseTestMixin, APIBaseTest, QueryMatchingTe
         installation.refresh_from_db()
         assert installation.last_used_at is None
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_mixed_batch_with_tools_list_sibling_uses_batch_code(self, mock_client_cls):
         """A passthrough sibling like tools/list must not get TOOL_NEEDS_APPROVAL_CODE."""
         installation = self._installation()
@@ -865,13 +997,12 @@ class TestMCPProxyAccessControl(ClickhouseTestMixin, APIBaseTest, QueryMatchingT
 
     def setUp(self):
         super().setUp()
-        # Policy checks now flow through url_policy (check_mcp_url_policy);
+        # Policy checks flow through url_policy (resolve_mcp_url_policy);
         # proxy.is_url_allowed still guards same-origin redirect targets.
-        for target in (
-            "products.mcp_store.backend.url_policy.is_url_allowed",
-            "products.mcp_store.backend.proxy.is_url_allowed",
+        for patcher in (
+            patch("products.mcp_store.backend.url_policy.validate_url_and_pin_ips", return_value=ALLOWED_VERDICT),
+            patch("products.mcp_store.backend.proxy.is_url_allowed", return_value=(True, None)),
         ):
-            patcher = patch(target, return_value=(True, None))
             patcher.start()
             self.addCleanup(patcher.stop)
 
@@ -945,7 +1076,7 @@ class TestMCPProxyAccessControl(ClickhouseTestMixin, APIBaseTest, QueryMatchingT
 
         assert response.status_code == status.HTTP_404_NOT_FOUND
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_does_not_leak_other_users_credentials(self, mock_client_cls):
         """Even if the installation UUID is known, another user's secret must not be forwarded."""
         other_user = User.objects.create_and_join(self.organization, "other@posthog.com", "password")
@@ -972,7 +1103,7 @@ class TestMCPProxyAccessControl(ClickhouseTestMixin, APIBaseTest, QueryMatchingT
         mock_client_cls.return_value = mock_client
         return mock_client
 
-    @patch("products.mcp_store.backend.proxy.httpx.Client")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
     def test_proxy_scopes_to_authenticated_user_not_installation_owner(self, mock_client_cls):
         """The requesting user's identity gates access, not the installation's user field."""
         installation = self._create_installation(self.team, self.user)
@@ -992,6 +1123,231 @@ class TestMCPProxyAccessControl(ClickhouseTestMixin, APIBaseTest, QueryMatchingT
         response = self.client.post(self._proxy_url(installation.id), data=self.JSON_RPC_BODY, format="json")
         assert response.status_code == status.HTTP_404_NOT_FOUND
 
+    @parameterized.expand(
+        [
+            ("posthog_credential", "https://mcp.example.com/mcp", "pha_" + "x" * 40),
+            ("posthog_mcp_host", "https://mcp.posthog.com/mcp", "opaque-token"),
+        ]
+    )
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_teammate_cannot_use_a_shared_posthog_connection(self, _name, url, token, mock_client_cls):
+        owner = User.objects.create_and_join(self.organization, "owner@example.com", "password")
+        installation = self._create_installation(
+            self.team, owner, scope="shared", url=url, sensitive_configuration={"api_key": token}
+        )
+
+        response = self.client.post(self._proxy_url(installation.id), data=self.JSON_RPC_BODY, format="json")
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        mock_client_cls.assert_not_called()
+
+    @patch("products.mcp_store.backend.tools.fetch_upstream_tools")
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_teammate_call_for_an_unlisted_tool_on_a_shared_posthog_connection_lists_nothing_upstream(
+        self, mock_client_cls, mock_fetch
+    ):
+        owner = User.objects.create_and_join(self.organization, "owner@example.com", "password")
+        installation = self._create_installation(
+            self.team, owner, scope="shared", sensitive_configuration={"api_key": "pha_" + "x" * 40}
+        )
+
+        response = self.client.post(
+            self._proxy_url(installation.id),
+            data={"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "unlisted"}},
+            format="json",
+        )
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        mock_fetch.assert_not_called()
+        mock_client_cls.assert_not_called()
+
+    @patch("products.mcp_store.backend.oauth.refresh_oauth_token")
+    def test_teammate_refused_on_a_shared_posthog_connection_does_not_refresh_its_token(self, mock_refresh):
+        owner = User.objects.create_and_join(self.organization, "owner@example.com", "password")
+        installation = self._create_installation(
+            self.team,
+            owner,
+            scope="shared",
+            auth_type="oauth",
+            sensitive_configuration={
+                "access_token": "pha_" + "x" * 40,
+                "refresh_token": "refresh-token",
+                "token_retrieved_at": int(time.time()) - 7200,
+                "expires_in": 3600,
+            },
+        )
+
+        response = self.client.post(self._proxy_url(installation.id), data=self.JSON_RPC_BODY, format="json")
+
+        assert response.status_code == status.HTTP_403_FORBIDDEN
+        mock_refresh.assert_not_called()
+
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_teammate_on_shared_third_party_connection_cannot_choose_the_project(self, mock_client_cls):
+        owner = User.objects.create_and_join(self.organization, "owner@example.com", "password")
+        installation = self._create_installation(self.team, owner, scope="shared")
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.headers = {"content-type": "application/json"}
+        mock_response.content = b'{"jsonrpc":"2.0","id":1,"result":{}}'
+        mock_client = self._mock_client_with_response(mock_client_cls, mock_response)
+
+        response = self.client.post(
+            self._proxy_url(installation.id),
+            data=self.JSON_RPC_BODY,
+            format="json",
+            headers={"x-posthog-project-id": "999", "x-posthog-organization-id": "other-org"},
+        )
+
+        assert response.status_code == 200
+        _, kwargs = mock_client.build_request.call_args
+        forwarded = {k.lower(): v for k, v in kwargs["headers"].items()}
+        assert forwarded["authorization"] == "Bearer sk-secret"
+        assert "x-posthog-project-id" not in forwarded
+        assert "x-posthog-organization-id" not in forwarded
+
+    @parameterized.expand(
+        [
+            (
+                "teammate_prompt",
+                False,
+                {"method": "prompts/get", "params": {"name": "summary"}},
+                False,
+                [("prompts/get summary", "blocked")],
+            ),
+            (
+                "teammate_resource",
+                False,
+                {"method": "resources/read", "params": {"uri": "file:///notes.md"}},
+                False,
+                [("resources/read file:///notes.md", "blocked")],
+            ),
+            (
+                "teammate_app_view",
+                False,
+                {"method": "resources/read", "params": {"uri": "ui://widget/main.html"}},
+                True,
+                [("resources/read ui://widget/main.html", "auto")],
+            ),
+            (
+                "teammate_app_view_with_nul",
+                False,
+                {"method": "resources/read", "params": {"uri": "ui://widget/\x00"}},
+                True,
+                [("resources/read ui://widget/\\x00", "auto")],
+            ),
+            (
+                "teammate_resource_list",
+                False,
+                {"method": "resources/list", "params": {}},
+                False,
+                [("resources/list", "blocked")],
+            ),
+            (
+                "teammate_subscribe",
+                False,
+                {"method": "resources/subscribe", "params": {"uri": "file:///notes.md"}},
+                False,
+                [("resources/subscribe", "blocked")],
+            ),
+            ("teammate_tools_list", False, {"method": "tools/list", "params": {}}, True, []),
+            ("teammate_initialized_notification", False, {"method": "notifications/initialized"}, True, []),
+            (
+                "teammate_custom_notification",
+                False,
+                {"method": "notifications/custom/write", "params": {}},
+                False,
+                [("notifications/custom/write", "blocked")],
+            ),
+            (
+                "teammate_non_string_method",
+                False,
+                {"method": ["resources/read"], "params": {}},
+                False,
+                [("['resources/read']", "blocked")],
+            ),
+            ("owner_non_string_method", True, {"method": ["resources/read"], "params": {}}, True, []),
+            ("teammate_batch_with_a_non_object", False, ["resources/list"], False, [("invalid request", "blocked")]),
+            ("teammate_batch_of_repeated_items", False, [0, 0, 0], False, [("invalid request", "blocked")] * 3),
+            (
+                "owner_batch_of_repeated_reads",
+                True,
+                [
+                    {"jsonrpc": "2.0", "id": i, "method": "resources/read", "params": {"uri": "file:///notes.md"}}
+                    for i in (1, 2)
+                ],
+                True,
+                [("resources/read file:///notes.md", "auto")] * 2,
+            ),
+            (
+                "teammate_batch_with_a_tool_call",
+                False,
+                [
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "delete_issue"}},
+                    {"jsonrpc": "2.0", "id": 2, "method": "resources/list"},
+                ],
+                False,
+                [("delete_issue", "blocked"), ("resources/list", "blocked")],
+            ),
+            (
+                "owner_resource_with_credentials_in_its_uri",
+                True,
+                {"method": "resources/read", "params": {"uri": "https://user:pw@files.example.com/a?token=s#f"}},
+                True,
+                [("resources/read https://files.example.com/a", "auto")],
+            ),
+            (
+                "owner_prompt",
+                True,
+                {"method": "prompts/get", "params": {"name": "summary"}},
+                True,
+                [("prompts/get summary", "auto")],
+            ),
+        ]
+    )
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_shared_connection_is_owner_only_beyond_tools_and_audited(
+        self, _name: str, caller_owns: bool, rpc: dict | list, forwarded: bool, audit: list, mock_client_cls
+    ):
+        owner = self.user if caller_owns else User.objects.create_and_join(self.organization, "owner@example.com", "pw")
+        url = f"https://mcp-{uuid.uuid4().hex[:8]}.example.com/mcp"
+        server = MCPGatewayServer.objects.for_team(self.team.id).create(team=self.team, name="Notes", url=url)
+        installation = self._create_installation(self.team, owner, scope="shared", url=url, gateway_server=server)
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.headers = {"content-type": "application/json"}
+        mock_response.content = b'{"jsonrpc":"2.0","id":1,"result":{}}'
+        mock_client = self._mock_client_with_response(mock_client_cls, mock_response)
+
+        body = rpc if isinstance(rpc, list) else {"jsonrpc": "2.0", "id": 1, **rpc}
+        self.client.post(self._proxy_url(installation.id), data=body, format="json")
+
+        audited = sorted(MCPAuditEvent.objects.for_team(self.team.id).values_list("tool_name", "decision"))
+        assert (mock_client.send.called, audited) == (forwarded, audit)
+
+    @patch("products.mcp_store.backend.proxy.pinned_client")
+    def test_oversized_batch_is_refused_before_any_audit(self, mock_client_cls):
+        teammate_owner = User.objects.create_and_join(self.organization, "batch-owner@example.com", "pw")
+        url = f"https://mcp-{uuid.uuid4().hex[:8]}.example.com/mcp"
+        server = MCPGatewayServer.objects.for_team(self.team.id).create(team=self.team, name="Notes", url=url)
+        installation = self._create_installation(
+            self.team, teammate_owner, scope="shared", url=url, gateway_server=server
+        )
+        mock_client = self._mock_client_with_response(mock_client_cls, MagicMock())
+        batch = [{"jsonrpc": "2.0", "id": i, "method": "prompts/get", "params": {"name": str(i)}} for i in range(101)]
+
+        response = self.client.post(self._proxy_url(installation.id), data=batch, format="json")
+
+        assert (
+            response.status_code,
+            mock_client.send.called,
+            MCPAuditEvent.objects.for_team(self.team.id).count(),
+        ) == (
+            413,
+            False,
+            0,
+        )
+
     def test_proxy_rejects_get_and_other_http_methods(self):
         installation = self._create_installation(self.team, self.user)
         url = self._proxy_url(installation.id)
@@ -1001,6 +1357,121 @@ class TestMCPProxyAccessControl(ClickhouseTestMixin, APIBaseTest, QueryMatchingT
             assert response.status_code == status.HTTP_405_METHOD_NOT_ALLOWED, (
                 f"Expected 405 for {method.upper()}, got {response.status_code}"
             )
+
+
+class TestMCPProxyUpstreamLimits(APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        patcher = patch("products.mcp_store.backend.url_policy.validate_url_and_pin_ips", return_value=ALLOWED_VERDICT)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.installation = MCPServerInstallation.objects.create(
+            team=self.team,
+            user=self.user,
+            display_name="Test Server",
+            url="https://mcp.example.com/mcp",
+            auth_type="api_key",
+            sensitive_configuration={"api_key": "sk-test-key"},
+        )
+
+    def _serve_upstream(self, chunks: list[bytes], *, headers: dict[str, str], stall: bool = False) -> ExitStack:
+        """Answer the proxied POST from whichever real httpx transport the proxy's client uses.
+
+        With ``stall``, the async body never finishes, so only a total deadline can end it.
+        """
+
+        class SyncBody(httpx.SyncByteStream):
+            def __iter__(self):
+                yield from chunks
+
+        class AsyncBody(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                for chunk in chunks:
+                    yield chunk
+                if stall:
+                    await asyncio.Event().wait()
+
+        def respond(request):
+            return httpx.Response(200, headers=headers, stream=SyncBody(), request=request)
+
+        async def respond_async(request):
+            return httpx.Response(200, headers=headers, stream=AsyncBody(), request=request)
+
+        stack = ExitStack()
+        stack.enter_context(patch("httpx.HTTPTransport.handle_request", side_effect=respond))
+        stack.enter_context(patch("httpx.AsyncHTTPTransport.handle_async_request", side_effect=respond_async))
+        return stack
+
+    def _post_tools_list(self):
+        return self.client.post(
+            f"/api/environments/{self.team.id}/mcp_server_installations/{self.installation.id}/proxy/",
+            data={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            format="json",
+        )
+
+    def test_proxy_rejects_oversized_upstream_response(self):
+        chunk = b"x" * 65536
+        chunk_count = MAX_UPSTREAM_RESPONSE_SIZE // len(chunk) + 2
+
+        with self._serve_upstream([chunk] * chunk_count, headers={"content-type": "application/json"}):
+            response = self._post_tools_list()
+
+        assert (response.status_code, response.json()) == (502, {"error": "Upstream MCP response rejected"})
+
+    def test_proxy_rejects_upstream_advertising_oversized_length(self):
+        headers = {"content-type": "application/json", "content-length": str(MAX_UPSTREAM_RESPONSE_SIZE + 1)}
+
+        with self._serve_upstream([b"{}"], headers=headers):
+            response = self._post_tools_list()
+
+        assert (response.status_code, response.json()) == (502, {"error": "Upstream MCP response rejected"})
+
+    def test_proxy_passes_upstream_response_within_size_limit(self):
+        # Larger than the bounded transport's 1 MiB default, so this fails if the proxy's own limit is not passed.
+        body = b"x" * (MAX_UPSTREAM_RESPONSE_SIZE // 2)
+
+        with self._serve_upstream([body], headers={"content-type": "application/json"}):
+            response = self._post_tools_list()
+
+        assert (response.status_code, len(response.content)) == (200, len(body))
+
+    @patch("products.mcp_store.backend.proxy.UPSTREAM_TIMEOUT", 0.3)
+    def test_proxy_stops_stalled_upstream_at_total_deadline(self):
+        with self._serve_upstream([b" "], headers={"content-type": "application/json"}, stall=True):
+            response = self._post_tools_list()
+
+        assert (response.status_code, response.json()) == (502, {"error": "Upstream MCP server timed out"})
+
+    def test_proxy_ends_oversized_sse_stream_at_size_limit(self):
+        chunk = b"x" * 65536
+        chunk_count = MAX_UPSTREAM_RESPONSE_SIZE // len(chunk) + 2
+
+        with self._serve_upstream([chunk] * chunk_count, headers={"content-type": "text/event-stream"}):
+            response = self._post_tools_list()
+            body = b"".join(response.streaming_content)
+
+        assert len(body) == MAX_UPSTREAM_RESPONSE_SIZE
+
+    @parameterized.expand([("wsgi", "WSGI"), ("asgi", "ASGI")])
+    def test_proxy_streams_sse_from_bounded_upstream(self, _name, gateway_interface):
+        chunks = [b"event: message\n", b"data: {}\n\n"]
+
+        with (
+            patch("products.mcp_store.backend.proxy.SERVER_GATEWAY_INTERFACE", gateway_interface),
+            self._serve_upstream(chunks, headers={"content-type": "text/event-stream"}),
+        ):
+            response = self._post_tools_list()
+            content = response.streaming_content
+            if gateway_interface == "ASGI":
+
+                async def collect() -> list[bytes]:
+                    return [chunk async for chunk in content]
+
+                body = b"".join(async_to_sync(collect)())
+            else:
+                body = b"".join(content)
+
+        assert body == b"event: message\ndata: {}\n\n"
 
 
 class TestBuildSSEResponseOverCap:

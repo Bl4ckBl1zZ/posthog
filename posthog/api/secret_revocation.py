@@ -1,11 +1,10 @@
-import re
 from typing import Literal
 
 from posthog.api.personal_api_key import PersonalAPIKeySerializer
 from posthog.api.project_secret_api_key import roll_project_secret_api_key_and_notify
 from posthog.dataclasses import frozen
 from posthog.models.oauth import find_oauth_access_token, find_oauth_refresh_token, revoke_oauth_token_session
-from posthog.models.personal_api_key import find_personal_api_key
+from posthog.models.personal_api_key import find_personal_api_key, looks_like_legacy_personal_api_key
 from posthog.models.project_secret_api_key import find_project_secret_api_key
 from posthog.models.utils import (
     OAUTH_ACCESS_TOKEN_PREFIX,
@@ -31,27 +30,27 @@ class RevocationResult:
         return self.key_type is not None
 
 
-def _revoke_personal_api_key(token: str, more_info: str) -> bool:
+def _revoke_personal_api_key(token: str, more_info: str) -> str | None:
     key_lookup = find_personal_api_key(token)
     if key_lookup is None:
-        return False
+        return None
     key, _ = key_lookup
     old_mask_value = key.mask_value
     serializer = PersonalAPIKeySerializer(instance=key)
     serializer.roll(key)
     send_personal_api_key_exposed(key.user.id, key.id, old_mask_value, more_info)
-    return True
+    return CANONICAL_PERSONAL_API_KEY
 
 
-def _revoke_project_secret_api_key(token: str, more_info: str) -> bool:
+def _revoke_project_secret_api_key(token: str, more_info: str) -> str | None:
     project_secret_api_key = find_project_secret_api_key(token)
     if project_secret_api_key is None:
-        return False
+        return None
     roll_project_secret_api_key_and_notify(project_secret_api_key, more_info)
-    return True
+    return CANONICAL_PROJECT_SECRET_API_KEY
 
 
-def _revoke_oauth_token(token: str, more_info: str, *, kind: Literal["access", "refresh"]) -> bool:
+def _revoke_oauth_token(token: str, more_info: str, *, kind: Literal["access", "refresh"]) -> str | None:
     # Deliberately no expiry check on the access-token match: an already-expired token
     # can't authenticate on its own, but revoking still matters if the same exposure
     # also affects the paired refresh token (up to 30 days live). Gating this on
@@ -64,7 +63,7 @@ def _revoke_oauth_token(token: str, more_info: str, *, kind: Literal["access", "
     if kind == "access":
         access_token = find_oauth_access_token(token)
         if access_token is None:
-            return False
+            return None
         # Scoped to this one access/refresh token pair, not every session the user has
         # with the application - a leaked-token report is evidence about that one
         # token, not the user's other sessions. See revoke_oauth_token_session.
@@ -73,19 +72,19 @@ def _revoke_oauth_token(token: str, more_info: str, *, kind: Literal["access", "
     else:
         refresh_token = find_oauth_refresh_token(token)
         if refresh_token is None:
-            return False
+            return None
         revoke_oauth_token_session(refresh_token=refresh_token)
         user = refresh_token.user
     if user:
         send_oauth_token_exposed(user.id, kind, mask_key_value(token), more_info)
-    return True
+    return CANONICAL_OAUTH_ACCESS_TOKEN if kind == "access" else CANONICAL_OAUTH_REFRESH_TOKEN
 
 
-def _revoke_oauth_access_token(token: str, more_info: str) -> bool:
+def _revoke_oauth_access_token(token: str, more_info: str) -> str | None:
     return _revoke_oauth_token(token, more_info, kind="access")
 
 
-def _revoke_oauth_refresh_token(token: str, more_info: str) -> bool:
+def _revoke_oauth_refresh_token(token: str, more_info: str) -> str | None:
     return _revoke_oauth_token(token, more_info, kind="refresh")
 
 
@@ -105,7 +104,7 @@ _REVOKERS = {
 #
 # Personal API keys are the one exception: those issued before the prefix existed have
 # none, so the map alone would leave the fleet's oldest keys unrevocable.
-# _looks_like_legacy_personal_api_key covers them by shape instead. That widens what
+# looks_like_legacy_personal_api_key covers them by shape instead. That widens what
 # reaches the personal-key lookup — any 43-character URL-safe string qualifies,
 # including legacy unprefixed Team.api_token values, which simply miss. That shape
 # check only narrows *which* strings pay the expensive lookup, not how many times a
@@ -113,12 +112,10 @@ _REVOKERS = {
 # on purpose, so per-request cost is still bounded only by LeakedKeyReportThrottle's
 # per-IP rate limit, not by this check.
 #
-# Team-level secret tokens (Team.secret_api_token) share SECRET_API_TOKEN_PREFIX
-# with project secret API keys but are deliberately not in this map: unlike these
-# four, a match there can't be auto-rotated on the spot
-# (Team.rotate_secret_token_and_save needs a user to attribute the rotation to), so
-# github.py handles that case itself as a fallback rather than through this shared,
-# type-agnostic path.
+# Retired team-level secret tokens (Team.secret_api_token, #66179) share
+# SECRET_API_TOKEN_PREFIX with project secret API keys and need no entry of their
+# own: a leaked one matches the project-secret-api-key path through its backfilled
+# PSAK mirror row (#63111), which rolls the key and notifies the project admins.
 _PREFIX_TO_CANONICAL_TYPE = {
     PERSONAL_API_KEY_PREFIX: CANONICAL_PERSONAL_API_KEY,
     SECRET_API_TOKEN_PREFIX: CANONICAL_PROJECT_SECRET_API_KEY,
@@ -136,26 +133,11 @@ NON_PERSONAL_SECRET_PREFIXES = (
 )
 
 
-_LEGACY_PERSONAL_API_KEY_PATTERN = re.compile(r"^[A-Za-z0-9_-]{43}$")
-
-
-def _looks_like_legacy_personal_api_key(token: str) -> bool:
-    """Personal API keys created before the phx_ prefix (2021-06-23, commit
-    6c9bb2db0fb) are bare secrets.token_urlsafe(32) output: exactly 43 URL-safe
-    base64 characters, no prefix. They're still valid today — PERSONAL_API_KEY_MODES_TO_TRY
-    exists specifically to authenticate them via their legacy hash. This exact
-    length+charset check keeps auto-detect's cost bound intact: only a token
-    matching this precise shape reaches the expensive personal-key lookup,
-    not every unrecognized string.
-    """
-    return bool(_LEGACY_PERSONAL_API_KEY_PATTERN.match(token))
-
-
 def _detect_canonical_type(token: str) -> str | None:
     for prefix, canonical_type in _PREFIX_TO_CANONICAL_TYPE.items():
         if token.startswith(prefix):
             return canonical_type
-    if _looks_like_legacy_personal_api_key(token):
+    if looks_like_legacy_personal_api_key(token):
         return CANONICAL_PERSONAL_API_KEY
     return None
 
@@ -163,10 +145,11 @@ def _detect_canonical_type(token: str) -> str | None:
 def revoke_leaked_secret(token: str, key_type: str | None, more_info: str) -> RevocationResult:
     """Look up `token` as a leaked credential and revoke+notify on a match.
 
-    If `key_type` is one of the CANONICAL_* constants, only that lookup runs.
-    If `key_type` is None, the token's prefix determines which single lookup runs.
+    `key_type` must be one of the four lookup types (personal_api_key,
+    project_secret_api_key, oauth_access_token, oauth_refresh_token) or None, in which
+    case the token's prefix determines which single lookup runs.
     """
     resolved_type = key_type if key_type is not None else _detect_canonical_type(token)
-    if resolved_type is not None and _REVOKERS[resolved_type](token, more_info):
-        return RevocationResult(key_type=resolved_type)
-    return RevocationResult(key_type=None)
+    if resolved_type is None:
+        return RevocationResult(key_type=None)
+    return RevocationResult(key_type=_REVOKERS[resolved_type](token, more_info))

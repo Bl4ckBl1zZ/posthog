@@ -1,19 +1,15 @@
-import { memo, type PointerEvent as ReactPointerEvent, useCallback, useRef } from 'react'
+import { memo, type PointerEvent as ReactPointerEvent, type ReactNode, useCallback, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { LemonButton, LemonMenu, LemonMenuItems } from '@posthog/lemon-ui'
 import './NodeWrapper.scss'
 import { LemonSkeleton } from 'lib/lemon-ui/LemonSkeleton'
 import { BindLogic, useActions, useMountedLogic, useValues } from 'kea'
 import { notebookLogic } from '../Notebook/notebookLogic'
-import { hashCodeForString } from 'lib/utils/strings'
 import { useInView } from 'react-intersection-observer'
 import { ErrorBoundary } from '~/layout/ErrorBoundary'
 import { NotebookNodeLogicProps, notebookNodeLogic } from './notebookNodeLogic'
 import { KNOWN_NODES } from '../utils'
 import { NotebookNodeTitle } from './components/NotebookNodeTitle'
-import { DuckSqlRunMenu } from './components/DuckSqlRunMenu'
-import { HogqlSqlRunMenu } from './components/HogqlSqlRunMenu'
-import { PythonRunMenu } from './components/PythonRunMenu'
 import { NotebookNodeContext } from './NotebookNodeContext'
 import { IconCollapse, IconEllipsis, IconExpand, IconPencil } from '@posthog/icons'
 import {
@@ -26,7 +22,7 @@ import {
 } from '../types'
 import { useOnMountEffect } from 'lib/hooks/useOnMountEffect'
 import { getNotebookWidgetViewMenuItem } from '../notebookWidgetMenu'
-import { withoutNotebookMenuIcons } from 'lib/components/MarkdownNotebook/componentToolbarExtras'
+import { NotebookTitleBadgeContext, withoutNotebookMenuIcons } from 'lib/components/MarkdownNotebook/componentToolbarExtras'
 
 const NON_COPYABLE_NODES = [
     NotebookNodeType.PersonProperties,
@@ -58,7 +54,8 @@ function NodeWrapper<T extends CustomNotebookNodeAttributes>(props: NodeWrapperP
     } = props
 
     const mountedNotebookLogic = useMountedLogic(notebookLogic)
-    const { isEditable, editingNodeIds, containerSize, notebook, isShared } = useValues(mountedNotebookLogic)
+    const [titleBadge, setTitleBadge] = useState<ReactNode>(null)
+    const { isEditable, editingNodeIds, containerSize, isShared } = useValues(mountedNotebookLogic)
     const { unregisterNodeLogic, insertComment, selectComment } = useActions(notebookLogic)
 
     const logicProps: NotebookNodeLogicProps = {
@@ -72,31 +69,13 @@ function NodeWrapper<T extends CustomNotebookNodeAttributes>(props: NodeWrapperP
         resizeable,
         expanded,
         nodeId,
-        pythonRunLoading,
-        duckSqlRunLoading,
-        duckSqlRunQueued,
-        hogqlSqlRunLoading,
-        hogqlSqlRunQueued,
-        pythonRunQueued,
         settingsPlacement: resolvedSettingsPlacement,
         sourceComment,
-        duckSqlReturnVariable,
-        hogqlSqlReturnVariable,
         customMenuItems,
         actions,
-        kernelInfo,
     } = useValues(nodeLogic)
-    const {
-        setRef,
-        setExpanded,
-        deleteNode,
-        toggleEditing,
-        toggleEditingTitle,
-        copyToClipboard,
-        runPythonNodeWithMode,
-        runDuckSqlNodeWithMode,
-        runHogqlSqlNodeWithMode,
-    } = useActions(nodeLogic)
+    const { setRef, setExpanded, deleteNode, toggleEditing, toggleEditingTitle, copyToClipboard } =
+        useActions(nodeLogic)
 
     const { ref: inViewRef, inView } = useInView({ triggerOnce: !unmountWhenOutOfView })
 
@@ -129,15 +108,12 @@ function NodeWrapper<T extends CustomNotebookNodeAttributes>(props: NodeWrapperP
             // css resize sets the style attr so we check that to detect changes. Resize obsserver doesn't trigger for style changes
             const heightAttr = contentRef.current?.style.height
             if (heightAttr && heightAttr !== initialHeightAttr) {
-                updateAttributes({
-                    height: contentRef.current?.clientHeight,
-                    ...(nodeType === NotebookNodeType.Python ? { autoHeight: false } : {}),
-                } as any)
+                updateAttributes({ height: contentRef.current?.clientHeight } as any)
             }
         }
 
         window.addEventListener('mouseup', onResizedEnd)
-    }, [nodeType, resizeable, updateAttributes])
+    }, [resizeable, updateAttributes])
 
     const parsedHref = typeof href === 'function' ? href(attributes) : href
 
@@ -168,75 +144,14 @@ function NodeWrapper<T extends CustomNotebookNodeAttributes>(props: NodeWrapperP
                 window.removeEventListener('pointermove', onPointerMove)
                 window.removeEventListener('pointerup', onPointerUp)
 
-                updateAttributes({
-                    height: element.clientHeight,
-                    ...(nodeType === NotebookNodeType.Python ? { autoHeight: false } : {}),
-                } as any)
+                updateAttributes({ height: element.clientHeight } as any)
             }
 
             window.addEventListener('pointermove', onPointerMove)
             window.addEventListener('pointerup', onPointerUp)
         },
-        [isEditable, isResizeable, nodeType, updateAttributes]
+        [isEditable, isResizeable, updateAttributes]
     )
-    const isPythonNode = nodeType === NotebookNodeType.Python
-    const isDuckSqlNode = nodeType === NotebookNodeType.DuckSQL
-    const isHogqlSqlNode = nodeType === NotebookNodeType.HogQLSQL
-    const runDisabledReason = !notebook ? 'Notebook not loaded' : undefined
-    const pythonAttributes = attributes as {
-        code?: string
-        pythonExecutionCodeHash?: number | null
-        pythonExecutionSandboxId?: string | null
-    }
-    const pythonExecutionCodeHash = pythonAttributes.pythonExecutionCodeHash ?? null
-    const pythonCodeHash = hashCodeForString(typeof pythonAttributes.code === 'string' ? pythonAttributes.code : '')
-    const pythonExecutionSandboxId = pythonAttributes.pythonExecutionSandboxId ?? null
-    const kernelSandboxId = kernelInfo?.sandbox_id ?? null
-    const kernelIsRunning = kernelInfo?.status === 'running'
-    const pythonHasExecution = pythonExecutionCodeHash !== null
-    const pythonSandboxMatches =
-        pythonExecutionSandboxId !== null && kernelSandboxId !== null && pythonExecutionSandboxId === kernelSandboxId
-    const pythonIsFresh =
-        pythonHasExecution && pythonExecutionCodeHash === pythonCodeHash && pythonSandboxMatches && kernelIsRunning
-    const pythonIsStale = pythonHasExecution && !pythonIsFresh
-    const duckSqlAttributes = attributes as {
-        code?: string
-        duckExecutionCodeHash?: number | null
-        duckExecutionSandboxId?: string | null
-        returnVariable?: string
-    }
-    const duckSqlExecutionCodeHash = duckSqlAttributes.duckExecutionCodeHash ?? null
-    const duckSqlCodeHash = hashCodeForString(
-        `${typeof duckSqlAttributes.code === 'string' ? duckSqlAttributes.code : ''}\n${duckSqlReturnVariable}`
-    )
-    const duckSqlExecutionSandboxId = duckSqlAttributes.duckExecutionSandboxId ?? null
-    const duckSqlHasExecution = duckSqlExecutionCodeHash !== null
-    const duckSqlSandboxMatches =
-        duckSqlExecutionSandboxId !== null && kernelSandboxId !== null && duckSqlExecutionSandboxId === kernelSandboxId
-    const duckSqlIsFresh =
-        duckSqlHasExecution && duckSqlExecutionCodeHash === duckSqlCodeHash && duckSqlSandboxMatches && kernelIsRunning
-    const duckSqlIsStale = duckSqlHasExecution && !duckSqlIsFresh
-    const hogqlSqlAttributes = attributes as {
-        code?: string
-        hogqlExecutionCodeHash?: number | null
-        hogqlExecutionSandboxId?: string | null
-        returnVariable?: string
-    }
-    const hogqlSqlExecutionCodeHash = hogqlSqlAttributes.hogqlExecutionCodeHash ?? null
-    const hogqlSqlCodeHash = hashCodeForString(`${hogqlSqlAttributes.code ?? ''}\n${hogqlSqlReturnVariable}`)
-    const hogqlSqlExecutionSandboxId = hogqlSqlAttributes.hogqlExecutionSandboxId ?? null
-    const hogqlSqlHasExecution = hogqlSqlExecutionCodeHash !== null
-    const hogqlSqlSandboxMatches =
-        hogqlSqlExecutionSandboxId !== null &&
-        kernelSandboxId !== null &&
-        hogqlSqlExecutionSandboxId === kernelSandboxId
-    const hogqlSqlIsFresh =
-        hogqlSqlHasExecution &&
-        hogqlSqlExecutionCodeHash === hogqlSqlCodeHash &&
-        hogqlSqlSandboxMatches &&
-        kernelIsRunning
-    const hogqlSqlIsStale = hogqlSqlHasExecution && !hogqlSqlIsFresh
-
     const defaultMenuItems: LemonMenuItems = [
         // Copy round-trips the node attrs through HTML for paste into another notebook — doesn't
         // make sense for an anonymous shared viewer who has no editor to paste into.
@@ -250,10 +165,7 @@ function NodeWrapper<T extends CustomNotebookNodeAttributes>(props: NodeWrapperP
             ? {
                   label: 'Reset height to default',
                   onClick: () => {
-                      updateAttributes({
-                          height: null,
-                          ...(nodeType === NotebookNodeType.Python ? { autoHeight: true } : {}),
-                      } as any)
+                      updateAttributes({ height: null } as any)
                   },
               }
             : null,
@@ -329,43 +241,12 @@ function NodeWrapper<T extends CustomNotebookNodeAttributes>(props: NodeWrapperP
                                 ) : (
                                     <>
                                         <div className="NotebookNode__meta">
-                                            <div className="flex items-center flex-1 overflow-hidden">
+                                            <div className="flex items-center gap-2 flex-1 overflow-hidden">
                                                 <NotebookNodeTitle />
+                                                {titleBadge}
                                             </div>
 
                                             <div className="flex deprecated-space-x-1">
-                                                {isPythonNode ? (
-                                                    <PythonRunMenu
-                                                        isFresh={pythonIsFresh}
-                                                        isStale={pythonIsStale}
-                                                        loading={pythonRunLoading}
-                                                        queued={pythonRunQueued}
-                                                        disabledReason={runDisabledReason}
-                                                        onRun={(mode) => void runPythonNodeWithMode({ mode })}
-                                                    />
-                                                ) : null}
-
-                                                {isDuckSqlNode ? (
-                                                    <DuckSqlRunMenu
-                                                        isFresh={duckSqlIsFresh}
-                                                        isStale={duckSqlIsStale}
-                                                        loading={duckSqlRunLoading}
-                                                        queued={duckSqlRunQueued}
-                                                        disabledReason={runDisabledReason}
-                                                        onRun={(mode) => void runDuckSqlNodeWithMode({ mode })}
-                                                    />
-                                                ) : null}
-                                                {isHogqlSqlNode ? (
-                                                    <HogqlSqlRunMenu
-                                                        isFresh={hogqlSqlIsFresh}
-                                                        isStale={hogqlSqlIsStale}
-                                                        loading={hogqlSqlRunLoading}
-                                                        queued={hogqlSqlRunQueued}
-                                                        disabledReason={runDisabledReason}
-                                                        onRun={(mode) => void runHogqlSqlNodeWithMode({ mode })}
-                                                    />
-                                                ) : null}
-
                                                 {isEditable && Settings ? (
                                                     <LemonButton
                                                         onClick={() => toggleEditing()}
@@ -429,10 +310,12 @@ function NodeWrapper<T extends CustomNotebookNodeAttributes>(props: NodeWrapperP
                                             onMouseDown={onResizeStart}
                                         >
                                             <ErrorBoundary>
-                                                <Component
-                                                    attributes={attributes}
-                                                    updateAttributes={updateAttributes}
-                                                />
+                                                <NotebookTitleBadgeContext.Provider value={setTitleBadge}>
+                                                    <Component
+                                                        attributes={attributes}
+                                                        updateAttributes={updateAttributes}
+                                                    />
+                                                </NotebookTitleBadgeContext.Provider>
                                                 {isEditable && isResizeable ? (
                                                     <div
                                                         className="NotebookNode__resize-handle"

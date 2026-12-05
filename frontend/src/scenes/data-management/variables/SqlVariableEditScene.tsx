@@ -3,7 +3,9 @@ import { Form } from 'kea-forms'
 
 import { IconCopy, IconInfo } from '@posthog/icons'
 import { LemonInput, LemonSelect, LemonSkeleton, LemonTable } from '@posthog/lemon-ui'
+import { Button } from '@posthog/quill'
 
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { LemonButton } from 'lib/lemon-ui/LemonButton'
 import { LemonField } from 'lib/lemon-ui/LemonField'
 import { Tooltip } from 'lib/lemon-ui/Tooltip'
@@ -14,15 +16,17 @@ import { urls } from 'scenes/urls'
 import { SceneContent } from '~/layout/scenes/components/SceneContent'
 import { SceneTitleSection } from '~/layout/scenes/components/SceneTitleSection'
 import { VariableSpecificFields } from '~/queries/nodes/DataVisualization/Components/Variables/VariableForm'
-import { Variable, VariableType } from '~/queries/nodes/DataVisualization/types'
+import { VariableType } from '~/queries/nodes/DataVisualization/types'
 
 import { VARIABLE_TYPE_OPTIONS, formatVariableReference, getCodeName } from './constants'
 import { VARIABLE_INSIGHT_COLUMNS } from './insightColumns'
+import { QuillSqlVariableEditForm } from './QuillSqlVariableEditForm'
 import {
     SqlVariableEditSceneLogicProps,
     sqlVariableEditSceneLogic,
     variableToFormValues,
 } from './sqlVariableEditSceneLogic'
+import { toFormVariable } from './toFormVariable'
 
 export const scene: SceneExport<SqlVariableEditSceneLogicProps> = {
     component: SqlVariableEditScene,
@@ -33,19 +37,10 @@ export const scene: SceneExport<SqlVariableEditSceneLogicProps> = {
 function VariableTypeFields(): JSX.Element {
     const { variableType, variableForm } = useValues(sqlVariableEditSceneLogic)
     const { setVariableFormValues } = useActions(sqlVariableEditSceneLogic)
-    const variable = {
-        id: '',
-        name: '',
-        code_name: '',
-        default_value: '',
-        ...variableForm,
-        type: variableType,
-        ...(variableType === 'List' && { values: 'values' in variableForm ? (variableForm.values ?? []) : [] }),
-    } as Variable
 
     return (
         <VariableSpecificFields
-            variable={variable}
+            variable={toFormVariable(variableForm, variableType)}
             updateVariable={(updatedVariable) => setVariableFormValues(updatedVariable)}
             onSave={() => {}}
         />
@@ -66,6 +61,32 @@ export function SqlVariableEditScene(): JSX.Element {
     } = useValues(sqlVariableEditSceneLogic)
     const { setVariableType, setVariableFormValues, submitVariableForm, resetVariableForm } =
         useActions(sqlVariableEditSceneLogic)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
+
+    const discardChanges = (): void => {
+        if (variable) {
+            resetVariableForm(variableToFormValues(variable))
+            setVariableType(variable.type)
+        }
+    }
+
+    const changeName = (newValue: string): void => {
+        const filteredValue = newValue.replace(/[^a-zA-Z0-9\s_]/g, '')
+        if (isNew) {
+            const shouldUpdateCodeName =
+                !variableForm.code_name || variableForm.code_name === getCodeName(variableForm.name ?? '')
+            setVariableFormValues({
+                name: filteredValue,
+                code_name: shouldUpdateCodeName ? getCodeName(filteredValue) : variableForm.code_name,
+            })
+        } else {
+            setVariableFormValues({ name: filteredValue })
+        }
+    }
+
+    const unchanged = !isNew && !hasChanges
+    const discardDisabledReason = unchanged ? 'No changes to discard' : undefined
+    const saveDisabledReason = unchanged ? 'No changes to save' : undefined
 
     const title = isNew ? 'New variable' : variableForm.name || 'Edit variable'
     const codeNameFallback = getCodeName(variableForm.name ?? '')
@@ -91,36 +112,55 @@ export function SqlVariableEditScene(): JSX.Element {
                         key: 'variables',
                     }}
                     actions={
-                        <>
-                            <LemonButton
-                                data-attr="discard-variable-changes"
-                                type="secondary"
-                                size="small"
-                                disabledReason={!isNew && !hasChanges ? 'No changes to discard' : undefined}
-                                onClick={() => {
-                                    if (variable) {
-                                        resetVariableForm(variableToFormValues(variable))
-                                        setVariableType(variable.type)
-                                    }
-                                }}
-                            >
-                                Discard changes
-                            </LemonButton>
-                            <LemonButton
-                                data-attr="save-variable"
-                                type="primary"
-                                size="small"
-                                onClick={submitVariableForm}
-                                loading={isVariableFormSubmitting}
-                                disabledReason={!isNew && !hasChanges ? 'No changes to save' : undefined}
-                            >
-                                Save
-                            </LemonButton>
-                        </>
+                        todayRailNav ? (
+                            <>
+                                <Button
+                                    data-attr="discard-variable-changes"
+                                    variant="outline"
+                                    disabledReason={discardDisabledReason}
+                                    onClick={discardChanges}
+                                >
+                                    Discard changes
+                                </Button>
+                                <Button
+                                    data-attr="save-variable"
+                                    variant="primary"
+                                    onClick={submitVariableForm}
+                                    loading={isVariableFormSubmitting}
+                                    disabledReason={saveDisabledReason}
+                                >
+                                    Save
+                                </Button>
+                            </>
+                        ) : (
+                            <>
+                                <LemonButton
+                                    data-attr="discard-variable-changes"
+                                    type="secondary"
+                                    size="small"
+                                    disabledReason={discardDisabledReason}
+                                    onClick={discardChanges}
+                                >
+                                    Discard changes
+                                </LemonButton>
+                                <LemonButton
+                                    data-attr="save-variable"
+                                    type="primary"
+                                    size="small"
+                                    onClick={submitVariableForm}
+                                    loading={isVariableFormSubmitting}
+                                    disabledReason={saveDisabledReason}
+                                >
+                                    Save
+                                </LemonButton>
+                            </>
+                        )
                     }
                 />
 
-                {variableLoading ? (
+                {todayRailNav ? (
+                    <QuillSqlVariableEditForm referenceCodeName={referenceCodeName} onNameChange={changeName} />
+                ) : variableLoading ? (
                     <div className="space-y-4">
                         <LemonSkeleton className="h-10 w-1/3" />
                         <LemonSkeleton className="h-6 w-1/2" />
@@ -131,26 +171,7 @@ export function SqlVariableEditScene(): JSX.Element {
                         <div className="space-y-4 max-w-xl">
                             <LemonField name="name" label={nameLabel}>
                                 {({ value }) => (
-                                    <LemonInput
-                                        placeholder="e.g., Start Date"
-                                        value={value}
-                                        onChange={(newValue) => {
-                                            const filteredValue = newValue.replace(/[^a-zA-Z0-9\s_]/g, '')
-                                            if (isNew) {
-                                                const shouldUpdateCodeName =
-                                                    !variableForm.code_name ||
-                                                    variableForm.code_name === getCodeName(variableForm.name ?? '')
-                                                setVariableFormValues({
-                                                    name: filteredValue,
-                                                    code_name: shouldUpdateCodeName
-                                                        ? getCodeName(filteredValue)
-                                                        : variableForm.code_name,
-                                                })
-                                            } else {
-                                                setVariableFormValues({ name: filteredValue })
-                                            }
-                                        }}
-                                    />
+                                    <LemonInput placeholder="e.g., Start Date" value={value} onChange={changeName} />
                                 )}
                             </LemonField>
 

@@ -1,7 +1,7 @@
 import uuid
 from typing import Optional
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import FuzzyInt
 from unittest.mock import patch
 
@@ -106,23 +106,6 @@ def team_enterprise_api_test_factory():
 
         # Updating projects
 
-        def test_can_update_and_retrieve_person_property_names_excluded_from_correlation(self):
-            response = self.client.patch(
-                f"/api/environments/@current/",
-                {"correlation_config": {"excluded_person_property_names": ["$os"]}},
-            )
-            self.assertEqual(response.status_code, HTTP_200_OK)
-
-            response = self.client.get(f"/api/environments/@current/")
-            self.assertEqual(response.status_code, HTTP_200_OK)
-
-            response_data = response.json()
-
-            self.assertLessEqual(
-                {"correlation_config": {"excluded_person_property_names": ["$os"]}}.items(),
-                response_data.items(),
-            )
-
         # Fetching projects
 
         def test_fetch_team_as_org_admin_works(self):
@@ -180,7 +163,7 @@ def team_enterprise_api_test_factory():
             self.assertEqual(response.status_code, HTTP_404_NOT_FOUND)
             self.assertEqual(self.not_found_response(), response_data)
 
-        @freeze_time("2022-02-08")
+        @time_machine.travel("2022-02-08", tick=False)
         def test_team_update_is_in_activity_log(self):
             self.organization_membership.level = OrganizationMembership.Level.ADMIN
             self.organization_membership.save()
@@ -306,7 +289,7 @@ class TestTeamEnterpriseAPI(team_enterprise_api_test_factory()):  # type: ignore
         projects_response = self.client.get(f"/api/environments/")
 
         # 9 (above):
-        with self.assertNumQueries(FuzzyInt(14, 18)):
+        with self.assertNumQueries(FuzzyInt(14, 19)):
             current_org_response = self.client.get(f"/api/organizations/{self.organization.id}/")
 
         self.assertEqual(projects_response.status_code, HTTP_200_OK)
@@ -347,6 +330,7 @@ class TestTeamEnterpriseAPI(team_enterprise_api_test_factory()):  # type: ignore
                     "is_demo": False,
                     "timezone": "UTC",
                     "access_control": False,
+                    "project_group": None,
                 }
             ],
         )

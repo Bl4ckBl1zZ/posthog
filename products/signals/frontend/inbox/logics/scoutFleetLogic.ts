@@ -12,55 +12,64 @@ import {
 } from 'kea'
 import { loaders } from 'kea-loaders'
 import { actionToUrl, router, urlToAction } from 'kea-router'
-import posthog from 'posthog-js'
 
 import { lemonToast } from '@posthog/lemon-ui'
 
-import { ApiError, shouldReportApiFailure } from 'lib/api-error'
+import { ApiError } from 'lib/api-error'
+import { FIRST_REPORT_SCOUT_NAME } from 'lib/constants'
 import { dayjs } from 'lib/dayjs'
 import { reconcileById } from 'lib/utils/objects'
-import { aiConsentLogic } from 'scenes/settings/organization/aiConsentLogic'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 import { userLogic } from 'scenes/userLogic'
+
+import { aiConsentLogic } from '~/layout/ai/aiConsentLogic'
 
 import {
     signalsScoutChatTasksCreate,
     signalsScoutConfigDestroy,
     signalsScoutConfigList,
     signalsScoutConfigRun,
+    signalsScoutConfigStop,
     signalsScoutConfigSync,
     signalsScoutConfigUpdate,
     signalsScoutMetadataGet,
     signalsScoutRunsFindingsSummary,
     signalsScoutRunsList,
     signalsScoutRunsRecentPerScout,
-    signalsScoutRunsTokenCosts,
 } from 'products/signals/frontend/generated/api'
 import type {
     FleetFindingsSummaryApi,
     PatchedSignalScoutConfigUpdateApi,
     ScoutMetadataApi,
     SignalScoutConfigApi,
+    SignalsScoutConfigSyncSurface,
+    SlackScoutChatApi,
 } from 'products/signals/frontend/generated/api.schemas'
-import { llmSkillsNameArchiveCreate } from 'products/skills/frontend/generated/api'
+import { llmSkillsNameArchiveCreate, llmSkillsNamePublishCommunityCreate } from 'products/skills/frontend/generated/api'
+import type { CommunitySkillScoutConfigApi } from 'products/skills/frontend/generated/api.schemas'
 
 import {
     captureScoutAction,
+    captureScoutChatStartFailed,
     captureScoutChatStarted,
     captureScoutConfigChanged,
+    captureScoutToolsSaveResult,
     ScoutChatType,
+    ScoutDeleteEntryPoint,
     ScoutFleetSyncOutcome,
     ScoutSurface,
 } from '../inboxAnalytics'
 import { SignalScoutRunSummary } from '../types'
 import { aiConsentDisabledReason } from '../utils/aiConsent'
 import { compareScoutsByName, SCOUT_GROUP_ORDER, scoutGroup, ScoutGroupKey, ScoutRosterRow } from '../utils/scoutGroups'
+import { selfDrivingSpendLogic } from './selfDrivingSpendLogic'
 
 export type ScoutEnabledFilter = 'all' | 'enabled' | 'disabled'
-/** Roster order: A to Z by name, or by lifecycle group so scouts that need a decision lead. */
-export type ScoutRosterSort = 'name' | 'status'
+export type ScoutRosterSort = 'name' | 'status' | 'created' | 'updated' | 'last_run'
 import type { BreakPointFunction } from 'kea'
+
+import type { UserType } from '~/types'
 
 import { configMatchesScoutOwner, listScoutOwnerOptions } from '../utils/scoutOwners'
 import type { ScoutOwnerOption } from '../utils/scoutOwners'
@@ -69,7 +78,10 @@ import {
     computeScoutRollups,
     FleetSummary,
     isSettledRun,
-    prettifyScoutSkillName,
+    normalizeRunStatus,
+    runResponseCoversFleet,
+    scoutDisplayName,
+    scoutNamesBySkill,
     SCOUT_ROSTER_WINDOW_HOURS,
     SCOUT_RUNS_PER_SCOUT,
     SCOUT_RUNS_WINDOW_HOURS,
@@ -83,12 +95,87 @@ import type { ScoutTagOption } from '../utils/scoutTags'
 export type SignalScoutConfig = SignalScoutConfigApi
 type SignalScoutConfigUpdate = PatchedSignalScoutConfigUpdateApi
 
+const SCOUT_RECENCY_TIMESTAMPS: Record<
+    'created' | 'updated' | 'last_run',
+    (config: SignalScoutConfig) => string | null
+> = {
+    created: (config) => config.created_at,
+    updated: (config) => config.updated_at,
+    last_run: (config) => config.last_run_at,
+}
+
+// `setTimeout` fires at once when the delay is longer than this. A reset further out sets no timer,
+// so the chats stay disabled until the page reloads.
+const MAX_TIMEOUT_MS = 2 ** 31 - 1
+
+export interface ScoutChatRefusal {
+    reason: string
+    retryAt: number | null
+}
+
+/**
+ * Why the server refused a scout chat, and when it may start again. Covers the daily cap and the
+ * team's PostHog Desktop usage and billing limits, which refuse every scout chat until they lift.
+ */
+function scoutChatRefusalFromError(error: unknown): ScoutChatRefusal | null {
+    if (!(error instanceof ApiError) || error.status !== 429) {
+        return null
+    }
+    if (error.code === 'throttled') {
+        const seconds = Number(error.headers?.get('Retry-After'))
+        if (!Number.isSafeInteger(seconds) || seconds <= 0) {
+            return null
+        }
+        const retryAt = Date.now() + seconds * 1000
+        return {
+            reason: `You've reached today's limit for scout chats. Try again after ${formatRetryAt(retryAt)}.`,
+            retryAt,
+        }
+    }
+    if (
+        error.code === 'usage_limit_exceeded' ||
+        error.code === 'posthog_code_billing_limit_exceeded' ||
+        error.data?.type === 'billing_limit'
+    ) {
+        const message = error.data?.error || error.detail || "You've reached your PostHog Desktop usage limit."
+        const resetAt = error.data?.reset_at ? dayjs(error.data.reset_at) : null
+        const retryAt = resetAt?.isValid() && resetAt.isAfter(dayjs()) ? resetAt.valueOf() : null
+        return { reason: retryAt ? `${message} Try again after ${formatRetryAt(retryAt)}.` : message, retryAt }
+    }
+    return null
+}
+
+function formatRetryAt(retryAt: number): string {
+    return dayjs(retryAt).format(dayjs(retryAt).isSame(dayjs(), 'day') ? 'h:mm A' : 'MMM D [at] h:mm A')
+}
+
+function compareByRecency(firstTimestamp: string | null, secondTimestamp: string | null): number {
+    if (!firstTimestamp || !secondTimestamp) {
+        return firstTimestamp === secondTimestamp ? 0 : firstTimestamp ? -1 : 1
+    }
+    return dayjs(secondTimestamp).valueOf() - dayjs(firstTimestamp).valueOf()
+}
+
 function isRecentlySystemPaused(config: SignalScoutConfig, evaluatedAt: Date): boolean {
     return Boolean(
         config.status === 'paused_by_system' &&
         config.status_changed_at &&
         dayjs(config.status_changed_at).isAfter(dayjs(evaluatedAt).subtract(SCOUT_ROSTER_WINDOW_HOURS, 'hours'))
     )
+}
+
+/** A setting's value as the config-change event carries it, with free text the team wrote reduced to its shape. */
+function scoutConfigSettingForCapture(setting: string, value: unknown): unknown {
+    // A pre-check query can name values from the team's own data, so only whether it is set is sent.
+    if (setting === 'precheck_query') {
+        return Boolean(value)
+    }
+    // Message routes hold the conditions the team wrote and who they message, so only how many is sent.
+    if (setting === 'output_destinations' && value && typeof value === 'object' && 'messages' in value) {
+        const { messages, ...rest } = value as { messages?: unknown[] }
+        return { ...rest, message_route_count: messages?.length ?? 0 }
+    }
+    return value
 }
 
 /**
@@ -102,16 +189,56 @@ function captureScoutConfigUpdates(
     success: boolean
 ): void {
     for (const [setting, newValue] of Object.entries(updates)) {
+        const oldValue = config ? (config as unknown as Record<string, unknown>)[setting] : null
         captureScoutConfigChanged({
             skillName: config?.skill_name ?? '',
             scoutOrigin: config?.scout_origin ?? null,
             setting,
-            oldValue: config ? (config as unknown as Record<string, unknown>)[setting] : null,
-            newValue,
+            oldValue: scoutConfigSettingForCapture(setting, oldValue),
+            newValue: scoutConfigSettingForCapture(setting, newValue),
+            success,
+        })
+    }
+    if ('allowed_mcp_tools' in updates || 'tool_preset' in updates) {
+        captureScoutToolsSaveResult({
+            skillName: config?.skill_name ?? '',
+            allTools: !updates.tool_preset && updates.allowed_mcp_tools === null,
+            toolPreset: updates.tool_preset ?? null,
+            toolCount: updates.allowed_mcp_tools?.length ?? null,
             success,
         })
     }
 }
+
+/**
+ * Folds a later update into a queued one. A tool selection and `write_scopes` must never travel in
+ * one request, because the API rejects that pair, so the later of the two replaces the earlier.
+ */
+export function mergeQueuedScoutConfigUpdates(
+    queued: SignalScoutConfigUpdate | undefined,
+    next: SignalScoutConfigUpdate
+): SignalScoutConfigUpdate {
+    const merged = { ...queued, ...next }
+    if ('write_scopes' in next) {
+        delete merged.allowed_mcp_tools
+        delete merged.tool_preset
+    }
+    if ('allowed_mcp_tools' in next || 'tool_preset' in next) {
+        delete merged.write_scopes
+        if (!('tool_preset' in next)) {
+            delete merged.tool_preset
+        }
+        if (!('allowed_mcp_tools' in next)) {
+            delete merged.allowed_mcp_tools
+        }
+    }
+    return merged
+}
+
+// A stop interrupts the agent and tears the sandbox down before the run turns terminal, so the page
+// polls that one scout's runs until it does. Past the bound, the 60s fleet poll takes over.
+const STOP_POLL_INTERVAL_MS = 5_000
+const STOP_POLL_TIMEOUT_MS = 5 * 60_000
 
 // Fleet runs are refetched on a slow cadence so "running now" / recent emissions
 // stay live without hammering the capped runs endpoint (desktop: 60s).
@@ -123,9 +250,15 @@ const RUNS_REFETCH_INTERVAL_MS = 60_000
 // `loadScoutRuns` gets each scout's last N runs from one ranked query.
 const RUNS_PAGE_LIMIT = 100
 const MAX_RUNS_PAGES = 15
-// The cost endpoint takes run ids in batches (`SCOUT_RUNS_BATCH_LIMIT` server-side), and a fleet
-// holds more runs than one batch, so the roster's runs are sent a batch at a time.
-const RUN_COST_BATCH_LIMIT = 200
+// Orders the fleet runs read and the single-scout runs read, which both write `scoutRuns`.
+function nextRunsRequestSeq(cache: Record<string, any>): number {
+    cache.runsRequestSeq = (cache.runsRequestSeq ?? 0) + 1
+    return cache.runsRequestSeq
+}
+
+function byNewestCreated(a: SignalScoutRunSummary, b: SignalScoutRunSummary): number {
+    return (b.created_at ?? '').localeCompare(a.created_at ?? '')
+}
 
 // Roster filter state also lives in the URL so a filtered view survives a refresh and is shareable.
 // The search param is written on this debounce, so typing does not rewrite the URL per keystroke.
@@ -209,19 +342,41 @@ function sameTags(a: string[], b: string[]): boolean {
     return a.length === b.length && a.every((tag, index) => tag === b[index])
 }
 
-// Keep the cost map reference-stable when a poll re-derives the same numbers, the way
-// `reconcileById` does for the polled lists. A settled run's total is cached for an hour, so an
-// unchanged poll is the normal case, and every roster card subscribes to this map.
-function reuseCostsIfUnchanged(previous: Map<string, number>, next: Map<string, number>): Map<string, number> {
-    if (previous.size !== next.size) {
-        return next
+/** What the publisher fills in. The scout's own settings are read from its config, not typed. */
+export interface PublishScoutOptions {
+    expected_skill_id: string
+    expected_version: number
+    expected_category: string
+    display_name?: string
+    tags?: string[]
+    author_handle?: string
+}
+
+/**
+ * The settings a published scout travels with, so it lands in another project on the same cadence
+ * rather than as instructions somebody has to reschedule by hand. Deliberately not the whole config:
+ * `network_access`, `model` and `mcp_gateway_server_ids` reach into this project's data and
+ * services, and the catalog refuses them.
+ */
+function shareableScoutConfig(config: SignalScoutConfig): CommunitySkillScoutConfigApi {
+    return {
+        ...(config.run_cron_schedule
+            ? { run_cron_schedule: config.run_cron_schedule }
+            : { run_interval_minutes: config.run_interval_minutes }),
+        emit: config.emit,
+        ...(config.tags?.length ? { tags: config.tags } : {}),
     }
-    for (const [runId, cost] of next) {
-        if (previous.get(runId) !== cost) {
-            return next
-        }
-    }
-    return previous
+}
+
+// Generated by kea-typegen. Update if you're an agent, ignore if you're human.
+/** What the person typed to open an authoring chat on, and the template it started from. */
+export interface ScoutChatRequest {
+    userPrompt: string
+    templateId: string | null
+    /** The Slack source and channels picked in the Slack channel scout form, for a chat that drafts a Slack scout. */
+    slackChannels?: SlackScoutChatApi
+    /** Where the chat was started. Defaults to the fleet list. */
+    surface?: ScoutSurface
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
@@ -253,10 +408,14 @@ export interface scoutFleetLogicValues {
         pausingSoon: number
         recentlyPaused: number
     }
+    publishingScoutIds: string[]
     rollups: Map<string, ScoutRollup>
     rosterEvaluatedAt: number
     rosterGroupCounts: Record<ScoutGroupKey, number>
     rosterScouts: ScoutRosterRow[]
+    rosterScoutsBeforeSearch: ScoutRosterRow[]
+    runNoteDrafts: Record<string, string>
+    runNotePopoverConfigId: string | null
     runningChatType: ScoutChatType | null
     runsWindow: {
         complete: boolean
@@ -265,25 +424,29 @@ export interface scoutFleetLogicValues {
     runsWindowLoadedOnce: boolean
     runsWindowLoading: boolean
     scoutBannerMessage: string | null
+    scoutChatDisabledReason: string | null
+    scoutChatRefusal: ScoutChatRefusal | null
     scoutConfigs: SignalScoutConfig[] | null
     scoutConfigsLoading: boolean
     scoutEnabledFilter: ScoutEnabledFilter
     scoutFleetSyncOutcome: ScoutFleetSyncOutcome
     scoutFleetSyncRequested: boolean
+    scoutFleetSyncSurface: SignalsScoutConfigSyncSurface
     scoutFleetSynced: boolean
     scoutMetadata: ScoutMetadataApi | null
     scoutMetadataLoading: boolean
+    scoutNamesBySkill: Record<string, string>
     scoutOwnerOptions: ScoutOwnerOption[]
     scoutRosterSort: ScoutRosterSort
-    scoutRunCosts: Map<string, number>
-    scoutRunCostsLoading: boolean
     scoutRuns: SignalScoutRunSummary[]
+    scoutRunsCoverFleet: boolean
     scoutRunsLoadedOnce: boolean
     scoutRunsLoading: boolean
     scoutSearch: string
     scoutTagOptions: ScoutTagOption[]
     selectedScoutOwner: string | null
     selectedScoutTags: string[]
+    stoppingScoutRuns: Record<string, string | null>
     updatingScoutIds: string[]
 }
 
@@ -291,9 +454,11 @@ export interface scoutFleetLogicValues {
 export interface scoutFleetLogicActions {
     deleteScout: (
         configId: string,
-        surface?: ScoutSurface
+        surface?: ScoutSurface,
+        entryPoint?: ScoutDeleteEntryPoint | null
     ) => {
         configId: string
+        entryPoint: ScoutDeleteEntryPoint | null
         surface: ScoutSurface
     }
     deleteScoutFinished: (configId: string) => {
@@ -376,21 +541,6 @@ export interface scoutFleetLogicActions {
         scoutMetadata: ScoutMetadataApi | null
         payload?: any
     }
-    loadScoutRunCosts: (_: void) => void
-    loadScoutRunCostsFailure: (
-        error: string,
-        errorObject?: any
-    ) => {
-        error: string
-        errorObject?: any
-    }
-    loadScoutRunCostsSuccess: (
-        scoutRunCosts: Map<string, number>,
-        payload?: void
-    ) => {
-        scoutRunCosts: Map<string, number>
-        payload?: void
-    }
     loadScoutRuns: (_: void) => void
     loadScoutRunsFailure: (
         error: string,
@@ -399,6 +549,21 @@ export interface scoutFleetLogicActions {
         error: string
         errorObject?: any
     }
+    loadScoutRunsForSkill: (skillName: string) => string
+    loadScoutRunsForSkillFailure: (
+        error: string,
+        errorObject?: any
+    ) => {
+        error: string
+        errorObject?: any
+    }
+    loadScoutRunsForSkillSuccess: (
+        scoutRuns: SignalScoutRunSummary[],
+        payload?: string
+    ) => {
+        scoutRuns: SignalScoutRunSummary[]
+        payload?: string
+    }
     loadScoutRunsSuccess: (
         scoutRuns: SignalScoutRunSummary[],
         payload?: void
@@ -406,8 +571,8 @@ export interface scoutFleetLogicActions {
         scoutRuns: SignalScoutRunSummary[]
         payload?: void
     }
-    materializeScoutFleet: () => {
-        value: true
+    materializeScoutFleet: (surface?: SignalsScoutConfigSyncSurface) => {
+        surface: SignalsScoutConfigSyncSurface
     }
     patchScoutConfigLocally: (
         configId: string,
@@ -416,17 +581,51 @@ export interface scoutFleetLogicActions {
         configId: string
         updates: Partial<SignalScoutConfigApi> | PatchedSignalScoutConfigUpdateApi
     }
+    publishScoutToCommunity: (
+        configId: string,
+        options: PublishScoutOptions
+    ) => {
+        configId: string
+        options: PublishScoutOptions
+    }
+    publishScoutToCommunityFinished: (configId: string) => {
+        configId: string
+    }
     removeScoutConfigLocally: (configId: string) => {
         configId: string
     }
-    runScoutNow: (configId: string) => {
+    runScoutNow: (
+        configId: string,
+        note?: string
+    ) => {
         configId: string
+        note: string | undefined
     }
     runScoutNowFinished: (configId: string) => {
         configId: string
     }
+    runScoutNowSucceeded: (
+        configId: string,
+        hasNote: boolean
+    ) => {
+        configId: string
+        hasNote: boolean
+    }
     setRosterEvaluatedAt: (evaluatedAt: number) => {
         evaluatedAt: number
+    }
+    setRunNoteDraft: (
+        configId: string,
+        note: string
+    ) => {
+        configId: string
+        note: string
+    }
+    setRunNotePopoverConfigId: (configId: string | null) => {
+        configId: string | null
+    }
+    setScoutChatRefusal: (refusal: ScoutChatRefusal | null) => {
+        refusal: ScoutChatRefusal | null
     }
     setScoutEnabledFilter: (filter: ScoutEnabledFilter) => {
         filter: ScoutEnabledFilter
@@ -446,15 +645,20 @@ export interface scoutFleetLogicActions {
     setScoutTagFilter: (tags: string[]) => {
         tags: string[]
     }
+    settleStoppedRuns: () => {
+        value: true
+    }
     startRunsPolling: () => {
         value: true
     }
     startScoutChatTask: (
         chatType: ScoutChatType,
         taskLabel: string,
-        suggestionId?: string
+        suggestionId?: string,
+        request?: ScoutChatRequest
     ) => {
         chatType: ScoutChatType
+        request: ScoutChatRequest | undefined
         suggestionId: string | undefined
         taskLabel: string
     }
@@ -466,6 +670,19 @@ export interface scoutFleetLogicActions {
     }
     stopRunsPolling: () => {
         value: true
+    }
+    stopScoutRun: (configId: string) => {
+        configId: string
+    }
+    stopScoutRunAccepted: (
+        configId: string,
+        runId: string
+    ) => {
+        configId: string
+        runId: string
+    }
+    stopScoutRunFinished: (configId: string) => {
+        configId: string
     }
     syncScoutFleet: (_: void) => void
     syncScoutFleetFailure: (
@@ -512,8 +729,14 @@ export interface scoutFleetLogicMeta {
             dataProcessingAccepted: boolean,
             dataProcessingApprovalDisabledReason: string | null
         ) => string | null
+        scoutChatDisabledReason: (
+            aiConsentDisabledReason: string | null,
+            scoutChatRefusal: ScoutChatRefusal | null
+        ) => string | null
+        scoutNamesBySkill: (scoutConfigs: SignalScoutConfigApi[] | null) => Record<string, string>
         rollups: (scoutRuns: SignalScoutRunSummary[]) => Map<string, ScoutRollup>
-        isStaff: (user: null | import('~/types').UserType) => boolean
+        scoutRunsCoverFleet: (scoutConfigs: SignalScoutConfigApi[] | null) => boolean
+        isStaff: (user: UserType | null) => boolean
         fleetSummary: (
             scoutConfigs: SignalScoutConfigApi[] | null,
             rollups: Map<string, ScoutRollup>
@@ -525,16 +748,16 @@ export interface scoutFleetLogicMeta {
         activeScoutTags: (selectedScoutTags: string[], scoutTagOptions: ScoutTagOption[]) => string[]
         scoutOwnerOptions: (scoutConfigs: SignalScoutConfigApi[] | null) => ScoutOwnerOption[]
         activeScoutOwner: (selectedScoutOwner: string | null, scoutOwnerOptions: ScoutOwnerOption[]) => string | null
-        rosterScouts: (
+        rosterScoutsBeforeSearch: (
             scoutConfigs: SignalScoutConfigApi[] | null,
             rollups: Map<string, ScoutRollup>,
             rosterEvaluatedAt: number,
             activeScoutTags: string[],
             activeScoutOwner: string | null,
-            scoutSearch: string,
             scoutEnabledFilter: ScoutEnabledFilter,
             scoutRosterSort: ScoutRosterSort
         ) => ScoutRosterRow[]
+        rosterScouts: (rosterScoutsBeforeSearch: ScoutRosterRow[], scoutSearch: string) => ScoutRosterRow[]
         rosterGroupCounts: (
             scoutConfigs: SignalScoutConfigApi[] | null,
             rollups: Map<string, ScoutRollup>,
@@ -584,7 +807,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
     actions({
         // Fired when the roster opens. The listener decides whether a sync is still owed, so the
         // caller never has to know whether one already ran.
-        materializeScoutFleet: true,
+        materializeScoutFleet: (surface: SignalsScoutConfigSyncSurface = 'roster') => ({ surface }),
         updateScoutConfig: (configId: string, updates: SignalScoutConfigUpdate) => ({ configId, updates }),
         updateScoutConfigFinished: (configId: string) => ({ configId }),
         // A full server config doubles as a local patch when reconciling optimistic edits.
@@ -592,7 +815,11 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
             configId,
             updates,
         }),
-        deleteScout: (configId: string, surface: ScoutSurface = 'fleet_list') => ({ configId, surface }),
+        deleteScout: (
+            configId: string,
+            surface: ScoutSurface = 'fleet_list',
+            entryPoint: ScoutDeleteEntryPoint | null = null
+        ) => ({ configId, surface, entryPoint }),
         deleteScoutFinished: (configId: string) => ({ configId }),
         removeScoutConfigLocally: (configId: string) => ({ configId }),
         setScoutTagFilter: (tags: string[]) => ({ tags }),
@@ -609,23 +836,40 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
             tags,
             owner,
         }),
-        runScoutNow: (configId: string) => ({ configId }),
+        runScoutNow: (configId: string, note?: string) => ({ configId, note }),
         runScoutNowFinished: (configId: string) => ({ configId }),
+        runScoutNowSucceeded: (configId: string, hasNote: boolean) => ({ configId, hasNote }),
+        // Both runs reads land here, so a stop settles on whichever poll sees the run finish.
+        settleStoppedRuns: true,
+        stopScoutRun: (configId: string) => ({ configId }),
+        stopScoutRunAccepted: (configId: string, runId: string) => ({ configId, runId }),
+        stopScoutRunFinished: (configId: string) => ({ configId }),
+        setRunNoteDraft: (configId: string, note: string) => ({ configId, note }),
+        setRunNotePopoverConfigId: (configId: string | null) => ({ configId }),
+        publishScoutToCommunity: (configId: string, options: PublishScoutOptions) => ({ configId, options }),
+        publishScoutToCommunityFinished: (configId: string) => ({ configId }),
         // Started/stopped by the fleet-list component so the always-mounted setup widget
         // (which only reads configs) doesn't trigger the paginated runs-window polling.
         startRunsPolling: true,
         stopRunsPolling: true,
-        startScoutChatTask: (chatType: ScoutChatType, taskLabel: string, suggestionId?: string) => ({
+        startScoutChatTask: (
+            chatType: ScoutChatType,
+            taskLabel: string,
+            suggestionId?: string,
+            request?: ScoutChatRequest
+        ) => ({
             chatType,
             taskLabel,
             suggestionId,
+            request,
         }),
         startScoutChatTaskSuccess: true,
         startScoutChatTaskFailure: true,
+        setScoutChatRefusal: (refusal: ScoutChatRefusal | null) => ({ refusal }),
         setScoutFleetSyncOutcome: (outcome: ScoutFleetSyncOutcome) => ({ outcome }),
     }),
 
-    loaders(({ actions, values }) => ({
+    loaders(({ actions, values, cache }) => ({
         scoutConfigs: [
             null as SignalScoutConfig[] | null,
             {
@@ -643,7 +887,11 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                         // The 60s poll refetches all configs every cycle. Reconcile against the previous
                         // list so an unchanged fleet keeps the same references — otherwise the whole
                         // roster re-renders on every poll even when nothing changed.
-                        return reconcileById(values.scoutConfigs ?? [], configs, (config) => config.id)
+                        return reconcileById(
+                            values.scoutConfigs ?? [],
+                            configs.filter((config) => values.isStaff || config.skill_name !== FIRST_REPORT_SCOUT_NAME),
+                            (config) => config.id
+                        )
                     } catch (error) {
                         // A stale project id left in the URL by a project switch, or a member without
                         // access, are expected — degrade to the same null the no-team guard returns
@@ -667,11 +915,17 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                         return values.scoutConfigs
                     }
                     try {
-                        const configs = await signalsScoutConfigSync(String(teamId), { surface: 'roster' })
+                        const configs = await signalsScoutConfigSync(String(teamId), {
+                            surface: values.scoutFleetSyncSurface,
+                        })
                         // Same unmount race as `loadScoutConfigs`: break before reading `values`.
                         breakpoint()
                         actions.setScoutFleetSyncOutcome('synced')
-                        return reconcileById(values.scoutConfigs ?? [], configs, (config) => config.id)
+                        return reconcileById(
+                            values.scoutConfigs ?? [],
+                            configs.filter((config) => values.isStaff || config.skill_name !== FIRST_REPORT_SCOUT_NAME),
+                            (config) => config.id
+                        )
                     } catch (error) {
                         // Materializing is a write, so a member without write access gets a 403 —
                         // as does a stale project id (404). Keep whatever the list read returned
@@ -737,72 +991,67 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                     if (!teamId) {
                         return values.scoutRuns
                     }
+                    const requestSeq = nextRunsRequestSeq(cache)
                     const runs = await signalsScoutRunsRecentPerScout(String(teamId), {
                         per_scout_limit: SCOUT_RUNS_PER_SCOUT,
                     })
                     breakpoint()
+                    const fleetSkills = new Set(runs.map((run) => run.skill_name))
+                    cache.lastFleetRuns = { seq: requestSeq, skills: fleetSkills }
+                    // A scout page's own read wins over this response when it started later, or when
+                    // this response could not probe that scout at all. Otherwise a slow fleet read
+                    // would put back older runs, or drop a history the fleet read never saw.
+                    const scopedRunsSeq: Record<string, number> = cache.scopedRunsSeq ?? {}
+                    const keptSkills = new Set(
+                        Object.entries(scopedRunsSeq)
+                            .filter(
+                                ([skillName, scopedSeq]) =>
+                                    scopedSeq > requestSeq ||
+                                    (!values.scoutRunsCoverFleet && !fleetSkills.has(skillName))
+                            )
+                            .map(([skillName]) => skillName)
+                    )
+                    const nextRuns =
+                        keptSkills.size === 0
+                            ? runs
+                            : [
+                                  ...runs.filter((run) => !keptSkills.has(run.skill_name)),
+                                  ...values.scoutRuns.filter((run) => keptSkills.has(run.skill_name)),
+                              ].sort(byNewestCreated)
                     // Reuse prior references for unchanged runs so the 60s poll doesn't churn every
                     // run's identity and needlessly re-render the memoized run/emission rows. Live
                     // (running/queued) runs are never reused: their rows show a wall-clock duration
                     // that must keep advancing with each poll.
-                    return reconcileById(values.scoutRuns, runs, (run) => run.run_id, isSettledRun)
+                    return reconcileById(
+                        values.scoutRuns,
+                        nextRuns.filter((run) => values.isStaff || run.skill_name !== FIRST_REPORT_SCOUT_NAME),
+                        (run) => run.run_id,
+                        isSettledRun
+                    )
                 },
-            },
-        ],
-        // Per-run model spend, staff only. The roster's own runs are the batch: one request per
-        // `RUN_COST_BATCH_LIMIT` ids, and the endpoint caches a settled run's total, so a poll over
-        // an unchanged fleet costs cache reads rather than a query per run. Runs with nothing
-        // attributed are dropped rather than stored as 0 — the tooltip then says nothing about
-        // cost, instead of claiming the run was free.
-        scoutRunCosts: [
-            new Map<string, number>(),
-            {
-                loadScoutRunCosts: async (_: void, breakpoint) => {
+                // One scout's runs, merged over that scout's slice of the window. A scout page loads
+                // this first, so it does not wait on the probes of every other scout in the fleet.
+                loadScoutRunsForSkill: async (skillName: string, breakpoint) => {
                     const teamId = teamLogic.values.currentTeamId
-                    if (!teamId || !values.isStaff || values.scoutRuns.length === 0) {
-                        return values.scoutRunCosts
+                    if (!teamId) {
+                        return values.scoutRuns
                     }
-                    const runIds = values.scoutRuns.map((run) => run.run_id)
-                    const costs = new Map<string, number>()
-                    try {
-                        for (let start = 0; start < runIds.length; start += RUN_COST_BATCH_LIMIT) {
-                            const response = await signalsScoutRunsTokenCosts(String(teamId), {
-                                run_ids: runIds.slice(start, start + RUN_COST_BATCH_LIMIT),
-                            })
-                            breakpoint()
-                            // This deployment has no internal project to price runs against, so the
-                            // remaining batches would answer the same way and each one costs the
-                            // backend a run-row read and a traceback. Every cost stays unknown.
-                            if (!response.available) {
-                                break
-                            }
-                            for (const cost of response.costs) {
-                                if (cost.token_cost_usd !== null) {
-                                    costs.set(cost.run_id, cost.token_cost_usd)
-                                }
-                            }
-                        }
-                    } catch (error) {
-                        // Cost is a staff-only annotation on a tooltip, so a blip degrades to no
-                        // number rather than reporting a failure the reader can do nothing about.
-                        if (error instanceof ApiError) {
-                            // Recovering here skips the gate `initKea` applies to loader failures, so
-                            // reapply it: a refused or unreachable read is expected, but a backend
-                            // fault must still reach error tracking instead of reading as success.
-                            if (shouldReportApiFailure(error)) {
-                                posthog.captureException(error)
-                            }
-                            // A full fleet spans several batches, so keep the ones that answered and
-                            // leave the rest on their last known number. Dropping the whole load
-                            // would blank every tooltip over one failed batch.
-                            return reuseCostsIfUnchanged(
-                                values.scoutRunCosts,
-                                new Map([...values.scoutRunCosts, ...costs])
-                            )
-                        }
-                        throw error
+                    const requestSeq = nextRunsRequestSeq(cache)
+                    cache.scopedRunsSeq = { ...cache.scopedRunsSeq, [skillName]: requestSeq }
+                    const runs = await signalsScoutRunsRecentPerScout(String(teamId), {
+                        per_scout_limit: SCOUT_RUNS_PER_SCOUT,
+                        skill_name: skillName,
+                    })
+                    breakpoint()
+                    // A fleet read that started later already put newer runs for this scout in place.
+                    const lastFleetRuns: { seq: number; skills: Set<string> } | undefined = cache.lastFleetRuns
+                    if (lastFleetRuns && lastFleetRuns.seq > requestSeq && lastFleetRuns.skills.has(skillName)) {
+                        return values.scoutRuns
                     }
-                    return reuseCostsIfUnchanged(values.scoutRunCosts, costs)
+                    const merged = [...values.scoutRuns.filter((run) => run.skill_name !== skillName), ...runs].sort(
+                        byNewestCreated
+                    )
+                    return reconcileById(values.scoutRuns, merged, (run) => run.run_id, isSettledRun)
                 },
             },
         ],
@@ -835,7 +1084,10 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                         for (const run of pageRuns) {
                             // `date_to` is exclusive, so a boundary row can reappear on the next
                             // page — dedupe by run_id to be safe.
-                            if (!seen.has(run.run_id)) {
+                            if (
+                                !seen.has(run.run_id) &&
+                                (values.isStaff || run.skill_name !== FIRST_REPORT_SCOUT_NAME)
+                            ) {
                                 seen.add(run.run_id)
                                 runs.push(run)
                             }
@@ -880,8 +1132,17 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 startScoutChatTaskFailure: () => null,
             },
         ],
+        scoutChatRefusal: [
+            null as ScoutChatRefusal | null,
+            {
+                setScoutChatRefusal: (_, { refusal }) => refusal,
+            },
+        ],
+        // The enabled, tag, owner, and sort choices persist like the report list's filters, so a new
+        // visit opens the roster as the user left it. Search does not persist, the same as the report list.
         selectedScoutTags: [
             [] as string[],
+            { persist: true },
             {
                 setScoutTagFilter: (_, { tags }) => tags,
                 hydrateRosterFilters: (_, { tags }) => tags,
@@ -896,6 +1157,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
         ],
         scoutEnabledFilter: [
             'all' as ScoutEnabledFilter,
+            { persist: true },
             {
                 setScoutEnabledFilter: (_, { filter }) => filter,
                 hydrateRosterFilters: (_, { filter }) => filter,
@@ -903,6 +1165,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
         ],
         selectedScoutOwner: [
             null as string | null,
+            { persist: true },
             {
                 setScoutOwnerFilter: (_, { owner }) => owner,
                 hydrateRosterFilters: (_, { owner }) => owner,
@@ -910,6 +1173,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
         ],
         scoutRosterSort: [
             'name' as ScoutRosterSort,
+            { persist: true },
             {
                 setScoutRosterSort: (_, { sort }) => sort,
             },
@@ -939,6 +1203,10 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
             {
                 materializeScoutFleet: () => true,
             },
+        ],
+        scoutFleetSyncSurface: [
+            'roster' as SignalsScoutConfigSyncSurface,
+            { materializeScoutFleet: (_, { surface }) => surface },
         ],
         // Flips true once the fleet materialization settles, either way. It does double duty: the
         // listener reads it so one roster session syncs at most once, and the roster reads it to
@@ -987,6 +1255,47 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 runScoutNowFinished: (state, { configId }) => state.filter((id) => id !== configId),
             },
         ],
+        // Config id to the run being stopped. Null while the stop request is in flight.
+        stoppingScoutRuns: [
+            {} as Record<string, string | null>,
+            {
+                stopScoutRun: (state, { configId }) => ({ ...state, [configId]: state[configId] ?? null }),
+                stopScoutRunAccepted: (state, { configId, runId }) => ({ ...state, [configId]: runId }),
+                stopScoutRunFinished: (state, { configId }) => {
+                    const { [configId]: _, ...rest } = state
+                    return rest
+                },
+            },
+        ],
+        // A failed run keeps its note, so the person can retry without typing it again.
+        runNoteDrafts: [
+            {} as Record<string, string>,
+            {
+                setRunNoteDraft: (state, { configId, note }) => ({ ...state, [configId]: note }),
+                runScoutNowSucceeded: (state, { configId, hasNote }) => {
+                    if (!hasNote) {
+                        return state
+                    }
+                    const { [configId]: _, ...rest } = state
+                    return rest
+                },
+            },
+        ],
+        runNotePopoverConfigId: [
+            null as string | null,
+            {
+                setRunNotePopoverConfigId: (_, { configId }) => configId,
+                runScoutNowSucceeded: (state, { hasNote }) => (hasNote ? null : state),
+            },
+        ],
+        publishingScoutIds: [
+            [] as string[],
+            {
+                publishScoutToCommunity: (state, { configId }) =>
+                    state.includes(configId) ? state : [...state, configId],
+                publishScoutToCommunityFinished: (state, { configId }) => state.filter((id) => id !== configId),
+            },
+        ],
         // Flips true the first time the runs window loads *successfully* and stays true across the
         // 60s polls. Consumers (e.g. the scout detail Signals section) use it to tell "not loaded
         // yet" from "loaded, genuinely empty" without flickering a skeleton on polls. Deliberately
@@ -1024,9 +1333,28 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
             (dataProcessingAccepted: boolean, dataProcessingApprovalDisabledReason: string | null): string | null =>
                 aiConsentDisabledReason(dataProcessingAccepted, dataProcessingApprovalDisabledReason),
         ],
+        // Every scout chat entry point shares the daily cap and the team's usage limits, so one
+        // refusal disables them all.
+        scoutChatDisabledReason: [
+            (s) => [s.aiConsentDisabledReason, s.scoutChatRefusal],
+            (aiConsentDisabledReason: string | null, scoutChatRefusal: ScoutChatRefusal | null): string | null =>
+                aiConsentDisabledReason ?? scoutChatRefusal?.reason ?? null,
+        ],
+        // For surfaces that hold only a skill name, such as a report's scout or a signal's source.
+        scoutNamesBySkill: [
+            (s) => [s.scoutConfigs],
+            (scoutConfigs: SignalScoutConfig[] | null): Record<string, string> => scoutNamesBySkill(scoutConfigs),
+        ],
         rollups: [
             (s) => [s.scoutRuns],
             (scoutRuns: SignalScoutRunSummary[]): Map<string, ScoutRollup> => computeScoutRollups(scoutRuns),
+        ],
+        // Whether `scoutRuns` speaks for the whole fleet. The endpoint probes a bounded number of
+        // scouts, so past that bound an empty rollup means "not read", not "never ran" - and a
+        // surface that cannot tell the two apart reports lost history as a scout that never worked.
+        scoutRunsCoverFleet: [
+            (s) => [s.scoutConfigs],
+            (scoutConfigs: SignalScoutConfig[] | null): boolean => runResponseCoversFleet(scoutConfigs?.length ?? 0),
         ],
         isStaff: [
             () => [userLogic.selectors.user],
@@ -1079,19 +1407,20 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 scoutOwnerOptions.some((option) => option.uuid === selectedScoutOwner) ? selectedScoutOwner : null,
         ],
         /**
-         * The roster as one alphabetical list, each row tagged with its lifecycle group and narrowed
-         * by the roster's own chrome (search and the tag, owner, and on/off filters).
+         * The roster as one sorted list, each row tagged with its lifecycle group and narrowed by
+         * every piece of the roster's chrome except search: the tag, owner, and on/off filters.
          * `rosterEvaluatedAt` advances only when time changes a lifecycle group, so settled polls keep
          * this selector's output stable.
+         * Search sits in `rosterScouts` on top of this, so a keystroke only re-runs a name match:
+         * the sort does not run again, and every row that still matches keeps its object identity.
          */
-        rosterScouts: [
+        rosterScoutsBeforeSearch: [
             (s) => [
                 s.scoutConfigs,
                 s.rollups,
                 s.rosterEvaluatedAt,
                 s.activeScoutTags,
                 s.activeScoutOwner,
-                s.scoutSearch,
                 s.scoutEnabledFilter,
                 s.scoutRosterSort,
             ],
@@ -1101,11 +1430,9 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 rosterEvaluatedAt: number,
                 activeScoutTags: string[],
                 activeScoutOwner: string | null,
-                scoutSearch: string,
                 scoutEnabledFilter: ScoutEnabledFilter,
                 scoutRosterSort: ScoutRosterSort
             ): ScoutRosterRow[] => {
-                const query = scoutSearch.trim().toLowerCase()
                 const now = new Date(rosterEvaluatedAt)
                 const rows = [...(scoutConfigs ?? [])]
                     .filter((config) => configMatchesScoutTags(config, activeScoutTags))
@@ -1114,20 +1441,34 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                         (config) =>
                             scoutEnabledFilter === 'all' || config.enabled === (scoutEnabledFilter === 'enabled')
                     )
-                    .filter(
-                        (config) =>
-                            !query ||
-                            prettifyScoutSkillName(config.skill_name).toLowerCase().includes(query) ||
-                            config.skill_name.toLowerCase().includes(query) ||
-                            (config.description ?? '').toLowerCase().includes(query)
-                    )
                     .sort(compareScoutsByName)
                     .map((config) => ({ config, group: scoutGroup(config, rollups.get(config.skill_name), now) }))
+                // Both re-sorts are stable: rows are already A to Z, so equal keys keep their name order.
                 if (scoutRosterSort === 'status') {
-                    // Stable: rows are already A to Z, so scouts in one group keep their name order.
                     rows.sort((a, b) => SCOUT_GROUP_ORDER.indexOf(a.group) - SCOUT_GROUP_ORDER.indexOf(b.group))
+                } else if (scoutRosterSort !== 'name') {
+                    const timestampOf = SCOUT_RECENCY_TIMESTAMPS[scoutRosterSort]
+                    rows.sort((a, b) => compareByRecency(timestampOf(a.config), timestampOf(b.config)))
                 }
                 return rows
+            },
+        ],
+        /**
+         * The roster the list renders: the filtered rows narrowed by the search box.
+         * Search matches the name on the card and nothing else. A scout whose `skill_name` or
+         * description holds the query, while its card reads something different, is not a match. A
+         * returned card whose name misses the query reads as a broken search.
+         */
+        rosterScouts: [
+            (s) => [s.rosterScoutsBeforeSearch, s.scoutSearch],
+            (rosterScoutsBeforeSearch: ScoutRosterRow[], scoutSearch: string): ScoutRosterRow[] => {
+                const query = scoutSearch.trim().toLowerCase()
+                if (!query) {
+                    return rosterScoutsBeforeSearch
+                }
+                return rosterScoutsBeforeSearch.filter((row) =>
+                    scoutDisplayName(row.config).toLowerCase().includes(query)
+                )
             },
         ],
         /**
@@ -1226,11 +1567,14 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
     })),
 
     listeners(({ actions, values, cache, sharedListeners }) => ({
+        loadScoutRunsForSkillSuccess: () => {
+            actions.settleStoppedRuns()
+        },
         loadScoutRunsSuccess: () => {
-            // Costs follow the runs rather than a poll of their own, so a run and its cost are
-            // never a cycle apart.
-            if (values.isStaff) {
-                actions.loadScoutRunCosts()
+            actions.settleStoppedRuns()
+            const spendLogic = selfDrivingSpendLogic({ teamId: teamLogic.values.currentTeamId ?? 0 })
+            if (spendLogic.isMounted()) {
+                spendLogic.actions.loadOverview()
             }
             const evaluatedAt = new Date(values.rosterEvaluatedAt)
             const now = new Date()
@@ -1263,6 +1607,13 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 surface: 'fleet_list',
                 // `filter_match_count`: rows still shown after every filter.
                 extra: { filter, filter_match_count: values.rosterScouts.length },
+            })
+        },
+        setScoutRosterSort: ({ sort }) => {
+            captureScoutAction({
+                actionType: 'sort_roster',
+                surface: 'fleet_list',
+                extra: { sort, filter_match_count: values.rosterScouts.length },
             })
         },
         // The owner's identity stays out of the payload: which teammate was picked answers no product
@@ -1309,29 +1660,139 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 extra: { search_length: query.length, filter_match_count: values.rosterScouts.length },
             })
         },
-        runScoutNow: async ({ configId }) => {
+        runScoutNow: async ({ configId, note }) => {
             const teamId = teamLogic.values.currentTeamId
             if (!teamId) {
                 actions.runScoutNowFinished(configId)
                 return
             }
             const config = values.scoutConfigs?.find((candidate) => candidate.id === configId)
+            const trimmedNote = note?.trim()
             try {
-                await signalsScoutConfigRun(String(teamId), configId)
+                await signalsScoutConfigRun(String(teamId), configId, trimmedNote ? { note: trimmedNote } : undefined)
                 captureScoutAction({
                     actionType: 'run_now',
                     surface: 'scout_detail',
                     skillName: config?.skill_name ?? null,
+                    extra: { has_note: !!trimmedNote },
                 })
+                actions.runScoutNowSucceeded(configId, !!trimmedNote)
                 lemonToast.success('Run started. It shows up in this scout’s runs when it finishes.')
                 // The run row appears on the next poll; pull once now so the page reacts immediately.
-                actions.loadScoutRuns()
+                if (config) {
+                    actions.loadScoutRunsForSkill(config.skill_name)
+                } else {
+                    actions.loadScoutRuns()
+                }
             } catch (error: any) {
                 // The endpoint refuses deliberately in several ordinary cases — already running,
                 // over the daily budget — so the backend's own message is the useful one.
                 lemonToast.error(error?.detail || error?.message || 'Could not start a run')
+                // A scout that reached its spend limit since the page loaded is refused with a 429, so
+                // reload the configs for the page to show the limit and disable Run now.
+                if (error?.status === 429) {
+                    actions.loadScoutConfigs()
+                }
             } finally {
                 actions.runScoutNowFinished(configId)
+            }
+        },
+        stopScoutRun: async ({ configId }) => {
+            const teamId = teamLogic.values.currentTeamId
+            const config = values.scoutConfigs?.find((candidate) => candidate.id === configId)
+            if (!teamId || !config) {
+                actions.stopScoutRunFinished(configId)
+                return
+            }
+            const captureStop = (outcome: string): void =>
+                captureScoutAction({
+                    actionType: 'stop_run',
+                    surface: 'scout_detail',
+                    skillName: config.skill_name,
+                    extra: { outcome },
+                })
+            try {
+                const run = await signalsScoutConfigStop(String(teamId), configId)
+                const status = normalizeRunStatus(run.status)
+                if (status === 'running' || status === 'queued') {
+                    captureStop('stopping')
+                    actions.stopScoutRunAccepted(configId, run.run_id)
+                    cache.disposables.add(() => {
+                        const startedAt = Date.now()
+                        const interval = setInterval(() => {
+                            if (Date.now() - startedAt > STOP_POLL_TIMEOUT_MS) {
+                                actions.stopScoutRunFinished(configId)
+                                lemonToast.info('The run is still stopping. Check its status again in a few minutes.')
+                                return
+                            }
+                            actions.loadScoutRunsForSkill(config.skill_name)
+                        }, STOP_POLL_INTERVAL_MS)
+                        return () => clearInterval(interval)
+                    }, `stopPoll:${configId}`)
+                } else {
+                    // A run that had not started yet is cancelled before the response returns.
+                    const stopped = run.status === 'cancelled'
+                    captureStop(stopped ? 'stopped' : 'already_finished')
+                    actions.stopScoutRunFinished(configId)
+                    if (stopped) {
+                        lemonToast.success('Run stopped. You can start a new run now.')
+                    } else {
+                        lemonToast.info('This run already finished.')
+                    }
+                }
+                actions.loadScoutRunsForSkill(config.skill_name)
+            } catch (error: any) {
+                actions.stopScoutRunFinished(configId)
+                if (error?.status === 404) {
+                    // The run finished between the last poll and the click.
+                    captureStop('already_finished')
+                    lemonToast.info('This run already finished.')
+                    actions.loadScoutRunsForSkill(config.skill_name)
+                    return
+                }
+                captureStop('error')
+                lemonToast.error(error?.detail || error?.message || 'Could not stop the run. Try again.')
+            }
+        },
+        stopScoutRunFinished: ({ configId }) => {
+            cache.disposables.dispose(`stopPoll:${configId}`)
+        },
+        settleStoppedRuns: () => {
+            for (const [configId, runId] of Object.entries(values.stoppingScoutRuns)) {
+                const run = runId ? values.scoutRuns.find((candidate) => candidate.run_id === runId) : undefined
+                if (run && isSettledRun(run)) {
+                    actions.stopScoutRunFinished(configId)
+                    lemonToast.success('Run stopped. You can start a new run now.')
+                }
+            }
+        },
+        // Publishing goes through the skills endpoint because that owns the community repo. It reads
+        // the scout's cadence, emit posture and tags off its config, so the published scout carries
+        // the settings the person publishing it can already see here.
+        publishScoutToCommunity: async ({ configId, options }) => {
+            const teamId = teamLogic.values.currentProjectId
+            const config = values.scoutConfigs?.find((candidate) => candidate.id === configId)
+            if (!teamId || !config) {
+                actions.publishScoutToCommunityFinished(configId)
+                return
+            }
+            try {
+                const result = await llmSkillsNamePublishCommunityCreate(String(teamId), config.skill_name, {
+                    ...options,
+                    tags: options.tags ?? config.tags,
+                    scout_config: shareableScoutConfig(config),
+                })
+                lemonToast.success('Opened a community pull request. A maintainer will review it.', {
+                    button: { label: 'View PR', action: () => window.open(result.pr_url, '_blank', 'noopener') },
+                })
+            } catch (error: any) {
+                lemonToast.error(
+                    error?.status === 503
+                        ? 'Publishing to the community is not available on this instance yet.'
+                        : error?.detail || error?.message || 'Could not publish this scout'
+                )
+            } finally {
+                actions.publishScoutToCommunityFinished(configId)
             }
         },
         updateScoutConfig: async ({ configId, updates }) => {
@@ -1340,7 +1801,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
 
             if (inFlight.has(configId)) {
                 actions.patchScoutConfigLocally(configId, updates)
-                pendingUpdates.set(configId, { ...pendingUpdates.get(configId), ...updates })
+                pendingUpdates.set(configId, mergeQueuedScoutConfigUpdates(pendingUpdates.get(configId), updates))
                 return
             }
 
@@ -1398,7 +1859,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 }
             }
         },
-        deleteScout: async ({ configId, surface }) => {
+        deleteScout: async ({ configId, surface, entryPoint }) => {
             // The reducer above already flags this id, but that value is reactive (for the button)
             // and can't tell a fresh submit from a duplicate. The cache Set is the non-reactive guard:
             // a second submit while the first is in flight bails before issuing another request.
@@ -1412,7 +1873,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 if (!config) {
                     return
                 }
-                const displayName = prettifyScoutSkillName(config.skill_name)
+                const displayName = scoutDisplayName(config)
                 // Scout skills are seeded under the canonical (parent/root) team, and the coordinator's
                 // `register_missing_configs` only scans skill rows there — so archive against the canonical
                 // project id, not the raw child-environment team id. Archiving the child team would 404 (the
@@ -1454,7 +1915,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                         actionType: 'delete_scout',
                         surface,
                         skillName: config.skill_name,
-                        extra: { scout_origin: config.scout_origin, success: true },
+                        extra: { scout_origin: config.scout_origin, success: true, entry_point: entryPoint },
                     })
                     lemonToast.success(`Deleted ${displayName}`)
                     // The scout's own page (and any finding deep link under it) has nothing left to show
@@ -1469,7 +1930,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                         actionType: 'delete_scout',
                         surface,
                         skillName: config.skill_name,
-                        extra: { scout_origin: config.scout_origin, success: false },
+                        extra: { scout_origin: config.scout_origin, success: false, entry_point: entryPoint },
                     })
                     lemonToast.error(error?.detail || error?.message || 'Failed to delete scout')
                     // A partial failure (skill archived but config delete failed) could desync the list
@@ -1481,13 +1942,13 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 actions.deleteScoutFinished(configId)
             }
         },
-        startScoutChatTask: async ({ chatType, taskLabel, suggestionId }) => {
+        startScoutChatTask: async ({ chatType, taskLabel, suggestionId, request }) => {
             // Task-kickoff, mirroring inboxTaskKickoffLogic: start a cloud task from a fixed
             // template, then navigate to it. Not a live chat.
             // The CTAs carry this as a `disabledReason`; this backstops the paths that don't go
             // through a button press, since the endpoint enforces no consent of its own.
-            if (values.aiConsentDisabledReason) {
-                lemonToast.error(values.aiConsentDisabledReason)
+            if (values.scoutChatDisabledReason) {
+                lemonToast.error(values.scoutChatDisabledReason)
                 actions.startScoutChatTaskFailure()
                 return
             }
@@ -1498,7 +1959,13 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 return
             }
             cache.chatTaskStarting = true
-            captureScoutChatStarted({ chatType, surface: 'fleet_list' })
+            const surface = request?.surface ?? 'fleet_list'
+            captureScoutChatStarted({
+                chatType,
+                surface,
+                hasUserPrompt: !!request?.userPrompt,
+                templateId: request?.templateId ?? null,
+            })
             const teamId = teamLogic.values.currentTeamId
             if (!teamId) {
                 cache.chatTaskStarting = false
@@ -1512,11 +1979,33 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 const task = await signalsScoutChatTasksCreate(String(teamId), {
                     chat_type: chatType,
                     suggestion_id: suggestionId,
+                    user_prompt: request?.userPrompt || undefined,
+                    slack_channels: request?.slackChannels,
                 })
                 actions.startScoutChatTaskSuccess()
                 router.actions.push(urls.taskDetail(task.task_id))
             } catch (error: any) {
-                lemonToast.error(error?.detail || error?.message || `Failed to start ${taskLabel}`)
+                const refusal = scoutChatRefusalFromError(error)
+                captureScoutChatStartFailed({
+                    chatType,
+                    surface,
+                    status: error?.status ?? null,
+                    code: error?.code ?? null,
+                    limited: refusal !== null,
+                })
+                if (refusal) {
+                    lemonToast.error(refusal.reason)
+                    actions.setScoutChatRefusal(refusal)
+                    const { retryAt } = refusal
+                    if (retryAt !== null && retryAt - Date.now() <= MAX_TIMEOUT_MS) {
+                        cache.disposables.add(() => {
+                            const timeout = setTimeout(() => actions.setScoutChatRefusal(null), retryAt - Date.now())
+                            return () => clearTimeout(timeout)
+                        }, 'scoutChatRetry')
+                    }
+                } else {
+                    lemonToast.error(error?.detail || error?.message || `Failed to start ${taskLabel}`)
+                }
                 actions.startScoutChatTaskFailure()
             } finally {
                 cache.chatTaskStarting = false
@@ -1586,7 +2075,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
             _: unknown,
             searchParams: Record<string, any>,
             __: unknown,
-            { method }: { method: 'PUSH' | 'REPLACE' | 'POP' }
+            { method, initial }: { method: 'PUSH' | 'REPLACE' | 'POP'; initial?: boolean }
         ): void => {
             const hasRosterParams =
                 'scoutSearch' in searchParams ||
@@ -1597,7 +2086,9 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 // Back or Forward onto a bare roster URL asks for the default, unfiltered view: reset
                 // the filters and leave the URL bare so a second Back can still reach the entries
                 // beneath it. Reflecting the persisted filters back here would undo the navigation.
-                if (method === 'POP') {
+                // kea-router also reports the location at mount as a POP, flagged `initial`. That is a
+                // fresh visit, not a Back, so it keeps the persisted filters.
+                if (method === 'POP' && !initial) {
                     if (
                         values.scoutSearch !== '' ||
                         values.scoutEnabledFilter !== 'all' ||
@@ -1613,7 +2104,7 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
                 // replaces the bare URL to restore its own params while a Back is still being
                 // handled, and writing the roster filters there would leave the URL filtered after
                 // that Back resets the controls.
-                if (method !== 'PUSH') {
+                if (method !== 'PUSH' && !initial) {
                     return
                 }
                 const desired = rosterFilterSearchParams({}, rosterFilterUrlState(values))
@@ -1628,9 +2119,11 @@ export const scoutFleetLogic = kea<scoutFleetLogicType>([
             }
             // A shared link is authoritative: apply what it carries and reset the rest to defaults.
             // Guarded so plain navigation onto the roster does not re-dispatch an unchanged state.
+            // The URL holds the trimmed search, so compare trimmed text. Otherwise the debounced
+            // write of "checkout " hydrates the box back to "checkout" while the user still types.
             const parsed = parseRosterFilterSearchParams(searchParams)
             if (
-                parsed.scoutSearch === values.scoutSearch &&
+                parsed.scoutSearch.trim() === values.scoutSearch.trim() &&
                 parsed.scoutEnabledFilter === values.scoutEnabledFilter &&
                 sameTags(parsed.selectedScoutTags, values.selectedScoutTags) &&
                 parsed.selectedScoutOwner === values.selectedScoutOwner

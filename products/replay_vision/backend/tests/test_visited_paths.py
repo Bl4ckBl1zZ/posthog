@@ -1,20 +1,20 @@
 import datetime as dt
 
 import pytest
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import ClickhouseTestMixin
 
 from posthog.schema import RecordingsQuery
 
 from posthog.clickhouse.client import sync_execute
-from posthog.session_recordings.queries.test.session_replay_sql import produce_replay_summary
-from posthog.session_recordings.sql.session_replay_event_sql import TRUNCATE_SESSION_REPLAY_EVENTS_TABLE_SQL
 
 from products.replay_vision.backend.queries.scanner_volume_estimate import (
     PREVIEW_ESTIMATE_BUDGET,
     estimate_scanner_session_volume,
 )
 from products.replay_vision.backend.queries.visited_paths import fetch_visited_paths
+from products.session_replay.backend.facade.clickhouse import TRUNCATE_SESSION_REPLAY_EVENTS_TABLE_SQL
+from products.session_replay.backend.facade.testing import produce_replay_summary
 
 _NOW = dt.datetime(2026, 5, 1, 12, 0, 0, tzinfo=dt.UTC)
 
@@ -44,8 +44,12 @@ def _produce(
     )
 
 
-@freeze_time(_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
 class TestVisitedPaths(ClickhouseTestMixin):
+    @pytest.fixture(autouse=True)
+    def _frozen_clock(self):
+        with time_machine.travel(_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"), tick=False):
+            yield
+
     def setup_method(self, _method) -> None:
         sync_execute(TRUNCATE_SESSION_REPLAY_EVENTS_TABLE_SQL())
 
@@ -167,7 +171,6 @@ class TestVisitedPaths(ClickhouseTestMixin):
         assert [r.pathname for r in results] == ["/billing"]
 
 
-@freeze_time(_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"))
 class TestVisitedPageFilterSemantics(ClickhouseTestMixin):
     """One `visited_page` property holding several values ORs them; several properties AND.
 
@@ -176,6 +179,11 @@ class TestVisitedPageFilterSemantics(ClickhouseTestMixin):
     because that compilation lives upstream of this product: if it ever changed, every filter would
     quietly match almost nothing and no test of our own output would show it.
     """
+
+    @pytest.fixture(autouse=True)
+    def _frozen_clock(self):
+        with time_machine.travel(_NOW.strftime("%Y-%m-%dT%H:%M:%SZ"), tick=False):
+            yield
 
     def setup_method(self, _method) -> None:
         sync_execute(TRUNCATE_SESSION_REPLAY_EVENTS_TABLE_SQL())

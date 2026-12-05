@@ -1,23 +1,29 @@
+from datetime import UTC, datetime
 from typing import Any
 
+import time_machine
 from posthog.test.base import APIBaseTest
 from unittest.mock import patch
 
 from parameterized import parameterized
 from rest_framework import status
 
+from posthog.models import PersonalAPIKey
 from posthog.models.activity_logging.activity_log import ActivityLog
+from posthog.models.utils import generate_random_token_personal, hash_key_value
 
 from products.cdp.backend.api.hog_function import HogFunctionViewSet
+from products.cdp.backend.models.hog_function_template import HogFunctionTemplate
 from products.cdp.backend.models.hog_functions.hog_function import HogFunction
 from products.cdp.backend.models.hog_functions.hog_function_revision import HogFunctionRevision
+from products.cdp.backend.templates.helpers import mock_transpile
 
 RELOAD_PATH = "products.cdp.backend.models.hog_functions.hog_function.reload_hog_functions_on_workers"
 
 LIVE_HOG = "fetch(inputs.url);"
 EDITED_HOG = "fetch(inputs.url, {'method': 'PUT'});"
 
-BASE_FUNCTION = {
+BASE_FUNCTION: dict[str, Any] = {
     "name": "Webhook",
     "type": "destination",
     "hog": LIVE_HOG,
@@ -130,13 +136,23 @@ class TestHogFunctionDrafts(DraftTestCase):
     def test_agent_metadata_in_a_config_edit_still_applies_live(self):
         function_id = self._create()
 
-        self._stage(function_id, {"name": "Renamed", "enabled": False, "filters": {"source": "events"}})
+        self._stage(
+            function_id,
+            {
+                "name": "Renamed",
+                "enabled": False,
+                "filters": {"source": "events"},
+                "inputs": {"url": {"value": "https://example.com/live"}, "token": {"value": "rotated-token"}},
+            },
+        )
 
         function = HogFunction.objects.get(id=function_id)
         assert function.name == "Renamed"
         assert function.enabled is False
         assert function.draft is not None
         assert function.draft["filters"]["source"] == "events"
+        assert function.encrypted_inputs["token"]["value"] == "live-token"
+        assert function.draft_encrypted_inputs["token"]["value"] == "rotated-token"
 
     def test_metadata_in_a_draft_edit_does_not_revert_a_concurrent_live_edit(self):
         function_id = self._create()
@@ -324,6 +340,157 @@ class TestHogFunctionDrafts(DraftTestCase):
         assert stored_draft is not None
         assert "token" not in stored_draft["inputs"]
 
+    @parameterized.expand([("inputs",), ("mappings",)])
+    def test_input_values_are_masked_in_activity_logs(self, field: str) -> None:
+        function_id = self._create(enabled=False)
+        payload = (
+            {"inputs": {"url": {"value": "https://example.com/private-input"}, "token": {"secret": True}}}
+            if field == "inputs"
+            else {
+                "mappings": [
+                    {
+                        "inputs_schema": [{"key": "message", "type": "string"}],
+                        "inputs": {"message": {"value": "example-private-input"}},
+                    }
+                ]
+            }
+        )
+
+        self._live_edit(function_id, payload)
+
+        logs = ActivityLog.objects.filter(
+            team_id=self.team.id, scope="HogFunction", item_id=function_id, activity="updated"
+        )
+        changes = [
+            change
+            for log in logs
+            for change in (log.detail["changes"] if log.detail else [])
+            if change["field"] == field
+        ]
+        assert changes
+        if field == "inputs":
+            assert all(change["after"]["url"] == "changed" for change in changes)
+            assert all(set(change["after"].values()) <= {"masked", "changed"} for change in changes)
+        else:
+            assert all(change["after"] == "masked" for change in changes)
+        assert all("private-input" not in str(log.detail) for log in logs)
+
+    @patch("products.cdp.backend.site_functions.transpile", side_effect=mock_transpile)
+    def test_site_function_transpiled_output_is_not_written_to_activity_logs(self, _mock_transpile) -> None:
+        function_id = self._create(
+            type="site_destination",
+            hog="export function onEvent() {}",
+            inputs_schema=[{"key": "url", "type": "string", "label": "Webhook URL", "required": True}],
+            inputs={"url": {"value": "https://example.com/private-input"}},
+        )
+
+        self._live_edit(function_id, {"hog": "export function onEvent() { return 1; }"})
+
+        logs = ActivityLog.objects.filter(
+            team_id=self.team.id, scope="HogFunction", item_id=function_id, activity="updated"
+        )
+        changed_fields = {change["field"] for log in logs for change in (log.detail["changes"] if log.detail else [])}
+        assert "hog" in changed_fields
+        assert "transpiled" not in changed_fields
+        assert all("private-input" not in str(log.detail) for log in logs)
+
+    @parameterized.expand(
+        [
+            ("live_secret_last", False, [False, True]),
+            ("live_secret_first", False, [True, False]),
+            ("draft_secret_last", True, [False, True]),
+            ("draft_secret_first", True, [True, False]),
+            ("enabled_raw_api_secret_last", True, [False, True], False),
+            ("enabled_raw_api_secret_first", True, [True, False], False),
+        ]
+    )
+    def test_duplicate_input_keys_are_rejected(
+        self, _name: str, enabled: bool, secret_flags: list[bool], from_agent: bool = True
+    ) -> None:
+        function_id = self._create(enabled=enabled)
+        function = HogFunction.objects.get(id=function_id)
+        saved_inputs = function.inputs
+        saved_secrets = function.encrypted_inputs
+        revision_count = self._revisions(function_id).count()
+        logs = ActivityLog.objects.filter(team_id=self.team.id, scope="HogFunction", item_id=function_id)
+        log_count = logs.count()
+
+        payload = {
+            "inputs_schema": [
+                BASE_FUNCTION["inputs_schema"][0],
+                *[{"key": "token", "type": "string", "secret": secret} for secret in secret_flags],
+            ]
+        }
+        response = (
+            self._agent_patch(function_id, payload)
+            if from_agent
+            else self.client.patch(self._url(function_id), payload)
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["attr"] == "inputs_schema"
+        function.refresh_from_db()
+        assert function.inputs == saved_inputs
+        assert function.encrypted_inputs == saved_secrets
+        assert function.draft is None
+        assert self._revisions(function_id).count() == revision_count
+        assert logs.count() == log_count
+        assert all("live-token" not in str(log.detail) for log in logs)
+        response = self.client.get(self._url(function_id))
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["inputs"]["token"] == {"secret": True}
+        assert "live-token" not in response.content.decode()
+
+    @parameterized.expand(
+        [
+            ("live_mask", False, {"secret": True}),
+            ("draft_mask", True, {"secret": True}),
+            ("draft_display_mask", True, {"secret": True, "value": "********"}),
+            ("draft_empty", True, {}),
+            ("draft_new_value", True, {"value": "example-mapping-token"}),
+            ("draft_schema_only", True, None),
+        ]
+    )
+    def test_mapping_secret_inputs_are_rejected(self, _name: str, enabled: bool, input_value: dict | None) -> None:
+        function_id = self._create(enabled=enabled)
+        if enabled:
+            self._stage(
+                function_id,
+                {
+                    "inputs": {
+                        "url": {"value": "https://example.com/live"},
+                        "token": {"value": "example-staged-token"},
+                    }
+                },
+            )
+        function = HogFunction.objects.get(id=function_id)
+        saved_draft = function.draft
+        saved_secrets = function.encrypted_inputs
+        saved_draft_secrets = function.draft_encrypted_inputs
+        revision_count = self._revisions(function_id).count()
+        mapping: dict[str, Any] = {
+            "inputs_schema": [{"key": "token", "type": "string", "secret": True}],
+        }
+        if input_value is not None:
+            mapping["inputs"] = {"token": input_value}
+
+        response = self._agent_patch(function_id, {"mappings": [mapping]})
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["attr"] == "mappings__0__inputs_schema"
+        function.refresh_from_db()
+        assert function.mappings is None
+        assert function.draft == saved_draft
+        assert function.encrypted_inputs == saved_secrets
+        assert function.draft_encrypted_inputs == saved_draft_secrets
+        assert self._revisions(function_id).count() == revision_count
+        response = self.client.get(self._url(function_id))
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["inputs"]["token"] == {"secret": True}
+        for secret in ("live-token", "example-staged-token", "example-mapping-token"):
+            assert secret not in response.content.decode()
+            assert not self._revisions(function_id).filter(content__icontains=secret).exists()
+
     def test_enabling_with_a_draft_open_is_refused_for_coercible_booleans(self):
         function_id = self._create()
         self._stage(function_id, {"hog": EDITED_HOG})
@@ -407,17 +574,67 @@ class TestHogFunctionDrafts(DraftTestCase):
 
         assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
 
+    def test_invocations_without_a_configuration_test_the_saved_function(self):
+        function_id = self._create()
+        self._stage(function_id, {"hog": EDITED_HOG})
+
+        response, mock_invoke = self._test_invoke(function_id, {"globals": {"event": {"event": "signed_up"}}})
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        configuration = mock_invoke.call_args.kwargs["payload"]["configuration"]
+        assert configuration["hog"] == LIVE_HOG
+        assert configuration["inputs"]["token"]["value"] == "live-token"
+
+    @parameterized.expand(
+        [
+            ("mock_by_default", {}, status.HTTP_400_BAD_REQUEST),
+            ("mocked", {"mock_async_functions": True}, status.HTTP_400_BAD_REQUEST),
+            ("real", {"mock_async_functions": False}, status.HTTP_200_OK),
+            ("real_as_string", {"mock_async_functions": "false"}, status.HTTP_200_OK),
+        ]
+    )
+    def test_invocations_without_a_configuration_of_an_unmocked_destination(
+        self, _name: str, mock_flag: dict, expected: int
+    ):
+        HogFunctionTemplate.objects.create(
+            template_id="native-example",
+            sha="1.0.0",
+            name="Example",
+            code="return event",
+            code_language="hog",
+            inputs_schema=[],
+            type="destination",
+            status="stable",
+        )
+        function_id = self._create()
+        HogFunction.objects.filter(id=function_id).update(template_id="native-example")
+
+        response, _ = self._test_invoke(function_id, {"globals": {"event": {"event": "signed_up"}}, **mock_flag})
+
+        assert response.status_code == expected, response.json()
+        if expected == status.HTTP_400_BAD_REQUEST:
+            assert response.json()["attr"] == "mock_async_functions"
+
+    def test_invalid_invocation_configuration_names_the_field(self):
+        function_id = self._create()
+
+        response, _ = self._test_invoke(function_id, {"configuration": {"inputs": {"url": {}}}})
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["type"] == "validation_error"
+        assert response.json()["attr"] == "configuration__inputs__url"
+
     @parameterized.expand(
         [
             # Only the destination type is held to the create-disabled-then-enable path: the alert
             # recipe legitimately creates internal_destination functions enabled in one call, and the
             # web builder is a human clicking through a confirm UI.
-            ("agent_destination", True, "destination", status.HTTP_400_BAD_REQUEST),
-            ("agent_internal_destination", True, "internal_destination", status.HTTP_201_CREATED),
-            ("web_destination", False, "destination", status.HTTP_201_CREATED),
+            ("agent_destination", True, "destination", False),
+            ("agent_internal_destination", True, "internal_destination", True),
+            ("web_destination", False, "destination", True),
         ]
     )
-    def test_create_as_enabled(self, _name: str, from_agent: bool, function_type: str, expected: int):
+    def test_create_as_enabled(self, _name: str, from_agent: bool, function_type: str, expected_enabled: bool):
         payload: dict[str, Any] = {**BASE_FUNCTION, "type": function_type}
         if function_type == "internal_destination":
             # Internal destinations have to name the event they subscribe to.
@@ -426,20 +643,63 @@ class TestHogFunctionDrafts(DraftTestCase):
 
         response = self.client.post(self._url(), data=payload, headers=headers)
 
-        assert response.status_code == expected, response.json()
+        assert response.status_code == status.HTTP_201_CREATED, response.json()
+        assert response.json()["enabled"] is expected_enabled
 
 
 class TestHogFunctionRevisions(DraftTestCase):
-    def test_first_live_config_change_also_snapshots_the_outgoing_config(self):
+    @parameterized.expand([("secret_first", True), ("secret_last", False)])
+    def test_legacy_mapping_secrets_are_masked_on_reads(self, _name: str, secret_first: bool) -> None:
         function_id = self._create()
+        schemas = [
+            {"key": "credential", "type": "string", "secret": True, "default": "example-private-default"},
+            {"key": "credential", "type": "string", "default": "example-private-default"},
+        ]
+        if not secret_first:
+            schemas.reverse()
+        mappings = [
+            {
+                "name": "Page view",
+                "inputs_schema": schemas,
+                "inputs": {
+                    "credential": {"value": "example-private-value", "bytecode": ["example-private-value"]},
+                    "event_name": {"value": "page_view"},
+                },
+            }
+        ]
+        content = {"inputs_schema": [], "inputs": {}, "mappings": mappings}
+        HogFunction.objects.filter(id=function_id).update(mappings=mappings, draft=content)
+        function = HogFunction.objects.get(id=function_id)
+        self._revisions(function_id).filter(version=1).update(content=content)
+
+        for suffix in ("", "/revisions/1"):
+            response = self.client.get(self._url(function_id, suffix))
+            assert response.status_code == status.HTTP_200_OK, response.json()
+            assert "example-private" not in response.content.decode()
+            data = response.json().get("content", response.json())
+            assert data["mappings"][0]["inputs"]["credential"] == {"secret": True}
+            assert data["mappings"][0]["inputs"]["event_name"] == {"value": "page_view"}
+        response = self.client.get(self._url(), {"full": "true"})
+        assert response.status_code == status.HTTP_200_OK
+        assert "example-private" not in response.content.decode()
+        function.refresh_from_db()
+        assert function.mappings == mappings
+        assert function.draft == content
+        assert self._revisions(function_id).get(version=1).content == content
+
+    @parameterized.expand([("created_with_a_revision", False), ("created_before_creation_revisions", True)])
+    def test_first_live_config_change_keeps_the_outgoing_config(self, _name: str, legacy: bool):
+        function_id = self._create()
+        if legacy:
+            self._revisions(function_id).delete()
 
         self._live_edit(function_id, {"hog": EDITED_HOG})
 
-        revisions = list(self._revisions(function_id).order_by("version"))
+        revisions = list(self._revisions(function_id).select_related("created_by").order_by("version"))
         assert [revision.version for revision in revisions] == [1, 2]
         # Rollback to the state before the revision system saw this function must be possible.
         assert revisions[0].content["hog"] == LIVE_HOG
-        assert revisions[0].created_by is None
+        assert revisions[0].created_by == (None if legacy else self.user)
         assert revisions[1].content["hog"] == EDITED_HOG
         assert revisions[1].created_by == self.user
 
@@ -456,7 +716,7 @@ class TestHogFunctionRevisions(DraftTestCase):
 
         self._live_edit(function_id, payload)
 
-        assert not self._revisions(function_id).exists()
+        assert list(self._revisions(function_id).values_list("version", flat=True)) == [1]
         assert HogFunction.objects.get(id=function_id).version == 1
 
     def test_recompiled_filter_bytecode_does_not_create_a_revision(self):
@@ -468,7 +728,7 @@ class TestHogFunctionRevisions(DraftTestCase):
 
         self._live_edit(function_id, {"name": "Renamed"})
 
-        assert not self._revisions(function_id).exists()
+        assert list(self._revisions(function_id).values_list("version", flat=True)) == [1]
         assert HogFunction.objects.get(id=function_id).version == 1
 
     def test_revisions_list_is_newest_first_and_omits_config(self):
@@ -492,6 +752,39 @@ class TestHogFunctionRevisions(DraftTestCase):
         assert response.json()["content"]["hog"] == LIVE_HOG
         assert "token" not in response.json()["content"]["inputs"]
 
+    @parameterized.expand(
+        [
+            ("deleted_with_a_session", True, None, status.HTTP_200_OK),
+            ("deleted_with_a_read_only_key", True, ["hog_function:read"], status.HTTP_403_FORBIDDEN),
+            ("live_with_a_read_only_key", False, ["hog_function:read"], status.HTTP_200_OK),
+        ]
+    )
+    def test_deleted_function_history_needs_write_access(
+        self, _name: str, deleted: bool, key_scopes: list[str] | None, expected_status: int
+    ):
+        function_id = self._create()
+        if deleted:
+            self._live_edit(function_id, {"deleted": True})
+        headers = {}
+        if key_scopes is not None:
+            key_value = generate_random_token_personal()
+            PersonalAPIKey.objects.create(
+                label="Read only", user=self.user, secure_value=hash_key_value(key_value), scopes=key_scopes
+            )
+            self.client.logout()
+            headers = {"authorization": f"Bearer {key_value}"}
+
+        listed = self.client.get(self._url(function_id, "/revisions"), headers=headers)
+        detail = self.client.get(self._url(function_id, "/revisions/1"), headers=headers)
+
+        assert (listed.status_code, detail.status_code) == (expected_status, expected_status)
+        if expected_status == status.HTTP_200_OK:
+            assert [result["version"] for result in listed.json()["results"]] == [1]
+            assert detail.json()["content"]["hog"] == LIVE_HOG
+        if deleted and key_scopes is None:
+            listed_ids = [function["id"] for function in self.client.get(self._url()).json()["results"]]
+            assert function_id not in listed_ids
+
     def test_unknown_revision_is_a_404(self):
         function_id = self._create()
 
@@ -514,13 +807,33 @@ class TestHogFunctionRevisions(DraftTestCase):
     def test_restore_over_an_open_draft_needs_overwrite(self):
         function_id = self._create()
         self._live_edit(function_id, {"hog": EDITED_HOG})
-        self._stage(function_id, {"hog": "fetch(inputs.url, {'method': 'PATCH'});"})
+        with time_machine.travel(datetime(2026, 1, 1, 12, 0, tzinfo=UTC), tick=False) as traveller:
+            confirmed_stamp = self._stage(function_id, {"hog": "fetch(inputs.url, {'method': 'PATCH'});"})[
+                "draft_updated_at"
+            ]
+            traveller.shift(60)
+            current_stamp = self._stage(function_id, {"hog": "fetch(inputs.url, {'method': 'PUT'});"})[
+                "draft_updated_at"
+            ]
 
         conflict = self.client.post(self._url(function_id, "/revisions/1/restore"))
-        forced = self.client.post(self._url(function_id, "/revisions/1/restore"), {"overwrite": True})
+        stale = self.client.post(
+            self._url(function_id, "/revisions/1/restore"),
+            {"overwrite": True, "expected_draft_updated_at": confirmed_stamp},
+        )
+        draft_after_stale = HogFunction.objects.get(id=function_id).draft
+        forced = self.client.post(
+            self._url(function_id, "/revisions/1/restore"),
+            {"overwrite": True, "expected_draft_updated_at": current_stamp},
+        )
+        unfenced = self.client.post(self._url(function_id, "/revisions/1/restore"), {"overwrite": True})
 
         assert conflict.status_code == status.HTTP_409_CONFLICT, conflict.json()
+        assert stale.status_code == status.HTTP_409_CONFLICT, stale.json()
+        assert stale.json()["code"] == "draft_changed"
+        assert draft_after_stale is not None and "'PUT'" in draft_after_stale["hog"]
         assert forced.status_code == status.HTTP_200_OK, forced.json()
+        assert unfenced.status_code == status.HTTP_200_OK, unfenced.json()
         restored_draft = HogFunction.objects.get(id=function_id).draft
         assert restored_draft is not None
         assert restored_draft["hog"] == LIVE_HOG

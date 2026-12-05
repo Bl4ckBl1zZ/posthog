@@ -14,7 +14,11 @@ from posthog.temporal.common.utils import asyncify
 
 from products.context_layer.backend.facade import api as context_layer_facade
 from products.tasks.backend.logic.services.sandbox import get_sandbox_class_for_sandbox_id
-from products.tasks.backend.temporal.observability import emit_agent_log, log_activity_execution
+from products.tasks.backend.temporal.observability import (
+    emit_agent_log,
+    log_activity_execution,
+    log_with_activity_context,
+)
 from products.tasks.backend.temporal.process_task.activities.get_task_processing_context import TaskProcessingContext
 
 MOUNT_TIMEOUT_SECONDS = 120
@@ -65,25 +69,23 @@ def materialize_context_layer_in_sandbox(input: MaterializeContextLayerInput) ->
             return MaterializeContextLayerOutput(mounted=False)
 
         mount_path = shlex.quote(context_layer_facade.SANDBOX_MOUNT_PATH)
-        bundle_path = shlex.quote(f"{context_layer_facade.SANDBOX_MOUNT_PATH}.bundle")
-        url_path = f"{context_layer_facade.SANDBOX_MOUNT_PATH}.bundle-url"
+        bundle_file = f"{context_layer_facade.SANDBOX_MOUNT_PATH}.bundle"
+        bundle_path = shlex.quote(bundle_file)
         # Clear any leftover checkout first so the mount is idempotent: a resumed
         # snapshot re-mounts /tmp/workspace (wiki included), and git clone refuses a
         # non-empty target, which would otherwise leave the previous run's stale wiki
-        # in place while reporting a fresh mount. The presigned URL travels via
-        # write_file and is removed on every path, so a live credential never
-        # appears in command strings, sandbox logs, or error telemetry.
+        # in place while reporting a fresh mount.
         command = (
-            f"rm -rf {mount_path} {bundle_path} && "
-            f'curl -fsSL "$(cat {shlex.quote(url_path)})" -o {bundle_path} && '
+            f"rm -rf {mount_path} && "
             f"git clone --quiet {bundle_path} {mount_path} && "
             f"git -C {mount_path} checkout --quiet main; "
-            f"status=$?; rm -f {bundle_path} {shlex.quote(url_path)}; exit $status"
+            f"status=$?; rm -f {bundle_path}; exit $status"
         )
         try:
             sandbox = get_sandbox_class_for_sandbox_id(input.sandbox_id).get_by_id(input.sandbox_id)
-            sandbox.write_file(url_path, mount.bundle_url.encode())
-            result = sandbox.execute(command, timeout_seconds=MOUNT_TIMEOUT_SECONDS)
+            result = sandbox.write_file(bundle_file, mount.bundle)
+            if result.exit_code == 0:
+                result = sandbox.execute(command, timeout_seconds=MOUNT_TIMEOUT_SECONDS)
         except Exception as error:
             # Best-effort by contract: a failure reaching the sandbox (not running,
             # timeout, execution error) degrades to "no wiki" instead of failing
@@ -113,9 +115,8 @@ def materialize_context_layer_in_sandbox(input: MaterializeContextLayerInput) ->
                 f"Could not mount the context wiki; continuing without it: {result.stderr}",
             )
             return MaterializeContextLayerOutput(mounted=False)
-        emit_agent_log(
-            ctx.run_id,
-            "debug",
+        log_with_activity_context(
             f"Mounted the context wiki at {context_layer_facade.SANDBOX_MOUNT_PATH} ({mount.head_sha[:12]})",
+            run_id=ctx.run_id,
         )
         return MaterializeContextLayerOutput(mounted=True)

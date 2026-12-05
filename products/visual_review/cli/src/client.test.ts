@@ -51,6 +51,31 @@ describe('VisualReviewClient', () => {
         expect(mockFetch.mock.calls[0][0]).toContain('limit=100')
     })
 
+    it.each([
+        ['72855643533', { check_run_id: '72855643533' }],
+        [undefined, {}],
+    ])('sends the completing job ID %s when completing a run', async (checkRunId, expectedBody) => {
+        mockFetch.mockResolvedValueOnce(jsonResponse({ id: 'run-1', status: 'completed' }))
+
+        await client.completeRun('run-1', checkRunId)
+
+        const [url, init] = mockFetch.mock.calls[0]
+        expect(url).toContain('/visual_review/runs/run-1/complete/')
+        expect(JSON.parse(init.body)).toEqual(expectedBody)
+    })
+
+    it('posts the no-run-needed report to the skip endpoint', async () => {
+        mockFetch.mockResolvedValueOnce(jsonResponse({ outcome: 'posted', detail: 'Posted.' }))
+        const input = { repo_id: 'repo-1', run_type: 'storybook', commit_sha: 'abc', branch: 'feature', pr_number: 7 }
+
+        await client.reportNoRunNeeded(input)
+
+        const [url, init] = mockFetch.mock.calls[0]
+        expect(url).toBe('https://vr.example.com/api/projects/1/visual_review/runs/skip/')
+        expect(init.method).toBe('POST')
+        expect(JSON.parse(init.body)).toEqual(input)
+    })
+
     it('throws immediately on 4xx errors without retrying', async () => {
         mockFetch.mockResolvedValueOnce(jsonResponse({ error: 'unauthorized' }, 401))
 

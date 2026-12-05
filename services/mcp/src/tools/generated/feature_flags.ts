@@ -4,14 +4,29 @@ import { z } from 'zod'
 import type { Schemas } from '@/api/generated'
 import * as orvalSchemas from '@/generated/feature_flags/api'
 import { withUiApp } from '@/resources/ui-apps'
-import { validateDistinctIdPersonIdExclusive } from '@/schema/tool-inputs'
-import { castStringToInt } from '@/tools/cast-helpers'
+import {
+    FlagRulesV2UpdateInputSchema,
+    UpdateFeatureFlagFiltersSchema,
+    validateDistinctIdPersonIdExclusive,
+} from '@/schema/tool-inputs'
+import { castStringToInt, normalizeParamAliases } from '@/tools/cast-helpers'
+import hooks_deleteFeatureFlag from '@/tools/featureFlags/conditionIdHooks'
+import hooks_featureFlagGetDefinition from '@/tools/featureFlags/conditionIdHooks'
+import hooks_featureFlagRollOutToEveryone from '@/tools/featureFlags/conditionIdHooks'
+import hooks_featureFlagSetReleaseConditionRollout from '@/tools/featureFlags/conditionIdHooks'
+import hooks_featureFlagsMyFlagsRetrieve from '@/tools/featureFlags/conditionIdHooks'
+import hooks_createFeatureFlag from '@/tools/featureFlags/createFeatureFlagHooks'
+import hooks_updateFeatureFlag from '@/tools/featureFlags/updateFeatureFlagHooks'
+import { transformRequestBody, withToolHooks } from '@/tools/tool-hooks'
 import { withPostHogUrl, pickResponseFields, type WithPostHogUrl } from '@/tools/tool-utils'
 import type { Context, ToolBase, ZodObjectAny } from '@/tools/types'
 
 const CreateFeatureFlagSchema = () => {
     const FeatureFlagsCreateBody = orvalSchemas.FeatureFlagsCreateBody()
     return FeatureFlagsCreateBody.omit({ archived: true }).extend({
+        filters: FeatureFlagsCreateBody.shape['filters'].describe(
+            "Feature flag targeting configuration. If a save is refused because a cohort has an event-based condition, has realtime off or isn't ready, follow `cohorts-set-realtime`."
+        ),
         is_remote_configuration: FeatureFlagsCreateBody.shape['is_remote_configuration'].describe(
             'Whether this flag delivers a payload instead of gating a feature (Remote Config mode). When true, set the delivered payload through the `filters` param under `filters.payloads.true` as a JSON-encoded string. There is no dedicated payload parameter.'
         ),
@@ -33,74 +48,109 @@ const createFeatureFlag = (): ToolBase<
 > => ({
     name: 'create-feature-flag',
     schema: CreateFeatureFlagSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof CreateFeatureFlagSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const body: Record<string, unknown> = {}
-        if (params.key !== undefined) {
-            body['key'] = params.key
+    handler: withToolHooks(
+        hooks_createFeatureFlag,
+        async (context: Context, params: z.infer<ReturnType<typeof CreateFeatureFlagSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const body: Record<string, unknown> = {}
+            if (params.key !== undefined) {
+                body['key'] = params.key
+            }
+            if (params.name !== undefined) {
+                body['name'] = params.name
+            }
+            if (params.filters !== undefined) {
+                body['filters'] = params.filters
+            }
+            if (params.active !== undefined) {
+                body['active'] = params.active
+            }
+            if (params.tags !== undefined) {
+                body['tags'] = params.tags
+            }
+            if (params.evaluation_contexts !== undefined) {
+                body['evaluation_contexts'] = params.evaluation_contexts
+            }
+            if (params.is_remote_configuration !== undefined) {
+                body['is_remote_configuration'] = params.is_remote_configuration
+            }
+            if (params.ensure_experience_continuity !== undefined) {
+                body['ensure_experience_continuity'] = params.ensure_experience_continuity
+            }
+            if (params.evaluation_runtime !== undefined) {
+                body['evaluation_runtime'] = params.evaluation_runtime
+            }
+            if (params.bucketing_identifier !== undefined) {
+                body['bucketing_identifier'] = params.bucketing_identifier
+            }
+            const result = await context.api.request<Schemas.FeatureFlag>({
+                method: 'POST',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/`,
+                body: await transformRequestBody(hooks_createFeatureFlag, context, params, body),
+            })
+            return await withPostHogUrl(context, result, `/feature-flags/${result.id}`)
         }
-        if (params.name !== undefined) {
-            body['name'] = params.name
-        }
-        if (params.filters !== undefined) {
-            body['filters'] = params.filters
-        }
-        if (params.active !== undefined) {
-            body['active'] = params.active
-        }
-        if (params.tags !== undefined) {
-            body['tags'] = params.tags
-        }
-        if (params.evaluation_contexts !== undefined) {
-            body['evaluation_contexts'] = params.evaluation_contexts
-        }
-        if (params.is_remote_configuration !== undefined) {
-            body['is_remote_configuration'] = params.is_remote_configuration
-        }
-        if (params.ensure_experience_continuity !== undefined) {
-            body['ensure_experience_continuity'] = params.ensure_experience_continuity
-        }
-        if (params.evaluation_runtime !== undefined) {
-            body['evaluation_runtime'] = params.evaluation_runtime
-        }
-        if (params.bucketing_identifier !== undefined) {
-            body['bucketing_identifier'] = params.bucketing_identifier
-        }
-        const result = await context.api.request<Schemas.FeatureFlag>({
-            method: 'POST',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/`,
-            body,
-        })
-        return await withPostHogUrl(context, result, `/feature_flags/${result.id}`)
-    },
+    ),
 })
 
 const DeleteFeatureFlagSchema = () => {
-    const FeatureFlagsDestroyParams = orvalSchemas.FeatureFlagsDestroyParams()
-    return FeatureFlagsDestroyParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsDestroyParams.shape['id']),
-    })
+    const FeatureFlagsPartialUpdateBody = orvalSchemas.FeatureFlagsPartialUpdateBody()
+    const FeatureFlagsPartialUpdateParams = orvalSchemas.FeatureFlagsPartialUpdateParams()
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsPartialUpdateParams.omit({ project_id: true })
+            .extend(
+                FeatureFlagsPartialUpdateBody.omit({
+                    ask_rollback_reason: true,
+                    rollback_reason: true,
+                    rollback_reason_note: true,
+                    key: true,
+                    name: true,
+                    filters: true,
+                    active: true,
+                    archived: true,
+                    tags: true,
+                    evaluation_contexts: true,
+                    is_remote_configuration: true,
+                    ensure_experience_continuity: true,
+                    evaluation_runtime: true,
+                    bucketing_identifier: true,
+                }).shape
+            )
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsPartialUpdateParams.shape['id']) })
+    )
 }
 
 const deleteFeatureFlag = (): ToolBase<ReturnType<typeof DeleteFeatureFlagSchema>, Schemas.FeatureFlag> => ({
     name: 'delete-feature-flag',
     schema: DeleteFeatureFlagSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof DeleteFeatureFlagSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.FeatureFlag>({
-            method: 'PATCH',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/`,
-            body: { deleted: true },
-        })
-        return result
-    },
+    handler: withToolHooks(
+        hooks_deleteFeatureFlag,
+        async (context: Context, params: z.infer<ReturnType<typeof DeleteFeatureFlagSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const body: Record<string, unknown> = {}
+            if (params.version !== undefined) {
+                body['version'] = params.version
+            }
+            body['deleted'] = true
+            const result = await context.api.request<Schemas.FeatureFlag>({
+                method: 'PATCH',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/`,
+                body: await transformRequestBody(hooks_deleteFeatureFlag, context, params, body),
+            })
+            return result
+        }
+    ),
 })
 
 const FeatureFlagArchiveSchema = () => {
     const FeatureFlagsArchiveCreateParams = orvalSchemas.FeatureFlagsArchiveCreateParams()
-    return FeatureFlagsArchiveCreateParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsArchiveCreateParams.shape['id']),
-    })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsArchiveCreateParams.omit({ project_id: true }).extend({
+            id: z.preprocess(castStringToInt, FeatureFlagsArchiveCreateParams.shape['id']),
+        })
+    )
 }
 
 const featureFlagArchive = (): ToolBase<
@@ -123,15 +173,48 @@ const featureFlagArchive = (): ToolBase<
             'status',
             'version',
         ]) as typeof result
-        return await withPostHogUrl(context, filtered, `/feature_flags/${filtered.id}`)
+        return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
+    },
+})
+
+const FeatureFlagDeleteInProjectsSchema = () => {
+    const OrgFeatureFlagsDeleteInProjectsBody = orvalSchemas.OrgFeatureFlagsDeleteInProjectsBody()
+    return OrgFeatureFlagsDeleteInProjectsBody
+}
+
+const featureFlagDeleteInProjects = (): ToolBase<
+    ReturnType<typeof FeatureFlagDeleteInProjectsSchema>,
+    Schemas.DeleteFlagInProjectsResponse
+> => ({
+    name: 'feature-flag-delete-in-projects',
+    schema: FeatureFlagDeleteInProjectsSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagDeleteInProjectsSchema>>) => {
+        const orgId = await context.stateManager.getOrgID()
+        const body: Record<string, unknown> = {}
+        if (params.feature_flag_key !== undefined) {
+            body['feature_flag_key'] = params.feature_flag_key
+        }
+        if (params.project_ids !== undefined) {
+            body['project_ids'] = params.project_ids
+        }
+        const result = await context.api.request<Schemas.DeleteFlagInProjectsResponse>({
+            method: 'POST',
+            path: `/api/organizations/${encodeURIComponent(String(orgId))}/feature_flags/delete_in_projects/`,
+            body,
+        })
+        return result
     },
 })
 
 const FeatureFlagDisableSchema = () => {
+    const FeatureFlagsDisableCreateBody = orvalSchemas.FeatureFlagsDisableCreateBody()
     const FeatureFlagsDisableCreateParams = orvalSchemas.FeatureFlagsDisableCreateParams()
-    return FeatureFlagsDisableCreateParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsDisableCreateParams.shape['id']),
-    })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsDisableCreateParams.omit({ project_id: true })
+            .extend(FeatureFlagsDisableCreateBody.shape)
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsDisableCreateParams.shape['id']) })
+    )
 }
 
 const featureFlagDisable = (): ToolBase<
@@ -142,9 +225,14 @@ const featureFlagDisable = (): ToolBase<
     schema: FeatureFlagDisableSchema(),
     handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagDisableSchema>>) => {
         const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.version !== undefined) {
+            body['version'] = params.version
+        }
         const result = await context.api.request<Schemas.FeatureFlag>({
             method: 'POST',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/disable/`,
+            body,
         })
         const filtered = pickResponseFields(result, [
             'id',
@@ -154,15 +242,19 @@ const featureFlagDisable = (): ToolBase<
             'status',
             'version',
         ]) as typeof result
-        return await withPostHogUrl(context, filtered, `/feature_flags/${filtered.id}`)
+        return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
     },
 })
 
 const FeatureFlagEnableSchema = () => {
+    const FeatureFlagsEnableCreateBody = orvalSchemas.FeatureFlagsEnableCreateBody()
     const FeatureFlagsEnableCreateParams = orvalSchemas.FeatureFlagsEnableCreateParams()
-    return FeatureFlagsEnableCreateParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsEnableCreateParams.shape['id']),
-    })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsEnableCreateParams.omit({ project_id: true })
+            .extend(FeatureFlagsEnableCreateBody.shape)
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsEnableCreateParams.shape['id']) })
+    )
 }
 
 const featureFlagEnable = (): ToolBase<
@@ -173,9 +265,14 @@ const featureFlagEnable = (): ToolBase<
     schema: FeatureFlagEnableSchema(),
     handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagEnableSchema>>) => {
         const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.version !== undefined) {
+            body['version'] = params.version
+        }
         const result = await context.api.request<Schemas.FeatureFlag>({
             method: 'POST',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/enable/`,
+            body,
         })
         const filtered = pickResponseFields(result, [
             'id',
@@ -185,7 +282,7 @@ const featureFlagEnable = (): ToolBase<
             'status',
             'version',
         ]) as typeof result
-        return await withPostHogUrl(context, filtered, `/feature_flags/${filtered.id}`)
+        return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
     },
 })
 
@@ -193,7 +290,10 @@ const FeatureFlagGetAllSchema = () => {
     const FeatureFlagsListQueryParams = orvalSchemas.FeatureFlagsListQueryParams()
     return FeatureFlagsListQueryParams.extend({
         search: FeatureFlagsListQueryParams.shape['search'].describe(
-            'Search by feature flag key or name (case-insensitive). Use this to find the flag ID for get/update/delete tools.'
+            'Search by feature flag key or name (case-insensitive). Spaces, underscores, and hyphens count as the same separator. The words of the term must appear together and in order, so a shorter term matches more flags. Use this to find the flag ID for get/update/delete tools.'
+        ),
+        active: FeatureFlagsListQueryParams.shape['active'].describe(
+            'Filter by flag state. `"true"` returns enabled flags, `"false"` returns disabled flags, and `"STALE"` returns enabled flags that PostHog classifies as stale.'
         ),
         limit: z.preprocess(castStringToInt, FeatureFlagsListQueryParams.shape['limit']).optional(),
         offset: z.preprocess(castStringToInt, FeatureFlagsListQueryParams.shape['offset']).optional(),
@@ -215,11 +315,13 @@ const featureFlagGetAll = (): ToolBase<
                 active: params.active,
                 archived: params.archived,
                 created_by_id: params.created_by_id,
+                deleted: params.deleted,
                 eligible_for_experiment: params.eligible_for_experiment,
                 evaluation_runtime: params.evaluation_runtime,
                 excluded_properties: params.excluded_properties,
                 excluded_tags: params.excluded_tags,
                 has_evaluation_contexts: params.has_evaluation_contexts,
+                ids: params.ids,
                 key: params.key,
                 limit: params.limit,
                 offset: params.offset,
@@ -231,7 +333,17 @@ const featureFlagGetAll = (): ToolBase<
         const filtered = {
             ...result,
             results: (result.results ?? []).map((item: any) =>
-                pickResponseFields(item, ['id', 'key', 'name', 'updated_at', 'status', 'tags'])
+                pickResponseFields(item, [
+                    'id',
+                    'key',
+                    'name',
+                    'updated_at',
+                    'status',
+                    'tags',
+                    'last_called_at',
+                    'active',
+                    'created_at',
+                ])
             ),
         } as typeof result
         return await withPostHogUrl(
@@ -239,19 +351,22 @@ const featureFlagGetAll = (): ToolBase<
             {
                 ...filtered,
                 results: await Promise.all(
-                    (filtered.results ?? []).map((item) => withPostHogUrl(context, item, `/feature_flags/${item.id}`))
+                    (filtered.results ?? []).map((item) => withPostHogUrl(context, item, `/feature-flags/${item.id}`))
                 ),
             },
-            '/feature_flags'
+            '/feature-flags'
         )
     },
 })
 
 const FeatureFlagGetDefinitionSchema = () => {
     const FeatureFlagsRetrieveParams = orvalSchemas.FeatureFlagsRetrieveParams()
-    return FeatureFlagsRetrieveParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsRetrieveParams.shape['id']),
-    })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsRetrieveParams.omit({ project_id: true }).extend({
+            id: z.preprocess(castStringToInt, FeatureFlagsRetrieveParams.shape['id']),
+        })
+    )
 }
 
 const featureFlagGetDefinition = (): ToolBase<
@@ -260,21 +375,280 @@ const featureFlagGetDefinition = (): ToolBase<
 > => ({
     name: 'feature-flag-get-definition',
     schema: FeatureFlagGetDefinitionSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagGetDefinitionSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.FeatureFlag>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/`,
+    handler: withToolHooks(
+        hooks_featureFlagGetDefinition,
+        async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagGetDefinitionSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const result = await context.api.request<Schemas.FeatureFlag>({
+                method: 'GET',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/`,
+            })
+            return await withPostHogUrl(context, result, `/feature-flags/${result.id}`)
+        }
+    ),
+})
+
+const FeatureFlagGetVersionSchema = () => {
+    const FeatureFlagsVersionsRetrieveParams = orvalSchemas.FeatureFlagsVersionsRetrieveParams()
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsVersionsRetrieveParams.omit({ project_id: true }).extend({
+            id: z.preprocess(castStringToInt, FeatureFlagsVersionsRetrieveParams.shape['id']),
         })
-        return await withPostHogUrl(context, result, `/feature_flags/${result.id}`)
+    )
+}
+
+const featureFlagGetVersion = (): ToolBase<
+    ReturnType<typeof FeatureFlagGetVersionSchema>,
+    Schemas.FeatureFlagVersionResponse
+> => ({
+    name: 'feature-flag-get-version',
+    schema: FeatureFlagGetVersionSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagGetVersionSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const result = await context.api.request<Schemas.FeatureFlagVersionResponse>({
+            method: 'GET',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/versions/${encodeURIComponent(String(params.version_number))}/`,
+        })
+        return result
     },
+})
+
+const FeatureFlagRestoreSchema = () => {
+    const FeatureFlagsPartialUpdateBody = orvalSchemas.FeatureFlagsPartialUpdateBody()
+    const FeatureFlagsPartialUpdateParams = orvalSchemas.FeatureFlagsPartialUpdateParams()
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsPartialUpdateParams.omit({ project_id: true })
+            .extend(
+                FeatureFlagsPartialUpdateBody.omit({
+                    ask_rollback_reason: true,
+                    rollback_reason: true,
+                    rollback_reason_note: true,
+                    key: true,
+                    name: true,
+                    filters: true,
+                    active: true,
+                    archived: true,
+                    tags: true,
+                    evaluation_contexts: true,
+                    is_remote_configuration: true,
+                    ensure_experience_continuity: true,
+                    evaluation_runtime: true,
+                    bucketing_identifier: true,
+                    version: true,
+                }).shape
+            )
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsPartialUpdateParams.shape['id']) })
+    )
+}
+
+const featureFlagRestore = (): ToolBase<
+    ReturnType<typeof FeatureFlagRestoreSchema>,
+    WithPostHogUrl<Schemas.FeatureFlag>
+> => ({
+    name: 'feature-flag-restore',
+    schema: FeatureFlagRestoreSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagRestoreSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        body['deleted'] = false
+        const result = await context.api.request<Schemas.FeatureFlag>({
+            method: 'PATCH',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/`,
+            body,
+        })
+        const filtered = pickResponseFields(result, [
+            'id',
+            'key',
+            'active',
+            'archived',
+            'deleted',
+            'status',
+            'version',
+        ]) as typeof result
+        return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
+    },
+})
+
+const FeatureFlagRestoreVersionSchema = () => {
+    const FeatureFlagsVersionsRestoreCreateBody = orvalSchemas.FeatureFlagsVersionsRestoreCreateBody()
+    const FeatureFlagsVersionsRestoreCreateParams = orvalSchemas.FeatureFlagsVersionsRestoreCreateParams()
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsVersionsRestoreCreateParams.omit({ project_id: true })
+            .extend(FeatureFlagsVersionsRestoreCreateBody.shape)
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsVersionsRestoreCreateParams.shape['id']) })
+    )
+}
+
+const featureFlagRestoreVersion = (): ToolBase<
+    ReturnType<typeof FeatureFlagRestoreVersionSchema>,
+    WithPostHogUrl<Schemas.FeatureFlag>
+> => ({
+    name: 'feature-flag-restore-version',
+    schema: FeatureFlagRestoreVersionSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagRestoreVersionSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const body: Record<string, unknown> = {}
+        if (params.ask_rollback_reason !== undefined) {
+            body['ask_rollback_reason'] = params.ask_rollback_reason
+        }
+        if (params.rollback_reason !== undefined) {
+            body['rollback_reason'] = params.rollback_reason
+        }
+        if (params.rollback_reason_note !== undefined) {
+            body['rollback_reason_note'] = params.rollback_reason_note
+        }
+        if (params.version !== undefined) {
+            body['version'] = params.version
+        }
+        const result = await context.api.request<Schemas.FeatureFlag>({
+            method: 'POST',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/versions/${encodeURIComponent(String(params.version_number))}/restore/`,
+            body,
+        })
+        const filtered = pickResponseFields(result, [
+            'id',
+            'key',
+            'name',
+            'active',
+            'archived',
+            'filters',
+            'version',
+        ]) as typeof result
+        return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
+    },
+})
+
+const FeatureFlagRollOutToEveryoneSchema = () => {
+    const FeatureFlagsRollOutToEveryoneCreateBody = orvalSchemas.FeatureFlagsRollOutToEveryoneCreateBody()
+    const FeatureFlagsRollOutToEveryoneCreateParams = orvalSchemas.FeatureFlagsRollOutToEveryoneCreateParams()
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsRollOutToEveryoneCreateParams.omit({ project_id: true })
+            .extend(FeatureFlagsRollOutToEveryoneCreateBody.shape)
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsRollOutToEveryoneCreateParams.shape['id']) })
+    )
+}
+
+const featureFlagRollOutToEveryone = (): ToolBase<
+    ReturnType<typeof FeatureFlagRollOutToEveryoneSchema>,
+    WithPostHogUrl<Schemas.FeatureFlag>
+> => ({
+    name: 'feature-flag-roll-out-to-everyone',
+    schema: FeatureFlagRollOutToEveryoneSchema(),
+    handler: withToolHooks(
+        hooks_featureFlagRollOutToEveryone,
+        async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagRollOutToEveryoneSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const body: Record<string, unknown> = {}
+            if (params.version !== undefined) {
+                body['version'] = params.version
+            }
+            if (params.variant_key !== undefined) {
+                body['variant_key'] = params.variant_key
+            }
+            const result = await context.api.request<Schemas.FeatureFlag>({
+                method: 'POST',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/roll_out_to_everyone/`,
+                body: await transformRequestBody(hooks_featureFlagRollOutToEveryone, context, params, body),
+            })
+            const filtered = pickResponseFields(result, [
+                'id',
+                'key',
+                'active',
+                'archived',
+                'status',
+                'version',
+                'filters',
+            ]) as typeof result
+            return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
+        }
+    ),
+})
+
+const FeatureFlagRulesUpdateSchema = () => FlagRulesV2UpdateInputSchema
+
+const featureFlagRulesUpdate = (): ToolBase<ReturnType<typeof FeatureFlagRulesUpdateSchema>, Schemas.FeatureFlag> => ({
+    name: 'feature-flag-rules-update',
+    schema: FeatureFlagRulesUpdateSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagRulesUpdateSchema>>) => {
+        const projectId = await context.stateManager.getProjectId()
+        const parsedParams = FeatureFlagRulesUpdateSchema().parse(params)
+        const { id, ...body } = parsedParams
+        const result = await context.api.request<Schemas.FeatureFlag>({
+            method: 'PATCH',
+            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(id))}/`,
+            body,
+        })
+        const filtered = pickResponseFields(result, ['id', 'key', 'active', 'version', 'filters']) as typeof result
+        return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
+    },
+})
+
+const FeatureFlagSetReleaseConditionRolloutSchema = () => {
+    const FeatureFlagsSetReleaseConditionRolloutCreateBody =
+        orvalSchemas.FeatureFlagsSetReleaseConditionRolloutCreateBody()
+    const FeatureFlagsSetReleaseConditionRolloutCreateParams =
+        orvalSchemas.FeatureFlagsSetReleaseConditionRolloutCreateParams()
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsSetReleaseConditionRolloutCreateParams.omit({ project_id: true })
+            .extend(FeatureFlagsSetReleaseConditionRolloutCreateBody.shape)
+            .extend({
+                id: z.preprocess(castStringToInt, FeatureFlagsSetReleaseConditionRolloutCreateParams.shape['id']),
+            })
+    )
+}
+
+const featureFlagSetReleaseConditionRollout = (): ToolBase<
+    ReturnType<typeof FeatureFlagSetReleaseConditionRolloutSchema>,
+    WithPostHogUrl<Schemas.FeatureFlag>
+> => ({
+    name: 'feature-flag-set-release-condition-rollout',
+    schema: FeatureFlagSetReleaseConditionRolloutSchema(),
+    handler: withToolHooks(
+        hooks_featureFlagSetReleaseConditionRollout,
+        async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagSetReleaseConditionRolloutSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const body: Record<string, unknown> = {}
+            if (params.condition_index !== undefined) {
+                body['condition_index'] = params.condition_index
+            }
+            if (params.rollout_percentage !== undefined) {
+                body['rollout_percentage'] = params.rollout_percentage
+            }
+            if (params.version !== undefined) {
+                body['version'] = params.version
+            }
+            const result = await context.api.request<Schemas.FeatureFlag>({
+                method: 'POST',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/set_release_condition_rollout/`,
+                body: await transformRequestBody(hooks_featureFlagSetReleaseConditionRollout, context, params, body),
+            })
+            const filtered = pickResponseFields(result, [
+                'id',
+                'key',
+                'active',
+                'archived',
+                'status',
+                'version',
+                'filters',
+            ]) as typeof result
+            return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
+        }
+    ),
 })
 
 const FeatureFlagUnarchiveSchema = () => {
     const FeatureFlagsUnarchiveCreateParams = orvalSchemas.FeatureFlagsUnarchiveCreateParams()
-    return FeatureFlagsUnarchiveCreateParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsUnarchiveCreateParams.shape['id']),
-    })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsUnarchiveCreateParams.omit({ project_id: true }).extend({
+            id: z.preprocess(castStringToInt, FeatureFlagsUnarchiveCreateParams.shape['id']),
+        })
+    )
 }
 
 const featureFlagUnarchive = (): ToolBase<
@@ -297,16 +671,19 @@ const featureFlagUnarchive = (): ToolBase<
             'status',
             'version',
         ]) as typeof result
-        return await withPostHogUrl(context, filtered, `/feature_flags/${filtered.id}`)
+        return await withPostHogUrl(context, filtered, `/feature-flags/${filtered.id}`)
     },
 })
 
 const FeatureFlagsActivityRetrieveSchema = () => {
     const FeatureFlagsActivityRetrieveParams = orvalSchemas.FeatureFlagsActivityRetrieveParams()
     const FeatureFlagsActivityRetrieveQueryParams = orvalSchemas.FeatureFlagsActivityRetrieveQueryParams()
-    return FeatureFlagsActivityRetrieveParams.omit({ project_id: true })
-        .extend(FeatureFlagsActivityRetrieveQueryParams.shape)
-        .extend({ id: z.preprocess(castStringToInt, FeatureFlagsActivityRetrieveParams.shape['id']) })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsActivityRetrieveParams.omit({ project_id: true })
+            .extend(FeatureFlagsActivityRetrieveQueryParams.shape)
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsActivityRetrieveParams.shape['id']) })
+    )
 }
 
 const featureFlagsActivityRetrieve = (): ToolBase<
@@ -416,6 +793,39 @@ const featureFlagsBulkUpdateTagsCreate = (): ToolBase<
     },
 })
 
+const FeatureFlagsCopyDependenciesCheckSchema = () => {
+    const FeatureFlagsCopyFlagsDependencyRequirementsCreateBody =
+        orvalSchemas.FeatureFlagsCopyFlagsDependencyRequirementsCreateBody()
+    return FeatureFlagsCopyFlagsDependencyRequirementsCreateBody
+}
+
+const featureFlagsCopyDependenciesCheck = (): ToolBase<
+    ReturnType<typeof FeatureFlagsCopyDependenciesCheckSchema>,
+    Schemas.CopyFlagsDependencyRequirementsResponse
+> => ({
+    name: 'feature-flags-copy-dependencies-check',
+    schema: FeatureFlagsCopyDependenciesCheckSchema(),
+    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagsCopyDependenciesCheckSchema>>) => {
+        const orgId = await context.stateManager.getOrgID()
+        const body: Record<string, unknown> = {}
+        if (params.feature_flag_key !== undefined) {
+            body['feature_flag_key'] = params.feature_flag_key
+        }
+        if (params.from_project !== undefined) {
+            body['from_project'] = params.from_project
+        }
+        if (params.target_project_ids !== undefined) {
+            body['target_project_ids'] = params.target_project_ids
+        }
+        const result = await context.api.request<Schemas.CopyFlagsDependencyRequirementsResponse>({
+            method: 'POST',
+            path: `/api/organizations/${encodeURIComponent(String(orgId))}/feature_flags/copy_flags/dependency_requirements/`,
+            body,
+        })
+        return result
+    },
+})
+
 const FeatureFlagsCopyFlagsCreateSchema = () => {
     const FeatureFlagsCopyFlagsCreateBody = orvalSchemas.FeatureFlagsCopyFlagsCreateBody()
     return FeatureFlagsCopyFlagsCreateBody
@@ -459,9 +869,12 @@ const featureFlagsCopyFlagsCreate = (): ToolBase<
 
 const FeatureFlagsDependentFlagsRetrieveSchema = () => {
     const FeatureFlagsDependentFlagsListParams = orvalSchemas.FeatureFlagsDependentFlagsListParams()
-    return FeatureFlagsDependentFlagsListParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsDependentFlagsListParams.shape['id']),
-    })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsDependentFlagsListParams.omit({ project_id: true }).extend({
+            id: z.preprocess(castStringToInt, FeatureFlagsDependentFlagsListParams.shape['id']),
+        })
+    )
 }
 
 const featureFlagsDependentFlagsRetrieve = (): ToolBase<
@@ -521,25 +934,31 @@ const featureFlagsMyFlagsRetrieve = (): ToolBase<
 > => ({
     name: 'feature-flags-my-flags-retrieve',
     schema: FeatureFlagsMyFlagsRetrieveSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagsMyFlagsRetrieveSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.MyFlagsResponse[]>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/my_flags/`,
-            query: {
-                flag_keys: params.flag_keys,
-                groups: params.groups,
-            },
-        })
-        return await withPostHogUrl(context, result, '/feature_flags')
-    },
+    handler: withToolHooks(
+        hooks_featureFlagsMyFlagsRetrieve,
+        async (context: Context, params: z.infer<ReturnType<typeof FeatureFlagsMyFlagsRetrieveSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const result = await context.api.request<Schemas.MyFlagsResponse[]>({
+                method: 'GET',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/my_flags/`,
+                query: {
+                    flag_keys: params.flag_keys,
+                    groups: params.groups,
+                },
+            })
+            return await withPostHogUrl(context, result, '/feature-flags')
+        }
+    ),
 })
 
 const FeatureFlagsStatusRetrieveSchema = () => {
     const FeatureFlagsStatusRetrieveParams = orvalSchemas.FeatureFlagsStatusRetrieveParams()
-    return FeatureFlagsStatusRetrieveParams.omit({ project_id: true }).extend({
-        id: z.preprocess(castStringToInt, FeatureFlagsStatusRetrieveParams.shape['id']),
-    })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsStatusRetrieveParams.omit({ project_id: true }).extend({
+            id: z.preprocess(castStringToInt, FeatureFlagsStatusRetrieveParams.shape['id']),
+        })
+    )
 }
 
 const featureFlagsStatusRetrieve = (): ToolBase<
@@ -561,10 +980,13 @@ const featureFlagsStatusRetrieve = (): ToolBase<
 const FeatureFlagsTestEvaluationCreateSchema = () => {
     const FeatureFlagsTestEvaluationCreateBody = orvalSchemas.FeatureFlagsTestEvaluationCreateBody()
     const FeatureFlagsTestEvaluationCreateParams = orvalSchemas.FeatureFlagsTestEvaluationCreateParams()
-    return FeatureFlagsTestEvaluationCreateParams.omit({ project_id: true })
-        .extend(FeatureFlagsTestEvaluationCreateBody.shape)
-        .extend({ id: z.preprocess(castStringToInt, FeatureFlagsTestEvaluationCreateParams.shape['id']) })
-        .superRefine(validateDistinctIdPersonIdExclusive)
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsTestEvaluationCreateParams.omit({ project_id: true })
+            .extend(FeatureFlagsTestEvaluationCreateBody.shape)
+            .extend({ id: z.preprocess(castStringToInt, FeatureFlagsTestEvaluationCreateParams.shape['id']) })
+            .superRefine(validateDistinctIdPersonIdExclusive)
+    )
 }
 
 const featureFlagsTestEvaluationCreate = (): ToolBase<
@@ -741,9 +1163,10 @@ const scheduledChangesList = (): ToolBase<
                 model_name: params.model_name,
                 offset: params.offset,
                 record_id: params.record_id,
+                record_ids: params.record_ids,
             },
         })
-        return await withPostHogUrl(context, result, '/feature_flags')
+        return await withPostHogUrl(context, result, '/feature-flags')
     },
 })
 
@@ -800,23 +1223,35 @@ const scheduledChangesUpdate = (): ToolBase<
 const UpdateFeatureFlagSchema = () => {
     const FeatureFlagsPartialUpdateBody = orvalSchemas.FeatureFlagsPartialUpdateBody()
     const FeatureFlagsPartialUpdateParams = orvalSchemas.FeatureFlagsPartialUpdateParams()
-    return FeatureFlagsPartialUpdateParams.omit({ project_id: true })
-        .extend(FeatureFlagsPartialUpdateBody.shape)
-        .extend({
-            id: z.preprocess(castStringToInt, FeatureFlagsPartialUpdateParams.shape['id']),
-            is_remote_configuration: FeatureFlagsPartialUpdateBody.shape['is_remote_configuration'].describe(
-                'Whether this flag delivers a payload instead of gating a feature (Remote Config mode). When true, set the delivered payload through the `filters` param under `filters.payloads.true` as a JSON-encoded string. There is no dedicated payload parameter.'
-            ),
-            ensure_experience_continuity: FeatureFlagsPartialUpdateBody.shape['ensure_experience_continuity'].describe(
-                'Whether to persist the flag\'s value for a user across the anonymous-to-identified transition (the "persist across authentication steps" option in the UI). Keeps a user\'s evaluated value stable once they log in. Incompatible with `device_id` bucketing.'
-            ),
-            evaluation_runtime: FeatureFlagsPartialUpdateBody.shape['evaluation_runtime'].describe(
-                'Where this flag is allowed to evaluate — `server` (server-side SDKs only), `client` (client-side SDKs only), or `all` (both). Defaults to `all`.'
-            ),
-            bucketing_identifier: FeatureFlagsPartialUpdateBody.shape['bucketing_identifier'].describe(
-                'Identifier used to bucket users into rollout percentages and variants — `distinct_id` (user ID, the default) or `device_id`. Using `device_id` is incompatible with `ensure_experience_continuity=true`.'
-            ),
-        })
+    return z.preprocess(
+        normalizeParamAliases({ id: ['flagId', 'flag_id', 'feature_flag_id', 'featureFlagId'] }),
+        FeatureFlagsPartialUpdateParams.omit({ project_id: true })
+            .extend(
+                FeatureFlagsPartialUpdateBody.omit({
+                    ask_rollback_reason: true,
+                    rollback_reason: true,
+                    rollback_reason_note: true,
+                }).shape
+            )
+            .extend({
+                id: z.preprocess(castStringToInt, FeatureFlagsPartialUpdateParams.shape['id']),
+                filters: UpdateFeatureFlagFiltersSchema.optional(),
+                is_remote_configuration: FeatureFlagsPartialUpdateBody.shape['is_remote_configuration'].describe(
+                    'Whether this flag delivers a payload instead of gating a feature (Remote Config mode). When true, set the delivered payload through the `filters` param under `filters.payloads.true` as a JSON-encoded string. There is no dedicated payload parameter.'
+                ),
+                ensure_experience_continuity: FeatureFlagsPartialUpdateBody.shape[
+                    'ensure_experience_continuity'
+                ].describe(
+                    'Whether to persist the flag\'s value for a user across the anonymous-to-identified transition (the "persist across authentication steps" option in the UI). Keeps a user\'s evaluated value stable once they log in. Incompatible with `device_id` bucketing.'
+                ),
+                evaluation_runtime: FeatureFlagsPartialUpdateBody.shape['evaluation_runtime'].describe(
+                    'Where this flag is allowed to evaluate — `server` (server-side SDKs only), `client` (client-side SDKs only), or `all` (both). Defaults to `all`.'
+                ),
+                bucketing_identifier: FeatureFlagsPartialUpdateBody.shape['bucketing_identifier'].describe(
+                    'Identifier used to bucket users into rollout percentages and variants — `distinct_id` (user ID, the default) or `device_id`. Using `device_id` is incompatible with `ensure_experience_continuity=true`.'
+                ),
+            })
+    )
 }
 
 const updateFeatureFlag = (): ToolBase<
@@ -825,64 +1260,78 @@ const updateFeatureFlag = (): ToolBase<
 > => ({
     name: 'update-feature-flag',
     schema: UpdateFeatureFlagSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof UpdateFeatureFlagSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const body: Record<string, unknown> = {}
-        if (params.key !== undefined) {
-            body['key'] = params.key
+    handler: withToolHooks(
+        hooks_updateFeatureFlag,
+        async (context: Context, params: z.infer<ReturnType<typeof UpdateFeatureFlagSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const body: Record<string, unknown> = {}
+            if (params.key !== undefined) {
+                body['key'] = params.key
+            }
+            if (params.name !== undefined) {
+                body['name'] = params.name
+            }
+            if (params.filters !== undefined) {
+                body['filters'] = params.filters
+            }
+            if (params.active !== undefined) {
+                body['active'] = params.active
+            }
+            if (params.archived !== undefined) {
+                body['archived'] = params.archived
+            }
+            if (params.tags !== undefined) {
+                body['tags'] = params.tags
+            }
+            if (params.evaluation_contexts !== undefined) {
+                body['evaluation_contexts'] = params.evaluation_contexts
+            }
+            if (params.is_remote_configuration !== undefined) {
+                body['is_remote_configuration'] = params.is_remote_configuration
+            }
+            if (params.ensure_experience_continuity !== undefined) {
+                body['ensure_experience_continuity'] = params.ensure_experience_continuity
+            }
+            if (params.evaluation_runtime !== undefined) {
+                body['evaluation_runtime'] = params.evaluation_runtime
+            }
+            if (params.bucketing_identifier !== undefined) {
+                body['bucketing_identifier'] = params.bucketing_identifier
+            }
+            if (params.version !== undefined) {
+                body['version'] = params.version
+            }
+            const result = await context.api.request<Schemas.FeatureFlag>({
+                method: 'PATCH',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/`,
+                body: await transformRequestBody(hooks_updateFeatureFlag, context, params, body),
+            })
+            return await withPostHogUrl(context, result, `/feature-flags/${result.id}`)
         }
-        if (params.name !== undefined) {
-            body['name'] = params.name
-        }
-        if (params.filters !== undefined) {
-            body['filters'] = params.filters
-        }
-        if (params.active !== undefined) {
-            body['active'] = params.active
-        }
-        if (params.archived !== undefined) {
-            body['archived'] = params.archived
-        }
-        if (params.tags !== undefined) {
-            body['tags'] = params.tags
-        }
-        if (params.evaluation_contexts !== undefined) {
-            body['evaluation_contexts'] = params.evaluation_contexts
-        }
-        if (params.is_remote_configuration !== undefined) {
-            body['is_remote_configuration'] = params.is_remote_configuration
-        }
-        if (params.ensure_experience_continuity !== undefined) {
-            body['ensure_experience_continuity'] = params.ensure_experience_continuity
-        }
-        if (params.evaluation_runtime !== undefined) {
-            body['evaluation_runtime'] = params.evaluation_runtime
-        }
-        if (params.bucketing_identifier !== undefined) {
-            body['bucketing_identifier'] = params.bucketing_identifier
-        }
-        const result = await context.api.request<Schemas.FeatureFlag>({
-            method: 'PATCH',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/feature_flags/${encodeURIComponent(String(params.id))}/`,
-            body,
-        })
-        return await withPostHogUrl(context, result, `/feature_flags/${result.id}`)
-    },
+    ),
 })
 
 export const GENERATED_TOOLS: Record<string, () => ToolBase<ZodObjectAny>> = {
     'create-feature-flag': createFeatureFlag,
     'delete-feature-flag': deleteFeatureFlag,
     'feature-flag-archive': featureFlagArchive,
+    'feature-flag-delete-in-projects': featureFlagDeleteInProjects,
     'feature-flag-disable': featureFlagDisable,
     'feature-flag-enable': featureFlagEnable,
     'feature-flag-get-all': featureFlagGetAll,
     'feature-flag-get-definition': featureFlagGetDefinition,
+    'feature-flag-get-version': featureFlagGetVersion,
+    'feature-flag-restore': featureFlagRestore,
+    'feature-flag-restore-version': featureFlagRestoreVersion,
+    'feature-flag-roll-out-to-everyone': featureFlagRollOutToEveryone,
+    'feature-flag-rules-update': featureFlagRulesUpdate,
+    'feature-flag-set-release-condition-rollout': featureFlagSetReleaseConditionRollout,
     'feature-flag-unarchive': featureFlagUnarchive,
     'feature-flags-activity-retrieve': featureFlagsActivityRetrieve,
     'feature-flags-bulk-delete-create': featureFlagsBulkDeleteCreate,
     'feature-flags-bulk-keys-retrieve': featureFlagsBulkKeysRetrieve,
     'feature-flags-bulk-update-tags-create': featureFlagsBulkUpdateTagsCreate,
+    'feature-flags-copy-dependencies-check': featureFlagsCopyDependenciesCheck,
     'feature-flags-copy-flags-create': featureFlagsCopyFlagsCreate,
     'feature-flags-dependent-flags-retrieve': featureFlagsDependentFlagsRetrieve,
     'feature-flags-evaluation-reasons-retrieve': featureFlagsEvaluationReasonsRetrieve,

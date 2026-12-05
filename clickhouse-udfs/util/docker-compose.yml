@@ -1,6 +1,6 @@
 services:
     clickhouse:
-        image: clickhouse/clickhouse-server:26.6.2.158
+        image: ghcr.io/posthog/clickhouse-posthog:26.9.5.2-posthog-c73aad4ad67d
         ulimits:
             nofile:
                 soft: 262144

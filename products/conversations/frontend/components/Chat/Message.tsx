@@ -1,24 +1,18 @@
 import { JSONContent } from '@tiptap/core'
-import { useRef, useState } from 'react'
 
-import {
-    IconCopy,
-    IconPencil,
-    IconThumbsDown,
-    IconThumbsDownFilled,
-    IconThumbsUp,
-    IconThumbsUpFilled,
-    IconTrash,
-    IconWarning,
-} from '@posthog/icons'
-import { LemonButton, LemonInput, ProfilePicture, Tooltip } from '@posthog/lemon-ui'
+import { IconCopy, IconPencil, IconTrash, IconWarning } from '@posthog/icons'
+import { LemonButton, LemonTag, Link, ProfilePicture, Tooltip } from '@posthog/lemon-ui'
 
 import { TZLabel } from 'lib/components/TZLabel'
-import { copyToClipboard } from 'lib/utils/copyToClipboard'
 
-import type { AiReplyFeedbackRating, ChatMessage, MessageDeliveryStatus } from '../../types'
+import type { AiFeedbackReasonEnumApi } from '../../generated/api.schemas'
+import type { AITriageSource, AiReplyFeedbackRating, ChatMessage, MessageDeliveryStatus } from '../../types'
+import { AiReplyFeedback } from '../AiReplyFeedback/AiReplyFeedback'
 import { SupportMarkdown, SupportRichContentPreview } from '../Editor'
-import { richContentToHtml } from '../Editor/richContentToHtml'
+import { aiCitationClickProps } from './aiCitationClickProps'
+import { aiDraftAction } from './aiDraftAction'
+import { citationDisplay } from './citationDisplay'
+import { copyChatMessage } from './copyChatMessage'
 import { TeamOnlyBadge } from './TeamOnlyBadge'
 
 export interface MessageProps {
@@ -28,11 +22,18 @@ export interface MessageProps {
     showAiReplyFeedback?: boolean
     aiReplyFeedbackRating?: AiReplyFeedbackRating | null
     aiReplyFeedbackDisabledReason?: string
-    onSubmitAiReplyFeedback?: (rating: AiReplyFeedbackRating, feedbackText?: string) => void
+    onSubmitAiReplyFeedback?: (
+        rating: AiReplyFeedbackRating,
+        feedbackText?: string,
+        reasons?: AiFeedbackReasonEnumApi[]
+    ) => void
     onEdit?: () => void
     onDelete?: () => void
     fullEmailLoading?: boolean
     onViewFullEmail?: () => void
+    aiSources?: AITriageSource[]
+    aiDraftApplying?: boolean
+    onApplyAiDraft?: () => void
 }
 
 export function Message({
@@ -47,40 +48,15 @@ export function Message({
     onDelete,
     fullEmailLoading = false,
     onViewFullEmail,
+    aiSources = [],
+    aiDraftApplying = false,
+    onApplyAiDraft,
 }: MessageProps): JSX.Element {
     const isAgent = message.authorType === 'AI'
     const profileType = isAgent ? 'bot' : 'person'
     const isPrivate = message.isPrivate
-    const [feedbackText, setFeedbackText] = useState('')
-    const [feedbackTextSubmitted, setFeedbackTextSubmitted] = useState(false)
-    const wasRatedOnMount = useRef(!!aiReplyFeedbackRating)
-    const showBadFeedbackInput =
-        showAiReplyFeedback &&
-        aiReplyFeedbackRating === 'bad' &&
-        !wasRatedOnMount.current &&
-        !feedbackTextSubmitted &&
-        !!onSubmitAiReplyFeedback
-
-    function submitRating(rating: AiReplyFeedbackRating): void {
-        if (aiReplyFeedbackDisabledReason || aiReplyFeedbackRating || !onSubmitAiReplyFeedback) {
-            return
-        }
-        onSubmitAiReplyFeedback(rating)
-    }
-
-    function copyMessage(): void {
-        // Generated on demand rather than per render, since only a copy needs it.
-        const html = richContentToHtml(message.richContent as JSONContent | null)
-        void copyToClipboard(message.content, 'Message', { html: html ?? undefined })
-    }
-
-    function submitBadFeedbackText(): void {
-        if (aiReplyFeedbackDisabledReason || !feedbackText.trim() || !onSubmitAiReplyFeedback) {
-            return
-        }
-        onSubmitAiReplyFeedback('bad', feedbackText.trim())
-        setFeedbackTextSubmitted(true)
-    }
+    const draftAction = aiDraftAction(message)
+    const citations = (message.citations ?? []).filter((item) => item.trim())
 
     return (
         <div className={`flex ${isCustomer ? 'mr-10' : 'flex-row-reverse ml-10'} mb-4`}>
@@ -91,7 +67,7 @@ export function Message({
                         where the robot glyph picks the colour up, and renders the name as a sibling —
                         so the name is coloured from this row rather than through the component. */}
                     <div
-                        className={`flex items-center justify-between w-full gap-2 mb-1 ${
+                        className={`flex items-center justify-between w-full gap-2 mb-1 min-w-0 ${
                             isAgent ? '[&_.profile-name]:text-ai' : ''
                         }`}
                     >
@@ -103,8 +79,11 @@ export function Message({
                             showName={true}
                             className={isAgent ? 'text-ai' : undefined}
                         />
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex items-center gap-1.5 flex-wrap justify-end min-w-0">
                             {isPrivate && <TeamOnlyBadge label="Private note" tone={isAgent ? 'agent' : 'teammate'} />}
+                            {isAgent && message.confidence != null && (
+                                <LemonTag size="small">{(message.confidence * 100).toFixed(0)}% confidence</LemonTag>
+                            )}
                             <span className="text-xs text-muted-alt">
                                 <TZLabel time={message.createdAt} />
                                 {(message.version ?? 0) > 0 ? ' (edited)' : null}
@@ -162,7 +141,7 @@ export function Message({
                                             size="xsmall"
                                             icon={<IconCopy />}
                                             noPadding
-                                            onClick={copyMessage}
+                                            onClick={() => copyChatMessage(message)}
                                         />
                                     </Tooltip>
                                 </div>
@@ -177,10 +156,10 @@ export function Message({
                                     content={message.richContent as JSONContent}
                                     className="text-sm"
                                     fallbackContent={message.content}
-                                    fallbackDisableImages={message.fromZendesk}
+                                    fallbackDisableImages={message.fromExternalImport}
                                 />
                             ) : (
-                                <SupportMarkdown className="text-sm" disableImages>
+                                <SupportMarkdown className="text-sm" disableImages literalHtml={!message.fromGithub}>
                                     {message.content}
                                 </SupportMarkdown>
                             )}
@@ -197,80 +176,55 @@ export function Message({
                                     </LemonButton>
                                 </div>
                             )}
-                        </div>
-                        {showAiReplyFeedback && (
-                            <div className="mt-1.5 space-y-1.5">
-                                <div className="flex items-center gap-1">
-                                    {aiReplyFeedbackRating !== 'bad' && (
-                                        <LemonButton
-                                            icon={
-                                                aiReplyFeedbackRating === 'good' ? (
-                                                    <IconThumbsUpFilled />
-                                                ) : (
-                                                    <IconThumbsUp />
-                                                )
-                                            }
-                                            type="tertiary"
-                                            size="xsmall"
-                                            tooltip="Good reply"
-                                            disabledReason={
-                                                aiReplyFeedbackDisabledReason ??
-                                                (aiReplyFeedbackRating ? 'Feedback already recorded' : undefined)
-                                            }
-                                            onClick={() => submitRating('good')}
-                                            data-attr="ai-reply-feedback-good"
-                                        />
-                                    )}
-                                    {aiReplyFeedbackRating !== 'good' && (
-                                        <LemonButton
-                                            icon={
-                                                aiReplyFeedbackRating === 'bad' ? (
-                                                    <IconThumbsDownFilled />
-                                                ) : (
-                                                    <IconThumbsDown />
-                                                )
-                                            }
-                                            type="tertiary"
-                                            size="xsmall"
-                                            tooltip="Bad reply"
-                                            disabledReason={
-                                                aiReplyFeedbackDisabledReason ??
-                                                (aiReplyFeedbackRating ? 'Feedback already recorded' : undefined)
-                                            }
-                                            onClick={() => submitRating('bad')}
-                                            data-attr="ai-reply-feedback-bad"
-                                        />
-                                    )}
+                            {draftAction && onApplyAiDraft && (
+                                <div className="mt-2">
+                                    <LemonButton
+                                        type="secondary"
+                                        size="xsmall"
+                                        loading={aiDraftApplying}
+                                        disabledReason={aiDraftApplying ? 'Inserting draft' : undefined}
+                                        onClick={onApplyAiDraft}
+                                        // pinned: autocapture / Playwright key. Do not rename.
+                                        data-attr={
+                                            draftAction === 'question'
+                                                ? 'ai-draft-use-question'
+                                                : 'ai-draft-use-as-reply'
+                                        }
+                                    >
+                                        {draftAction === 'question' ? 'Use question' : 'Use as reply'}
+                                    </LemonButton>
                                 </div>
-                                {showBadFeedbackInput && (
-                                    <div className="flex w-full gap-1.5 items-center">
-                                        <LemonInput
-                                            placeholder="What was wrong with this reply?"
-                                            fullWidth
-                                            size="small"
-                                            value={feedbackText}
-                                            onChange={setFeedbackText}
-                                            onPressEnter={submitBadFeedbackText}
-                                            disabledReason={aiReplyFeedbackDisabledReason}
-                                            autoFocus
-                                        />
-                                        <LemonButton
-                                            type="primary"
-                                            size="small"
-                                            onClick={submitBadFeedbackText}
-                                            disabledReason={
-                                                aiReplyFeedbackDisabledReason ??
-                                                (!feedbackText.trim() ? 'Please type a few words' : undefined)
-                                            }
-                                        >
-                                            Submit
-                                        </LemonButton>
-                                    </div>
-                                )}
-                                {aiReplyFeedbackRating === 'bad' && feedbackTextSubmitted && (
-                                    <span className="text-xs text-muted-alt">Thanks for your feedback</span>
-                                )}
-                            </div>
+                            )}
+                            {citations.length > 0 && (
+                                <ol className="mt-2 mb-0 pl-4 text-xs text-muted-alt space-y-0.5">
+                                    {citations.map((ref, index) => {
+                                        const display = citationDisplay(ref, aiSources)
+                                        return (
+                                            <li key={`${ref}-${index}`}>
+                                                {display.to ? (
+                                                    <Link
+                                                        to={display.to}
+                                                        target={display.external ? '_blank' : undefined}
+                                                        className="break-all"
+                                                        {...aiCitationClickProps('note', !!display.external)}
+                                                    >
+                                                        {display.title}
+                                                    </Link>
+                                                ) : (
+                                                    <span className="break-all">{display.title}</span>
+                                                )}
+                                            </li>
+                                        )
+                                    })}
+                                </ol>
+                            )}
+                        </div>
+                        {showAiReplyFeedback && onSubmitAiReplyFeedback && (
+                            <AiReplyFeedback
+                                rating={aiReplyFeedbackRating}
+                                disabledReason={aiReplyFeedbackDisabledReason}
+                                onSubmit={onSubmitAiReplyFeedback}
+                            />
                         )}
                         <div className="flex items-center justify-end gap-1">
                             {message.emailDeliveryStatus === 'failed' ? (

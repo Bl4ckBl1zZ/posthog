@@ -1,9 +1,11 @@
+from collections.abc import Sequence
 from typing import NoReturn
 from uuid import UUID
 
 from rest_framework.exceptions import ValidationError
 
 from posthog.schema import (
+    AccountsTableAccountField,
     AccountsTableAccountFieldColumn,
     AccountsTableAccountFieldFilter,
     AccountsTableAccountIdFilter,
@@ -13,13 +15,18 @@ from posthog.schema import (
     AccountsTableCountMetric,
     AccountsTableCountThresholdMetric,
     AccountsTableCustomPropertyColumn,
+    AccountsTableCustomPropertyDefinition,
+    AccountsTableCustomPropertyDisplayType,
     AccountsTableCustomPropertyFilter,
     AccountsTableCustomPropertyHistoryColumn,
     AccountsTableCustomPropertyHistoryPoint,
+    AccountsTableCustomPropertyOption,
+    AccountsTableCustomPropertySource,
     AccountsTableNoteCountColumn,
     AccountsTableQuery,
     AccountsTableQueryResponse,
     AccountsTableRelationshipColumn,
+    AccountsTableRelationshipDefinition,
     AccountsTableRelationshipFilter,
     AccountsTableRow,
     AccountsTableSearchFilter,
@@ -34,7 +41,10 @@ from posthog.hogql.constants import get_default_limit_for_context, get_max_limit
 from posthog.hogql_queries.query_runner import AnalyticsQueryRunner
 from posthog.models import User
 
-from products.access_control.backend.facade.user_access_control import UserAccessControl, UserAccessControlError
+from products.access_control.backend.facade.user_access_control import UserAccessControlError
+from products.authorization.backend.facade import api as authorization
+from products.authorization.backend.facade.contracts import Resource, Subject
+from products.authorization.backend.facade.enums import Action, ResourceType
 from products.customer_analytics.backend.facade import api, contracts
 from products.customer_analytics.backend.logic.account_filters import parse_email_search
 
@@ -44,6 +54,29 @@ ACCOUNTS_TABLE_MAX_FILTER_VALUES = 100
 ACCOUNTS_TABLE_MAX_METRICS = 5
 ACCOUNTS_TABLE_MAX_PAGE_SIZE = 500
 ACCOUNTS_TABLE_MAX_STRING_LENGTH = 1_000
+ACCOUNTS_TABLE_MAX_FILTER_GROUPS = 10
+
+AccountsTableQueryFilter = (
+    AccountsTableSearchFilter
+    | AccountsTableTagsFilter
+    | AccountsTableAssignedToFilter
+    | AccountsTableAssignedFilter
+    | AccountsTableUnassignedFilter
+    | AccountsTableRelationshipFilter
+    | AccountsTableAccountIdFilter
+    | AccountsTableAccountFieldFilter
+    | AccountsTableCustomPropertyFilter
+)
+
+
+AccountsTableResolvedQueryColumn = (
+    AccountsTableAccountFieldColumn
+    | AccountsTableTagsColumn
+    | AccountsTableNoteCountColumn
+    | AccountsTableRelationshipColumn
+    | AccountsTableCustomPropertyColumn
+    | AccountsTableCustomPropertyHistoryColumn
+)
 
 
 class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse]):
@@ -70,7 +103,13 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
         return payload
 
     def validate_query_runner_access(self, user: User) -> bool:
-        return UserAccessControl(user=user, team=self.team).assert_access_level_for_resource("account", "viewer")
+        if not authorization.check(
+            resource=Resource(type=ResourceType.ACCOUNT, project_id=self.team.id),
+            action=Action.VIEW,
+            subject=Subject(user_id=user.pk),
+        ):
+            raise UserAccessControlError("account", "viewer")
+        return True
 
     def to_query(self) -> NoReturn:
         raise NotImplementedError("AccountsTableQueryRunner executes against Postgres")
@@ -87,7 +126,7 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
         custom_property_history_windows: dict[UUID, int] = {}
 
         try:
-            for column in self.query.columns:
+            for column in [] if self.query.useDefaultColumns else self.query.columns:
                 if isinstance(column, AccountsTableAccountFieldColumn):
                     account_fields.add(contracts.AccountTableField(column.field.value))
                 elif isinstance(column, AccountsTableTagsColumn):
@@ -109,6 +148,7 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
             raise ValidationError("Account table definition IDs must be valid UUIDs.") from error
 
         return contracts.AccountTableColumnSelection(
+            use_default_columns=bool(self.query.useDefaultColumns),
             account_fields=frozenset(account_fields),
             include_tags=include_tags,
             include_note_count=include_note_count,
@@ -117,8 +157,10 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
             custom_property_history_windows=custom_property_history_windows,
         )
 
-    def _filters(self) -> tuple[contracts.AccountTableFilter, ...]:
-        query_filters = self.query.filters or []
+    def _filters(
+        self, query_filters: Sequence[AccountsTableQueryFilter] | None = None
+    ) -> tuple[contracts.AccountTableFilter, ...]:
+        query_filters = (self.query.filters or []) if query_filters is None else query_filters
         if len(query_filters) > ACCOUNTS_TABLE_MAX_FILTERS:
             raise ValidationError(f"Account table queries support up to {ACCOUNTS_TABLE_MAX_FILTERS} filters.")
         if sum(isinstance(filter_, AccountsTableSearchFilter) for filter_ in query_filters) > 1:
@@ -195,6 +237,18 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
             raise ValidationError("Account table filter IDs must be valid UUIDs.") from error
         return tuple(filters)
 
+    def _filter_groups(self) -> tuple[tuple[contracts.AccountTableFilter, ...], ...]:
+        groups = self.query.filterGroups or []
+        if len(groups) > ACCOUNTS_TABLE_MAX_FILTER_GROUPS:
+            raise ValidationError(
+                f"Account table queries support up to {ACCOUNTS_TABLE_MAX_FILTER_GROUPS} filter groups."
+            )
+        if any(not group for group in groups):
+            raise ValidationError("Account table filter groups cannot be empty.")
+        if len(self.query.filters or []) + sum(len(group) for group in groups) > ACCOUNTS_TABLE_MAX_FILTERS:
+            raise ValidationError(f"Account table queries support up to {ACCOUNTS_TABLE_MAX_FILTERS} filters.")
+        return tuple(self._filters(group) for group in groups)
+
     def _sort(self) -> contracts.AccountTableSort | None:
         if self.query.sort is None:
             return None
@@ -257,6 +311,32 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
             raise ValidationError("Account table metric definition IDs must be valid UUIDs.") from error
         return tuple(metrics)
 
+    def _resolved_columns(self, page: contracts.AccountTablePage) -> list[AccountsTableResolvedQueryColumn]:
+        if self.query.useDefaultColumns:
+            return [
+                AccountsTableAccountFieldColumn(field=AccountsTableAccountField.NAME),
+                AccountsTableTagsColumn(),
+                AccountsTableNoteCountColumn(),
+                *[
+                    AccountsTableRelationshipColumn(definitionId=str(definition.id))
+                    for definition in page.relationship_definitions
+                ],
+            ]
+        else:
+            resolved_columns: list[AccountsTableResolvedQueryColumn] = []
+            for column in self.query.columns:
+                if isinstance(column, AccountsTableRelationshipColumn):
+                    if any(str(definition.id) == column.definitionId for definition in page.relationship_definitions):
+                        resolved_columns.append(column)
+                elif isinstance(column, AccountsTableCustomPropertyColumn | AccountsTableCustomPropertyHistoryColumn):
+                    if any(
+                        str(definition.id) == column.definitionId for definition in page.custom_property_definitions
+                    ):
+                        resolved_columns.append(column)
+                else:
+                    resolved_columns.append(column)
+            return resolved_columns
+
     def _calculate(self) -> AccountsTableQueryResponse:
         user_access_control = self.user_access_control
         if user_access_control is None:
@@ -269,6 +349,7 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
         )
         offset = max(self.query.offset or 0, 0)
         filters = self._filters()
+        filter_groups = self._filter_groups()
 
         try:
             if self.query.metrics is not None:
@@ -276,9 +357,11 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
                     team_id=self.team.id,
                     user_access_control=user_access_control,
                     filters=filters,
+                    filter_groups=filter_groups,
                     metrics=self._metrics(),
                     include_churned=bool(self.query.includeChurned),
                     include_ignored=bool(self.query.includeIgnored),
+                    ignore_missing_definitions=bool(self.query.ignoreMissingDefinitions),
                 )
                 return AccountsTableQueryResponse(
                     results=[],
@@ -292,16 +375,52 @@ class AccountsTableQueryRunner(AnalyticsQueryRunner[AccountsTableQueryResponse])
                 user_access_control=user_access_control,
                 selection=self._column_selection(),
                 filters=filters,
+                filter_groups=filter_groups,
                 sort=self._sort(),
                 offset=offset,
                 limit=limit,
                 include_churned=bool(self.query.includeChurned),
                 include_ignored=bool(self.query.includeIgnored),
+                ignore_missing_definitions=bool(self.query.ignoreMissingDefinitions),
             )
         except api.InvalidAccountTableColumn as error:
             raise ValidationError(str(error)) from error
 
         return AccountsTableQueryResponse(
+            columns=self._resolved_columns(page),
+            relationshipDefinitions=[
+                AccountsTableRelationshipDefinition(
+                    id=str(definition.id),
+                    name=definition.name,
+                    description=definition.description,
+                    is_single_holder=definition.is_single_holder,
+                    is_controlled=definition.is_controlled,
+                )
+                for definition in page.relationship_definitions
+            ],
+            customPropertyDefinitions=[
+                AccountsTableCustomPropertyDefinition(
+                    id=str(definition.id),
+                    name=definition.name,
+                    description=definition.description,
+                    display_type=AccountsTableCustomPropertyDisplayType(definition.display_type),
+                    is_big_number=definition.is_big_number,
+                    is_canonical=definition.is_canonical,
+                    has_workflow_reference=definition.has_workflow_reference,
+                    source=AccountsTableCustomPropertySource(id=str(definition.source_id))
+                    if definition.source_id
+                    else None,
+                    options=[
+                        AccountsTableCustomPropertyOption(
+                            id=option.get("id"), label=option["label"], color=option["color"]
+                        )
+                        for option in definition.options
+                    ]
+                    if definition.options is not None
+                    else None,
+                )
+                for definition in page.custom_property_definitions
+            ],
             results=[
                 AccountsTableRow(
                     id=str(row.id),

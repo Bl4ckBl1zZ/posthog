@@ -2,13 +2,14 @@ import json
 import uuid as uuid_module
 from datetime import timedelta
 from typing import Any, Optional, TypedDict, Union, cast
-from urllib.parse import quote, urlencode
+from urllib.parse import quote, urlencode, urlparse
 
 from django import forms
 from django.conf import settings
 from django.contrib.auth import login, password_validation
 from django.contrib.sessions.backends.base import SessionBase, UpdateError
 from django.core.exceptions import ValidationError
+from django.core.validators import validate_email
 from django.db import IntegrityError, transaction
 from django.shortcuts import redirect
 from django.urls.base import reverse
@@ -18,11 +19,19 @@ import structlog
 import posthoganalytics
 from rest_framework import exceptions, generics, permissions, response, serializers, status
 from rest_framework.request import Request
+from rest_framework.throttling import BaseThrottle
+from social_core.backends.base import BaseAuth
+from social_core.exceptions import AuthFailed
 from social_core.pipeline.partial import partial
 from social_django.strategy import DjangoStrategy
 from webauthn.helpers import base64url_to_bytes
 
-from posthog.api.email_verification import email_verification_code_verifier, is_email_verification_disabled
+from posthog.api.authentication import BrowserTokenField
+from posthog.api.email_verification import (
+    EmailVerificationCodeUndeliverable,
+    email_verification_code_verifier,
+    is_email_verification_disabled,
+)
 from posthog.api.shared import UserBasicSerializer
 from posthog.api.webauthn import (
     WEBAUTHN_SIGNUP_CREDENTIAL_KEY,
@@ -32,21 +41,85 @@ from posthog.api.webauthn import (
 from posthog.email import is_email_available
 from posthog.event_usage import alias_invite_id, report_user_joined_organization, report_user_signed_up
 from posthog.exceptions_capture import capture_exception
-from posthog.helpers.email_utils import EmailValidationHelper, reject_plus_addressed_email, validate_display_name
+from posthog.helpers.ai_signup_attribution import classify_ai_signup
+from posthog.helpers.email_utils import (
+    EmailLookupHandler,
+    EmailValidationHelper,
+    reject_lookalike_email_characters,
+    reject_plus_addressed_email,
+    validate_display_name,
+)
+from posthog.helpers.oauth_pending_connection import (
+    apply_pending_connection_onboarding_skip,
+    read_pending_oauth_connection,
+)
+from posthog.helpers.sso import (
+    IDP_SIGNUP_CONTINUATION_SESSION_KEY,
+    IDP_SSO_BACKENDS,
+    idp_authentication_is_fresh,
+    idp_identity_key,
+)
 from posthog.helpers.verified_domain_enforcement import resolve_login_organization
-from posthog.models import InviteExpiredException, Organization, OrganizationDomain, OrganizationInvite, Team, User
+from posthog.inbox_providers import InboxProvider, InboxProviderLookup
+from posthog.models import (
+    InviteExpiredException,
+    Organization,
+    OrganizationDomain,
+    OrganizationInvite,
+    OrganizationMembership,
+    Team,
+    User,
+)
 from posthog.models.identity_provider_config import ConfigScope, IdentityProviderConfig
 from posthog.models.organization_invite import INVITE_DAYS_VALIDITY
 from posthog.models.webauthn_credential import WebauthnCredential
 from posthog.permissions import CanCreateOrg
-from posthog.rate_limit import SignupEmailPrecheckThrottle, SignupIPThrottle, SignupResendInviteThrottle
+from posthog.rate_limit import (
+    SignupAttemptIPThrottle,
+    SignupEmailPrecheckThrottle,
+    SignupIPThrottle,
+    SignupResendInviteThrottle,
+)
+from posthog.tasks.workos_radar import report_attempt_success
 from posthog.utils import get_can_create_org, get_trusted_client_ip, is_relative_url
-from posthog.workos_radar import RadarAction, RadarAuthMethod, evaluate_auth_attempt
+from posthog.workos_radar import RadarAction, RadarAuthMethod, evaluate_auth_attempt, radar_client_id_for_signup
 
+from products.authorization.backend.facade import api as authorization
+from products.authorization.backend.facade.contracts import Resource, Subject
+from products.authorization.backend.facade.enums import (
+    Action as AuthorizationAction,
+    ResourceType,
+)
 from products.demo.backend.facade.api import HedgeboxMatrix, MatrixManager
 from products.growth.backend.temporal.signup_enrichment.trigger import start_signup_enrichment_workflow
+from products.security.backend.facade.api import (
+    REFUSAL_CODE as SECURITY_REFUSAL_CODE,
+    access_refused as security_access_refused,
+)
+from products.security.backend.facade.contracts import SubjectInput as SecuritySubject
+from products.security.backend.facade.enums import Surface as SecuritySurface
 
 logger = structlog.get_logger(__name__)
+
+# Says nothing about the rule that matched, so an abuser learns nothing from it. The code
+# is what lets support trace the refusal to an access rule.
+SIGNUP_BLOCKED_DETAIL = (
+    "We couldn't complete your signup. If you think this is a mistake, contact support "
+    f"and quote the code {SECURITY_REFUSAL_CODE}."
+)
+
+DELEGATED_ONBOARDING_NEXT = "/onboarding"
+
+# No max_length on these: they are only compared against known AI sources, so an oversized value
+# matches nothing, and a length error would refuse a signup over analytics data.
+INITIAL_REFERRING_DOMAIN_HELP_TEXT = (
+    "Domain that referred this browser on its first visit, as the PostHog JavaScript SDK recorded it. "
+    "Used only to attribute the signup to an AI assistant."
+)
+INITIAL_UTM_SOURCE_HELP_TEXT = (
+    "utm_source of this browser's first visit, as the PostHog JavaScript SDK recorded it. "
+    "Used only to attribute the signup to an AI assistant."
+)
 
 
 def _save_session_with_recovery(session: SessionBase) -> None:
@@ -58,11 +131,59 @@ def _save_session_with_recovery(session: SessionBase) -> None:
         session.create()
 
 
-def verify_email_or_login(request: Request, user: User) -> None:
+def verify_email_or_login(request: Request, user: User) -> bool:
+    """Send a verification code, or log the user in when none is needed. Returns whether the user must verify."""
     if is_email_available() and not user.is_email_verified and not is_email_verification_disabled(user):
-        email_verification_code_verifier.send_code(user)
-    else:
-        login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+        try:
+            email_verification_code_verifier.send_code(user)
+        except EmailVerificationCodeUndeliverable:
+            # The account already exists and signup still has work to do after this call, so the
+            # refusal must not abort it. A resend from the verify page or the next login reports the failure.
+            pass
+        return True
+    login(request, user, backend="django.contrib.auth.backends.ModelBackend")
+    return False
+
+
+def requested_next_url(request) -> str | None:
+    """The `next_url` the client asked to land on, or None.
+
+    Only a relative url is honored, so a signup response cannot redirect away from this domain.
+    """
+    next_url = request.data.get("next_url") if request and request.data else None
+    return next_url if next_url and is_relative_url(next_url) else None
+
+
+def next_url_unless_other_project(next_url: str | None, user: User | None) -> str | None:
+    """`next_url`, or None when it names a project the user cannot open.
+
+    A link to someone else's project would land a new user on the access denied screen
+    instead of their own project. Pass `user=None` when the person has no organization yet.
+    """
+    if not next_url:
+        return next_url
+    path_parts = urlparse(next_url).path.strip("/").split("/")
+    if len(path_parts) < 2 or path_parts[0] != "project":
+        return next_url
+    project_ref = path_parts[1]
+    if not (project_ref.isdigit() or project_ref.startswith("phc_")):
+        return next_url
+    if user is None:
+        return None
+    teams = (
+        Team.objects.filter(pk=int(project_ref))
+        if project_ref.isdigit()
+        else Team.objects.filter(api_token=project_ref)
+    )
+    team_id = teams.values_list("pk", flat=True).first()
+    if team_id is None:
+        return None
+    can_open = authorization.check(
+        resource=Resource(type=ResourceType.PROJECT, id=str(team_id)),
+        action=AuthorizationAction.VIEW,
+        subject=Subject(user_id=user.pk),
+    )
+    return next_url if can_open else None
 
 
 def get_redirect_url(uuid: str, is_email_verified: bool, next_url: str | None = None) -> str:
@@ -87,6 +208,8 @@ def get_redirect_url(uuid: str, is_email_verified: bool, next_url: str | None = 
 
 
 class SignupSerializer(serializers.Serializer):
+    _inbox_provider: InboxProvider | None = None
+
     first_name: serializers.Field = serializers.CharField(max_length=128)
     last_name: serializers.Field = serializers.CharField(max_length=128, required=False, allow_blank=True)
     email: serializers.Field = serializers.EmailField()
@@ -101,8 +224,25 @@ class SignupSerializer(serializers.Serializer):
     referral_source_ai_prompt: serializers.Field = serializers.CharField(
         max_length=1000, required=False, allow_blank=True
     )
+    referral_source_influencer: serializers.Field = serializers.CharField(
+        max_length=1000,
+        required=False,
+        allow_blank=True,
+        help_text="The social media account or person that referred the user, asked when the referral source mentions a social network or creator channel.",
+    )
+    initial_referring_domain: serializers.Field = serializers.CharField(
+        required=False, allow_blank=True, default="", help_text=INITIAL_REFERRING_DOMAIN_HELP_TEXT
+    )
+    initial_utm_source: serializers.Field = serializers.CharField(
+        required=False, allow_blank=True, default="", help_text=INITIAL_UTM_SOURCE_HELP_TEXT
+    )
     turnstile_token: serializers.Field = serializers.CharField(required=False, allow_blank=True, default="")
     challenge_nonce: serializers.Field = serializers.CharField(required=False, allow_blank=True, default="")
+    radar_signals_id = BrowserTokenField(
+        required=False,
+        default="",
+        help_text="Token from the WorkOS Radar browser script. It links the device signals the browser collected to this signup.",
+    )
 
     # Slightly hacky: self vars for internal use
     is_social_signup: bool
@@ -178,10 +318,13 @@ class SignupSerializer(serializers.Serializer):
 
             value = session_email
 
+        reject_lookalike_email_characters(value)
         if not settings.DEMO:
             if not self.is_social_signup:
                 reject_plus_addressed_email(value)
-                if EmailValidationHelper.user_exists_with_stripped_alias(value):
+                if EmailValidationHelper.user_exists_with_stripped_alias(
+                    value
+                ) or EmailValidationHelper.user_exists_with_gmail_canonical(value):
                     raise serializers.ValidationError(
                         "There is already an account with this email address.", code="unique"
                     )
@@ -191,7 +334,7 @@ class SignupSerializer(serializers.Serializer):
 
     def is_email_auto_verified(self):
         if self.is_social_signup:
-            return True
+            return self.context["social_backend"] not in IDP_SSO_BACKENDS
         domain = self.validated_data.get("email", "").split("@")[-1].lower()
         return domain in settings.EMAIL_VERIFICATION_SKIP_FOR_DOMAINS
 
@@ -211,27 +354,48 @@ class SignupSerializer(serializers.Serializer):
             _save_session_with_recovery(request.session)
             passkey_credential = None
 
+        radar_attempt = None
         if not self.is_social_signup:
             auth_method = RadarAuthMethod.PASSKEY if passkey_credential else RadarAuthMethod.PASSWORD
-            evaluate_auth_attempt(
+            radar_attempt = evaluate_auth_attempt(
                 request=request._request,
                 email=validated_data["email"],
                 action=RadarAction.SIGNUP,
                 auth_method=auth_method,
                 turnstile_token=validated_data.get("turnstile_token", ""),
                 challenge_nonce=validated_data.get("challenge_nonce", ""),
+                signals_id=validated_data.get("radar_signals_id", ""),
             )
+
+        try:
+            refused = security_access_refused(
+                SecuritySubject(
+                    email=validated_data["email"],
+                    ip=get_trusted_client_ip(getattr(request, "_request", request)),
+                ),
+                SecuritySurface.SIGNUP,
+                call_site="signup",
+            )
+        except Exception:
+            logger.exception("security_access_check_site_failed", call_site="signup")
+            refused = False
+        if refused:
+            raise exceptions.PermissionDenied(SIGNUP_BLOCKED_DETAIL, code=SECURITY_REFUSAL_CODE)
 
         is_instance_first_user: bool = not User.objects.exists()
 
         validated_data.pop("turnstile_token", None)
         validated_data.pop("challenge_nonce", None)
+        validated_data.pop("radar_signals_id", None)
 
         default_org_name = f"{validated_data['first_name']}'s Organization"[:64]
         organization_name = validated_data.pop("organization_name", default_org_name)
         role_at_organization = validated_data.pop("role_at_organization", "")
         referral_source = validated_data.pop("referral_source", "")
         referral_source_ai_prompt = validated_data.pop("referral_source_ai_prompt", "")
+        referral_source_influencer = validated_data.pop("referral_source_influencer", "")
+        initial_referring_domain = validated_data.pop("initial_referring_domain", "")
+        initial_utm_source = validated_data.pop("initial_utm_source", "")
 
         # For passkey signup, set password to None and use the pre-generated UUID
         if passkey_credential:
@@ -293,6 +457,10 @@ class SignupSerializer(serializers.Serializer):
             _save_session_with_recovery(request.session)
 
         user = self._user
+        report_attempt_success(radar_attempt)
+        oauth_connection = read_pending_oauth_connection(request)
+        if oauth_connection is not None:
+            apply_pending_connection_onboarding_skip(user, self._organization, oauth_connection)
 
         report_user_signed_up(
             user,
@@ -305,6 +473,14 @@ class SignupSerializer(serializers.Serializer):
             role_at_organization=role_at_organization,
             referral_source=referral_source,
             referral_source_ai_prompt=referral_source_ai_prompt,
+            referral_source_influencer=referral_source_influencer,
+            oauth_connection=oauth_connection,
+            ai_signup_attribution=classify_ai_signup(
+                oauth_connection=oauth_connection,
+                referral_source=referral_source,
+                initial_referring_domain=initial_referring_domain,
+                initial_utm_source=initial_utm_source,
+            ),
         )
 
         # Fire-and-forget real-time enrichment for onboarding routing. Fully guarded and
@@ -318,7 +494,10 @@ class SignupSerializer(serializers.Serializer):
             ip_address=get_trusted_client_ip(request),
         )
 
-        verify_email_or_login(request, user)
+        if not (self.is_social_signup and self.context["social_backend"] in IDP_SSO_BACKENDS):
+            inbox_lookup = InboxProviderLookup.start(user.email)
+            if verify_email_or_login(request, user):
+                self._inbox_provider = inbox_lookup.result()
 
         return user
 
@@ -350,14 +529,10 @@ class SignupSerializer(serializers.Serializer):
         return Team.objects.create_with_data(initiating_user=user, organization=organization)
 
     def to_representation(self, instance) -> dict:
-        request = self.context.get("request")
-        next_url = request.data.get("next_url") if request and request.data else None
-        # We only want to redirect to a relative url so that we don't redirect away from the current domain
-        if next_url and not is_relative_url(next_url):
-            next_url = None
-
+        next_url = next_url_unless_other_project(requested_next_url(self.context.get("request")), instance)
         data = UserBasicSerializer(instance=instance).data
         data["redirect_url"] = get_redirect_url(data["uuid"], data["is_email_verified"], next_url)
+        data["inbox_provider"] = self._inbox_provider
         return data
 
 
@@ -398,7 +573,14 @@ class SignupEmailPrecheckViewset(generics.GenericAPIView):
             # Mirror SignupSerializer.validate_email. Without this the form clears the email step,
             # the user fills in the rest, and only then hits the rejection on submit.
             reject_plus_addressed_email(email)
-            email_exists = EmailValidationHelper.user_exists_with_stripped_alias(email)
+            reject_lookalike_email_characters(email)
+            email_exists = (
+                EmailValidationHelper.user_exists_with_stripped_alias(email)
+                or EmailValidationHelper.user_exists_with_gmail_canonical(email)
+                # The alias checks only see active accounts, but the email column is unique across
+                # all of them, so a deactivated account would otherwise fail signup at the last step
+                or EmailLookupHandler.get_user_by_email(email, is_active=None) is not None
+            )
         if email_exists:
             return response.Response(
                 {
@@ -416,10 +598,10 @@ class SignupEmailPrecheckViewset(generics.GenericAPIView):
             # actually accept — preserving the pre-PR security property that only the
             # mailbox owner can consume the invite.
             pending_invite = {"organization_name": invite.organization.name}
-        return response.Response(
-            {"email_exists": False, "pending_invite": pending_invite},
-            status=status.HTTP_200_OK,
-        )
+        body: dict[str, Any] = {"email_exists": False, "pending_invite": pending_invite}
+        if radar_client_id := radar_client_id_for_signup():
+            body["radar_client_id"] = radar_client_id
+        return response.Response(body, status=status.HTTP_200_OK)
 
 
 class SignupResendInviteSerializer(serializers.Serializer):
@@ -455,7 +637,29 @@ class SignupViewset(generics.CreateAPIView):
     serializer_class = SignupSerializer
     # Enables E2E testing of signup flow
     permission_classes = (permissions.AllowAny,) if settings.E2E_TESTING else (CanCreateOrg,)
-    throttle_classes = [] if settings.E2E_TESTING else [SignupIPThrottle]
+    throttle_classes = [] if settings.E2E_TESTING else [SignupAttemptIPThrottle, SignupIPThrottle]
+
+    account_created = False
+
+    def get_throttles(self) -> list[BaseThrottle]:
+        # DRF builds new instances per call, and only the ones that checked this request know its reserved slot
+        if not hasattr(self, "_throttles"):
+            self._throttles = super().get_throttles()
+        return self._throttles
+
+    def perform_create(self, serializer: serializers.BaseSerializer) -> None:
+        try:
+            super().perform_create(serializer)
+        finally:
+            # The account commits before the verification email goes out, so a later failure still counts.
+            self.account_created = getattr(serializer, "_user", None) is not None
+
+    def handle_exception(self, exc: Exception) -> response.Response:
+        if not self.account_created:
+            for throttle in self.get_throttles():
+                if isinstance(throttle, SignupIPThrottle):
+                    throttle.release()
+        return super().handle_exception(exc)
 
 
 class InviteSignupSerializer(serializers.Serializer):
@@ -466,6 +670,11 @@ class InviteSignupSerializer(serializers.Serializer):
     )
     turnstile_token: serializers.Field = serializers.CharField(required=False, allow_blank=True, default="")
     challenge_nonce: serializers.Field = serializers.CharField(required=False, allow_blank=True, default="")
+    radar_signals_id = BrowserTokenField(
+        required=False,
+        default="",
+        help_text="Token from the WorkOS Radar browser script. It links the device signals the browser collected to this signup.",
+    )
 
     def validate_password(self, value):
         password_validation.validate_password(value)
@@ -475,11 +684,13 @@ class InviteSignupSerializer(serializers.Serializer):
         return validate_display_name(value)
 
     def to_representation(self, instance):
-        data = UserBasicSerializer(instance=instance).data
-        # Setup-delegation invites hand off onboarding to the invitee — route them straight into
+        next_url = requested_next_url(self.context.get("request"))
+        # Setup-delegation invites hand off onboarding to the invitee - route them straight into
         # onboarding instead of the default post-signup landing page, otherwise the sceneLogic
         # redirect race can drop them on the homepage.
-        next_url = "/onboarding" if self.context.get("delegated_onboarding") else None
+        if self.context.get("delegated_onboarding"):
+            next_url = "/onboarding"
+        data = UserBasicSerializer(instance=instance).data
         data["redirect_url"] = get_redirect_url(data["uuid"], data["is_email_verified"], next_url)
         return data
 
@@ -532,22 +743,25 @@ class InviteSignupSerializer(serializers.Serializer):
         try:
             # nosemgrep: idor-lookup-without-org, idor-taint-user-input-to-org-model (invite UUID serves as auth token)
             invite: OrganizationInvite = OrganizationInvite.objects.select_related("organization").get(id=invite_id)
-        except OrganizationInvite.DoesNotExist:
+        except (OrganizationInvite.DoesNotExist, ValidationError):
             raise serializers.ValidationError("The provided invite ID is not valid.")
 
+        radar_attempt = None
         if not user and invite.target_email:
             auth_method = RadarAuthMethod.PASSKEY if passkey_credential else RadarAuthMethod.PASSWORD
-            evaluate_auth_attempt(
+            radar_attempt = evaluate_auth_attempt(
                 request=request._request,
                 email=invite.target_email,
                 action=RadarAction.SIGNUP,
                 auth_method=auth_method,
                 turnstile_token=validated_data.get("turnstile_token", ""),
                 challenge_nonce=validated_data.get("challenge_nonce", ""),
+                signals_id=validated_data.get("radar_signals_id", ""),
             )
 
         validated_data.pop("turnstile_token", None)
         validated_data.pop("challenge_nonce", None)
+        validated_data.pop("radar_signals_id", None)
 
         # Only check SSO enforcement if we're not already logged in
         if (
@@ -570,6 +784,24 @@ class InviteSignupSerializer(serializers.Serializer):
                 "This organization only allows members with a verified email domain. Please use an email address on one of the organization's domains.",
                 code="verified_domain_required",
             )
+
+        # Runs for both branches below: an already signed-in user accepting an invite never hits
+        # the "not user" branch, so this must not live inside it.
+        try:
+            refused = security_access_refused(
+                SecuritySubject(
+                    email=(user.email if user else invite.target_email) or "",
+                    user_uuid=str(user.uuid) if user else None,
+                    ip=get_trusted_client_ip(getattr(self.context["request"], "_request", self.context["request"])),
+                ),
+                SecuritySurface.SIGNUP,
+                call_site="invite_signup",
+            )
+        except Exception:
+            logger.exception("security_access_check_site_failed", call_site="invite_signup")
+            refused = False
+        if refused:
+            raise exceptions.PermissionDenied(SIGNUP_BLOCKED_DETAIL, code=SECURITY_REFUSAL_CODE)
 
         with transaction.atomic():
             if not user:
@@ -655,6 +887,12 @@ class InviteSignupSerializer(serializers.Serializer):
                 user.save(update_fields=["credentials_reviewed_at"])
 
         if is_new_user:
+            report_attempt_success(radar_attempt)
+            oauth_connection = read_pending_oauth_connection(request)
+            # A delegated invitee is the teammate asked to run onboarding, so they keep it.
+            if oauth_connection is not None and not is_delegation:
+                apply_pending_connection_onboarding_skip(user, invite.organization, oauth_connection)
+
             verify_email_or_login(self.context["request"], user)
 
             report_user_signed_up(
@@ -666,6 +904,7 @@ class InviteSignupSerializer(serializers.Serializer):
                 user_analytics_metadata=user.get_analytics_metadata(),
                 org_analytics_metadata=user.organization.get_analytics_metadata() if user.organization else None,
                 role_at_organization=role_at_organization,
+                oauth_connection=oauth_connection,
                 referral_source="signed up from invite link",
             )
 
@@ -686,6 +925,13 @@ class InviteSignupSerializer(serializers.Serializer):
 class InviteSignupViewset(generics.CreateAPIView):
     serializer_class = InviteSignupSerializer
     permission_classes = (permissions.AllowAny,)
+
+    def get_throttles(self) -> list[BaseThrottle]:
+        throttles = super().get_throttles()
+        # The GET only loads the invite page, so page loads do not spend the signup attempts.
+        if self.request.method == "POST" and not settings.E2E_TESTING:
+            throttles.append(SignupAttemptIPThrottle())
+        return throttles
 
     def get(self, request, *args, **kwargs):
         """
@@ -711,14 +957,16 @@ class InviteSignupViewset(generics.CreateAPIView):
             request_path=f"/signup/{invite_id}",
         )
 
-        return response.Response(
-            {
-                "id": str(invite.id),
-                "target_email": invite.target_email,
-                "first_name": invite.first_name,
-                "organization_name": invite.organization.name,
-            }
-        )
+        body: dict[str, Any] = {
+            "id": str(invite.id),
+            "target_email": invite.target_email,
+            "first_name": invite.first_name,
+            "organization_name": invite.organization.name,
+        }
+        # A signed-in user joins without a signup, and Radar checks only a signup
+        if user is None and (radar_client_id := radar_client_id_for_signup()):
+            body["radar_client_id"] = radar_client_id
+        return response.Response(body)
 
 
 # Social Signup
@@ -731,12 +979,27 @@ class SocialSignupSerializer(serializers.Serializer):
 
     organization_name: serializers.Field = serializers.CharField(max_length=64)
     first_name: serializers.Field = serializers.CharField(max_length=128)
-    role_at_organization: serializers.Field = serializers.CharField(max_length=123, required=False, default="")
+    role_at_organization: serializers.Field = serializers.CharField(
+        max_length=123, required=False, allow_blank=True, default=""
+    )
     referral_source: serializers.Field = serializers.CharField(
         max_length=1000, required=False, allow_blank=True, default=""
     )
     referral_source_ai_prompt: serializers.Field = serializers.CharField(
         max_length=1000, required=False, allow_blank=True, default=""
+    )
+    referral_source_influencer: serializers.Field = serializers.CharField(
+        max_length=1000,
+        required=False,
+        allow_blank=True,
+        default="",
+        help_text="The social media account or person that referred the user, asked when the referral source mentions a social network or creator channel.",
+    )
+    initial_referring_domain: serializers.Field = serializers.CharField(
+        required=False, allow_blank=True, default="", help_text=INITIAL_REFERRING_DOMAIN_HELP_TEXT
+    )
+    initial_utm_source: serializers.Field = serializers.CharField(
+        required=False, allow_blank=True, default="", help_text=INITIAL_UTM_SOURCE_HELP_TEXT
     )
 
     def validate_first_name(self, value: str) -> str:
@@ -753,11 +1016,28 @@ class SocialSignupSerializer(serializers.Serializer):
                 "Inactive social login session. Go to /login and log in before continuing."
             )
 
-        email = request.session.get("email")
+        from social_django.models import Partial
+
+        partial = Partial.objects.filter(token=request.session.get("partial_pipeline_token")).first()
+        email = partial.data.get("kwargs", {}).get("details", {}).get("email") if partial else None
+        if (
+            partial is None
+            or not email
+            or partial.backend != request.session["backend"]
+            or email != request.session.get("email")
+            or (
+                partial.backend in IDP_SSO_BACKENDS
+                and not idp_authentication_is_fresh(partial.data.get("kwargs", {}).get("idp_authenticated_at"))
+            )
+            or (partial.backend in IDP_SSO_BACKENDS and not is_email_available(with_absolute_urls=True))
+        ):
+            raise serializers.ValidationError("Please log in again to verify your email.")
+
         organization_name = validated_data["organization_name"]
         role_at_organization = validated_data["role_at_organization"]
         referral_source = validated_data.get("referral_source", "")
         referral_source_ai_prompt = validated_data.get("referral_source_ai_prompt", "")
+        referral_source_influencer = validated_data.get("referral_source_influencer", "")
         first_name = validated_data["first_name"]
 
         serializer = SignupSerializer(
@@ -769,13 +1049,18 @@ class SocialSignupSerializer(serializers.Serializer):
                 "role_at_organization": role_at_organization,
                 "referral_source": referral_source,
                 "referral_source_ai_prompt": referral_source_ai_prompt,
+                "referral_source_influencer": referral_source_influencer,
+                "initial_referring_domain": validated_data.get("initial_referring_domain", ""),
+                "initial_utm_source": validated_data.get("initial_utm_source", ""),
             },
-            context={"request": request},
+            context={"request": request, "social_backend": partial.backend},
         )
         serializer.is_social_signup = True
 
         serializer.is_valid(raise_exception=True)
         user = serializer.save()
+        partial.data["kwargs"]["user"] = user.pk
+        partial.save(update_fields=["data"])
         logger.info(
             f"social_create_user_signup",
             full_name_len=len(first_name),
@@ -783,7 +1068,9 @@ class SocialSignupSerializer(serializers.Serializer):
             user=user.id,
         )
 
-        return {"continue_url": reverse("social:complete", args=[request.session["backend"]])}
+        if partial.backend in IDP_SSO_BACKENDS:
+            request.session[IDP_SIGNUP_CONTINUATION_SESSION_KEY] = partial.token
+        return {"continue_url": reverse("social:complete", args=[partial.backend])}
 
     def to_representation(self, instance: Any) -> Any:
         return self.instance
@@ -822,15 +1109,69 @@ def lookup_invite_for_saml(email: str, saml_relay_state: str) -> Optional[Organi
     config = IdentityProviderConfig.objects.filter(saml_relay_state=saml_relay_state).first()
     if config is None:
         return None
+    # An existing member cannot use an invite, because `OrganizationInvite.validate` rejects one for
+    # them, either as expired or as a duplicate membership. The caller raises that rejection inside
+    # the social-auth pipeline, which answers the login with a 500, so report no invite instead.
+    if OrganizationMembership.objects.filter(
+        organization_id=config.organization_id, user__email__iexact=email
+    ).exists():
+        return None
+    # An email can hold more than one pending invite in an organization, so use the unexpired one with the
+    # highest level. An expired invite fails the same validation as a duplicate membership above.
     return (
-        OrganizationInvite.objects.filter(target_email=email, organization_id=config.organization_id)
-        .order_by("-created_at")
+        OrganizationInvite.objects.filter(
+            target_email__iexact=email,
+            organization_id=config.organization_id,
+            created_at__gt=timezone.now() - timedelta(days=INVITE_DAYS_VALIDITY),
+        )
+        .order_by("-level", "-created_at")
         .first()
     )
 
 
+def signup_refused(email: str, *, call_site: str) -> bool:
+    """Whether an enforced signup rule refuses a new account for this email. Never raises.
+
+    For signup paths that a partner's server drives, so there is no person's IP to check.
+    """
+    try:
+        return security_access_refused(SecuritySubject(email=email), SecuritySurface.SIGNUP, call_site=call_site)
+    except Exception:
+        logger.exception("security_access_check_site_failed", call_site=call_site)
+        return False
+
+
+def _refuse_blocked_sso_join(strategy: DjangoStrategy, backend: BaseAuth, email: str, user: Optional[User]) -> None:
+    """Refuse an SSO signup or organization join that an enforced signup rule blocks.
+
+    Invite and verified-domain joins over SSO never reach the signup serializers, so they run this
+    check themselves, right before an account is created or joins an organization.
+    """
+    try:
+        refused = security_access_refused(
+            SecuritySubject(
+                email=(user.email if user else email) or "",
+                user_uuid=str(user.uuid) if user else None,
+                ip=get_trusted_client_ip(strategy.request),
+            ),
+            SecuritySurface.SIGNUP,
+            call_site="sso_signup",
+        )
+    except Exception:
+        logger.exception("security_access_check_site_failed", call_site="sso_signup")
+        refused = False
+    if refused:
+        raise AuthFailed(backend, SIGNUP_BLOCKED_DETAIL)
+
+
 def process_social_invite_signup(
-    strategy: DjangoStrategy, invite_id: str, email: str, full_name: str, user: Optional[User] = None
+    strategy: DjangoStrategy,
+    invite_id: str,
+    email: str,
+    full_name: str,
+    user: Optional[User] = None,
+    *,
+    backend: BaseAuth,
 ) -> Optional[User]:
     try:
         # nosemgrep: idor-lookup-without-org (invite UUID from server session serves as auth token)
@@ -847,6 +1188,8 @@ def process_social_invite_signup(
         if OrganizationDomain.objects.is_email_blocked_by_domain_enforcement(email, invite.organization):
             return None
 
+    _refuse_blocked_sso_join(strategy, backend, email, user)
+
     # Capture before invite.use() — use() deletes the invite row, so the in-memory boolean is
     # the only safe source of truth for delegation routing.
     is_delegation = bool(getattr(invite, "is_setup_delegation", False))
@@ -854,26 +1197,45 @@ def process_social_invite_signup(
         invite.validate(user=user, email=email)
         invite.use(user, prevalidated=True)
         if is_delegation:
-            strategy.session_set("next", "/onboarding")
+            strategy.session_set("next", DELEGATED_ONBOARDING_NEXT)
         return user
     else:
         invite.validate(user=None, email=email)
 
         try:
-            _user = strategy.create_user(email=email, first_name=full_name, password=None, is_email_verified=True)
+            _user = strategy.create_user(
+                email=email,
+                first_name=full_name,
+                password=None,
+                is_email_verified=backend.name not in IDP_SSO_BACKENDS,
+            )
             invite.use(_user, prevalidated=True)
         except Exception as e:
             capture_exception(e)
             message = "Account unable to be created. This account may already exist. Please try again or use different credentials."
-            raise ValidationError(message, code="unknown", params={"source": "social_create_user"})
+            raise AuthFailed(backend, message)
 
         if is_delegation:
-            strategy.session_set("next", "/onboarding")
+            strategy.session_set("next", DELEGATED_ONBOARDING_NEXT)
         return _user
 
 
+def _pending_domain_invite(email: str, domain: OrganizationDomain) -> Optional[OrganizationInvite]:
+    # An email can hold more than one pending invite in an organization, so accept
+    # the one with the highest level.
+    return (
+        OrganizationInvite.objects.filter(
+            target_email__iexact=email,
+            organization_id=domain.organization_id,
+            created_at__gt=timezone.now() - timedelta(days=INVITE_DAYS_VALIDITY),
+        )
+        .order_by("-level", "-created_at")
+        .first()
+    )
+
+
 def process_social_domain_jit_provisioning_signup(
-    strategy: DjangoStrategy, email: str, full_name: str, user: Optional[User] = None
+    strategy: DjangoStrategy, email: str, full_name: str, user: Optional[User] = None, *, backend: BaseAuth
 ) -> Optional[User]:
     # Check if the user is on an allowed domain
     domain = email.split("@")[-1]
@@ -898,28 +1260,33 @@ def process_social_domain_jit_provisioning_signup(
             scim_enabled=scim_enabled,
         )
         if domain_instance.is_verified and domain_instance.jit_provisioning_enabled:
+            if not user or not user.organizations.filter(pk=domain_instance.organization_id).exists():
+                _refuse_blocked_sso_join(strategy, backend, email, user)
             if not user:
                 try:
-                    invite: OrganizationInvite = OrganizationInvite.objects.get(
-                        target_email=email, organization=domain_instance.organization
-                    )
+                    invite = _pending_domain_invite(email, domain_instance)
+                    if invite is None:
+                        raise OrganizationInvite.DoesNotExist()
                     invite.validate(user=None, email=email)
                     # Capture before invite.use() deletes the invite row.
                     is_delegation = bool(getattr(invite, "is_setup_delegation", False))
 
                     try:
                         user = strategy.create_user(
-                            email=email, first_name=full_name, password=None, is_email_verified=True
+                            email=email,
+                            first_name=full_name,
+                            password=None,
+                            is_email_verified=backend.name not in IDP_SSO_BACKENDS,
                         )
                         assert isinstance(user, User)  # type hinting
                         invite.use(user, prevalidated=True)
                     except Exception as e:
                         capture_exception(e)
                         message = "Account unable to be created. This account may already exist. Please try again or use different credentials."
-                        raise ValidationError(message, code="unknown", params={"source": "social_create_user"})
+                        raise AuthFailed(backend, message)
 
                     if is_delegation:
-                        strategy.session_set("next", "/onboarding")
+                        strategy.session_set("next", DELEGATED_ONBOARDING_NEXT)
 
                 except (OrganizationInvite.DoesNotExist, InviteExpiredException):
                     user = User.objects.create_and_join(
@@ -927,7 +1294,7 @@ def process_social_domain_jit_provisioning_signup(
                         email=email,
                         password=None,
                         first_name=full_name,
-                        is_email_verified=True,
+                        is_email_verified=backend.name not in IDP_SSO_BACKENDS,
                     )
                     logger.info(
                         f"process_social_domain_jit_provisioning_join_complete",
@@ -952,14 +1319,32 @@ def process_social_domain_jit_provisioning_signup(
     return user
 
 
-def _resolve_invite_organization(invite_id: str) -> Optional[Organization]:
-    """Organization an invite grants access to, or None for legacy team-invite surrogates / missing invites."""
+def _resolve_invite_organization(invite_id: str, *, include_legacy: bool = False) -> Optional[Organization]:
+    """Resolve both organization invitations and legacy team signup tokens before the mailbox gate."""
     try:
         # nosemgrep: idor-lookup-without-org (invite UUID from server session serves as auth token)
         invite = OrganizationInvite.objects.select_related("organization").get(id=invite_id)
     except (OrganizationInvite.DoesNotExist, ValidationError):
-        return None
+        if not include_legacy:
+            return None
+        try:
+            return TeamInviteSurrogate(invite_id).organization
+        except Team.DoesNotExist:
+            return None
     return invite.organization
+
+
+def clear_unverified_local_credentials(user: User) -> bool:
+    """Clear credentials an unverified account never trusted, once the asserted address is proven."""
+    if user.is_email_verified:
+        return False
+    logger.info(f"social_create_user_is_not_new_unverified_clearing_local_credentials")
+    user.set_unusable_password()
+    WebauthnCredential.objects.filter(user=user).delete()
+    user.passkeys_enabled_for_2fa = False
+    user.is_email_verified = True
+    user.save()
+    return True
 
 
 @partial
@@ -976,6 +1361,28 @@ def social_create_user(
     invite_id = strategy.session_get("invite_id")
     backend_processor = "social_create_user"
     email = details["email"][0] if isinstance(details["email"], list | tuple) else details["email"]
+    if backend.name in IDP_SSO_BACKENDS:
+        try:
+            validate_email(email or "")
+        except ValidationError:
+            raise AuthFailed(backend, "The identity provider did not assert a valid email address.")
+        if backend.name == "oidc":
+            # Keep only the subject so paused logins cannot persist provider credentials.
+            kwargs["current_partial"].data["kwargs"]["response"] = {"sub": kwargs.get("response", {}).get("sub")}
+        if isinstance(started_at := getattr(backend, "authentication_started_at", None), int):
+            from posthog.api.authentication import _identity_provider_identity
+
+            identity = _identity_provider_identity(backend, details, kwargs.get("response"))
+            if identity is None:
+                raise AuthFailed(backend, "Invalid identity provider authentication.")
+            identity_key = idp_identity_key(identity.provider, identity.issuer, identity.subject)
+            kwargs["idp_authenticated_identity"] = identity_key
+            kwargs["current_partial"].data["kwargs"]["idp_authenticated_identity"] = identity_key
+            kwargs["idp_authenticated_at"] = started_at
+            kwargs["current_partial"].data["kwargs"]["idp_authenticated_at"] = started_at
+            if backend.name == "saml":
+                kwargs["saml_browser_verified"] = getattr(backend, "browser_verified", False) is True
+                kwargs["current_partial"].data["kwargs"]["saml_browser_verified"] = kwargs["saml_browser_verified"]
     full_name = (
         details.get("fullname")
         or f"{details.get('first_name') or ''} {details.get('last_name') or ''}".strip()
@@ -994,7 +1401,9 @@ def social_create_user(
         logger.warning("social_create_user_blocked_domain_enforcement", user_id=user.pk)
         return redirect("/login?error_code=verified_domain_required")
 
-    invite_organization = _resolve_invite_organization(invite_id) if invite_id else None
+    invite_organization = (
+        _resolve_invite_organization(invite_id, include_legacy=backend.name in IDP_SSO_BACKENDS) if invite_id else None
+    )
     enforcement_email = user.email if user else email
     if (
         invite_organization is not None
@@ -1007,33 +1416,7 @@ def social_create_user(
         )
         return redirect("/login?error_code=verified_domain_required")
 
-    if user:
-        # If the user is already authenticated, we're looking for outstanding invites for them
-        # on the organization domain or if JIT provisioning is enabled, we'll provision them.
-        logger.info(f"social_create_user_is_not_new")
-
-        if not user.is_email_verified:
-            # Email isn't verified yet — anyone could have set these local credentials.
-            # Wipe them before linking the SSO identity.
-            logger.info(f"social_create_user_is_not_new_unverified_clearing_local_credentials")
-            user.set_unusable_password()
-            WebauthnCredential.objects.filter(user=user).delete()
-            user.passkeys_enabled_for_2fa = False
-            user.is_email_verified = True
-            user.save()
-
-        if invite_id:
-            process_social_invite_signup(strategy, invite_id, user.email, user.first_name, user)
-        else:
-            process_social_domain_jit_provisioning_signup(strategy, user.email, user.first_name, user)
-
-        return {"is_new": False}
-
-    strategy.session_set("user_name", full_name)
-    strategy.session_set("backend", backend.name)
-    from_invite = False
-
-    if not email or not full_name:
+    if user is None and (not email or not full_name):
         missing_attr = "email" if not email else "name"
         posthoganalytics.tag("email", email)
         posthoganalytics.tag("name", full_name)
@@ -1042,6 +1425,49 @@ def social_create_user(
             code="required",
         )
 
+    if backend.name in IDP_SSO_BACKENDS:
+        from posthog.api.authentication import social_require_idp_email_verification
+
+        if user is None:
+            jit_domain = OrganizationDomain.objects.get_verified_for_email_address(email)
+            if not invite_id and jit_domain is not None and jit_domain.jit_provisioning_enabled:
+                pending_invite = _pending_domain_invite(email, jit_domain)
+                if pending_invite is not None:
+                    invite_id = str(pending_invite.pk)
+                    strategy.session_set("invite_id", invite_id)
+            if invite_organization is not None or (jit_domain is not None and jit_domain.jit_provisioning_enabled):
+                _refuse_blocked_sso_join(strategy, backend, email, None)
+                user = strategy.create_user(email=email, first_name=full_name, password=None, is_email_verified=False)
+                kwargs["idp_new_user_id"] = user.pk
+                kwargs["current_partial"].data["kwargs"]["idp_new_user_id"] = user.pk
+        if user is not None:
+            kwargs["current_partial"].data["kwargs"]["user"] = user.pk
+            verification = social_require_idp_email_verification(
+                strategy=strategy, backend=backend, user=user, details=details, **kwargs
+            )
+            if verification is not None:
+                return verification
+
+    if user and kwargs.get("idp_new_user_id") != user.pk:
+        # If the user is already authenticated, we're looking for outstanding invites for them
+        # on the organization domain or if JIT provisioning is enabled, we'll provision them.
+        logger.info(f"social_create_user_is_not_new")
+
+        if backend.name not in IDP_SSO_BACKENDS:
+            # A SAML or OIDC login clears these only once the emailed code proves the address.
+            clear_unverified_local_credentials(user)
+
+        if invite_id:
+            process_social_invite_signup(strategy, invite_id, user.email, user.first_name, user, backend=backend)
+        else:
+            process_social_domain_jit_provisioning_signup(strategy, user.email, user.first_name, user, backend=backend)
+
+        return {"is_new": False, "user": user}
+
+    strategy.session_set("user_name", full_name)
+    strategy.session_set("backend", backend.name)
+    from_invite = False
+
     # If we get here then it's a new user. We'll check for outstanding invites for them
     # on the organization domain or if JIT provisioning is enabled, we'll provision them.
     # And fallback to a form where they can create an organization.
@@ -1049,13 +1475,13 @@ def social_create_user(
 
     if invite_id:
         from_invite = True
-        user = process_social_invite_signup(strategy, invite_id, email, full_name)
+        user = process_social_invite_signup(strategy, invite_id, email, full_name, user=user, backend=backend)
         if user is None:
             return redirect("/login?error_code=invalid_invite")
 
     else:
         # JIT Provisioning?
-        user = process_social_domain_jit_provisioning_signup(strategy, email, full_name)
+        user = process_social_domain_jit_provisioning_signup(strategy, email, full_name, user=user, backend=backend)
         logger.info(
             f"social_create_user_jit_user",
             full_name_len=len(full_name),
@@ -1082,7 +1508,8 @@ def social_create_user(
                     return redirect("/login?error_code=no_new_organizations")
             strategy.session_set("email", email)
             organization_name = strategy.session_get("organization_name")
-            next_url = strategy.session_get("next")
+            # The person creates a new organization next, so no existing project is theirs to open
+            next_url = next_url_unless_other_project(strategy.session_get("next"), None)
 
             query_params = {
                 "organization_name": organization_name or "",
@@ -1099,6 +1526,12 @@ def social_create_user(
 
             return redirect(f"/organization/confirm-creation?{query_params_string}")
 
+    oauth_connection = read_pending_oauth_connection(request)
+    # A delegated invitee is the teammate asked to run onboarding, so they keep it.
+    is_delegated_invitee = strategy.session_get("next") == DELEGATED_ONBOARDING_NEXT
+    if oauth_connection is not None and user.organization is not None and not is_delegated_invitee:
+        apply_pending_connection_onboarding_skip(user, user.organization, oauth_connection)
+
     report_user_signed_up(
         user,
         is_instance_first_user=User.objects.count() == 1,
@@ -1109,6 +1542,7 @@ def social_create_user(
         user_analytics_metadata=user.get_analytics_metadata(),
         org_analytics_metadata=user.organization.get_analytics_metadata() if user.organization else None,
         referral_source="social signup - no info",
+        oauth_connection=oauth_connection,
     )
 
     return {"is_new": True, "user": user}

@@ -8,6 +8,598 @@
  * OpenAPI spec version: 1.0.0
  */
 /**
+ * * `published` - published
+ * * `deprecated` - deprecated
+ */
+export type PublicationStatusEnumApi = (typeof PublicationStatusEnumApi)[keyof typeof PublicationStatusEnumApi]
+
+export const PublicationStatusEnumApi = {
+    Published: 'published',
+    Deprecated: 'deprecated',
+} as const
+
+export interface ReusableWidgetSummaryApi {
+    /** Stable reusable widget identifier. */
+    id: string
+    /** Catalog name of the reusable widget. */
+    name: string
+    /** Description of the reusable widget. */
+    description: string
+    /** Searchable widget labels. */
+    tags: string[]
+    /** Catalog lifecycle of the reusable widget.
+     *
+     * * `published` - published
+     * * `deprecated` - deprecated */
+    publication_status: PublicationStatusEnumApi
+    /** Current immutable version used by unpinned instances. */
+    current_version_id: string
+    /** Number of immutable versions in this widget's history. */
+    version_count: number
+    /** Number of notebook placements using this widget. */
+    instance_count: number
+    /** When the widget identity was created. */
+    created_at: string
+    /** When the widget became reusable. */
+    published_at: string
+    /** When the reusable widget was last changed. */
+    updated_at: string
+}
+
+/**
+ * Declares the `next` and `previous` links of a page response that the view fills with `page_link`.
+ */
+export interface ReusableWidgetPageApi {
+    /**
+     * URL of the next page, or null on the last page.
+     * @nullable
+     */
+    readonly next: string | null
+    /**
+     * URL of the previous page, or null on the first page and on lists that page forward only.
+     * @nullable
+     */
+    readonly previous: string | null
+    /** Reusable widgets in this page. */
+    results: ReusableWidgetSummaryApi[]
+    /** Total reusable widgets matching the search. */
+    count: number
+    /**
+     * Offset for the next page, or null when this is the final page.
+     * @nullable
+     */
+    next_offset: number | null
+}
+
+/**
+ * * `initial` - initial
+ * * `regenerate` - regenerate
+ * * `improve` - improve
+ * * `revert` - revert
+ */
+export type GeneratedWidgetVersionOperationEnumApi =
+    (typeof GeneratedWidgetVersionOperationEnumApi)[keyof typeof GeneratedWidgetVersionOperationEnumApi]
+
+export const GeneratedWidgetVersionOperationEnumApi = {
+    Initial: 'initial',
+    Regenerate: 'regenerate',
+    Improve: 'improve',
+    Revert: 'revert',
+} as const
+
+/**
+ * * `queued` - queued
+ * * `building` - building
+ * * `ready` - ready
+ * * `failed` - failed
+ */
+export type BuildStatusEnumApi = (typeof BuildStatusEnumApi)[keyof typeof BuildStatusEnumApi]
+
+export const BuildStatusEnumApi = {
+    Queued: 'queued',
+    Building: 'building',
+    Ready: 'ready',
+    Failed: 'failed',
+} as const
+
+export interface WidgetInputContractColumnApi {
+    /** Column name expected by the reusable widget. */
+    name: string
+    /** Column type expected by the reusable widget. */
+    type: string
+}
+
+export interface WidgetInputContractItemApi {
+    /** Stable logical input name used by the reusable widget. */
+    slot: string
+    /** Original dataframe name when the widget was published. */
+    sourceName: string
+    /** Columns the notebook-local binding must produce after its optional Hog mapping. */
+    columns?: WidgetInputContractColumnApi[]
+    /** Hash of the expected column schema. */
+    schemaHash: string
+}
+
+/**
+ * * `none` - none
+ * * `low` - low
+ * * `medium` - medium
+ * * `high` - high
+ * * `critical` - critical
+ */
+export type GeneratedWidgetVersionSecurityReviewSeverityEnumApi =
+    (typeof GeneratedWidgetVersionSecurityReviewSeverityEnumApi)[keyof typeof GeneratedWidgetVersionSecurityReviewSeverityEnumApi]
+
+export const GeneratedWidgetVersionSecurityReviewSeverityEnumApi = {
+    None: 'none',
+    Low: 'low',
+    Medium: 'medium',
+    High: 'high',
+    Critical: 'critical',
+} as const
+
+/**
+ * * `low` - low
+ * * `medium` - medium
+ * * `high` - high
+ * * `critical` - critical
+ */
+export type ErrorTrackingIssueSeverityRuleEnumApi =
+    (typeof ErrorTrackingIssueSeverityRuleEnumApi)[keyof typeof ErrorTrackingIssueSeverityRuleEnumApi]
+
+export const ErrorTrackingIssueSeverityRuleEnumApi = {
+    Low: 'low',
+    Medium: 'medium',
+    High: 'high',
+    Critical: 'critical',
+} as const
+
+export interface WidgetSecurityFindingApi {
+    /** Severity of this potential security issue.
+     *
+     * * `low` - low
+     * * `medium` - medium
+     * * `high` - high
+     * * `critical` - critical */
+    severity: ErrorTrackingIssueSeverityRuleEnumApi
+    /** Short description of the potential security issue. */
+    title: string
+    /** Why the source may be unsafe and what it could do. */
+    details: string
+}
+
+export interface WidgetSecurityReviewApi {
+    /** Highest severity found, or none when the review found no issues.
+     *
+     * * `none` - none
+     * * `low` - low
+     * * `medium` - medium
+     * * `high` - high
+     * * `critical` - critical */
+    severity: GeneratedWidgetVersionSecurityReviewSeverityEnumApi
+    /** Concise result from the automated security review. */
+    summary: string
+    /** Potential security issues found in the source. */
+    findings: WidgetSecurityFindingApi[]
+    /** Fast AI model used for the security review. */
+    model: string
+    /** Version of the security review instructions and parser. */
+    review_version: string
+    /** When this exact widget source was reviewed. */
+    reviewed_at: string
+}
+
+export interface ReusableWidgetVersionDetailApi {
+    /**
+     * Estimated generation charge in USD, including retries, security review, and the AI credit markup. Null when unavailable.
+     * @nullable
+     * @pattern ^-?\d{0,6}(?:\.\d{0,6})?$
+     */
+    generation_cost_usd?: string | null
+    /** Immutable widget version identifier. */
+    id: string
+    /** Title stored with this version. */
+    title: string
+    /** One-based version number. */
+    version: number
+    /** Action that created this version.
+     *
+     * * `initial` - initial
+     * * `regenerate` - regenerate
+     * * `improve` - improve
+     * * `revert` - revert */
+    operation: GeneratedWidgetVersionOperationEnumApi
+    /**
+     * AI model that created this version, or null when none was recorded.
+     * @nullable
+     */
+    model: string | null
+    /**
+     * Short-lived URL for the current widget preview.
+     * @nullable
+     */
+    artifact_url: string | null
+    /** Preview build state.
+     *
+     * * `queued` - queued
+     * * `building` - building
+     * * `ready` - ready
+     * * `failed` - failed */
+    build_status: BuildStatusEnumApi | null
+    /**
+     * SHA-256 integrity hash for the immutable preview artifact.
+     * @nullable
+     */
+    build_hash: string | null
+    /** Logical dataframe slots accepted by this widget version. */
+    frame_names: string[]
+    /** Dataframe slots and schemas expected by this widget version. */
+    input_contract: WidgetInputContractItemApi[]
+    /** Automated source review for this version, if available. */
+    security_review: WidgetSecurityReviewApi | null
+    /** Whether this version has saved demo data. */
+    has_demo_data: boolean
+    /** When this immutable version was created. */
+    created_at: string
+}
+
+export interface ReusableWidgetDetailApi {
+    /** Stable reusable widget identifier. */
+    id: string
+    /** Catalog name of the reusable widget. */
+    name: string
+    /** Description of the reusable widget. */
+    description: string
+    /** Searchable widget labels. */
+    tags: string[]
+    /** Catalog lifecycle of the reusable widget.
+     *
+     * * `published` - published
+     * * `deprecated` - deprecated */
+    publication_status: PublicationStatusEnumApi
+    /** Current reusable widget version. */
+    current_version: ReusableWidgetVersionDetailApi
+    /** Generated draft waiting for manual review, or null when no review is pending. */
+    pending_version: ReusableWidgetVersionDetailApi | null
+    /** Number of immutable versions in this widget's history. */
+    version_count: number
+    /** Number of notebook placements using this widget. */
+    instance_count: number
+    /** When the widget identity was created. */
+    created_at: string
+    /** When the widget became reusable. */
+    published_at: string
+    /** When the reusable widget was last changed. */
+    updated_at: string
+}
+
+export interface WidgetErrorApi {
+    /** Stable machine-readable error code. */
+    code: string
+    /** Actionable error detail. */
+    detail: string
+}
+
+export interface ReusableWidgetDemoDataRequestApi {
+    /** Current or draft version whose demo data should be edited. */
+    version_id: string
+    /**
+     * Logical input slot whose saved rows should be replaced.
+     * @maxLength 200
+     */
+    frame_name: string
+    /**
+     * Saved demo rows in input-contract column order. Replaces this slot's entire sample, up to 20 rows.
+     * @maxItems 20
+     */
+    rows: unknown[][]
+}
+
+export interface WidgetFrameColumnApi {
+    /** Column name. */
+    name: string
+    /** Column type reported by the completed notebook run. */
+    type: string
+}
+
+export interface WidgetFrameApi {
+    /** Notebook cell authorized for this version and dataframe slot. */
+    sourceNodeId?: string
+    /** Logical dataframe name. */
+    name: string
+    /** Completed notebook run used for every page in this iframe load. */
+    runId: string
+    /** Dataframe columns in display order. */
+    columns: WidgetFrameColumnApi[]
+    /** Requested page of dataframe rows. */
+    rows: unknown[][]
+    /**
+     * Rows available in the completed run.
+     * @minimum 0
+     */
+    totalRowCount: number
+    /**
+     * Rows returned in this response.
+     * @minimum 0
+     */
+    includedRowCount: number
+    /**
+     * Zero-based offset of this page.
+     * @minimum 0
+     */
+    offset: number
+    /**
+     * Offset for the next page, if any.
+     * @minimum 0
+     * @nullable
+     */
+    nextOffset: number | null
+    /** Whether more rows exist after this page. */
+    truncated: boolean
+}
+
+export interface ReusableWidgetReviewRequestApi {
+    /** Draft version being reviewed. */
+    pending_version_id: string
+    /** Published version observed when the review action started. */
+    expected_current_version_id: string
+}
+
+/**
+ * * `claude-haiku-4-5` - claude-haiku-4-5
+ * * `claude-sonnet-4-6` - claude-sonnet-4-6
+ * * `claude-sonnet-5` - claude-sonnet-5
+ * * `claude-opus-5` - claude-opus-5
+ */
+export type WidgetGenerateRequestModelEnumApi =
+    (typeof WidgetGenerateRequestModelEnumApi)[keyof typeof WidgetGenerateRequestModelEnumApi]
+
+export const WidgetGenerateRequestModelEnumApi = {
+    ClaudeHaiku45: 'claude-haiku-4-5',
+    ClaudeSonnet46: 'claude-sonnet-4-6',
+    ClaudeSonnet5: 'claude-sonnet-5',
+    ClaudeOpus5: 'claude-opus-5',
+} as const
+
+/**
+ * * `initial` - initial
+ * * `regenerate` - regenerate
+ * * `improve` - improve
+ */
+export type GenerationOperationEnumApi = (typeof GenerationOperationEnumApi)[keyof typeof GenerationOperationEnumApi]
+
+export const GenerationOperationEnumApi = {
+    Initial: 'initial',
+    Regenerate: 'regenerate',
+    Improve: 'improve',
+} as const
+
+export interface WidgetGenerateRequestApi {
+    /**
+     * Instructions for the generated widget. Initial and improvement instructions accept up to 20,000 characters; regeneration accepts complete instructions up to 50,000 characters.
+     * @maxLength 50000
+     */
+    prompt: string
+    /** Idempotency key for this generation job. */
+    generation_id: string
+    /** AI model used to generate the widget.
+     *
+     * * `claude-haiku-4-5` - claude-haiku-4-5
+     * * `claude-sonnet-4-6` - claude-sonnet-4-6
+     * * `claude-sonnet-5` - claude-sonnet-5
+     * * `claude-opus-5` - claude-opus-5 */
+    model?: WidgetGenerateRequestModelEnumApi
+    /** Whether to generate from scratch or improve the current source.
+     *
+     * * `initial` - initial
+     * * `regenerate` - regenerate
+     * * `improve` - improve */
+    generation_operation?: GenerationOperationEnumApi
+    /** Current widget version the improvement is based on. Required for improve operations. */
+    expected_current_version_id?: string
+}
+
+/**
+ * Notebook-local mapping from each logical widget input slot to a dataframe and optional Hog transform.
+ */
+export type WidgetStatusApiInputBindings = {
+    [key: string]: {
+        source: string
+        hog?: string
+    }
+}
+
+/**
+ * * `awaiting_generation` - awaiting_generation
+ * * `generating` - generating
+ * * `building` - building
+ * * `ready` - ready
+ * * `failed` - failed
+ * * `incompatible` - incompatible
+ */
+export type LifecycleStatusEnumApi = (typeof LifecycleStatusEnumApi)[keyof typeof LifecycleStatusEnumApi]
+
+export const LifecycleStatusEnumApi = {
+    AwaitingGeneration: 'awaiting_generation',
+    Generating: 'generating',
+    Building: 'building',
+    Ready: 'ready',
+    Failed: 'failed',
+    Incompatible: 'incompatible',
+} as const
+
+/**
+ * * `generating_source` - generating_source
+ * * `reviewing_source` - reviewing_source
+ * * `publishing_source` - publishing_source
+ * * `unknown` - unknown
+ */
+export type FailurePhaseEnumApi = (typeof FailurePhaseEnumApi)[keyof typeof FailurePhaseEnumApi]
+
+export const FailurePhaseEnumApi = {
+    GeneratingSource: 'generating_source',
+    ReviewingSource: 'reviewing_source',
+    PublishingSource: 'publishing_source',
+    Unknown: 'unknown',
+} as const
+
+/**
+ * * `queued` - queued
+ * * `generating` - generating
+ * * `publishing` - publishing
+ */
+export type WidgetJobStatusEnumApi = (typeof WidgetJobStatusEnumApi)[keyof typeof WidgetJobStatusEnumApi]
+
+export const WidgetJobStatusEnumApi = {
+    Queued: 'queued',
+    Generating: 'generating',
+    Publishing: 'publishing',
+} as const
+
+export interface WidgetJobApi {
+    /** Generation job identifier. */
+    id: string
+    /** Current durable job state.
+     *
+     * * `queued` - queued
+     * * `generating` - generating
+     * * `publishing` - publishing */
+    status: WidgetJobStatusEnumApi
+    /** Current generation phase. */
+    phase: string
+    /** AI model processing the job. */
+    model: string
+    /** When the job was queued. */
+    created_at: string
+    /**
+     * When a worker started the job.
+     * @nullable
+     */
+    started_at: string | null
+}
+
+export interface WidgetStatusApi {
+    /** Current widget and preview state.
+     *
+     * * `awaiting_generation` - awaiting_generation
+     * * `generating` - generating
+     * * `building` - building
+     * * `ready` - ready
+     * * `failed` - failed
+     * * `incompatible` - incompatible */
+    lifecycle_status: LifecycleStatusEnumApi
+    /**
+     * Actionable failure detail.
+     * @nullable
+     */
+    error_detail?: string | null
+    /**
+     * Stable failure code for support and diagnostics.
+     * @nullable
+     */
+    error_code?: string | null
+    /** Generation step that failed, if a generation job failed.
+     *
+     * * `generating_source` - generating_source
+     * * `reviewing_source` - reviewing_source
+     * * `publishing_source` - publishing_source
+     * * `unknown` - unknown */
+    failure_phase?: FailurePhaseEnumApi | null
+    /**
+     * Short-lived URL for the selected widget version's preview.
+     * @nullable
+     */
+    artifact_url?: string | null
+    /** Logical dataframe slots available to the selected version. */
+    frame_names: string[]
+    /** Notebook-local mapping from each logical widget input slot to a dataframe and optional Hog transform. */
+    input_bindings: WidgetStatusApiInputBindings
+    /** Logical dataframe slots and output schemas required by the selected widget version. */
+    input_contract: WidgetInputContractItemApi[]
+    /**
+     * Selected immutable widget version.
+     * @nullable
+     */
+    current_version_id: string | null
+    /**
+     * Version explicitly pinned for this notebook placement, or null when it follows the latest version.
+     * @nullable
+     */
+    pinned_version_id: string | null
+    /**
+     * Reusable widget identity.
+     * @nullable
+     */
+    widget_id: string | null
+    /**
+     * Placement in this notebook.
+     * @nullable
+     */
+    instance_id: string | null
+    /** Whether the widget has generated history. */
+    has_versions: boolean
+    /** Active generation job, if any. */
+    active_job: WidgetJobApi | null
+    /** Automated review for the selected source, or null for a legacy unreviewed version. */
+    security_review: WidgetSecurityReviewApi | null
+    /** Whether this widget identity is published in the reusable widget catalog. */
+    is_reusable: boolean
+    /**
+     * Hex SHA-256 over the exact immutable artifact manifest selected for display.
+     * @nullable
+     */
+    build_hash: string | null
+}
+
+export interface ReusableWidgetRestoreRequestApi {
+    /** Published version to copy into a new latest version. */
+    version_id: string
+    /** Latest version observed before restoring. */
+    expected_current_version_id: string
+}
+
+export interface WidgetSourceApi {
+    /** Read-only source code for the current widget version. */
+    source: string
+}
+
+/**
+ * Declares the `next` and `previous` links of a page response that the view fills with `page_link`.
+ */
+export interface ReusableWidgetVersionPageApi {
+    /**
+     * URL of the next page, or null on the last page.
+     * @nullable
+     */
+    readonly next: string | null
+    /**
+     * URL of the previous page, or null on the first page and on lists that page forward only.
+     * @nullable
+     */
+    readonly previous: string | null
+    /** Published versions, newest first. */
+    results: ReusableWidgetVersionDetailApi[]
+    /** Total number of published versions. */
+    count: number
+    /**
+     * Next page offset, or null on the final page.
+     * @nullable
+     */
+    next_offset: number | null
+}
+
+/**
+ * * `human` - Human
+ * * `service_account` - Service account
+ */
+export type UserTypeEnumApi = (typeof UserTypeEnumApi)[keyof typeof UserTypeEnumApi]
+
+export const UserTypeEnumApi = {
+    Human: 'human',
+    ServiceAccount: 'service_account',
+} as const
+
+/**
  * * `engineering` - Engineering
  * * `data` - Data
  * * `product` - Product Management
@@ -51,6 +643,11 @@ export interface UserBasicApi {
      * @nullable
      */
     distinct_id?: string | null
+    /** Whether this user is a human or a service account.
+     *
+     * * `human` - Human
+     * * `service_account` - Service account */
+    readonly type: UserTypeEnumApi
     /** @maxLength 150 */
     first_name?: string
     /** @maxLength 150 */
@@ -115,10 +712,215 @@ export interface NotebookVariableApi {
      * @maxLength 200
      */
     name: string
-    /** How to coerce the value: 'string', 'number', 'boolean', or 'date'. Unknown types read as 'string'. */
+    /** Variable type: 'string', 'number', 'boolean', 'date', or 'list' (an array of strings). Unknown types read as 'string'. */
     type: string
-    /** The variable's current value. A 'date' accepts an absolute date or a relative expression ('-7d', 'mStart'), resolved against the project timezone. */
+    /** The variable's current value. A 'date' is an absolute date or datetime in ISO 8601 form ('2025-01-31', '2025-01-31T09:00:00Z'); relative expressions such as '-7d' are rejected. */
     value?: unknown
+}
+
+export interface NotebookAppTabApi {
+    /**
+     * Stable tab identifier.
+     * @maxLength 80
+     */
+    id: string
+    /**
+     * Tab label.
+     * @maxLength 80
+     */
+    title: string
+}
+
+/**
+ * * `cell` - Notebook cell
+ * * `text` - Text
+ * * `input` - Input
+ * * `divider` - Divider
+ */
+export type NotebookAppBlockKindEnumApi = (typeof NotebookAppBlockKindEnumApi)[keyof typeof NotebookAppBlockKindEnumApi]
+
+export const NotebookAppBlockKindEnumApi = {
+    Cell: 'cell',
+    Text: 'text',
+    Input: 'input',
+    Divider: 'divider',
+} as const
+
+/**
+ * * `auto` - Automatic
+ * * `select` - Dropdown
+ * * `query_select` - Query dropdown
+ * * `date_range` - Date range
+ * * `slider` - Slider
+ * * `table` - Editable table
+ */
+export type NotebookAppInputKindEnumApi = (typeof NotebookAppInputKindEnumApi)[keyof typeof NotebookAppInputKindEnumApi]
+
+export const NotebookAppInputKindEnumApi = {
+    Auto: 'auto',
+    Select: 'select',
+    QuerySelect: 'query_select',
+    DateRange: 'date_range',
+    Slider: 'slider',
+    Table: 'table',
+} as const
+
+export interface NotebookAppSelectionApi {
+    /**
+     * Result column whose selected value sets the input.
+     * @maxLength 256
+     */
+    column: string
+    /**
+     * Published input to update.
+     * @maxLength 80
+     */
+    variable: string
+    /**
+     * Tab to open after selection.
+     * @maxLength 80
+     */
+    tab_id?: string
+    /**
+     * Optional Hog condition over row, value, and inputs.
+     * @maxLength 1200
+     */
+    condition?: string
+    /** Hog bytecode compiled by the server for this selection. */
+    condition_bytecode?: unknown[]
+}
+
+/**
+ * * `output` - Output
+ * * `source` - Source
+ * * `both` - Source and output
+ */
+export type NotebookAppCellDisplayEnumApi =
+    (typeof NotebookAppCellDisplayEnumApi)[keyof typeof NotebookAppCellDisplayEnumApi]
+
+export const NotebookAppCellDisplayEnumApi = {
+    Output: 'output',
+    Source: 'source',
+    Both: 'both',
+} as const
+
+export interface NotebookAppBlockApi {
+    /**
+     * Stable component identifier within the app.
+     * @maxLength 80
+     */
+    id: string
+    /** Type of app component.
+     *
+     * * `cell` - Notebook cell
+     * * `text` - Text
+     * * `input` - Input
+     * * `divider` - Divider */
+    kind: NotebookAppBlockKindEnumApi
+    /**
+     * Tab containing this component.
+     * @maxLength 80
+     */
+    tab_id: string
+    /**
+     * Optional component title.
+     * @maxLength 256
+     */
+    title?: string
+    /**
+     * Width in a twelve-column grid.
+     * @minimum 1
+     * @maximum 12
+     */
+    width?: number
+    /**
+     * Card height in pixels. Omit for automatic height.
+     * @minimum 120
+     * @maximum 1600
+     */
+    height?: number
+    /**
+     * Source notebook cell ID.
+     * @maxLength 160
+     */
+    node_id?: string
+    /**
+     * Markdown for a text component.
+     * @maxLength 20000
+     */
+    text?: string
+    /**
+     * Notebook variable controlled by an input.
+     * @maxLength 80
+     */
+    variable?: string
+    /**
+     * End date variable for a date range.
+     * @maxLength 80
+     */
+    end_variable?: string
+    /** Control used for an input.
+     *
+     * * `auto` - Automatic
+     * * `select` - Dropdown
+     * * `query_select` - Query dropdown
+     * * `date_range` - Date range
+     * * `slider` - Slider
+     * * `table` - Editable table */
+    input_kind?: NotebookAppInputKindEnumApi
+    /**
+     * Additional list variables displayed alongside the first column of a table input.
+     * @maxItems 9
+     * @items.maxLength 80
+     */
+    table_columns?: string[]
+    /**
+     * Column supplying choices for a query dropdown.
+     * @maxLength 256
+     */
+    option_column?: string
+    /**
+     * Allowed values for a dropdown.
+     * @maxItems 100
+     * @items.maxLength 1000
+     */
+    options?: string[]
+    /** Action when a viewer selects a result. */
+    selection?: NotebookAppSelectionApi | null
+    /** Slider minimum. */
+    min?: number
+    /** Slider maximum. */
+    max?: number
+    /**
+     * Slider increment.
+     * @minimum 0.000001
+     */
+    step?: number
+    /** Whether to display cell source, output, or both.
+     *
+     * * `output` - Output
+     * * `source` - Source
+     * * `both` - Source and output */
+    display?: NotebookAppCellDisplayEnumApi
+}
+
+export interface NotebookAppLayoutApi {
+    /**
+     * App title, falling back to the notebook title.
+     * @maxLength 256
+     */
+    title?: string
+    /**
+     * Description displayed below the app title.
+     * @maxLength 2000
+     */
+    description?: string
+    /** Use all available width instead of a centered page. */
+    full_width?: boolean
+    /** Ordered app tabs. */
+    tabs: NotebookAppTabApi[]
+    /** Ordered components, arranged in rows within each tab. */
+    blocks: NotebookAppBlockApi[]
 }
 
 export interface NotebookApi {
@@ -132,7 +934,7 @@ export interface NotebookApi {
      * @nullable
      */
     title?: string | null
-    /** Notebook content as a ProseMirror JSON document structure. */
+    /** Notebook content as a ProseMirror JSON document. On create, the server stores it as a markdown notebook: one ph-markdown-notebook node that holds the converted markdown. */
     content?: unknown
     /**
      * Plain text representation of the notebook content for search.
@@ -163,6 +965,16 @@ export interface NotebookApi {
     readonly parent_resource: NotebookApiParentResource
     /** Notebook-level variables, in display order. A SQL cell reads one as a `{name}` placeholder and a Python cell as a global. Names must be unique. */
     variables?: NotebookVariableApi[]
+    restore_previous_app_release?: boolean
+    /** Editable app layout. Does not change the published layout. */
+    app_draft?: NotebookAppLayoutApi | null
+    /** Publish this layout with the saved notebook sources and input defaults. Null unpublishes the app. */
+    app_published?: NotebookAppLayoutApi | null
+    /**
+     * Current app revision. Required when saving or publishing a layout; stale revisions return 409.
+     * @minimum 0
+     */
+    app_revision?: number
     _create_in_folder?: string
 }
 
@@ -186,7 +998,7 @@ export interface PatchedNotebookApi {
      * @nullable
      */
     title?: string | null
-    /** Notebook content as a ProseMirror JSON document structure. */
+    /** Notebook content as a ProseMirror JSON document. On create, the server stores it as a markdown notebook: one ph-markdown-notebook node that holds the converted markdown. */
     content?: unknown
     /**
      * Plain text representation of the notebook content for search.
@@ -217,7 +1029,98 @@ export interface PatchedNotebookApi {
     readonly parent_resource?: PatchedNotebookApiParentResource
     /** Notebook-level variables, in display order. A SQL cell reads one as a `{name}` placeholder and a Python cell as a global. Names must be unique. */
     variables?: NotebookVariableApi[]
+    restore_previous_app_release?: boolean
+    /** Editable app layout. Does not change the published layout. */
+    app_draft?: NotebookAppLayoutApi | null
+    /** Publish this layout with the saved notebook sources and input defaults. Null unpublishes the app. */
+    app_published?: NotebookAppLayoutApi | null
+    /**
+     * Current app revision. Required when saving or publishing a layout; stale revisions return 409.
+     * @minimum 0
+     */
+    app_revision?: number
     _create_in_folder?: string
+}
+
+export interface NotebookAppComputeRequestApi {
+    /** @minimum 0 */
+    revision: number
+    variables: NotebookVariableApi[]
+    /** @maxLength 200 */
+    node_id: string
+}
+
+export interface NotebookAppComputeResultApi {
+    text?: string
+    columns?: string[]
+    rows?: unknown[][]
+}
+
+export interface NotebookAppDraftComputeRequestApi {
+    /** @minimum 0 */
+    revision: number
+    variables: NotebookVariableApi[]
+    /** @maxLength 200 */
+    node_id: string
+    layout: NotebookAppLayoutApi
+}
+
+export interface NotebookAppDraftQueryRequestApi {
+    /** @minimum 0 */
+    revision: number
+    variables: NotebookVariableApi[]
+    layout: NotebookAppLayoutApi
+}
+
+export interface NotebookAppWidgetSlotApi {
+    /**
+     * Completed source run approved for this published widget slot.
+     * @nullable
+     */
+    run_id?: string | null
+    node_id: string
+    version_id: string
+    slot: string
+}
+
+export interface NotebookAppViewerQueryApi {
+    node_id: string
+    query: string
+    matches_defaults: boolean
+    widget_slots?: NotebookAppWidgetSlotApi[]
+}
+
+export interface NotebookAppCellDependenciesApi {
+    node_id: string
+    dataframe: string
+    upstream: string[]
+}
+
+export interface NotebookAppReleaseReviewApi {
+    dependencies?: NotebookAppCellDependenciesApi[]
+    has_previous: boolean
+    problems: string[]
+    /** @nullable */
+    results_as_of: string | null
+}
+
+export interface NotebookAppViewerRequestApi {
+    /** @minimum 0 */
+    revision: number
+    variables: NotebookVariableApi[]
+}
+
+export interface NotebookAppReleaseApi {
+    revision: number
+    /** @nullable */
+    published_at: string | null
+    /** @nullable */
+    results_as_of: string | null
+    title: string
+    layout: NotebookAppLayoutApi
+    markdown: string
+    variables: NotebookVariableApi[]
+    has_previous: boolean
 }
 
 export interface NotebookCollabCursorApi {
@@ -293,12 +1196,41 @@ export interface NotebookCollabSaveApi {
     cursor_head?: number | null
 }
 
+export interface NotebookKernelCompleteRequestApi {
+    /**
+     * The full source of the cell being edited.
+     * @maxLength 100000
+     */
+    code: string
+    /**
+     * Character offset of the cursor in `code`, counting from 0.
+     * @minimum 0
+     */
+    cursor_pos: number
+}
+
+export interface NotebookKernelCompletionApi {
+    /** The text that replaces `code[cursor_start:cursor_end]`. */
+    text: string
+    /** What the match names, as the kernel reports it: 'function', 'module', 'instance', … or blank. */
+    type: string
+}
+
+export interface NotebookKernelCompleteResponseApi {
+    /** Completions from the live kernel's namespace. Empty when no kernel is running. */
+    matches: NotebookKernelCompletionApi[]
+    /** Start offset of the text the completions replace. */
+    cursor_start: number
+    /** End offset of the text the completions replace. */
+    cursor_end: number
+}
+
 export interface NotebookKernelConfigApi {
     /** CPU cores for the notebook's sandbox kernel; must be a supported option. */
     cpu_cores?: number
     /** Memory in GB for the notebook's sandbox kernel; must be a supported option. */
     memory_gb?: number
-    /** Seconds of inactivity before the sandbox kernel shuts down. */
+    /** Maximum lifetime of the sandbox kernel in seconds. It shuts down this long after it starts, even while in use. A running kernel keeps its current lifetime until it restarts. */
     idle_timeout_seconds?: number
 }
 
@@ -314,7 +1246,7 @@ export interface NotebookKernelConfigResponseApi {
      */
     memory_gb?: number | null
     /**
-     * Configured idle timeout in seconds; null means the default.
+     * Configured maximum sandbox lifetime in seconds; null means the default.
      * @nullable
      */
     idle_timeout_seconds?: number | null
@@ -329,6 +1261,32 @@ export interface NotebookKernelConfigResponseApi {
      * @nullable
      */
     preset_key?: string | null
+}
+
+export interface NotebookKernelInspectRequestApi {
+    /**
+     * The full source of the cell being edited.
+     * @maxLength 100000
+     */
+    code: string
+    /**
+     * Character offset of the cursor in `code`, counting from 0.
+     * @minimum 0
+     */
+    cursor_pos: number
+    /**
+     * 0 for the signature and docstring, 1 to add the source when the kernel can find it.
+     * @minimum 0
+     * @maximum 1
+     */
+    detail_level?: number
+}
+
+export interface NotebookKernelInspectResponseApi {
+    /** Whether the kernel found an object at the cursor. */
+    found: boolean
+    /** The object's signature and docstring as plain text. Blank when not found. */
+    text: string
 }
 
 export interface NotebookSQLV2FrameApi {
@@ -397,7 +1355,7 @@ export interface NotebookKernelStatusResponseApi {
      */
     disk_size_gb?: number | null
     /**
-     * Seconds of inactivity before the sandbox shuts down.
+     * Maximum lifetime of the sandbox in seconds. It shuts down this long after it starts, even while in use.
      * @nullable
      */
     idle_timeout_seconds?: number | null
@@ -408,6 +1366,97 @@ export interface NotebookKernelStatusResponseApi {
      * @nullable
      */
     preset_key?: string | null
+}
+
+export interface NotebookRunStartRequestApi {
+    /** Include prepared embedded insights when refreshing a dashboard widget. */
+    include_prepared_insights?: boolean
+    /** Replace the notebook's variables with this list before the run starts, so the results match what the document declares. Omit it to run with the variables already saved. */
+    variables?: NotebookVariableApi[]
+}
+
+export interface NotebookRunStartResponseApi {
+    /** Identifier of the whole-notebook run. Poll the run status endpoint with it until the status is terminal. */
+    run_id: string
+    /** How many cells the run will execute, frozen when it started. */
+    cell_count: number
+    /** True when this run has to provision a sandbox because it holds a Python cell and none is live for the caller. Tell the user what that costs. */
+    starts_sandbox: boolean
+    /**
+     * What the sandbox this run provisions costs per hour in USD. Null when the run needs no new sandbox, or when the backend is not charged.
+     * @nullable
+     */
+    sandbox_hourly_price?: number | null
+}
+
+export interface NotebookRunCellApi {
+    /** Durable cell identity, the same id the cell run endpoints take. */
+    node_id: string
+    /** Cell kind: 'sql' or 'python'. */
+    cell_type: string
+    /** Name other cells reference this cell's result by; blank means display-only. */
+    dataframe_name: string
+    /**
+     * This cell's run in the whole-notebook run; null until the run reaches the cell.
+     * @nullable
+     */
+    run_id?: string | null
+    /**
+     * The cell's own state: 'running', 'done', 'failed', or 'interrupted'; null before it starts.
+     * @nullable
+     */
+    status?: string | null
+    /**
+     * Why this cell failed, when it did.
+     * @nullable
+     */
+    error?: string | null
+}
+
+export interface NotebookRunStatusResponseApi {
+    /** Identifier of the whole-notebook run. */
+    run_id: string
+    /** Run state: 'running' (keep polling), or terminal — 'done', 'failed', or 'interrupted'. */
+    status: string
+    /** Which surface started the run: 'ui' or 'mcp'. */
+    trigger: string
+    /** The variable values this run bound, snapshotted when it started. */
+    variables: NotebookVariableApi[]
+    /** How many cells the run executes. */
+    cell_count: number
+    /** Position in the plan the run has reached, counting from 0. */
+    current_index: number
+    /**
+     * The cell the run is on; null once the plan is finished.
+     * @nullable
+     */
+    current_node_id?: string | null
+    /**
+     * The cell that stopped the run, when one did.
+     * @nullable
+     */
+    failed_node_id?: string | null
+    /**
+     * Why the run stopped, in one sentence a person can read.
+     * @nullable
+     */
+    error?: string | null
+    /** Every planned cell in run order, with the state of its run in this notebook run. */
+    cells: NotebookRunCellApi[]
+    /** When the run started. */
+    created_at: string
+    /**
+     * When the run reached a terminal state; null while running.
+     * @nullable
+     */
+    finished_at?: string | null
+}
+
+export interface NotebookRunInterruptResponseApi {
+    /** True when this call stopped the run. False when it had already finished, which is not an error. */
+    interrupted: boolean
+    /** The run's state after the call: 'done', 'failed', or 'interrupted'. */
+    status: string
 }
 
 /**
@@ -449,6 +1498,8 @@ export const NotebookSQLV2NodeTypeEnumApi = {
 } as const
 
 export interface NotebookSQLV2RunRequestApi {
+    /** Reuse the requesting user's running or completed HogQL run with the same cell and resolved query from the last hour. Does not apply to token-only callers, kernel runs, or connection runs. */
+    reuse_results?: boolean
     /** ProseMirror node id of the SQLV2 node being run. */
     node_id: string
     /** Execution kind. 'hogql' is a SQL node — pushed to ClickHouse, or rerouted to the sandbox's DuckDB when it references a local frame; 'python' runs the code in the sandbox kernel, materializing referenced upstream nodes as pandas frames first.
@@ -508,6 +1559,8 @@ export interface NotebookSQLV2EnvelopeApi {
     stderr?: string
     /** Rich outputs from a Python node run, e.g. matplotlib figures as PNGs. */
     media?: NotebookSQLV2MediaApi[]
+    /** The plain-text form of a Python node's last expression, as Jupyter shows it under Out[n]. Absent when the cell ends in a statement, a None value, a semicolon, or a dataframe. */
+    result_text?: string
     /** Result column names. */
     columns?: string[]
     /** ClickHouse type per column, as [name, type] pairs; used by the visualization tab. */
@@ -523,6 +1576,8 @@ export interface NotebookSQLV2EnvelopeApi {
      * @nullable
      */
     result_id?: string | null
+    /** How the run returned its rows. */
+    delivery?: string
     /**
      * Error message when status is 'error'.
      * @nullable
@@ -542,7 +1597,7 @@ export interface NotebookSQLV2RunStatusResponseApi {
      * @nullable
      */
     error?: string | null
-    /** SQL (hogql) runs only: the full capped row set for client-side paging, present while the query manager's transient result is alive (~20 minutes). Absent afterwards and for kernel (python/duckdb) runs, which keep only the envelope's first_page preview. */
+    /** Capped SQL rows for paging, available from the query cache or a retained app release. The result envelope also includes the first saved page. */
     rows?: unknown[][]
 }
 
@@ -551,6 +1606,17 @@ export interface NotebookSQLV2InterruptResponseApi {
     status: string
     /** Present when the interrupt could not take effect yet, e.g. the run has not reached the kernel. */
     detail?: string
+}
+
+export interface NotebookSQLV2PageResponseApi {
+    /** Column names in result order. */
+    columns: string[]
+    /** Column name and type pairs in result order. */
+    types: string[][]
+    /** Rows of cell values in column order. */
+    rows: unknown[][]
+    /** Whether another page follows these rows. */
+    has_more: boolean
 }
 
 export interface NotebookKernelStateApi {
@@ -567,7 +1633,7 @@ export interface NotebookKernelStateApi {
      */
     memory_gb?: number | null
     /**
-     * Seconds of inactivity before the sandbox shuts down.
+     * Maximum lifetime of the sandbox in seconds. It shuts down this long after it starts, even while in use.
      * @nullable
      */
     idle_timeout_seconds?: number | null
@@ -597,15 +1663,39 @@ export interface NotebookCellLastRunApi {
     error?: string | null
 }
 
+export interface NotebookCellVisualizationApi {
+    /** Chart type the cell opens on, a chart display value such as 'ActionsBar' or 'ActionsLineGraph'. */
+    display: string
+    /**
+     * Column on the X axis. Null means the chart picks it: the first date column, or the first column the Y series do not use when there is no date column.
+     * @nullable
+     */
+    x_axis: string | null
+    /**
+     * Columns plotted as Y series. Null means the chart picks them: every numeric column. An empty list means the author removed every series, so the chart plots nothing.
+     * @nullable
+     */
+    y_axis: string[] | null
+    /**
+     * Column that splits the Y series into one series per value, or null.
+     * @nullable
+     */
+    series_breakdown: string | null
+}
+
 export interface NotebookCellStateApi {
     /** Durable cell identity, used by the cell run and edit endpoints. */
     node_id: string
-    /** Cell kind: 'sql', 'python', or 'saved_insight' (embedded insight, never runs). */
+    /** Cell kind: 'sql', 'python', 'saved_insight' (an insight with an optional prepared dataframe), or 'markdown' (prose, a heading, or a fenced block; never runs and joins no dependency graph). */
     cell_type: string
     /** Name other cells reference this cell's result by; blank means display-only. */
     dataframe_name: string
-    /** The cell's source, truncated with a marker past 8KB. */
+    /** The cell's source, truncated with a marker past 8KB. For a markdown cell this is the block's markdown. */
     code: string
+    /** Offset where the cell's source starts in the notebook's markdown, in UTF-16 code units, the same unit the collaboration diffs use. */
+    start: number
+    /** Offset just past the cell's source, in UTF-16 code units, excluding the blank lines that separate it from the next cell. */
+    end: number
     /** Derived cell state: 'never_run', 'running', 'done', 'failed', 'interrupted', or 'stale' — stale means re-running now would execute different code than the last completed run (the cell or an upstream dependency changed). */
     status: string
     /** node_ids of cells whose dataframes this cell's code references. */
@@ -614,6 +1704,8 @@ export interface NotebookCellStateApi {
     dependents: string[]
     /** Summary of the most recent run; null when never run. */
     last_run?: NotebookCellLastRunApi | null
+    /** SQL cells only: the chart the cell opens on, set in the editor or with the visualization parameter of notebooks-add-cell. Null when the cell opens on its results table. */
+    visualization?: NotebookCellVisualizationApi | null
 }
 
 export interface NotebookSQLV2StateResponseApi {
@@ -638,8 +1730,114 @@ export interface NotebookSQLV2StateResponseApi {
     content?: unknown
     /** The notebook's kernel runtime state and compute config. */
     kernel: NotebookKernelStateApi
+    /** The notebook's declared variables, in display order. A SQL cell reads one as a `{name}` placeholder and a Python cell as a global; a cell that reads an undeclared name fails to run. */
+    variables: NotebookVariableApi[]
     /** Every cell in document order, with its dependency edges and derived run state. */
     cells: NotebookCellStateApi[]
+}
+
+export interface WidgetSnapshotRequestApi {
+    /**
+     * Notebook widget node to add to a dashboard.
+     * @maxLength 128
+     */
+    node_id: string
+    /** Immutable widget version to keep on the dashboard. */
+    version_id: string
+    /** Completed whole-notebook run supplying every input after refresh. */
+    notebook_run_id?: string
+    /** Snapshot being refreshed; its version and input mappings must match. */
+    previous_snapshot_id?: string
+}
+
+/**
+ * Frozen input mappings and Hog transforms.
+ */
+export type WidgetSnapshotApiInputBindings = {
+    [key: string]: {
+        source: string
+        hog?: string
+    }
+}
+
+export interface WidgetSnapshotApi {
+    /** Immutable snapshot containing the widget's saved dataframe results. */
+    id: string
+    /** Source widget node in the notebook. */
+    node_id: string
+    /** Pinned generated widget version. */
+    version_id: string
+    /** When all dataframe results were saved. */
+    created_at: string
+    /** Allowed dataframe slots. */
+    frame_names: string[]
+    /** Frozen input mappings and Hog transforms. */
+    input_bindings: WidgetSnapshotApiInputBindings
+    /** Pinned widget input schemas. */
+    input_contract: WidgetInputContractItemApi[]
+    /**
+     * Short-lived URL for the pinned widget build.
+     * @nullable
+     */
+    artifact_url: string | null
+    /**
+     * Exact build hash used for execution consent.
+     * @nullable
+     */
+    build_hash: string | null
+    /** Review of the pinned widget source. */
+    security_review: WidgetSecurityReviewApi | null
+}
+
+export interface WidgetSnapshotPublishApi {
+    /**
+     * Notebook widget node to add to a dashboard.
+     * @maxLength 128
+     */
+    node_id: string
+    /** Immutable widget version to keep on the dashboard. */
+    version_id: string
+    /** Completed whole-notebook run supplying every input after refresh. */
+    notebook_run_id?: string
+    /** Snapshot being refreshed; its version and input mappings must match. */
+    previous_snapshot_id?: string
+    /**
+     * Dashboard to add the widget to.
+     * @minimum 1
+     */
+    dashboard_id?: number
+    /**
+     * Existing dashboard tile to refresh.
+     * @minimum 1
+     */
+    tile_id?: number
+    /**
+     * Title for a new dashboard widget.
+     * @maxLength 400
+     */
+    name?: string
+}
+
+/**
+ * Notebook-local input mappings keyed by contract slot. Each value names a source dataframe and may include pure Hog source for reshaping its rows.
+ */
+export type ReusableWidgetAttachRequestApiInputBindings = {
+    [key: string]: {
+        source: string
+        hog?: string
+    }
+}
+
+export interface ReusableWidgetAttachRequestApi {
+    /** Reusable widget to place in this notebook node. */
+    widget_id: string
+    /**
+     * Version to pin, or null to follow the reusable widget's latest version.
+     * @nullable
+     */
+    version_id?: string | null
+    /** Notebook-local input mappings keyed by contract slot. Each value names a source dataframe and may include pure Hog source for reshaping its rows. */
+    input_bindings?: ReusableWidgetAttachRequestApiInputBindings
 }
 
 export interface WidgetCancelRequestApi {
@@ -647,306 +1845,39 @@ export interface WidgetCancelRequestApi {
     generation_id: string
 }
 
-export interface WidgetErrorApi {
-    /** Stable machine-readable error code. */
-    code: string
-    /** Actionable error detail. */
-    detail: string
+export interface ReusableWidgetForkRequestApi {
+    /**
+     * Immutable version to fork, or null to copy the placement's pinned or latest version.
+     * @nullable
+     */
+    version_id?: string | null
 }
 
-export interface WidgetFrameColumnApi {
-    /** Column name. */
+export interface WidgetPinRequestApi {
+    /**
+     * Immutable version to pin, or null to follow the reusable widget's latest version.
+     * @nullable
+     */
+    version_id: string | null
+}
+
+export interface ReusableWidgetPublishRequestApi {
+    /**
+     * Name shown in the reusable widget catalog.
+     * @maxLength 400
+     */
     name: string
-    /** Column type reported by the completed notebook run. */
-    type: string
-}
-
-export interface WidgetFrameApi {
-    /** Logical dataframe name. */
-    name: string
-    /** Completed notebook run used for every page in this iframe load. */
-    runId: string
-    /** Dataframe columns in display order. */
-    columns: WidgetFrameColumnApi[]
-    /** Requested page of dataframe rows. */
-    rows: unknown[][]
     /**
-     * Rows available in the completed run.
-     * @minimum 0
+     * Short explanation of what the reusable widget shows and when to use it.
+     * @maxLength 2000
      */
-    totalRowCount: number
+    description?: string
     /**
-     * Rows returned in this response.
-     * @minimum 0
+     * Searchable labels attached to the reusable widget.
+     * @maxItems 10
+     * @items.maxLength 50
      */
-    includedRowCount: number
-    /**
-     * Zero-based offset of this page.
-     * @minimum 0
-     */
-    offset: number
-    /**
-     * Offset for the next page, if any.
-     * @minimum 0
-     * @nullable
-     */
-    nextOffset: number | null
-    /** Whether more rows exist after this page. */
-    truncated: boolean
-}
-
-/**
- * * `claude-haiku-4-5` - claude-haiku-4-5
- * * `claude-sonnet-4-6` - claude-sonnet-4-6
- * * `claude-sonnet-5` - claude-sonnet-5
- * * `claude-opus-5` - claude-opus-5
- */
-export type WidgetGenerateRequestModelEnumApi =
-    (typeof WidgetGenerateRequestModelEnumApi)[keyof typeof WidgetGenerateRequestModelEnumApi]
-
-export const WidgetGenerateRequestModelEnumApi = {
-    ClaudeHaiku45: 'claude-haiku-4-5',
-    ClaudeSonnet46: 'claude-sonnet-4-6',
-    ClaudeSonnet5: 'claude-sonnet-5',
-    ClaudeOpus5: 'claude-opus-5',
-} as const
-
-/**
- * * `initial` - initial
- * * `regenerate` - regenerate
- * * `improve` - improve
- */
-export type GenerationOperationEnumApi = (typeof GenerationOperationEnumApi)[keyof typeof GenerationOperationEnumApi]
-
-export const GenerationOperationEnumApi = {
-    Initial: 'initial',
-    Regenerate: 'regenerate',
-    Improve: 'improve',
-} as const
-
-export interface WidgetGenerateRequestApi {
-    /**
-     * Instructions for the generated widget. Initial and improvement instructions accept up to 20,000 characters; regeneration accepts complete instructions up to 50,000 characters.
-     * @maxLength 50000
-     */
-    prompt: string
-    /** Idempotency key for this generation job. */
-    generation_id: string
-    /** AI model used to generate the widget.
-     *
-     * * `claude-haiku-4-5` - claude-haiku-4-5
-     * * `claude-sonnet-4-6` - claude-sonnet-4-6
-     * * `claude-sonnet-5` - claude-sonnet-5
-     * * `claude-opus-5` - claude-opus-5 */
-    model?: WidgetGenerateRequestModelEnumApi
-    /** Whether to generate from scratch or improve the current source.
-     *
-     * * `initial` - initial
-     * * `regenerate` - regenerate
-     * * `improve` - improve */
-    generation_operation?: GenerationOperationEnumApi
-    /** Current widget version the improvement is based on. Required for improve operations. */
-    expected_current_version_id?: string
-}
-
-/**
- * * `awaiting_generation` - awaiting_generation
- * * `generating` - generating
- * * `building` - building
- * * `ready` - ready
- * * `failed` - failed
- * * `incompatible` - incompatible
- */
-export type LifecycleStatusEnumApi = (typeof LifecycleStatusEnumApi)[keyof typeof LifecycleStatusEnumApi]
-
-export const LifecycleStatusEnumApi = {
-    AwaitingGeneration: 'awaiting_generation',
-    Generating: 'generating',
-    Building: 'building',
-    Ready: 'ready',
-    Failed: 'failed',
-    Incompatible: 'incompatible',
-} as const
-
-/**
- * * `generating_source` - generating_source
- * * `reviewing_source` - reviewing_source
- * * `publishing_source` - publishing_source
- * * `unknown` - unknown
- */
-export type FailurePhaseEnumApi = (typeof FailurePhaseEnumApi)[keyof typeof FailurePhaseEnumApi]
-
-export const FailurePhaseEnumApi = {
-    GeneratingSource: 'generating_source',
-    ReviewingSource: 'reviewing_source',
-    PublishingSource: 'publishing_source',
-    Unknown: 'unknown',
-} as const
-
-/**
- * * `queued` - queued
- * * `generating` - generating
- * * `publishing` - publishing
- */
-export type WidgetJobStatusEnumApi = (typeof WidgetJobStatusEnumApi)[keyof typeof WidgetJobStatusEnumApi]
-
-export const WidgetJobStatusEnumApi = {
-    Queued: 'queued',
-    Generating: 'generating',
-    Publishing: 'publishing',
-} as const
-
-export interface WidgetJobApi {
-    /** Generation job identifier. */
-    id: string
-    /** Current durable job state.
-     *
-     * * `queued` - queued
-     * * `generating` - generating
-     * * `publishing` - publishing */
-    status: WidgetJobStatusEnumApi
-    /** Current generation phase. */
-    phase: string
-    /** AI model processing the job. */
-    model: string
-    /** When the job was queued. */
-    created_at: string
-    /**
-     * When a worker started the job.
-     * @nullable
-     */
-    started_at: string | null
-}
-
-/**
- * * `none` - none
- * * `low` - low
- * * `medium` - medium
- * * `high` - high
- * * `critical` - critical
- */
-export type GeneratedWidgetVersionSecurityReviewSeverityEnumApi =
-    (typeof GeneratedWidgetVersionSecurityReviewSeverityEnumApi)[keyof typeof GeneratedWidgetVersionSecurityReviewSeverityEnumApi]
-
-export const GeneratedWidgetVersionSecurityReviewSeverityEnumApi = {
-    None: 'none',
-    Low: 'low',
-    Medium: 'medium',
-    High: 'high',
-    Critical: 'critical',
-} as const
-
-/**
- * * `low` - low
- * * `medium` - medium
- * * `high` - high
- * * `critical` - critical
- */
-export type ErrorTrackingIssueSeverityRuleEnumApi =
-    (typeof ErrorTrackingIssueSeverityRuleEnumApi)[keyof typeof ErrorTrackingIssueSeverityRuleEnumApi]
-
-export const ErrorTrackingIssueSeverityRuleEnumApi = {
-    Low: 'low',
-    Medium: 'medium',
-    High: 'high',
-    Critical: 'critical',
-} as const
-
-export interface WidgetSecurityFindingApi {
-    /** Severity of this potential security issue.
-     *
-     * * `low` - low
-     * * `medium` - medium
-     * * `high` - high
-     * * `critical` - critical */
-    severity: ErrorTrackingIssueSeverityRuleEnumApi
-    /** Short description of the potential security issue. */
-    title: string
-    /** Why the source may be unsafe and what it could do. */
-    details: string
-}
-
-export interface WidgetSecurityReviewApi {
-    /** Highest severity found, or none when the review found no issues.
-     *
-     * * `none` - none
-     * * `low` - low
-     * * `medium` - medium
-     * * `high` - high
-     * * `critical` - critical */
-    severity: GeneratedWidgetVersionSecurityReviewSeverityEnumApi
-    /** Concise result from the automated security review. */
-    summary: string
-    /** Potential security issues found in the source. */
-    findings: WidgetSecurityFindingApi[]
-    /** Fast AI model used for the security review. */
-    model: string
-    /** Version of the security review instructions and parser. */
-    review_version: string
-    /** When this exact widget source was reviewed. */
-    reviewed_at: string
-}
-
-export interface WidgetStatusApi {
-    /** Current widget and preview state.
-     *
-     * * `awaiting_generation` - awaiting_generation
-     * * `generating` - generating
-     * * `building` - building
-     * * `ready` - ready
-     * * `failed` - failed
-     * * `incompatible` - incompatible */
-    lifecycle_status: LifecycleStatusEnumApi
-    /**
-     * Actionable failure detail.
-     * @nullable
-     */
-    error_detail?: string | null
-    /**
-     * Stable failure code for support and diagnostics.
-     * @nullable
-     */
-    error_code?: string | null
-    /** Generation step that failed, if a generation job failed.
-     *
-     * * `generating_source` - generating_source
-     * * `reviewing_source` - reviewing_source
-     * * `publishing_source` - publishing_source
-     * * `unknown` - unknown */
-    failure_phase?: FailurePhaseEnumApi | null
-    /**
-     * Short-lived URL for the selected widget version's preview.
-     * @nullable
-     */
-    artifact_url?: string | null
-    /** Logical dataframe slots available to the selected version. */
-    frame_names: string[]
-    /**
-     * Selected immutable widget version.
-     * @nullable
-     */
-    current_version_id: string | null
-    /**
-     * Reusable widget identity.
-     * @nullable
-     */
-    widget_id: string | null
-    /**
-     * Placement in this notebook.
-     * @nullable
-     */
-    instance_id: string | null
-    /** Whether the widget has generated history. */
-    has_versions: boolean
-    /** Active generation job, if any. */
-    active_job: WidgetJobApi | null
-    /** Automated review for the selected source, or null for a legacy unreviewed version. */
-    security_review: WidgetSecurityReviewApi | null
-    /**
-     * Hex SHA-256 over the exact immutable artifact manifest selected for display.
-     * @nullable
-     */
-    build_hash: string | null
+    tags?: string[]
 }
 
 export interface WidgetRevertRequestApi {
@@ -956,43 +1887,13 @@ export interface WidgetRevertRequestApi {
     expected_current_version_id: string
 }
 
-export interface WidgetSourceApi {
-    /** Read-only source code for the current widget version. */
-    source: string
-}
-
-/**
- * * `initial` - initial
- * * `regenerate` - regenerate
- * * `improve` - improve
- * * `revert` - revert
- */
-export type GeneratedWidgetVersionOperationEnumApi =
-    (typeof GeneratedWidgetVersionOperationEnumApi)[keyof typeof GeneratedWidgetVersionOperationEnumApi]
-
-export const GeneratedWidgetVersionOperationEnumApi = {
-    Initial: 'initial',
-    Regenerate: 'regenerate',
-    Improve: 'improve',
-    Revert: 'revert',
-} as const
-
-/**
- * * `queued` - queued
- * * `building` - building
- * * `ready` - ready
- * * `failed` - failed
- */
-export type BuildStatusEnumApi = (typeof BuildStatusEnumApi)[keyof typeof BuildStatusEnumApi]
-
-export const BuildStatusEnumApi = {
-    Queued: 'queued',
-    Building: 'building',
-    Ready: 'ready',
-    Failed: 'failed',
-} as const
-
 export interface WidgetVersionApi {
+    /**
+     * Estimated generation charge in USD, including retries, security review, and the AI credit markup. Null when unavailable.
+     * @nullable
+     * @pattern ^-?\d{0,6}(?:\.\d{0,6})?$
+     */
+    generation_cost_usd?: string | null
     /** Immutable widget version identifier. */
     id: string
     /**
@@ -1051,7 +1952,20 @@ export interface WidgetVersionApi {
     build_hash: string | null
 }
 
+/**
+ * Declares the `next` and `previous` links of a page response that the view fills with `page_link`.
+ */
 export interface WidgetVersionPageApi {
+    /**
+     * URL of the next page, or null on the last page.
+     * @nullable
+     */
+    readonly next: string | null
+    /**
+     * URL of the previous page, or null on the first page and on lists that page forward only.
+     * @nullable
+     */
+    readonly previous: string | null
     /** Versions ordered newest first. */
     results: WidgetVersionApi[]
     /**
@@ -1096,8 +2010,42 @@ export interface NotebookComputeOptionsResponseApi {
     allowed_cpu_cores: number[]
     /** Memory sizes in GB the kernel config endpoint accepts. */
     allowed_memory_gb: number[]
-    /** Idle timeouts in seconds the kernel config endpoint accepts. */
+    /** Maximum sandbox lifetimes in seconds that the kernel config endpoint accepts. */
     allowed_idle_timeout_seconds: number[]
+}
+
+export type ReusableWidgetsListParams = {
+    limit?: number
+    offset?: number
+    search?: string
+}
+
+export type ReusableWidgetsDemoFrameParams = {
+    /**
+     * Immutable version whose saved demo data should be returned.
+     */
+    version_id?: string
+}
+
+export type ReusableWidgetsSourceParams = {
+    /**
+     * Immutable reusable widget version whose source should be returned.
+     */
+    version_id?: string
+}
+
+export type ReusableWidgetsVersionsParams = {
+    /**
+     * Maximum versions to return.
+     * @minimum 1
+     * @maximum 100
+     */
+    limit?: number
+    /**
+     * Zero-based version offset.
+     * @minimum 0
+     */
+    offset?: number
 }
 
 export type NotebooksListParams = {
@@ -1133,10 +2081,68 @@ export type NotebooksListParams = {
     user?: string
 }
 
-export type NotebooksWidgetFrameParams = {
+export type NotebooksSqlV2RunsRetrieveParams = {
+    /**
+     * Only return the run if it belongs to this cell.
+     */
+    node_id?: string
+}
+
+export type NotebooksSqlV2RunsPageRetrieveParams = {
+    /**
+     * Rows per page.
+     * @minimum 1
+     * @maximum 500
+     */
     limit?: number
+    /**
+     * Number of rows to skip in the stored result frame.
+     * @minimum 0
+     */
     offset?: number
+}
+
+export type NotebooksWidgetSnapshotFrameParams = {
+    /**
+     * Maximum rows in this page.
+     * @minimum 1
+     * @maximum 500
+     */
+    limit?: number
+    /**
+     * Zero-based row offset.
+     * @minimum 0
+     */
+    offset?: number
+    /**
+     * Completed run selected by the first page request.
+     */
     run_id?: string
+    /**
+     * Version requesting the data.
+     */
+    version_id?: string
+}
+
+export type NotebooksWidgetFrameParams = {
+    /**
+     * Maximum rows to return. Use zero to check the binding and schema only.
+     * @minimum 0
+     * @maximum 500
+     */
+    limit?: number
+    /**
+     * Zero-based row offset.
+     * @minimum 0
+     */
+    offset?: number
+    /**
+     * Completed run selected by the first page request.
+     */
+    run_id?: string
+    /**
+     * Version requesting the data.
+     */
     version_id?: string
 }
 

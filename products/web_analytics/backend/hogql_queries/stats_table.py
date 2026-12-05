@@ -1,7 +1,10 @@
 import math
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Literal, Optional, Union, cast
+from functools import cached_property
+from typing import Any, Literal, Optional, Union, cast
+
+import structlog
 
 from posthog.schema import (
     CachedWebStatsTableQueryResponse,
@@ -17,7 +20,7 @@ from posthog.schema import (
 )
 
 from posthog.hogql import ast
-from posthog.hogql.constants import LimitContext
+from posthog.hogql.constants import MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY, HogQLGlobalSettings, LimitContext
 from posthog.hogql.parser import parse_expr, parse_select
 from posthog.hogql.property import (
     get_property_key,
@@ -26,11 +29,11 @@ from posthog.hogql.property import (
     get_property_value,
     property_to_expr,
 )
+from posthog.hogql.query import execute_hogql_query
 from posthog.hogql.visitor import TraversingVisitor
 
-from posthog.clickhouse.query_tagging import clear_tag, get_query_tag_value
+from posthog.clickhouse.query_tagging import clear_tag, tag_queries
 from posthog.hogql_queries.paginators import HogQLHasMorePaginator
-from posthog.models.filters.mixins.utils import cached_property
 
 from products.web_analytics.backend.hogql_queries.first_pageview_attribution import (
     FIRST_PAGEVIEW_BREAKDOWNS,
@@ -42,8 +45,10 @@ from products.web_analytics.backend.hogql_queries.first_pageview_attribution imp
 from products.web_analytics.backend.hogql_queries.stats_table_pre_aggregated import StatsTablePreAggregatedQueryBuilder
 from products.web_analytics.backend.hogql_queries.stats_table_strategies import (
     ChannelTypeStrategy,
+    ChannelTypeTwoPhaseStrategy,
     FirstPageviewAttributionStrategy,
     FrustrationMetricsStrategy,
+    NoJoinFirstPageviewAttributionStrategy,
     NoJoinPathBounceAvgTimeStrategy,
     NoJoinPathBounceStrategy,
     NoJoinSimpleBreakdownStrategy,
@@ -55,6 +60,21 @@ from products.web_analytics.backend.hogql_queries.stats_table_strategies import 
     StatsTableQueryStrategy,
 )
 from products.web_analytics.backend.hogql_queries.web_analytics_query_runner import WebAnalyticsQueryRunner, map_columns
+from products.web_analytics.backend.hogql_queries.web_dimensional_precompute import (
+    WEB_BOUNCES_DIMENSIONAL_READ_TABLE,
+    WEB_STATS_DIMENSIONAL_READ_TABLE,
+)
+from products.web_analytics.backend.hogql_queries.web_dimensional_read import (
+    DIMENSIONAL_TOP_K_PHASE_1_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY,
+    DimensionalReadFailure,
+    DimensionalStatsTableQueryBuilder,
+    classify_dimensional_read_failure,
+    dimensional_precompute_stale,
+    dimensional_precomputed_at,
+    reads_dimensional,
+    reads_top_k_paths,
+    ready_dimensional_job_ids,
+)
 from products.web_analytics.backend.hogql_queries.web_lazy_precompute_common import lazy_precompute_ineligible_reason
 from products.web_analytics.backend.hogql_queries.web_stats_frustration_lazy_precompute import (
     can_use_lazy_precompute as can_use_frustration_lazy_precompute,
@@ -70,8 +90,15 @@ from products.web_analytics.backend.hogql_queries.web_stats_paths_lazy_precomput
     execute_lazy_precomputed_read as execute_paths_lazy_precomputed_read,
 )
 
+logger = structlog.get_logger(__name__)
+
 BREAKDOWN_NULL_DISPLAY = "(none)"
 BREAKDOWN_REFERRER_PREFIX = "referrer:"
+
+# The two-phase channel query joins at session grain on the coordinating node, so that
+# node's memory grows with the sessions in the scanned span (current plus compare
+# period). Above this span the per-shard join spreads the memory better.
+CHANNEL_TYPE_TWO_PHASE_MAX_SPAN_DAYS = 62
 
 
 def _none_if_nan(value):
@@ -89,6 +116,23 @@ class ResolvedStatsTableStrategy:
     uses_preaggregated_tables: bool = False
 
 
+# Strategies whose sessions side is read only for the sessions of matching events: the lazy events-to-sessions
+# join, and the two-phase channel query's LEFT JOIN. The no-join strategies read no sessions, or count sessions
+# on their own, so restricting them would change results.
+SESSION_RESTRICTABLE_STRATEGIES = frozenset(
+    {
+        "stats_table_channel_type",
+        "stats_table_channel_type_two_phase",
+        "stats_table_entry_bounce",
+        "stats_table_first_pageview_attribution",
+        "stats_table_frustration_metrics",
+        "stats_table_path_bounce",
+        "stats_table_path_bounce_and_avg_time",
+        "stats_table_simple_breakdown",
+    }
+)
+
+
 class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryResponse]):
     query: WebStatsTableQuery
     cached_response: CachedWebStatsTableQueryResponse
@@ -96,14 +140,13 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
     preaggregated_query_builder: StatsTablePreAggregatedQueryBuilder
     used_preaggregated_tables: bool
 
-    def __init__(self, *args, use_v2_tables: bool = True, **kwargs):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Determine table version from team property, fallback to parameter for compatibility
-        team_version = getattr(self.team, "web_analytics_pre_aggregated_tables_version", None)
-        self.use_v2_tables = team_version == "v2" if team_version is not None else use_v2_tables
         self.used_preaggregated_tables = False
         # None = not yet checked (e.g. EXPLAIN paths); set by `_calculate` before execution.
         self._session_id_set_selectivity_ok: Optional[bool] = None
+        # Set by `_calculate_from_query` before the query is built, so EXPLAIN paths keep the unrestricted shape.
+        self.restrict_sessions = False
 
         limit = self.query.limit if self.query.limit else None
         offset = self.query.offset if self.query.offset else None
@@ -114,35 +157,34 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
         )
 
         self.preaggregated_query_builder = StatsTablePreAggregatedQueryBuilder(self)
+        # Set by `_calculate` when it serves the dimensional read.
+        self.dimensional_query_builder: Optional[DimensionalStatsTableQueryBuilder] = None
 
-    def _can_serve_preaggregated(self) -> bool:
-        return bool(
-            self.modifiers
-            and self.modifiers.useWebAnalyticsPreAggregatedTables
-            and self.preaggregated_query_builder.can_use_preaggregated_tables()
-            and not self.query.includeAvgTimeOnPage
+    def _is_preaggregated_shape(self) -> bool:
+        return (
+            not self.query.includeAvgTimeOnPage
             and not self.query.conversionGoal
+            and self.preaggregated_query_builder.can_use_preaggregated_tables()
+        )
+
+    def _preaggregated_strategy(
+        self, builder: StatsTablePreAggregatedQueryBuilder, prefix: str
+    ) -> ResolvedStatsTableStrategy:
+        if self.query.breakdownBy == WebStatsBreakdown.PAGE:
+            strategy = f"{prefix}_path_breakdown"
+        elif self.query.breakdownBy == WebStatsBreakdown.INITIAL_PAGE and self.query.includeBounceRate:
+            strategy = f"{prefix}_entry_bounce"
+        else:
+            strategy = prefix
+        return ResolvedStatsTableStrategy(
+            strategy=strategy,
+            build_query=builder.get_query,
+            uses_preaggregated_tables=True,
         )
 
     def _resolve_strategy(self) -> ResolvedStatsTableStrategy:
-        if self._can_serve_preaggregated():
-            if self.query.breakdownBy == WebStatsBreakdown.PAGE:
-                return ResolvedStatsTableStrategy(
-                    strategy="stats_table_preaggregated_path_breakdown",
-                    build_query=self.preaggregated_query_builder.get_query,
-                    uses_preaggregated_tables=True,
-                )
-            if self.query.breakdownBy == WebStatsBreakdown.INITIAL_PAGE and self.query.includeBounceRate:
-                return ResolvedStatsTableStrategy(
-                    strategy="stats_table_preaggregated_entry_bounce",
-                    build_query=self.preaggregated_query_builder.get_query,
-                    uses_preaggregated_tables=True,
-                )
-            return ResolvedStatsTableStrategy(
-                strategy="stats_table_preaggregated",
-                build_query=self.preaggregated_query_builder.get_query,
-                uses_preaggregated_tables=True,
-            )
+        if self.dimensional_query_builder is not None:
+            return self._preaggregated_strategy(self.dimensional_query_builder, "stats_table_dimensional")
 
         strategy = self._get_strategy()
         return ResolvedStatsTableStrategy(
@@ -178,9 +220,13 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
             return "stats_table_path_bounce_and_avg_time"
         if isinstance(strategy, PathBounceStrategy):
             return "stats_table_path_bounce"
-        # ChannelTypeStrategy must be checked before SimpleBreakdownStrategy since it's a subclass.
+        # ChannelTypeTwoPhaseStrategy subclasses ChannelTypeStrategy, which subclasses SimpleBreakdownStrategy.
+        if isinstance(strategy, ChannelTypeTwoPhaseStrategy):
+            return "stats_table_channel_type_two_phase"
         if isinstance(strategy, ChannelTypeStrategy):
             return "stats_table_channel_type"
+        if isinstance(strategy, NoJoinFirstPageviewAttributionStrategy):
+            return "stats_table_no_join_first_pageview_attribution"
         if isinstance(strategy, FirstPageviewAttributionStrategy):
             return "stats_table_first_pageview_attribution"
         # NoJoinSimpleBreakdownStrategy is also a SimpleBreakdownStrategy subclass.
@@ -202,15 +248,19 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
             return remapped
         return self.query.breakdownBy
 
-    def get_cache_key(self) -> str:
+    def get_cache_key_variant(self) -> str:
         # The remap changes results for the same query, so remapped and
         # entry-attributed runs must not share cache entries — and rolling the
         # flag back to 0% must instantly serve the old key again.
-        original = super().get_cache_key()
+        variant = super().get_cache_key_variant()
+        if reads_dimensional(self):
+            variant = f"{variant}_dim"
+        if reads_top_k_paths(self):
+            variant = f"{variant}_topk"
         effective_breakdown = self._effective_breakdown()
         if effective_breakdown != self.query.breakdownBy:
-            return f"{original}_{effective_breakdown.value}"
-        return original
+            return f"{variant}_{effective_breakdown.value}"
+        return variant
 
     def _get_strategy(self) -> StatsTableQueryStrategy:
         breakdown = self._effective_breakdown()
@@ -238,18 +288,22 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
             return SimpleBreakdownStrategy(self, breakdown_override=self._bounce_entry_pathname_breakdown())
 
         if breakdown == WebStatsBreakdown.INITIAL_CHANNEL_TYPE:
+            if self._can_use_channel_type_two_phase():
+                return ChannelTypeTwoPhaseStrategy(self)
             return ChannelTypeStrategy(self)
 
-        if breakdown in FIRST_PAGEVIEW_BREAKDOWNS:
-            return FirstPageviewAttributionStrategy(self)
+        # Breakdowns whose displayed columns are all event-derived don't need
+        # the events↔sessions join at all — the join only supplies the session
+        # grouping key and start timestamp, both recoverable from the UUIDv7
+        # session id. Conversion-goal columns are event-derived too.
+        # Session-entry breakdowns (Initial*), session-property filters, and
+        # bounce variants keep the join.
+        no_join = not self.query.includeBounceRate and not self._uses_session_fields()
 
-        # Simple breakdowns whose displayed columns are all event-derived don't
-        # need the events↔sessions join at all — the join only supplies the
-        # session grouping key and start timestamp, both recoverable from the
-        # UUIDv7 session id. Session-entry breakdowns (Initial*),
-        # session-property filters, and bounce/conversion variants keep
-        # the join.
-        if self.query.conversionGoal is None and not self.query.includeBounceRate and not self._uses_session_fields():
+        if breakdown in FIRST_PAGEVIEW_BREAKDOWNS:
+            return NoJoinFirstPageviewAttributionStrategy(self) if no_join else FirstPageviewAttributionStrategy(self)
+
+        if no_join:
             return NoJoinSimpleBreakdownStrategy(self)
 
         return SimpleBreakdownStrategy(self)
@@ -259,8 +313,10 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
 
         Mirrors the family-level branches of `_get_strategy` above, deliberately not its join
         variants: those pick how a family runs the query, not which family owns it. The two
-        taxonomies diverge in one place. INITIAL_PAGE with bounce rate is a simple breakdown with an
-        entry-pathname override on the live path, but the paths family is what precomputes it.
+        taxonomies diverge where the live path treats a pathname breakdown as simple: INITIAL_PAGE
+        (with or without bounce) and bounce-less PAGE run as simple breakdowns live, but the paths
+        family is what precomputes every pathname shape — its buckets store bounce state either
+        way, and the response just omits the column when the query didn't ask for it.
 
         The families are disjoint, so asking only the owner loses no precompute hit: PAGE,
         INITIAL_PAGE and FRUSTRATION_METRICS are all absent from the simple family's
@@ -271,14 +327,7 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
         if breakdown == WebStatsBreakdown.FRUSTRATION_METRICS:
             return "frustration"
 
-        if (
-            breakdown == WebStatsBreakdown.PAGE
-            and not self.query.conversionGoal
-            and (self.query.includeAvgTimeOnPage or self.query.includeBounceRate)
-        ):
-            return "paths"
-
-        if breakdown == WebStatsBreakdown.INITIAL_PAGE and self.query.includeBounceRate:
+        if breakdown in (WebStatsBreakdown.PAGE, WebStatsBreakdown.INITIAL_PAGE) and not self.query.conversionGoal:
             return "paths"
 
         return "simple"
@@ -288,7 +337,10 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
         direction: Literal["ASC", "DESC"] = "DESC"
         if self.query.orderBy:
             field = cast(WebAnalyticsOrderByFields, self.query.orderBy[0])
-            direction = cast(WebAnalyticsOrderByDirection, self.query.orderBy[1]).value
+            # The schema does not bound orderBy's length, so an API caller can send
+            # just the field; a missing direction defaults to DESC everywhere.
+            if len(self.query.orderBy) > 1:
+                direction = cast(WebAnalyticsOrderByDirection, self.query.orderBy[1]).value
 
             if field == WebAnalyticsOrderByFields.VISITORS:
                 column = "context.columns.visitors"
@@ -383,12 +435,25 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
             expr=parse_expr(""" "context.columns.visitors".1 / sum("context.columns.visitors".1) OVER ()"""),
         )
 
-    def _uses_session_fields(self) -> bool:
-        """True when the breakdown value or any filter reads a `session.*`
-        field. Those queries need the events↔sessions join — Initial* entry
-        breakdowns for the value itself, session-property filters for the
-        predicate. Routing them to the no-join strategy would make HogQL
-        silently re-add the lazy join, mislabeling the query tag."""
+    def _can_use_channel_type_two_phase(self) -> bool:
+        # The two-phase shape carries only visitors and views, and it filters the events
+        # scan alone, so a filter or goal that reads a session field needs the join back.
+        if not self._team_in_no_join_rollout():
+            return False
+        if self.query.includeBounceRate or self.query.includeTrafficMetrics or self.query.conversionGoal:
+            return False
+        if self._scanned_span_days() > CHANNEL_TYPE_TWO_PHASE_MAX_SPAN_DAYS:
+            return False
+        return not self._expr_reads_session_fields(self.all_properties())
+
+    def _scanned_span_days(self) -> int:
+        date_from = self.query_date_range.date_from()
+        compare = self.query_compare_to_date_range
+        if compare is not None:
+            date_from = min(date_from, compare.date_from())
+        return (self.query_date_range.date_to() - date_from).days
+
+    def _expr_reads_session_fields(self, expr: ast.Expr) -> bool:
         found = False
 
         class Visitor(TraversingVisitor):
@@ -397,10 +462,19 @@ class WebStatsTableQueryRunner(WebAnalyticsQueryRunner[WebStatsTableQueryRespons
                 if node.chain and node.chain[0] == "session":
                     found = True
 
-        visitor = Visitor()
-        visitor.visit(self._counts_breakdown_value())
-        visitor.visit(self.all_properties())
+        Visitor().visit(expr)
         return found
+
+    def _uses_session_fields(self) -> bool:
+        """True when the breakdown value or any filter reads a `session.*`
+        field. Those queries need the events↔sessions join — Initial* entry
+        breakdowns for the value itself, session-property filters for the
+        predicate. Routing them to the no-join strategy would make HogQL
+        silently re-add the lazy join, mislabeling the query tag."""
+        exprs = [self._counts_breakdown_value(), self.all_properties()]
+        if self.conversion_goal_expr is not None:
+            exprs.append(self.conversion_goal_expr)
+        return any(self._expr_reads_session_fields(expr) for expr in exprs)
 
     def _period_comparison_tuple(self, column, alias, function_name):
         return ast.Alias(
@@ -546,14 +620,8 @@ WHERE and(
             query_type="stats_table_session_id_set_preflight",
         )
 
-    def _lazy_precompute_stale(self) -> Optional[bool]:
-        # The lazy modules mark serve-stale reads via tag_queries(precompute_stale=True)
-        # before executing the read; surfacing it on the response lets clients (and the
-        # frontend's 'query completed' telemetry) see it too. None when served fresh.
-        return True if get_query_tag_value("precompute_stale") else None
-
     def get_lazy_precomputed_result(self) -> Optional[LazyStatsResult]:
-        if not can_use_lazy_precompute(self):
+        if self.query.includeTrafficMetrics or not can_use_lazy_precompute(self):
             return None
         return execute_lazy_precomputed_read(self)
 
@@ -585,7 +653,8 @@ WHERE and(
             results=results,
             modifiers=self.modifiers,
             preComputeStrategy=WebAnalyticsPreComputeStrategy.LAZY_PRECOMPUTE,
-            preComputeStale=self._lazy_precompute_stale(),
+            preComputeStale=self.lazy_precompute_stale(),
+            preComputedAt=self.lazy_precompute_computed_at_iso(),
             hasMore=result.has_more,
             limit=self.paginator.limit,
             offset=self.paginator.offset,
@@ -597,7 +666,7 @@ WHERE and(
         Returns None when ineligible or on any failure, in which case the caller
         falls through to the v2/raw HogQL path.
         """
-        if not can_use_paths_lazy_precompute(self):
+        if self.query.includeTrafficMetrics or not can_use_paths_lazy_precompute(self):
             return None
         sort_column, sort_direction = self._resolve_sort_field()
         limit = self.paginator.limit
@@ -678,7 +747,8 @@ WHERE and(
             results=results,
             modifiers=self.modifiers,
             preComputeStrategy=WebAnalyticsPreComputeStrategy.LAZY_PRECOMPUTE,
-            preComputeStale=self._lazy_precompute_stale(),
+            preComputeStale=self.lazy_precompute_stale(),
+            preComputedAt=self.lazy_precompute_computed_at_iso(),
             hasMore=has_more,
             limit=limit,
             offset=offset,
@@ -692,6 +762,10 @@ WHERE and(
         this just renames fields and applies the `limit + 1` → `hasMore`
         truncation."""
         include_previous = bool(self.query_compare_to_date_range)
+        # The SQL always computes bounce (the stored buckets carry it either way);
+        # the response only carries it when the query asked, so a bounce-less read
+        # (weekly digest, API callers) keeps the same column set as the live path.
+        include_bounce = bool(self.query.includeBounceRate)
         has_more = len(rows) > limit
         page = rows[:limit]
 
@@ -712,22 +786,22 @@ WHERE and(
             # in case a future schema change reintroduces a NaN path.
             bounce_rate = _none_if_nan(bounce_rate)
             prev_bounce_rate = _none_if_nan(prev_bounce_rate)
-            results.append(
-                [
-                    breakdown_value,
-                    (visitors, prev_visitors if include_previous else None),
-                    (views, prev_views if include_previous else None),
-                    (bounce_rate, prev_bounce_rate if include_previous else None),
-                    float(fill_fraction) if fill_fraction is not None else 0.0,
-                    "",  # cross_sell placeholder
-                ]
-            )
+            result_row = [
+                breakdown_value,
+                (visitors, prev_visitors if include_previous else None),
+                (views, prev_views if include_previous else None),
+            ]
+            if include_bounce:
+                result_row.append((bounce_rate, prev_bounce_rate if include_previous else None))
+            result_row.append(float(fill_fraction) if fill_fraction is not None else 0.0)
+            result_row.append("")  # cross_sell placeholder
+            results.append(result_row)
 
         columns = [
             "context.columns.breakdown_value",
             "context.columns.visitors",
             "context.columns.views",
-            "context.columns.bounce_rate",
+            *(["context.columns.bounce_rate"] if include_bounce else []),
             "context.columns.ui_fill_fraction",
             "context.columns.cross_sell",
         ]
@@ -737,7 +811,8 @@ WHERE and(
             results=results,
             modifiers=self.modifiers,
             preComputeStrategy=WebAnalyticsPreComputeStrategy.LAZY_PRECOMPUTE,
-            preComputeStale=self._lazy_precompute_stale(),
+            preComputeStale=self.lazy_precompute_stale(),
+            preComputedAt=self.lazy_precompute_computed_at_iso(),
             hasMore=has_more,
             limit=limit,
             offset=offset,
@@ -753,8 +828,9 @@ WHERE and(
         field = "visitors"
         if self.query.orderBy:
             order_field = cast(WebAnalyticsOrderByFields, self.query.orderBy[0])
-            order_dir = cast(WebAnalyticsOrderByDirection, self.query.orderBy[1])
-            direction = cast(Literal["ASC", "DESC"], order_dir.value)
+            if len(self.query.orderBy) > 1:
+                order_dir = cast(WebAnalyticsOrderByDirection, self.query.orderBy[1])
+                direction = cast(Literal["ASC", "DESC"], order_dir.value)
             if order_field == WebAnalyticsOrderByFields.VISITORS:
                 field = "visitors"
             elif order_field == WebAnalyticsOrderByFields.VIEWS:
@@ -763,7 +839,26 @@ WHERE and(
                 field = "bounce_rate"
         return field, direction
 
-    def _calculate(self):
+    def _calculate(self) -> WebStatsTableQueryResponse:
+        self.dimensional_query_builder = None
+        live_blocking_error: Exception | None = None
+        if self._is_preaggregated_shape():
+            job_ids = ready_dimensional_job_ids(
+                self, tables=(WEB_STATS_DIMENSIONAL_READ_TABLE, WEB_BOUNCES_DIMENSIONAL_READ_TABLE)
+            )
+            if job_ids is not None:
+                self.dimensional_query_builder = DimensionalStatsTableQueryBuilder(self, job_ids)
+                try:
+                    return self._calculate_from_query()
+                except Exception as error:
+                    failure = classify_dimensional_read_failure(error)
+                    if failure is DimensionalReadFailure.RERAISE:
+                        raise
+                    logger.exception("web_stats_dimensional_read_failed", team_id=self.team.pk)
+                    self.dimensional_query_builder = None
+                    if failure is DimensionalReadFailure.SKIP_LIVE:
+                        live_blocking_error = error
+
         # Ask only the family that owns this shape. Trying all three in turn made the other two
         # refuse a query they could never have served, and each refusal recorded its own rejection
         # reason, so the last gate to run decided what the read reported.
@@ -782,10 +877,22 @@ WHERE and(
             if lazy_result is not None:
                 return self._build_response_from_lazy(lazy_result)
 
+        if live_blocking_error is not None:
+            raise live_blocking_error
+        return self._calculate_from_query()
+
+    def _calculate_from_query(self) -> WebStatsTableQueryResponse:
         # Preflight only when the live query will actually run as the id-set
         # shape — pre-aggregated serving must not pay a discarded events scan.
-        if self.should_use_session_id_set and not self._can_serve_preaggregated():
+        if self.should_use_session_id_set and self.dimensional_query_builder is None:
             self._session_id_set_selectivity_ok = self._check_session_id_set_selectivity()
+
+        builder = self.dimensional_query_builder
+        if builder is not None and builder.wants_top_k_paths():
+            self._run_top_k_candidates(builder)
+
+        if self.query_strategy() in SESSION_RESTRICTABLE_STRATEGIES and self.dimensional_query_builder is None:
+            self.restrict_sessions = self.restricts_sessions_to_event_sessions
 
         query = self.to_query()
 
@@ -801,19 +908,32 @@ WHERE and(
             # that rewrite is gated on the sessionIdPushdown modifier.
             modifiers = self.modifiers.model_copy() if self.modifiers else HogQLQueryModifiers()
             modifiers.sessionIdPushdown = True
+        elif self.restrict_sessions:
+            # The lazy events-to-sessions join and the two-phase channel query push the session id set below the
+            # sessions GROUP BY only with this modifier on.
+            modifiers = self.modifiers.model_copy() if self.modifiers else HogQLQueryModifiers()
+            modifiers.sessionIdPushdown = True
 
         response = self.paginator.execute_hogql_query(
             query_type=self.clickhouse_query_type(),
             query=query,
             team=self.team,
             user=self.user,
+            bypass_warehouse_access_control=self.bypass_warehouse_access_control,
             timings=self.timings,
             modifiers=modifiers,
+            settings=HogQLGlobalSettings(max_bytes_before_external_group_by=MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY),
+            **self._hogql_context_kwargs(),
         )
 
         results = self.paginator.results
 
         assert results is not None
+
+        if builder is not None and builder.top_k_active and not builder.top_k_bound_holds(results, response.columns):
+            builder.top_k_disabled = True
+            tag_queries(web_analytics_dimensional_top_k="bound_failed")
+            return self._calculate_from_query()
 
         results_mapped = map_columns(
             results,
@@ -847,17 +967,42 @@ WHERE and(
             else WebAnalyticsPreComputeStrategy.LIVE
         )
 
+        dimensional_job_ids = self.dimensional_query_builder.job_ids if self.dimensional_query_builder else None
+        # The two-phase read's HogQL lists every candidate path, including paths outside this page, and shared
+        # insights return the HogQL to their viewers.
+        hogql = None if builder is not None and builder.top_k_active else response.hogql
         return WebStatsTableQueryResponse(
             columns=columns,
             results=results_mapped,
             timings=response.timings,
             types=response.types,
-            hogql=response.hogql,
+            hogql=hogql,
             modifiers=self.modifiers,
             preComputeStrategy=strategy,
             preComputeIneligibleReason=lazy_precompute_ineligible_reason(strategy),
+            preComputeStale=dimensional_precompute_stale(dimensional_job_ids),
+            preComputedAt=dimensional_precomputed_at(dimensional_job_ids),
             **self.paginator.response_params(),
         )
+
+    def _run_top_k_candidates(self, builder: DimensionalStatsTableQueryBuilder) -> None:
+        modifiers = self.modifiers.model_copy() if self.modifiers else HogQLQueryModifiers()
+        modifiers.convertToProjectTimezone = False
+        response = execute_hogql_query(
+            query_type="web_stats_dimensional_top_k_candidates",
+            query=builder.top_k_candidates_query(),
+            team=self.team,
+            user=self.user,
+            timings=self.timings,
+            modifiers=modifiers,
+            limit_context=self.limit_context,
+            settings=HogQLGlobalSettings(
+                max_bytes_before_external_group_by=DIMENSIONAL_TOP_K_PHASE_1_MAX_BYTES_BEFORE_EXTERNAL_GROUP_BY
+            ),
+            **self._hogql_context_kwargs(),
+        )
+        builder.set_top_k_candidates(response.results or [])
+        tag_queries(web_analytics_dimensional_top_k="candidates")
 
     def _join_with_aggregation_value(self, breakdown_value: str, row: list):
         if self.query.breakdownBy != WebStatsBreakdown.LANGUAGE:
@@ -1002,6 +1147,12 @@ WHERE and(
                 return first_pageview_filter_value_expr(breakdown, modifiers=self.modifiers, timings=self.timings)
             case WebStatsBreakdown.BROWSER:
                 return ast.Field(chain=["properties", "$browser"])
+            case WebStatsBreakdown.IN_APP_BROWSER:
+                # Non-in-app traffic has no $webview_app, so it drops out via the default
+                # outer_where_breakdown branch (IS NOT NULL). That is intentional: this tile lists
+                # the host apps, not a dominant "(not set)" row for everyone else, so its total does
+                # not reconcile with the overview. Do not add it to the "(not set)" list below.
+                return ast.Field(chain=["properties", "$webview_app"])
             case WebStatsBreakdown.OS:
                 return ast.Field(chain=["properties", "$os"])
             case WebStatsBreakdown.VIEWPORT:

@@ -8,38 +8,151 @@ import api, { ApiError, getCookie } from 'lib/api'
 import { globalSetupLogic } from 'lib/components/ProductSetup'
 import { buildGithubDisconnectDescription } from 'lib/integrations/githubDisconnectCopy'
 import { describeGithubSetupError, GITHUB_INSTALL_PENDING_MESSAGE } from 'lib/integrations/githubSetupErrors'
-import { describeOAuthCallbackError } from 'lib/integrations/oauthCallbackErrors'
+import { describeScopeShortfall, getMissingScopes, requestedScopesForKind } from 'lib/integrations/integrationScopes'
+import {
+    describeOAuthCallbackError,
+    INTEGRATION_ERROR_PARAM,
+    OAUTH_STATE_EXPIRED,
+} from 'lib/integrations/oauthCallbackErrors'
 import { preflightLogic } from 'lib/logic/preflightLogic'
+import { eventUsageLogic } from 'lib/utils/eventUsageLogic'
 import { isKeyOf } from 'lib/utils/guards'
+import { removeProjectIdIfPresent } from 'lib/utils/kea-router'
+import { retryImport } from 'lib/utils/retryImport'
 import { fromParamsGivenUrl } from 'lib/utils/url'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 
 import { EmailIntegrationDomainGroupedType, IntegrationKind, IntegrationType } from '~/types'
+import type { TeamPublicType } from '~/types'
 
 import {
+    integrationsCreate,
     integrationsGithubAvailableInstallationsRetrieve,
     integrationsGithubReposRetrieve,
+    integrationsGithubLinkExistingCreate,
+    integrationsList,
     integrationsRequestAccessCreate,
 } from 'products/integrations/frontend/generated/api'
 import type {
     GitHubAvailableInstallationApi,
     GitHubAvailableInstallationsResponseApi,
     GitHubRepoApi,
-    InstallationStatusEnumApi,
+    IntegrationConfigApi,
     IntegrationKindEnumApi,
 } from 'products/integrations/frontend/generated/api.schemas'
 import { ChannelType } from 'products/workflows/frontend/Channels/MessageChannels'
 
 import type { AvailableSetupTaskIdsEnumApi } from '../../generated/core/api.schemas'
 import type { PreflightStatus, UserBasicType } from '../../types'
-import { ICONS, getIntegrationNameFromKind } from './utils'
+import {
+    ICONS,
+    type IntegrationStateMismatchDetails,
+    getIntegrationNameFromKind,
+    integrationDisconnectBlockedReason,
+} from './utils'
 
 const INTEGRATIONS_POLL_INTERVAL_MS = 30_000
+
+// The delete API refuses an integration while something listed here uses it.
+const IN_USE_DISCONNECT_DESCRIPTION =
+    "This can't be undone. You can't disconnect an integration while a data warehouse source or destination, an active workflow, an enabled data pipeline, or a batch export uses it. Move them to a different integration first."
 
 function toastApiError(e: unknown): void {
     const detail = e instanceof ApiError ? e.detail : null
     lemonToast.error(detail || 'Something went wrong. Please try again.')
+}
+
+// The integration landing page (`/integrations/:slug`) and the data warehouse source wizard can
+// both keep a failed connect on screen as a banner beside the connect button, so they take the
+// reason in the URL instead of a toast that is gone by the time the user reads it. Everywhere
+// else the toast is the only carrier.
+function landsOnErrorAwarePage(pathname: string): boolean {
+    // Callers build ``next`` either from ``urls.integration(slug)`` or from the browser pathname,
+    // so the project prefix is there in some flows and not others.
+    const segments = removeProjectIdIfPresent(pathname).split('/').filter(Boolean)
+    if (segments.length === 2 && segments[0] === 'integrations') {
+        return true
+    }
+    return segments.length === 2 && segments[0] === 'data-warehouse' && segments[1] === 'new-source'
+}
+
+// The backend hex-encodes the state for a provider that does not return it verbatim (see
+// `opaque_state` on OauthConfig). A plain state always holds `next=`, so it never matches.
+function decodeOpaqueOAuthState(state: string | undefined): string | undefined {
+    if (!state || !/^(?:[0-9a-f]{2})+$/i.test(state)) {
+        return state
+    }
+    try {
+        return decodeURIComponent(state.replace(/../g, '%$&'))
+    } catch {
+        // A crafted hex state that is not valid UTF-8 carries no token, so the callback rejects it
+        // as an expired state instead of throwing before it can redirect.
+        return state
+    }
+}
+
+// pinned: cookie name — `authorize` in posthog/api/integration.py sets one cookie per flow under the
+// same name, so parallel connects can't overwrite each other's token.
+const OAUTH_STATE_COOKIE_PREFIX = 'ph_oauth_state_'
+const OAUTH_STATE_COOKIE_KEY_LENGTH = 16
+// Flows started before the per-flow cookie shipped still carry the single shared cookie.
+const LEGACY_OAUTH_STATE_COOKIE = 'ph_oauth_state'
+
+function oauthStateCookieName(token: string): string {
+    return `${OAUTH_STATE_COOKIE_PREFIX}${token.slice(0, OAUTH_STATE_COOKIE_KEY_LENGTH)}`
+}
+
+function oauthStateMatches(token: string | undefined): boolean {
+    if (!token) {
+        return false
+    }
+    return getCookie(oauthStateCookieName(token)) === token || getCookie(LEGACY_OAUTH_STATE_COOKIE) === token
+}
+
+function clearOAuthStateCookie(token: string): void {
+    document.cookie = `${oauthStateCookieName(token)}=; max-age=0; path=/`
+}
+
+function hasOtherOAuthStateCookies(): boolean {
+    return document.cookie.split(';').some((cookie) => cookie.trim().startsWith(OAUTH_STATE_COOKIE_PREFIX))
+}
+
+// Search param the OAuth callback appends with the id of the integration it just created, so the
+// page the user lands back on can select the connection they authorized rather than guessing.
+// pinned: URL search param — the callback redirect and the landing page both read it.
+export const OAUTH_INTEGRATION_ID_PARAM = 'integration_id'
+
+export function integrationAuthorizeUrl(params: Parameters<typeof api.integrations.authorizeUrl>[0]): string {
+    // nosemgrep: prefer-codegen-api-namespaced-integrations -- generated client does not support the authorize query parameters
+    return api.integrations.authorizeUrl(params)
+}
+
+/** Where an in-place reconnect returns to. Pages like the data warehouse source wizard keep their
+ *  state in the query (`?kind=`), so a bare pathname drops the user somewhere else. The previous
+ *  callback's result params are dropped because the new callback sets its own. */
+export function reconnectReturnUrl(pathname: string, search: string): string {
+    const params = new URLSearchParams(search)
+    params.delete(OAUTH_INTEGRATION_ID_PARAM)
+    params.delete(INTEGRATION_ERROR_PARAM)
+    const query = params.toString()
+    return query ? `${pathname}?${query}` : pathname
+}
+
+// The Slack landing page offers the setup itself, so only the other entry points get the toast.
+function offerSlackSetupAfterConnect(
+    integration: IntegrationType,
+    pathname: string,
+    { currentTeamId, initiatingTeamId }: { currentTeamId: number | null; initiatingTeamId: number | undefined }
+): void {
+    const landsOnSlackPage = removeProjectIdIfPresent(pathname) === urls.integration('slack')
+    const otherTeam = initiatingTeamId !== undefined && initiatingTeamId !== currentTeamId
+    if (integration.kind !== 'slack' || landsOnSlackPage || otherTeam || !currentTeamId) {
+        return
+    }
+    void retryImport(() => import('products/slack_app/frontend/workspace-setup/offerSlackWorkspaceSetup'))
+        .then(({ offerSlackWorkspaceSetup }) => offerSlackWorkspaceSetup(currentTeamId, integration.id, pathname))
+        .catch(() => {})
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
@@ -47,6 +160,7 @@ export interface integrationsLogicValues {
     preflight: PreflightStatus | null // preflightLogic
     siteUrlMisconfigured: boolean // preflightLogic
     currentProjectId: number | string // teamLogic
+    currentTeamId: number | null // teamLogic
     accessRequest: IntegrationKind | null
     accessRequestLoading: boolean
     accessRequestReason: string
@@ -54,68 +168,29 @@ export interface integrationsLogicValues {
     getGitHubRepositories: (integrationId: number) => string[]
     getGitHubRepositoriesFull: (integrationId: number) => GitHubRepoApi[]
     getGitHubRepositoriesTotal: (integrationId: number) => number | null
-    getIntegrationsByKind: (
-        kinds: (
-            | 'apns'
-            | 'aws-redshift'
-            | 'aws-s3'
-            | 'azure-blob'
-            | 'bing-ads'
-            | 'clickup'
-            | 'customerio-app'
-            | 'customerio-track'
-            | 'customerio-webhook'
-            | 'databricks'
-            | 'email'
-            | 'firebase'
-            | 'github'
-            | 'gitlab'
-            | 'google-ads'
-            | 'google-analytics'
-            | 'google-calendar'
-            | 'google-cloud-service-account'
-            | 'google-cloud-storage'
-            | 'google-pubsub'
-            | 'google-search-console'
-            | 'google-sheets'
-            | 'hubspot'
-            | 'instagram'
-            | 'intercom'
-            | 'jira'
-            | 'linear'
-            | 'linkedin-ads'
-            | 'meta-ads'
-            | 'pardot'
-            | 'pinterest-ads'
-            | 'postgresql'
-            | 'reddit-ads'
-            | 's3-compatible'
-            | 'salesforce'
-            | 'slack'
-            | 'snapchat'
-            | 'snowflake'
-            | 'stripe'
-            | 'tiktok-ads'
-            | 'twilio'
-            | 'vercel'
-            | 'youtube-analytics'
-        )[]
-    ) => IntegrationType[]
+    getIntegrationsByKind: (kinds: IntegrationKind[]) => IntegrationType[]
     githubAvailableInstallations: GitHubAvailableInstallationApi[] | null
     githubAvailableInstallationsResponse: GitHubAvailableInstallationsResponseApi | null
     githubAvailableInstallationsResponseLoading: boolean
+    githubDisconnecting: boolean
+    githubDiscoveryFailed: boolean
+    githubDiscoveryGeneration: number
+    githubDiscoveryProjectId: number | string | null
     githubIntegrations: IntegrationType[]
     githubPersonalConnected: boolean | null
     githubRepositories: Record<number, GitHubRepoApi[]>
     githubRepositoriesLoading: boolean
     githubRepositoriesTotal: Record<number, number>
+    githubSuggestionSubscribers: number
     integrations: IntegrationType[] | null
     integrationsLoading: boolean
-    linkedGithubInstallation: IntegrationType | null
+    linearIntegrations: IntegrationType[]
+    linkedGithubInstallation: IntegrationConfigApi | null
     linkedGithubInstallationLoading: boolean
     newIntegrationModalId: string | null
     newIntegrationModalKind: IntegrationKind | null
     pollingSubscribers: number
+    providerIntegrations: IntegrationType[] | null
     requestedAccessKinds: IntegrationKind[]
     selectedIntegration: IntegrationType | null
     setupModalOpen: boolean
@@ -126,9 +201,40 @@ export interface integrationsLogicValues {
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface integrationsLogicActions {
+    reportIntegrationConnectRejected: (
+        kind: string,
+        error: string
+    ) => {
+        error: string
+        kind: string
+    } // eventUsageLogic
+    reportIntegrationScopeShortfallShown: (
+        kind: string,
+        missingScopes: string[]
+    ) => {
+        kind: string
+        missingScopes: string[]
+    } // eventUsageLogic
+    reportIntegrationStateMismatch: (
+        kind: string,
+        details: IntegrationStateMismatchDetails
+    ) => {
+        details: IntegrationStateMismatchDetails
+        kind: string
+    } // eventUsageLogic
     markTaskAsCompleted: (taskIdOrIds: AvailableSetupTaskIdsEnumApi | AvailableSetupTaskIdsEnumApi[]) => {
         taskIdOrIds: AvailableSetupTaskIdsEnumApi | AvailableSetupTaskIdsEnumApi[]
     } // globalSetupLogic
+    loadCurrentTeamSuccess: (
+        currentTeam: TeamPublicType | null,
+        payload?: any
+    ) => {
+        currentTeam: TeamPublicType | null
+        payload?: any
+    } // teamLogic
+    clearIntegrations: () => {
+        value: true
+    }
     closeNewIntegrationModal: () => {
         value: true
     }
@@ -144,8 +250,10 @@ export interface integrationsLogicActions {
     ) => {
         kind:
             | 'apns'
+            | 'apple-ads'
             | 'aws-redshift'
             | 'aws-s3'
+            | 'aws-warehouse-sources'
             | 'azure-blob'
             | 'bing-ads'
             | 'clickup'
@@ -154,9 +262,11 @@ export interface integrationsLogicActions {
             | 'customerio-webhook'
             | 'databricks'
             | 'email'
+            | 'email_sandbox'
             | 'firebase'
             | 'github'
             | 'gitlab'
+            | 'google-admob'
             | 'google-ads'
             | 'google-analytics'
             | 'google-calendar'
@@ -165,6 +275,7 @@ export interface integrationsLogicActions {
             | 'google-pubsub'
             | 'google-search-console'
             | 'google-sheets'
+            | 'helpscout'
             | 'hubspot'
             | 'instagram'
             | 'intercom'
@@ -172,6 +283,8 @@ export interface integrationsLogicActions {
             | 'linear'
             | 'linkedin-ads'
             | 'meta-ads'
+            | 'motherduck'
+            | 'notion'
             | 'pardot'
             | 'pinterest-ads'
             | 'postgresql'
@@ -184,11 +297,15 @@ export interface integrationsLogicActions {
             | 'stripe'
             | 'tiktok-ads'
             | 'twilio'
+            | 'twitter-ads'
             | 'vercel'
             | 'youtube-analytics'
         searchParams: any
     }
-    linkExistingGithubInstallation: (installationId?: string) => string
+    invalidateGithubSuggestions: () => {
+        value: true
+    }
+    linkExistingGithubInstallation: (installationId: string | undefined) => string | undefined
     linkExistingGithubInstallationFailure: (
         error: string,
         errorObject?: any
@@ -197,11 +314,11 @@ export interface integrationsLogicActions {
         errorObject?: any
     }
     linkExistingGithubInstallationSuccess: (
-        linkedGithubInstallation: IntegrationType,
-        payload?: string
+        linkedGithubInstallation: IntegrationConfigApi | null,
+        payload?: string | undefined
     ) => {
-        linkedGithubInstallation: IntegrationType
-        payload?: string
+        linkedGithubInstallation: IntegrationConfigApi | null
+        payload?: string | undefined
     }
     loadGitHubRepositories: (integrationId: number) => {
         integrationId: number
@@ -227,22 +344,10 @@ export interface integrationsLogicActions {
         repositories: GitHubRepoApi[]
         total: number | null
     }
-    loadGithubAvailableInstallations: () => any
-    loadGithubAvailableInstallationsFailure: (
-        error: string,
-        errorObject?: any
-    ) => {
-        error: string
-        errorObject?: any
+    loadGithubAvailableInstallations: () => {
+        value: true
     }
-    loadGithubAvailableInstallationsSuccess: (
-        githubAvailableInstallationsResponse: GitHubAvailableInstallationsResponseApi,
-        payload?: any
-    ) => {
-        githubAvailableInstallationsResponse: GitHubAvailableInstallationsResponseApi
-        payload?: any
-    }
-    loadIntegrations: () => any
+    loadIntegrations: (_?: any) => any
     loadIntegrationsFailure: (
         error: string,
         errorObject?: any
@@ -251,120 +356,10 @@ export interface integrationsLogicActions {
         errorObject?: any
     }
     loadIntegrationsSuccess: (
-        integrations: {
-            config: any
-            created_at: string
-            created_by?: UserBasicType | null | undefined
-            display_name: string
-            errors?: string | undefined
-            files_write_requestable?: boolean | undefined
-            icon_url: any
-            id: number
-            installation_shared?: boolean | null | undefined
-            installation_status?: InstallationStatusEnumApi | null | undefined
-            kind:
-                | 'apns'
-                | 'aws-redshift'
-                | 'aws-s3'
-                | 'azure-blob'
-                | 'bing-ads'
-                | 'clickup'
-                | 'customerio-app'
-                | 'customerio-track'
-                | 'customerio-webhook'
-                | 'databricks'
-                | 'email'
-                | 'firebase'
-                | 'github'
-                | 'gitlab'
-                | 'google-ads'
-                | 'google-analytics'
-                | 'google-calendar'
-                | 'google-cloud-service-account'
-                | 'google-cloud-storage'
-                | 'google-pubsub'
-                | 'google-search-console'
-                | 'google-sheets'
-                | 'hubspot'
-                | 'instagram'
-                | 'intercom'
-                | 'jira'
-                | 'linear'
-                | 'linkedin-ads'
-                | 'meta-ads'
-                | 'pardot'
-                | 'pinterest-ads'
-                | 'postgresql'
-                | 'reddit-ads'
-                | 's3-compatible'
-                | 'salesforce'
-                | 'slack'
-                | 'snapchat'
-                | 'snowflake'
-                | 'stripe'
-                | 'tiktok-ads'
-                | 'twilio'
-                | 'vercel'
-                | 'youtube-analytics'
-        }[],
+        integrations: IntegrationType[],
         payload?: any
     ) => {
-        integrations: {
-            config: any
-            created_at: string
-            created_by?: UserBasicType | null | undefined
-            display_name: string
-            errors?: string | undefined
-            files_write_requestable?: boolean | undefined
-            icon_url: any
-            id: number
-            installation_shared?: boolean | null | undefined
-            installation_status?: InstallationStatusEnumApi | null | undefined
-            kind:
-                | 'apns'
-                | 'aws-redshift'
-                | 'aws-s3'
-                | 'azure-blob'
-                | 'bing-ads'
-                | 'clickup'
-                | 'customerio-app'
-                | 'customerio-track'
-                | 'customerio-webhook'
-                | 'databricks'
-                | 'email'
-                | 'firebase'
-                | 'github'
-                | 'gitlab'
-                | 'google-ads'
-                | 'google-analytics'
-                | 'google-calendar'
-                | 'google-cloud-service-account'
-                | 'google-cloud-storage'
-                | 'google-pubsub'
-                | 'google-search-console'
-                | 'google-sheets'
-                | 'hubspot'
-                | 'instagram'
-                | 'intercom'
-                | 'jira'
-                | 'linear'
-                | 'linkedin-ads'
-                | 'meta-ads'
-                | 'pardot'
-                | 'pinterest-ads'
-                | 'postgresql'
-                | 'reddit-ads'
-                | 's3-compatible'
-                | 'salesforce'
-                | 'slack'
-                | 'snapchat'
-                | 'snowflake'
-                | 'stripe'
-                | 'tiktok-ads'
-                | 'twilio'
-                | 'vercel'
-                | 'youtube-analytics'
-        }[]
+        integrations: IntegrationType[]
         payload?: any
     }
     newGoogleCloudKey: (
@@ -387,58 +382,16 @@ export interface integrationsLogicActions {
         integrations: {
             config: any
             created_at: string
-            created_by?: UserBasicType | null | undefined
+            created_by?: UserBasicType | null
             display_name: string
-            errors?: string | undefined
-            files_write_requestable?: boolean | undefined
+            errors?: string
+            files_write_requestable?: IntegrationConfigApi['files_write_requestable']
             icon_url: any
             id: number
-            installation_shared?: boolean | null | undefined
-            installation_status?: InstallationStatusEnumApi | null | undefined
-            kind:
-                | 'apns'
-                | 'aws-redshift'
-                | 'aws-s3'
-                | 'azure-blob'
-                | 'bing-ads'
-                | 'clickup'
-                | 'customerio-app'
-                | 'customerio-track'
-                | 'customerio-webhook'
-                | 'databricks'
-                | 'email'
-                | 'firebase'
-                | 'github'
-                | 'gitlab'
-                | 'google-ads'
-                | 'google-analytics'
-                | 'google-calendar'
-                | 'google-cloud-service-account'
-                | 'google-cloud-storage'
-                | 'google-pubsub'
-                | 'google-search-console'
-                | 'google-sheets'
-                | 'hubspot'
-                | 'instagram'
-                | 'intercom'
-                | 'jira'
-                | 'linear'
-                | 'linkedin-ads'
-                | 'meta-ads'
-                | 'pardot'
-                | 'pinterest-ads'
-                | 'postgresql'
-                | 'reddit-ads'
-                | 's3-compatible'
-                | 'salesforce'
-                | 'slack'
-                | 'snapchat'
-                | 'snowflake'
-                | 'stripe'
-                | 'tiktok-ads'
-                | 'twilio'
-                | 'vercel'
-                | 'youtube-analytics'
+            installation_shared?: IntegrationConfigApi['installation_shared']
+            installation_status?: IntegrationConfigApi['installation_status']
+            kind: IntegrationKind
+            needs_webhook_reconnect?: IntegrationConfigApi['needs_webhook_reconnect']
         }[],
         payload?: {
             callback: ((integration: IntegrationType) => void) | undefined
@@ -449,58 +402,16 @@ export interface integrationsLogicActions {
         integrations: {
             config: any
             created_at: string
-            created_by?: UserBasicType | null | undefined
+            created_by?: UserBasicType | null
             display_name: string
-            errors?: string | undefined
-            files_write_requestable?: boolean | undefined
+            errors?: string
+            files_write_requestable?: IntegrationConfigApi['files_write_requestable']
             icon_url: any
             id: number
-            installation_shared?: boolean | null | undefined
-            installation_status?: InstallationStatusEnumApi | null | undefined
-            kind:
-                | 'apns'
-                | 'aws-redshift'
-                | 'aws-s3'
-                | 'azure-blob'
-                | 'bing-ads'
-                | 'clickup'
-                | 'customerio-app'
-                | 'customerio-track'
-                | 'customerio-webhook'
-                | 'databricks'
-                | 'email'
-                | 'firebase'
-                | 'github'
-                | 'gitlab'
-                | 'google-ads'
-                | 'google-analytics'
-                | 'google-calendar'
-                | 'google-cloud-service-account'
-                | 'google-cloud-storage'
-                | 'google-pubsub'
-                | 'google-search-console'
-                | 'google-sheets'
-                | 'hubspot'
-                | 'instagram'
-                | 'intercom'
-                | 'jira'
-                | 'linear'
-                | 'linkedin-ads'
-                | 'meta-ads'
-                | 'pardot'
-                | 'pinterest-ads'
-                | 'postgresql'
-                | 'reddit-ads'
-                | 's3-compatible'
-                | 'salesforce'
-                | 'slack'
-                | 'snapchat'
-                | 'snowflake'
-                | 'stripe'
-                | 'tiktok-ads'
-                | 'twilio'
-                | 'vercel'
-                | 'youtube-analytics'
+            installation_shared?: IntegrationConfigApi['installation_shared']
+            installation_status?: IntegrationConfigApi['installation_status']
+            kind: IntegrationKind
+            needs_webhook_reconnect?: IntegrationConfigApi['needs_webhook_reconnect']
         }[]
         payload?: {
             callback: ((integration: IntegrationType) => void) | undefined
@@ -515,8 +426,10 @@ export interface integrationsLogicActions {
         id: string
         kind:
             | 'apns'
+            | 'apple-ads'
             | 'aws-redshift'
             | 'aws-s3'
+            | 'aws-warehouse-sources'
             | 'azure-blob'
             | 'bing-ads'
             | 'clickup'
@@ -525,9 +438,11 @@ export interface integrationsLogicActions {
             | 'customerio-webhook'
             | 'databricks'
             | 'email'
+            | 'email_sandbox'
             | 'firebase'
             | 'github'
             | 'gitlab'
+            | 'google-admob'
             | 'google-ads'
             | 'google-analytics'
             | 'google-calendar'
@@ -536,6 +451,7 @@ export interface integrationsLogicActions {
             | 'google-pubsub'
             | 'google-search-console'
             | 'google-sheets'
+            | 'helpscout'
             | 'hubspot'
             | 'instagram'
             | 'intercom'
@@ -543,6 +459,8 @@ export interface integrationsLogicActions {
             | 'linear'
             | 'linkedin-ads'
             | 'meta-ads'
+            | 'motherduck'
+            | 'notion'
             | 'pardot'
             | 'pinterest-ads'
             | 'postgresql'
@@ -555,6 +473,7 @@ export interface integrationsLogicActions {
             | 'stripe'
             | 'tiktok-ads'
             | 'twilio'
+            | 'twitter-ads'
             | 'vercel'
             | 'youtube-analytics'
     }
@@ -578,8 +497,10 @@ export interface integrationsLogicActions {
     requestIntegrationAccessSuccess: (
         accessRequest:
             | 'apns'
+            | 'apple-ads'
             | 'aws-redshift'
             | 'aws-s3'
+            | 'aws-warehouse-sources'
             | 'azure-blob'
             | 'bing-ads'
             | 'clickup'
@@ -588,9 +509,11 @@ export interface integrationsLogicActions {
             | 'customerio-webhook'
             | 'databricks'
             | 'email'
+            | 'email_sandbox'
             | 'firebase'
             | 'github'
             | 'gitlab'
+            | 'google-admob'
             | 'google-ads'
             | 'google-analytics'
             | 'google-calendar'
@@ -599,6 +522,7 @@ export interface integrationsLogicActions {
             | 'google-pubsub'
             | 'google-search-console'
             | 'google-sheets'
+            | 'helpscout'
             | 'hubspot'
             | 'instagram'
             | 'intercom'
@@ -606,6 +530,8 @@ export interface integrationsLogicActions {
             | 'linear'
             | 'linkedin-ads'
             | 'meta-ads'
+            | 'motherduck'
+            | 'notion'
             | 'pardot'
             | 'pinterest-ads'
             | 'postgresql'
@@ -618,6 +544,7 @@ export interface integrationsLogicActions {
             | 'stripe'
             | 'tiktok-ads'
             | 'twilio'
+            | 'twitter-ads'
             | 'vercel'
             | 'youtube-analytics',
         payload?: {
@@ -626,8 +553,10 @@ export interface integrationsLogicActions {
     ) => {
         accessRequest:
             | 'apns'
+            | 'apple-ads'
             | 'aws-redshift'
             | 'aws-s3'
+            | 'aws-warehouse-sources'
             | 'azure-blob'
             | 'bing-ads'
             | 'clickup'
@@ -636,9 +565,11 @@ export interface integrationsLogicActions {
             | 'customerio-webhook'
             | 'databricks'
             | 'email'
+            | 'email_sandbox'
             | 'firebase'
             | 'github'
             | 'gitlab'
+            | 'google-admob'
             | 'google-ads'
             | 'google-analytics'
             | 'google-calendar'
@@ -647,6 +578,7 @@ export interface integrationsLogicActions {
             | 'google-pubsub'
             | 'google-search-console'
             | 'google-sheets'
+            | 'helpscout'
             | 'hubspot'
             | 'instagram'
             | 'intercom'
@@ -654,6 +586,8 @@ export interface integrationsLogicActions {
             | 'linear'
             | 'linkedin-ads'
             | 'meta-ads'
+            | 'motherduck'
+            | 'notion'
             | 'pardot'
             | 'pinterest-ads'
             | 'postgresql'
@@ -666,6 +600,7 @@ export interface integrationsLogicActions {
             | 'stripe'
             | 'tiktok-ads'
             | 'twilio'
+            | 'twitter-ads'
             | 'vercel'
             | 'youtube-analytics'
         payload?: {
@@ -675,10 +610,28 @@ export interface integrationsLogicActions {
     setAccessRequestReason: (reason: string) => {
         reason: string
     }
+    setGithubDisconnecting: (disconnecting: boolean) => {
+        disconnecting: boolean
+    }
+    setGithubDiscovery: (
+        response: GitHubAvailableInstallationsResponseApi | null,
+        projectId: number | string,
+        failed: boolean
+    ) => {
+        failed: boolean
+        projectId: number | string
+        response: GitHubAvailableInstallationsResponseApi | null
+    }
     startPolling: () => {
         value: true
     }
     stopPolling: () => {
+        value: true
+    }
+    subscribeGithubSuggestions: () => {
+        value: true
+    }
+    unsubscribeGithubSuggestions: () => {
         value: true
     }
 }
@@ -686,63 +639,21 @@ export interface integrationsLogicActions {
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface integrationsLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
-        slackIntegrations: (integrations: IntegrationType[] | null) => IntegrationType[] | undefined
-        githubIntegrations: (integrations: IntegrationType[] | null) => IntegrationType[]
+        providerIntegrations: (integrations: IntegrationType[] | null) => IntegrationType[] | null
+        slackIntegrations: (providerIntegrations: IntegrationType[] | null) => IntegrationType[] | undefined
+        githubIntegrations: (providerIntegrations: IntegrationType[] | null) => IntegrationType[]
+        linearIntegrations: (providerIntegrations: IntegrationType[] | null) => IntegrationType[]
         githubAvailableInstallations: (
-            githubAvailableInstallationsResponse: GitHubAvailableInstallationsResponseApi | null
+            githubAvailableInstallationsResponse: GitHubAvailableInstallationsResponseApi | null,
+            githubDiscoveryProjectId: number | string | null,
+            currentProjectId: number | string
         ) => GitHubAvailableInstallationApi[] | null
         githubPersonalConnected: (
             githubAvailableInstallationsResponse: GitHubAvailableInstallationsResponseApi | null
         ) => boolean | null
         getIntegrationsByKind: (
-            integrations: IntegrationType[] | null
-        ) => (
-            kinds: (
-                | 'apns'
-                | 'aws-redshift'
-                | 'aws-s3'
-                | 'azure-blob'
-                | 'bing-ads'
-                | 'clickup'
-                | 'customerio-app'
-                | 'customerio-track'
-                | 'customerio-webhook'
-                | 'databricks'
-                | 'email'
-                | 'firebase'
-                | 'github'
-                | 'gitlab'
-                | 'google-ads'
-                | 'google-analytics'
-                | 'google-calendar'
-                | 'google-cloud-service-account'
-                | 'google-cloud-storage'
-                | 'google-pubsub'
-                | 'google-search-console'
-                | 'google-sheets'
-                | 'hubspot'
-                | 'instagram'
-                | 'intercom'
-                | 'jira'
-                | 'linear'
-                | 'linkedin-ads'
-                | 'meta-ads'
-                | 'pardot'
-                | 'pinterest-ads'
-                | 'postgresql'
-                | 'reddit-ads'
-                | 's3-compatible'
-                | 'salesforce'
-                | 'slack'
-                | 'snapchat'
-                | 'snowflake'
-                | 'stripe'
-                | 'tiktok-ads'
-                | 'twilio'
-                | 'vercel'
-                | 'youtube-analytics'
-            )[]
-        ) => IntegrationType[]
+            providerIntegrations: IntegrationType[] | null
+        ) => (kinds: IntegrationKind[]) => IntegrationType[]
         slackAvailable: (preflight: PreflightStatus | null) => boolean | undefined
         getGitHubRepositories: (
             githubRepositories: Record<number, GitHubRepoApi[]>
@@ -767,8 +678,24 @@ export type integrationsLogicType = MakeLogicType<
 export const integrationsLogic = kea<integrationsLogicType>([
     path(['lib', 'integrations', 'integrationsLogic']),
     connect(() => ({
-        values: [preflightLogic, ['siteUrlMisconfigured', 'preflight'], teamLogic, ['currentProjectId']],
-        actions: [globalSetupLogic, ['markTaskAsCompleted']],
+        values: [
+            preflightLogic,
+            ['siteUrlMisconfigured', 'preflight'],
+            teamLogic,
+            ['currentProjectId', 'currentTeamId'],
+        ],
+        actions: [
+            globalSetupLogic,
+            ['markTaskAsCompleted'],
+            eventUsageLogic,
+            [
+                'reportIntegrationConnectRejected',
+                'reportIntegrationScopeShortfallShown',
+                'reportIntegrationStateMismatch',
+            ],
+            teamLogic,
+            ['loadCurrentTeamSuccess'],
+        ],
     })),
 
     actions({
@@ -779,6 +706,14 @@ export const integrationsLogic = kea<integrationsLogicType>([
             callback,
         }),
         deleteIntegration: (id: number) => ({ id }),
+        invalidateGithubSuggestions: true,
+        setGithubDisconnecting: (disconnecting: boolean) => ({ disconnecting }),
+        loadGithubAvailableInstallations: true,
+        setGithubDiscovery: (
+            response: GitHubAvailableInstallationsResponseApi | null,
+            projectId: number | string,
+            failed: boolean
+        ) => ({ response, projectId, failed }),
         openNewIntegrationModal: (kind: IntegrationKind, id: string) => ({ kind, id }),
         closeNewIntegrationModal: true,
         openSetupModal: (integration?: IntegrationType, channelType?: ChannelType) => ({ integration, channelType }),
@@ -800,8 +735,47 @@ export const integrationsLogic = kea<integrationsLogicType>([
         setAccessRequestReason: (reason: string) => ({ reason }),
         startPolling: true,
         stopPolling: true,
+        subscribeGithubSuggestions: true,
+        unsubscribeGithubSuggestions: true,
+        clearIntegrations: true,
     }),
     reducers({
+        integrations: [null as IntegrationType[] | null, { clearIntegrations: () => null }],
+        githubDisconnecting: [false, { setGithubDisconnecting: (_, { disconnecting }) => disconnecting }],
+        githubDiscoveryGeneration: [
+            0,
+            {
+                invalidateGithubSuggestions: (state) => state + 1,
+                loadGithubAvailableInstallations: (state) => state + 1,
+            },
+        ],
+        githubDiscoveryProjectId: [
+            null as number | string | null,
+            { setGithubDiscovery: (_, { projectId }) => projectId },
+        ],
+        githubAvailableInstallationsResponse: [
+            null as GitHubAvailableInstallationsResponseApi | null,
+            {
+                invalidateGithubSuggestions: () => null,
+                setGithubDiscovery: (_, { response }) => response,
+            },
+        ],
+        githubAvailableInstallationsResponseLoading: [
+            false,
+            {
+                invalidateGithubSuggestions: () => true,
+                loadGithubAvailableInstallations: () => true,
+                setGithubDiscovery: () => false,
+            },
+        ],
+        githubDiscoveryFailed: [
+            false,
+            {
+                loadGithubAvailableInstallations: () => false,
+                invalidateGithubSuggestions: () => false,
+                setGithubDiscovery: (_, { failed }) => failed,
+            },
+        ],
         newIntegrationModalId: [
             null as string | null,
             {
@@ -884,6 +858,13 @@ export const integrationsLogic = kea<integrationsLogicType>([
                 stopPolling: (state) => Math.max(0, state - 1),
             },
         ],
+        githubSuggestionSubscribers: [
+            0,
+            {
+                subscribeGithubSuggestions: (state) => state + 1,
+                unsubscribeGithubSuggestions: (state) => Math.max(0, state - 1),
+            },
+        ],
         requestedAccessKinds: [
             [] as IntegrationKind[],
             {
@@ -899,22 +880,48 @@ export const integrationsLogic = kea<integrationsLogicType>([
             },
         ],
     }),
-    loaders(({ actions, values }) => ({
+    loaders(({ actions, values, cache }) => ({
         integrations: [
             null as IntegrationType[] | null,
             {
-                loadIntegrations: async () => {
-                    const res = await api.integrations.list()
-
-                    // Simple modifier here to add icons and names - we can move this to the backend at some point
-
-                    return res.results.map((integration) => {
-                        return {
-                            ...integration,
-                            // TODO: Make the icons endpoint independent of hog functions
-                            icon_url: ICONS[integration.kind],
+                loadIntegrations: async (_ = undefined, breakpoint) => {
+                    const projectId = values.currentProjectId
+                    const integrations: IntegrationType[] = []
+                    let offset = 0
+                    let hasNext = true
+                    while (hasNext) {
+                        const res = await integrationsList(String(projectId), { limit: 100, offset })
+                        await breakpoint()
+                        for (const integration of res.results) {
+                            // The API serves kinds this union does not name yet, and consumers such as
+                            // PosthogConnect read them, so every result is kept and only the icon is optional.
+                            const kind = integration.kind as IntegrationKind
+                            integrations.push({
+                                ...integration,
+                                kind,
+                                config: integration.config ?? {},
+                                created_by: integration.created_by
+                                    ? {
+                                          type: integration.created_by.type,
+                                          id: integration.created_by.id,
+                                          uuid: integration.created_by.uuid,
+                                          distinct_id: integration.created_by.distinct_id ?? '',
+                                          first_name: integration.created_by.first_name ?? '',
+                                          last_name: integration.created_by.last_name,
+                                          email: integration.created_by.email,
+                                          is_email_verified: integration.created_by.is_email_verified,
+                                          role_at_organization: integration.created_by.role_at_organization,
+                                      }
+                                    : integration.created_by,
+                                // TODO: Make the icons endpoint independent of hog functions
+                                icon_url: ICONS[kind],
+                            })
                         }
-                    })
+                        offset += res.results.length
+                        hasNext = !!res.next && res.results.length > 0
+                    }
+
+                    return integrations
                 },
                 newGoogleCloudKey: async ({ kind, key, callback }) => {
                     try {
@@ -950,32 +957,50 @@ export const integrationsLogic = kea<integrationsLogicType>([
             },
         ],
         linkedGithubInstallation: [
-            null as IntegrationType | null,
+            null as IntegrationConfigApi | null,
             {
                 // Reuse a GitHub App installation already connected to another project in the same
                 // org. A GitHub App installs once per org, so a second project can't reinstall; this
                 // links the existing install without the fragile GitHub setup redirect roundtrip.
                 // When the org has more than one installation the caller passes the chosen
                 // installationId, since the backend can't auto-resolve between them.
-                linkExistingGithubInstallation: async (installationId?: string) => {
+                linkExistingGithubInstallation: async (installationId: string | undefined, breakpoint) => {
                     // The global kea-loaders failure handler shows the API detail. Do not add a
                     // local toast here because the rejected loader would then show both messages.
-                    const integration = await api.integrations.githubLinkExisting(
-                        installationId ? { installation_id: installationId } : {}
-                    )
+                    const projectGeneration = cache.githubProjectGeneration
+                    const discoveryId = values.githubAvailableInstallationsResponse?.discovery_id
+                    const projectId = values.currentProjectId
+                    actions.invalidateGithubSuggestions()
+                    let integration
+                    try {
+                        integration = await integrationsGithubLinkExistingCreate(String(projectId), {
+                            installation_id: installationId,
+                            discovery_id: discoveryId,
+                        })
+                    } catch (error) {
+                        await breakpoint()
+                        if (
+                            values.currentProjectId !== projectId ||
+                            cache.githubProjectGeneration !== projectGeneration
+                        ) {
+                            return values.linkedGithubInstallation
+                        }
+                        throw error
+                    } finally {
+                        if (
+                            values.currentProjectId === projectId &&
+                            cache.githubProjectGeneration === projectGeneration
+                        ) {
+                            actions.loadGithubAvailableInstallations()
+                        }
+                    }
+                    await breakpoint()
+                    if (values.currentProjectId !== projectId || cache.githubProjectGeneration !== projectGeneration) {
+                        return values.linkedGithubInstallation
+                    }
                     lemonToast.success('Linked the existing GitHub installation to this project.')
                     actions.loadIntegrations()
                     return integration
-                },
-            },
-        ],
-        githubAvailableInstallationsResponse: [
-            null as GitHubAvailableInstallationsResponseApi | null,
-            {
-                // The org's other GitHub installations, so the UI can offer a picker when there's
-                // more than one, rather than failing the auto-resolve link as ambiguous.
-                loadGithubAvailableInstallations: async () => {
-                    return await integrationsGithubAvailableInstallationsRetrieve(String(values.currentProjectId))
                 },
             },
         ],
@@ -999,6 +1024,54 @@ export const integrationsLogic = kea<integrationsLogicType>([
         ],
     })),
     listeners(({ actions, values, cache }) => ({
+        loadCurrentTeamSuccess: () => {
+            if (cache.githubProjectId === values.currentProjectId) {
+                return
+            }
+            cache.githubProjectId = values.currentProjectId
+            cache.githubProjectGeneration = (cache.githubProjectGeneration ?? 0) + 1
+            actions.linkExistingGithubInstallationSuccess(null)
+            cache.githubConnectionFingerprint = undefined
+            // Clear only on a project switch: same-project team refreshes keep the connected integrations.
+            actions.clearIntegrations()
+            actions.invalidateGithubSuggestions()
+            actions.loadIntegrations()
+            if (values.githubSuggestionSubscribers > 0) {
+                actions.loadGithubAvailableInstallations()
+            }
+        },
+        loadGithubAvailableInstallations: async () => {
+            if (values.githubDisconnecting) {
+                return
+            }
+            const projectId = values.currentProjectId
+            const generation = values.githubDiscoveryGeneration
+            try {
+                const response = await integrationsGithubAvailableInstallationsRetrieve(String(projectId))
+                if (projectId === values.currentProjectId && generation === values.githubDiscoveryGeneration) {
+                    actions.setGithubDiscovery(response, projectId, false)
+                }
+            } catch {
+                if (projectId === values.currentProjectId && generation === values.githubDiscoveryGeneration) {
+                    actions.setGithubDiscovery(null, projectId, true)
+                }
+            }
+        },
+        loadIntegrationsSuccess: ({ integrations }) => {
+            const fingerprint = JSON.stringify(
+                integrations
+                    ?.filter((row) => row.kind === 'github')
+                    .map((row) => [row.id, row.config?.installation_id, row.config?.account, row.installation_status])
+            )
+            if (
+                cache.githubConnectionFingerprint !== undefined &&
+                cache.githubConnectionFingerprint !== fingerprint &&
+                values.githubSuggestionSubscribers > 0
+            ) {
+                actions.loadGithubAvailableInstallations()
+            }
+            cache.githubConnectionFingerprint = fingerprint
+        },
         loadGitHubRepositories: ({ integrationId }) => {
             actions.loadGitHubRepositoriesPage(integrationId, 0)
         },
@@ -1038,13 +1111,23 @@ export const integrationsLogic = kea<integrationsLogicType>([
             }, 'poll')
             cache.disposables.add(
                 () => {
-                    const onFocus = (): void => actions.loadIntegrations()
+                    const onFocus = (): void => {
+                        actions.loadIntegrations()
+                        if (values.githubSuggestionSubscribers > 0) {
+                            actions.loadGithubAvailableInstallations()
+                        }
+                    }
                     window.addEventListener('focus', onFocus)
                     return () => window.removeEventListener('focus', onFocus)
                 },
                 'focusRefetch',
                 { pauseOnPageHidden: false }
             )
+        },
+        subscribeGithubSuggestions: () => {
+            if (values.githubSuggestionSubscribers === 1) {
+                actions.loadGithubAvailableInstallations()
+            }
         },
         stopPolling: () => {
             if (values.pollingSubscribers > 0) {
@@ -1054,13 +1137,61 @@ export const integrationsLogic = kea<integrationsLogicType>([
             cache.disposables.dispose('focusRefetch')
         },
         handleOauthCallback: async ({ kind, searchParams }) => {
-            const { state, code, error, stripe_user_id, account_id, user_id } = searchParams
-            const { next, token, source, server_id, team_id } = fromParamsGivenUrl(state)
+            if (kind === 'twitter-ads') {
+                // The server binds the temporary token to the initiating user and project instead of a state cookie.
+                let replaceUrl = urls.settings('project-integrations')
+                try {
+                    if (searchParams.denied) {
+                        lemonToast.info('X Ads connection cancelled.')
+                    } else {
+                        const parsedTeamId = Number(getCookie('ph_twitter_ads_team_id'))
+                        const projectId =
+                            Number.isFinite(parsedTeamId) && parsedTeamId > 0
+                                ? String(parsedTeamId)
+                                : String(values.currentProjectId)
+                        const integration = await integrationsCreate(projectId, {
+                            kind,
+                            config: {
+                                oauth_token: searchParams.oauth_token,
+                                oauth_verifier: searchParams.oauth_verifier,
+                            },
+                        })
+                        const nextUrl =
+                            typeof integration.config === 'object' &&
+                            integration.config !== null &&
+                            'next' in integration.config &&
+                            typeof integration.config.next === 'string'
+                                ? integration.config.next
+                                : replaceUrl
+                        const url = new URL(nextUrl, window.location.origin)
+                        url.searchParams.set(OAUTH_INTEGRATION_ID_PARAM, String(integration.id))
+                        replaceUrl = url.pathname + url.search + url.hash
+                        actions.loadIntegrations()
+                        lemonToast.success('Integration successful.')
+                    }
+                } catch (e) {
+                    toastApiError(e)
+                } finally {
+                    router.actions.replace(replaceUrl)
+                }
+                return
+            }
+
+            const { code, error, stripe_user_id, account_id, user_id } = searchParams
+            const state = decodeOpaqueOAuthState(searchParams.state)
+            const { next, token, source, server_id, team_id } = fromParamsGivenUrl(state ?? '')
             const resolvedKind = kind
             let replaceUrl: string = next || urls.settings('project-integrations')
 
             if (error) {
-                lemonToast.error(describeOAuthCallbackError(String(error)))
+                actions.reportIntegrationConnectRejected(resolvedKind, String(error))
+                const url = new URL(replaceUrl, window.location.origin)
+                if (landsOnErrorAwarePage(url.pathname)) {
+                    url.searchParams.set(INTEGRATION_ERROR_PARAM, String(error))
+                    replaceUrl = url.pathname + url.search + url.hash
+                } else {
+                    lemonToast.error(describeOAuthCallbackError(String(error), resolvedKind))
+                }
                 router.actions.replace(replaceUrl)
                 return
             }
@@ -1091,15 +1222,27 @@ export const integrationsLogic = kea<integrationsLogicType>([
                 return
             }
 
-            // The CSRF state cookie only lives for a few minutes (see ph_oauth_state max_age). If the
+            // The CSRF state cookie only lives for a few minutes (OAUTH_STATE_COOKIE_MAX_AGE in integration.py). If the
             // authorization round-trip outlived it, or the browser dropped the cookie, the token won't
             // match. That's recoverable by simply retrying, so say so instead of surfacing the generic
             // "Something went wrong" that a thrown error would fall back to.
-            if (token !== getCookie('ph_oauth_state')) {
-                lemonToast.error('This connection attempt expired before it could finish. Please try connecting again.')
-                router.actions.replace(replaceUrl)
+            if (!oauthStateMatches(token)) {
+                actions.reportIntegrationStateMismatch(resolvedKind, {
+                    hasToken: !!token,
+                    otherFlowCookiePresent: hasOtherOAuthStateCookies(),
+                })
+                const url = new URL(replaceUrl, window.location.origin)
+                if (landsOnErrorAwarePage(url.pathname)) {
+                    url.searchParams.set(INTEGRATION_ERROR_PARAM, OAUTH_STATE_EXPIRED)
+                    router.actions.replace(url.pathname + url.search + url.hash)
+                } else {
+                    lemonToast.error(describeOAuthCallbackError(OAUTH_STATE_EXPIRED, resolvedKind))
+                    router.actions.replace(replaceUrl)
+                }
                 return
             }
+
+            clearOAuthStateCookie(token)
 
             try {
                 if (source === 'mcp_store') {
@@ -1122,11 +1265,27 @@ export const integrationsLogic = kea<integrationsLogicType>([
 
                     // Add the integration ID to the replaceUrl so that the landing page can use it
                     const url = new URL(replaceUrl, window.location.origin)
-                    url.searchParams.set('integration_id', String(integration.id))
+                    url.searchParams.set(OAUTH_INTEGRATION_ID_PARAM, String(integration.id))
                     replaceUrl = url.pathname + url.search + url.hash
 
                     actions.loadIntegrations()
-                    lemonToast.success(`Integration successful.`)
+                    const missingScopes = getMissingScopes(
+                        integration,
+                        requestedScopesForKind(integration.kind, values.preflight)
+                    )
+                    if (missingScopes.length > 0) {
+                        actions.reportIntegrationScopeShortfallShown(integration.kind, missingScopes)
+                        lemonToast.warning(describeScopeShortfall(integration.kind, missingScopes), {
+                            autoClose: false,
+                        })
+                    } else {
+                        lemonToast.success(`Integration successful.`)
+                    }
+
+                    offerSlackSetupAfterConnect(integration, url.pathname, {
+                        currentTeamId: values.currentTeamId,
+                        initiatingTeamId,
+                    })
                 }
             } catch (e) {
                 toastApiError(e)
@@ -1140,6 +1299,11 @@ export const integrationsLogic = kea<integrationsLogicType>([
             if (!integration) {
                 return
             }
+            const blockedReason = integrationDisconnectBlockedReason(integration)
+            if (blockedReason) {
+                lemonToast.info(blockedReason)
+                return
+            }
 
             const integrationName = getIntegrationNameFromKind(integration.kind)
             LemonDialog.open({
@@ -1150,11 +1314,15 @@ export const integrationsLogic = kea<integrationsLogicType>([
                               integration.config?.account?.name || integrationName,
                               !!integration.installation_shared
                           )
-                        : 'This cannot be undone. PostHog resources configured to use this integration will remain but will stop working.',
+                        : IN_USE_DISCONNECT_DESCRIPTION,
                 primaryButton: {
                     children: 'Disconnect',
                     status: 'danger',
                     onClick: async () => {
+                        if (integration.kind === 'github') {
+                            actions.setGithubDisconnecting(true)
+                            actions.invalidateGithubSuggestions()
+                        }
                         try {
                             await api.integrations.delete(id)
                             actions.loadIntegrations()
@@ -1165,6 +1333,11 @@ export const integrationsLogic = kea<integrationsLogicType>([
                             } else {
                                 toastApiError(e)
                             }
+                        } finally {
+                            if (integration.kind === 'github') {
+                                actions.setGithubDisconnecting(false)
+                                actions.loadGithubAvailableInstallations()
+                            }
                         }
                     },
                 },
@@ -1174,7 +1347,8 @@ export const integrationsLogic = kea<integrationsLogicType>([
             })
         },
     })),
-    afterMount(({ actions }) => {
+    afterMount(({ actions, values, cache }) => {
+        cache.githubProjectId = values.currentProjectId
         actions.loadIntegrations()
 
         const params = new URLSearchParams(window.location.search)
@@ -1193,22 +1367,40 @@ export const integrationsLogic = kea<integrationsLogicType>([
         },
     })),
     selectors({
-        slackIntegrations: [
+        // The list also has the rows where data warehouse sources keep their typed-in credentials. Such a
+        // row has a provider kind (`github`, `slack`), but it is not a connection of that provider. Code
+        // that picks a connection by its kind reads this list.
+        providerIntegrations: [
             (s) => [s.integrations],
-            (integrations: IntegrationType[] | null) => {
-                return integrations?.filter((x) => x.kind == 'slack')
+            (integrations: IntegrationType[] | null): IntegrationType[] | null =>
+                integrations?.filter((integration) => !integration.config?.warehouse_source_type) ?? null,
+        ],
+        slackIntegrations: [
+            (s) => [s.providerIntegrations],
+            (providerIntegrations: IntegrationType[] | null) => {
+                return providerIntegrations?.filter((x) => x.kind == 'slack')
             },
         ],
         githubIntegrations: [
-            (s) => [s.integrations],
-            (integrations: IntegrationType[] | null): IntegrationType[] => {
-                return integrations?.filter((x) => x.kind === 'github') ?? []
+            (s) => [s.providerIntegrations],
+            (providerIntegrations: IntegrationType[] | null): IntegrationType[] => {
+                return providerIntegrations?.filter((x) => x.kind === 'github') ?? []
+            },
+        ],
+        linearIntegrations: [
+            (s) => [s.providerIntegrations],
+            (providerIntegrations: IntegrationType[] | null): IntegrationType[] => {
+                return providerIntegrations?.filter((x) => x.kind === 'linear') ?? []
             },
         ],
         githubAvailableInstallations: [
-            (s) => [s.githubAvailableInstallationsResponse],
-            (response: GitHubAvailableInstallationsResponseApi | null): GitHubAvailableInstallationApi[] | null => {
-                return response?.installations ?? null
+            (s) => [s.githubAvailableInstallationsResponse, s.githubDiscoveryProjectId, s.currentProjectId],
+            (
+                response: GitHubAvailableInstallationsResponseApi | null,
+                projectId: number | string | null,
+                currentProjectId: number | string
+            ): GitHubAvailableInstallationApi[] | null => {
+                return projectId === currentProjectId ? (response?.installations ?? null) : null
             },
         ],
         githubPersonalConnected: [
@@ -1218,9 +1410,9 @@ export const integrationsLogic = kea<integrationsLogicType>([
             },
         ],
         getIntegrationsByKind: [
-            (s) => [s.integrations],
-            (integrations: IntegrationType[] | null) => {
-                return (kinds: IntegrationKind[]) => integrations?.filter((i) => kinds.includes(i.kind)) || []
+            (s) => [s.providerIntegrations],
+            (providerIntegrations: IntegrationType[] | null) => {
+                return (kinds: IntegrationKind[]) => providerIntegrations?.filter((i) => kinds.includes(i.kind)) || []
             },
         ],
 

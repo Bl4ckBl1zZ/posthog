@@ -1,5 +1,5 @@
 import { useActions, useValues } from 'kea'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 
 import {
     LemonBanner,
@@ -16,44 +16,97 @@ import { RestrictionScope, useRestrictedArea } from 'lib/components/RestrictedAr
 import { OrganizationMembershipLevel } from 'lib/constants'
 import { usePeriodicRerender } from 'lib/hooks/usePeriodicRerender'
 import { IconSlackExternal } from 'lib/lemon-ui/icons'
+import { Spinner } from 'lib/lemon-ui/Spinner'
+import { useQuillSurface } from 'lib/ui/QuillSurface/quillSurfaceContext'
+import { urls } from 'scenes/urls'
 
 import { IntegrationType, SlackChannelType } from '~/types'
 
 import type { SlackUserApi } from 'products/integrations/frontend/generated/api.schemas'
 
+import { integrationsLogic } from './integrationsLogic'
+import { QuillSlackChannelPicker } from './QuillSlackChannelPicker'
+import { QuillSlackChannelPickerNotices } from './QuillSlackChannelPickerNotices'
 import { slackChannelId } from './slackChannel'
+import { slackConnectLogic } from './slackConnectLogic'
 import { slackIntegrationLogic } from './slackIntegrationLogic'
+
+export type SlackNotConfiguredBannerProps = Partial<Pick<LemonBannerProps, 'type' | 'className'>> & {
+    /** Replaces the lead sentence, so a caller can say what connecting Slack is for. */
+    description?: string
+    onConnected?: (integrationId: number) => void
+    onConnectClick?: () => void
+}
 
 export function SlackNotConfiguredBanner({
     type = 'info',
     className,
-}: Partial<Pick<LemonBannerProps, 'type' | 'className'>>): JSX.Element {
+    description,
+    onConnected,
+    onConnectClick,
+}: SlackNotConfiguredBannerProps): JSX.Element {
+    const connectKey = useId()
+    const logic = slackConnectLogic({ connectKey, onConnected })
+    const { waitingForSlack, slackIntegrations } = useValues(logic)
+    const { connectSlackClicked } = useActions(logic)
+    const { integrationsLoading } = useValues(integrationsLogic)
+    const { loadIntegrations } = useActions(integrationsLogic)
+
     return (
         <LemonBanner type={type} className={className}>
             <div className="flex flex-col gap-2">
-                <div className="flex justify-between gap-2 items-center">
+                <div className="flex flex-wrap justify-between gap-2 items-center">
                     <span>
-                        Slack is not yet configured for this project. Add PostHog to your Slack workspace to continue.
+                        {description ??
+                            'Slack is not yet configured for this project. Add PostHog to your Slack workspace to continue.'}
                     </span>
-                    <Link
-                        to={api.integrations.authorizeUrl({
-                            kind: 'slack',
-                            next: window.location.pathname + '?target_type=slack',
-                        })}
-                        disableClientSideRouting
-                    >
-                        <img
-                            alt="Add to Slack"
-                            height="40"
-                            width="139"
-                            src="https://platform.slack-edge.com/img/add_to_slack.png"
-                            srcSet="https://platform.slack-edge.com/img/add_to_slack.png 1x, https://platform.slack-edge.com/img/add_to_slack@2x.png 2x"
-                        />
-                    </Link>
+                    {/* A click before the first load has no workspace list to compare the new one against. */}
+                    {slackIntegrations === undefined ? (
+                        integrationsLoading ? (
+                            <Spinner className="text-lg" />
+                        ) : (
+                            <LemonButton
+                                type="secondary"
+                                size="small"
+                                tooltip="Couldn't load your Slack workspaces"
+                                onClick={() => loadIntegrations()}
+                            >
+                                Try again
+                            </LemonButton>
+                        )
+                    ) : (
+                        <Link
+                            // nosemgrep: prefer-codegen-api-namespaced-integrations - the generated authorize URL takes no query params
+                            to={api.integrations.authorizeUrl({
+                                kind: 'slack',
+                                next: urls.settings('project-integrations'),
+                            })}
+                            target="_blank"
+                            disableClientSideRouting
+                            onClick={() => {
+                                connectSlackClicked()
+                                onConnectClick?.()
+                            }}
+                        >
+                            <img
+                                alt="Add to Slack"
+                                height="40"
+                                width="139"
+                                src="https://platform.slack-edge.com/img/add_to_slack.png"
+                                srcSet="https://platform.slack-edge.com/img/add_to_slack.png 1x, https://platform.slack-edge.com/img/add_to_slack@2x.png 2x"
+                            />
+                        </Link>
+                    )}
                 </div>
+                {waitingForSlack ? (
+                    <span className="flex items-center gap-1 text-sm text-secondary">
+                        <Spinner className="text-sm" />
+                        Waiting for Slack to connect
+                    </span>
+                ) : null}
                 <span className="text-sm text-secondary">
-                    Adding PostHog creates a public #posthog-inbox channel in your Slack workspace, where PostHog posts
-                    what it finds.
+                    Slack opens in a new tab. Adding PostHog creates a public #posthog-inbox channel in your Slack
+                    workspace, where PostHog posts what it finds.
                 </span>
             </div>
         </LemonBanner>
@@ -94,23 +147,25 @@ const withoutInaccessiblePrivateChannels = (
 ): LemonInputSelectOption[] => {
     return (options ?? []).filter((option) => {
         const channelId = slackChannelId(option.key)
-        return !isPrivateChannelWithoutAccess(channelId) || visibleIds.includes(channelId)
+        return (
+            !isPrivateChannelWithoutAccess(channelId) ||
+            visibleIds.some((visibleId) => visibleId && slackChannelId(visibleId) === channelId)
+        )
     })
 }
 
-// A saved channel beyond the loaded page has no option of its own, so add one labelled by name.
-// Without it the picker renders the raw composite value.
-const withSavedChannelOption = (
+// Saved channels beyond the loaded page need fallback options so their selections stay readable.
+const withSavedChannelOptions = (
     options: LemonInputSelectOption[],
-    savedValue: string | null | undefined
+    savedValues: string[]
 ): LemonInputSelectOption[] => {
-    if (!savedValue || options.some((option) => option.key === savedValue)) {
-        return options
-    }
-    return [
-        ...options,
-        { key: savedValue, label: savedValue.includes('|') ? savedValue.split('|')[1] : 'Slack channel' },
-    ]
+    const missingOptions = savedValues
+        .filter((savedValue) => !options.some((option) => option.key === savedValue))
+        .map((savedValue) => ({
+            key: savedValue,
+            label: savedValue.includes('|') ? savedValue.split('|')[1] : 'Slack channel',
+        }))
+    return [...options, ...missingOptions]
 }
 
 const getSlackUserOptions = (slackUsers: SlackUserApi[]): LemonInputSelectOption[] => {
@@ -131,7 +186,7 @@ const getSlackUserOptions = (slackUsers: SlackUserApi[]): LemonInputSelectOption
     })
 }
 
-function SlackIntegrationInactiveBanner({ message }: { message: string }): JSX.Element {
+export function SlackIntegrationInactiveBanner({ message }: { message: string }): JSX.Element {
     // Reconnecting overwrites the existing integration, which the API reserves for project admins
     // (`has_team_management_access`). Without this the banner would send a member through OAuth
     // only to have the write rejected at the end.
@@ -305,29 +360,28 @@ export function SlackUserPicker({
     )
 }
 
-// Everything the picker reports about the current selection and the loaded list. Reads the same
-// keyed logic as the picker rather than taking eight props for values it can select itself.
 function SlackChannelPickerNotices({
     integration,
-    value,
+    values,
     showUnselectedSearchError,
 }: {
     integration: IntegrationType
-    value?: string
+    values: string[]
     showUnselectedSearchError: boolean
 }): JSX.Element {
     const logic = slackIntegrationLogic({ id: integration.id })
     const {
         allSlackChannels,
         allSlackChannelsLoading,
+        slackChannelByIdLoading,
         isMemberOfSlackChannel,
         isPrivateChannelWithoutAccess,
-        getChannelRefreshButtonDisabledReason,
         slackIntegrationInactiveMessage,
     } = useValues(logic)
-    const { loadAllSlackChannels } = useActions(logic)
+    const { recheckSlackChannelMembership } = useActions(logic)
 
-    const showSlackMembershipWarning = value && isMemberOfSlackChannel(value) === false
+    const channelsMissingTheApp = values.filter((value) => isMemberOfSlackChannel(value) === false)
+    const showPrivateChannelWarning = values.some((value) => isPrivateChannelWithoutAccess(value))
 
     return (
         <>
@@ -347,30 +401,31 @@ function SlackChannelPickerNotices({
                 </p>
             ) : null}
 
-            {showSlackMembershipWarning ? (
+            {channelsMissingTheApp.length ? (
                 <LemonBanner type="info">
                     <div className="flex gap-2 items-center">
                         <span>
-                            The PostHog Slack App is not in this channel. Please add it to the channel otherwise
-                            Subscriptions will fail to be delivered.{' '}
+                            {values.length > 1
+                                ? 'The PostHog Slack app is not in every selected channel. '
+                                : 'The PostHog Slack app is not in this channel. '}
+                            Invite it with <code>/invite @PostHog</code> in Slack, then check again.{' '}
                             <Link to="https://posthog.com/docs/webhooks/slack" target="_blank">
-                                See the Docs for more information
+                                See the docs for more information
                             </Link>
                         </span>
                         <LemonButton
                             type="secondary"
-                            disabledReason={getChannelRefreshButtonDisabledReason()}
-                            onClick={() => loadAllSlackChannels(true)}
-                            loading={allSlackChannelsLoading}
+                            onClick={() => recheckSlackChannelMembership(channelsMissingTheApp.map(slackChannelId))}
+                            loading={slackChannelByIdLoading}
                         >
                             Check again
                         </LemonButton>
                     </div>
                 </LemonBanner>
-            ) : isPrivateChannelWithoutAccess(value ?? '') ? (
+            ) : showPrivateChannelWarning ? (
                 <LemonBanner type="info">
-                    This is a private Slack channel. Ask{' '}
-                    <ProfilePicture user={integration.created_by} showName size="sm" /> or connect your own Slack
+                    {values.length > 1 ? 'One or more selected Slack channels are' : 'This Slack channel is'} private.
+                    Ask <ProfilePicture user={integration.created_by} showName size="sm" /> or connect your own Slack
                     account to configure private channels.
                 </LemonBanner>
             ) : null}
@@ -378,24 +433,53 @@ function SlackChannelPickerNotices({
     )
 }
 
-export type SlackChannelPickerProps = {
+type SlackChannelPickerCommonProps = {
     integration: IntegrationType
-    value?: string
-    onChange?: (value: string | null) => void
     disabled?: boolean
 }
 
-export function SlackChannelPicker({ onChange, value, integration, disabled }: SlackChannelPickerProps): JSX.Element {
+export type SlackChannelPickerProps = SlackChannelPickerCommonProps &
+    (
+        | {
+              mode?: 'single'
+              value?: string
+              onChange?: (value: string | null) => void
+          }
+        | {
+              mode: 'multiple'
+              value?: string[]
+              onChange?: (value: string[]) => void
+          }
+    )
+
+export function SlackChannelPicker(props: SlackChannelPickerProps): JSX.Element {
+    const { integration, disabled } = props
+    const values = useMemo(
+        () => (props.mode === 'multiple' ? (props.value ?? []) : props.value ? [props.value] : []),
+        [props.mode, props.value]
+    )
+    const onValuesChange = useCallback(
+        (nextValues: string[]): void => {
+            if (props.mode === 'multiple') {
+                props.onChange?.(nextValues)
+            } else {
+                props.onChange?.(nextValues[0] ?? null)
+            }
+        },
+        [props.mode, props.onChange]
+    )
     const logic = slackIntegrationLogic({ id: integration.id })
     const {
         slackChannels,
         slackChannelsForPicker,
         allSlackChannelsLoading,
         slackChannelByIdLoading,
+        attemptedSlackChannelIds,
         isPrivateChannelWithoutAccess,
         getChannelRefreshButtonDisabledReason,
     } = useValues(logic)
     const { loadAllSlackChannels, loadSlackChannelById, loadSlackChannelByIdSuccess } = useActions(logic)
+    const quillSurface = useQuillSurface()
     const [localValue, setLocalValue] = useState<string | null>(null)
     // Gates the empty-val recovery reload: LemonInputSelect's setInputValue('') on blur and
     // after-select would otherwise flicker the "first page of channels" hint on every focus cycle.
@@ -426,19 +510,21 @@ export function SlackChannelPicker({ onChange, value, integration, disabled }: S
 
     // A pasted id that is still resolving is a pending selection, not a dropped search, so hold
     // the message until the lookup settles.
-    const showUnselectedSearchError = blurredWithoutSelection && !value && !pastedChannelId
+    const showUnselectedSearchError = blurredWithoutSelection && values.length === 0 && !pastedChannelId
 
-    const modifiedValue = useMemo(() => {
-        if (value?.split('|').length === 1) {
-            const channel = slackChannels.find((x: SlackChannelType) => x.id === value)
-
-            if (channel) {
-                return `${channel.id}|#${channel.name}`
-            }
-        }
-
-        return value
-    }, [value, slackChannels])
+    const modifiedValues = useMemo(
+        () =>
+            values.map((value) => {
+                if (value.split('|').length === 1) {
+                    const channel = slackChannels.find((x: SlackChannelType) => x.id === value)
+                    if (channel) {
+                        return `${channel.id}|#${channel.name}`
+                    }
+                }
+                return value
+            }),
+        [values, slackChannels]
+    )
 
     useEffect(() => {
         // Multiple pickers can mount for the same workspace (e.g. team + per-user channel), so skip
@@ -474,82 +560,128 @@ export function SlackChannelPicker({ onChange, value, integration, disabled }: S
         }
         setPastedChannelId(null)
         clearDroppedSearch()
-        if (slackChannelId(value ?? '') !== channel.id) {
-            onChange?.(`${channel.id}|#${channel.name}`)
+        if (!values.some((value) => slackChannelId(value) === channel.id)) {
+            const selectedChannel = `${channel.id}|#${channel.name}`
+            onValuesChange(props.mode === 'multiple' ? [...values, selectedChannel] : [selectedChannel])
         }
-    }, [pastedChannelId, slackChannels, slackChannelByIdLoading, value, onChange])
+    }, [pastedChannelId, slackChannels, slackChannelByIdLoading, values, props.mode, onValuesChange])
 
-    // Read-only pickers still need a direct lookup because the saved channel may not be on the first page.
+    // Read-only pickers still need direct lookups because saved channels may not be on the first page.
     useEffect(() => {
-        if (value) {
+        for (const value of values) {
             const channelId = value.split('|')[0]
-            if (channelId) {
+            if (
+                channelId &&
+                !slackChannels.some((channel: SlackChannelType) => channel.id === channelId) &&
+                !attemptedSlackChannelIds[channelId]
+            ) {
                 loadSlackChannelById(channelId)
             }
         }
-    }, [loadSlackChannelById, value])
+    }, [attemptedSlackChannelIds, loadSlackChannelById, slackChannels, values])
 
-    const options = withSavedChannelOption(
-        withoutInaccessiblePrivateChannels(rawSlackChannelOptions, isPrivateChannelWithoutAccess, [value, localValue]),
-        modifiedValue
+    const options = withSavedChannelOptions(
+        withoutInaccessiblePrivateChannels(rawSlackChannelOptions, isPrivateChannelWithoutAccess, [
+            ...values,
+            localValue,
+        ]),
+        modifiedValues
     )
+
+    const handleSelectionChange = (val: string[]): void => {
+        // LemonInputSelect blurs the input before it reports a selection, so onBlur has
+        // already flagged the search as dropped by the time this runs. Both happen on
+        // one synchronous call stack, so this reset wins and no error renders.
+        clearDroppedSearch()
+        for (const key of val) {
+            // Pin into the by-id slot so the post-select bulk reload can't drop the
+            // channel from slackChannels and unresolve the label.
+            const [channelId] = key.split('|')
+            const channel = slackChannels.find((c: SlackChannelType) => c.id === channelId)
+            if (channel) {
+                loadSlackChannelByIdSuccess(channel)
+            }
+        }
+        onValuesChange(props.mode === 'multiple' ? val : val.slice(0, 1))
+    }
+
+    const handleInputChange = (val: string): void => {
+        if (val) {
+            // Slack channel IDs are uppercase; normalize so pasted lowercase IDs still
+            // resolve via direct lookup. ID-shape input fires only the direct lookup;
+            // anything else fires only the search, skipping the otherwise-redundant
+            // by-id call for a free-text channel name.
+            const idCandidate = val.trim().toUpperCase()
+            if (SLACK_CHANNEL_ID_PATTERN.test(idCandidate)) {
+                loadSlackChannelById(idCandidate)
+                setPastedChannelId(idCandidate)
+            } else if (!modifiedValues.includes(val)) {
+                setPastedChannelId(null)
+                // LemonInputSelect auto-fills the input with the selected option's key on
+                // focus (see LemonInputSelect._onFocus). Don't treat that auto-fill as a
+                // search — the composite "id|#name" matches no channel server-side and
+                // would overwrite the cached list with [], so the bare ID could no longer
+                // resolve to a name after blur.
+                loadAllSlackChannels(false, val)
+                hasActiveSearchRef.current = true
+            }
+            hasUnselectedSearchRef.current = true
+            setBlurredWithoutSelection(false)
+            setLocalValue(val)
+        } else if (hasActiveSearchRef.current) {
+            loadAllSlackChannels()
+            hasActiveSearchRef.current = false
+        }
+    }
+
+    const handleFocus = (): void => {
+        if (!slackChannels.length && !allSlackChannelsLoading) {
+            loadAllSlackChannels()
+        }
+    }
+
+    const handleBlur = (): void => setBlurredWithoutSelection(hasUnselectedSearchRef.current)
+
+    if (quillSurface) {
+        return (
+            <>
+                <QuillSlackChannelPicker
+                    values={modifiedValues}
+                    options={options}
+                    multiple={props.mode === 'multiple'}
+                    disabled={disabled}
+                    loading={allSlackChannelsLoading || slackChannelByIdLoading}
+                    invalid={showUnselectedSearchError}
+                    refreshDisabledReason={channelRefreshButtonDisabledReason}
+                    onChange={handleSelectionChange}
+                    onInputChange={handleInputChange}
+                    onFocus={handleFocus}
+                    onBlur={handleBlur}
+                    onRefresh={() => loadAllSlackChannels(true)}
+                />
+
+                <QuillSlackChannelPickerNotices
+                    integration={integration}
+                    values={values}
+                    showUnselectedSearchError={showUnselectedSearchError}
+                />
+            </>
+        )
+    }
 
     return (
         <>
             <LemonInputSelect
-                onChange={(val) => {
-                    const key = val[0] ?? null
-                    // LemonInputSelect blurs the input before it reports a selection, so onBlur has
-                    // already flagged the search as dropped by the time this runs. Both happen on
-                    // one synchronous call stack, so this reset wins and no error renders.
-                    clearDroppedSearch()
-                    if (key) {
-                        // Pin into the by-id slot so the post-select bulk reload can't drop the
-                        // channel from slackChannels and unresolve the label.
-                        const [channelId] = key.split('|')
-                        const channel = slackChannels.find((c: SlackChannelType) => c.id === channelId)
-                        if (channel) {
-                            loadSlackChannelByIdSuccess(channel)
-                        }
-                    }
-                    onChange?.(key)
-                }}
-                onInputChange={(val) => {
-                    if (val) {
-                        // Slack channel IDs are uppercase; normalize so pasted lowercase IDs still
-                        // resolve via direct lookup. ID-shape input fires only the direct lookup;
-                        // anything else fires only the search, skipping the otherwise-redundant
-                        // by-id call for a free-text channel name.
-                        const idCandidate = val.trim().toUpperCase()
-                        if (SLACK_CHANNEL_ID_PATTERN.test(idCandidate)) {
-                            loadSlackChannelById(idCandidate)
-                            setPastedChannelId(idCandidate)
-                        } else if (val !== modifiedValue) {
-                            setPastedChannelId(null)
-                            // LemonInputSelect auto-fills the input with the selected option's key on
-                            // focus (see LemonInputSelect._onFocus). Don't treat that auto-fill as a
-                            // search — the composite "id|#name" matches no channel server-side and
-                            // would overwrite the cached list with [], so the bare ID could no longer
-                            // resolve to a name after blur.
-                            loadAllSlackChannels(false, val)
-                            hasActiveSearchRef.current = true
-                        }
-                        hasUnselectedSearchRef.current = true
-                        setBlurredWithoutSelection(false)
-                        setLocalValue(val)
-                    } else if (hasActiveSearchRef.current) {
-                        loadAllSlackChannels()
-                        hasActiveSearchRef.current = false
-                    }
-                }}
-                value={modifiedValue ? [modifiedValue] : []}
-                onFocus={() => !slackChannels.length && !allSlackChannelsLoading && loadAllSlackChannels()}
-                onBlur={() => setBlurredWithoutSelection(hasUnselectedSearchRef.current)}
+                onChange={handleSelectionChange}
+                onInputChange={handleInputChange}
+                value={modifiedValues}
+                onFocus={handleFocus}
+                onBlur={handleBlur}
                 status={showUnselectedSearchError ? 'danger' : 'default'}
                 disabled={disabled}
-                mode="single"
+                mode={props.mode ?? 'single'}
                 data-attr="select-slack-channel"
-                placeholder="Select a channel..."
+                placeholder={props.mode === 'multiple' ? 'Select channels...' : 'Select a channel...'}
                 action={{
                     children: <span className="Link">Refresh channels</span>,
                     onClick: () => loadAllSlackChannels(true),
@@ -572,7 +704,7 @@ export function SlackChannelPicker({ onChange, value, integration, disabled }: S
 
             <SlackChannelPickerNotices
                 integration={integration}
-                value={value}
+                values={values}
                 showUnselectedSearchError={showUnselectedSearchError}
             />
         </>

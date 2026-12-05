@@ -19,7 +19,7 @@ from posthog.hogql.constants import (
 )
 from posthog.hogql.context import HogQLContext
 from posthog.hogql.database.models import DatabaseField, FunctionCallTable, Table
-from posthog.hogql.errors import ImpossibleASTError, QueryError, ResolutionError
+from posthog.hogql.errors import AmbiguousFieldError, ImpossibleASTError, QueryError, ResolutionError
 from posthog.hogql.escape_sql import escape_hogql_identifier, escape_hogql_string
 from posthog.hogql.functions import find_hogql_aggregation, find_hogql_function, find_hogql_posthog_function
 from posthog.hogql.functions.core import validate_function_args
@@ -54,6 +54,19 @@ def resolve_field_type(expr: ast.Expr) -> ast.Type | None:
     return expr_type
 
 
+_WIDTH_SUFFIXED_CONVERSION = re.compile(r"to(U?Int|Float|Decimal)(?:8|16|32|64|128|256)(OrNull|OrZero|OrDefault)?")
+
+
+def _width_suffixed_conversion_suggestion(name: str) -> str | None:
+    # The nearest lexical match for toInt8OrNull is countOrNull, so derive the name from the type family instead.
+    match = _WIDTH_SUFFIXED_CONVERSION.fullmatch(name)
+    if match is None:
+        return None
+    family = "Int" if match[1] in ("Int", "UInt") else match[1]
+    with_suffix = f"to{family}{match[2] or ''}"
+    return with_suffix if with_suffix in ALL_EXPOSED_FUNCTION_NAMES else f"to{family}"
+
+
 class BasePrinter(Visitor[str]):
     # NOTE: Call "prepare_and_print_ast()", not this class directly.
     # Shared AST walker for all dialect printers (HogQL, ClickHouse, Postgres).
@@ -81,6 +94,7 @@ class BasePrinter(Visitor[str]):
         self._indent = -1
         self.tab_size = 4
         self._table_top_level_settings: dict[str, Any] = {}
+        self._inherit_profile_spill = False
         self._placeholder_macro_expansion_depth = 0
 
     def indent(self, extra: int = 0):
@@ -386,18 +400,18 @@ class BasePrinter(Visitor[str]):
             if node.window_exprs
             else None
         )
-        prewhere = self.visit(node.prewhere) if node.prewhere else None
-        where = self.visit(where) if where else None
+        prewhere = self._visit_filter_condition(node.prewhere) if node.prewhere else None
+        where_sql = self._visit_filter_condition(where) if where else None
         group_by: list[str] | None = None
         if node.group_by:
             if node.group_by_mode == "grouping_sets":
                 group_by = [self.visit(gs) for gs in node.group_by]
             else:
                 group_by = [self.visit(column) for column in node.group_by]
-        having = self.visit(node.having) if node.having else None
+        having = self._visit_filter_condition(node.having) if node.having else None
         if node.qualify is not None:
             self._assert_qualify_supported()
-        qualify = self.visit(node.qualify) if node.qualify else None
+        qualify = self._visit_filter_condition(node.qualify) if node.qualify else None
         order_by = [self.visit(column) for column in node.order_by] if node.order_by else None
 
         array_join = ""
@@ -422,7 +436,7 @@ class BasePrinter(Visitor[str]):
             f"FROM{space}{space.join(joined_tables)}" if len(joined_tables) > 0 else None,
             array_join if array_join else None,
             f"PREWHERE{space}" + prewhere if prewhere else None,
-            f"WHERE{space}" + where if where else None,
+            f"WHERE{space}" + where_sql if where_sql else None,
             (
                 self._render_group_by_all_clause()
                 if node.group_by_mode == "all"
@@ -542,8 +556,17 @@ class BasePrinter(Visitor[str]):
         table_type: ast.TableType | ast.LazyTableType,
         node_type: ast.TableOrSelectType | None,
     ) -> ast.Expr | None:
-        """Floor events-table scans to the team's retention window. Overridden by the ClickHouse dialect;
+        """Floor scans of events and events-derived tables to the team's retention window. Overridden by the ClickHouse dialect;
         default no-op — the HogQL and warehouse dialects don't enforce events retention."""
+        return None
+
+    def _flag_evaluations_coverage_floor(
+        self,
+        table_type: ast.TableType | ast.LazyTableType,
+        node_type: ast.TableOrSelectType | None,
+    ) -> ast.Expr | None:
+        """Floor scans of `posthog.flag_evaluations` to its coverage start. The ClickHouse dialect overrides it. The
+        default is a no-op, because only that dialect reads the table."""
         return None
 
     def _postgres_retention_floor(
@@ -626,6 +649,9 @@ class BasePrinter(Visitor[str]):
             retention_floor = self._events_retention_floor(table_type, node.type)
             if retention_floor is not None:
                 predicate_exprs = [*predicate_exprs, retention_floor]
+            coverage_floor = self._flag_evaluations_coverage_floor(table_type, node.type)
+            if coverage_floor is not None:
+                predicate_exprs = [*predicate_exprs, coverage_floor]
             postgres_floor = self._postgres_retention_floor(table_type, node.type)
             if postgres_floor is not None:
                 predicate_exprs = [*predicate_exprs, postgres_floor]
@@ -729,7 +755,10 @@ class BasePrinter(Visitor[str]):
         return JoinExprResponse(printed_sql=" ".join(join_strings), where=extra_where)
 
     def visit_join_constraint(self, node: ast.JoinConstraint):
-        return self.visit(node.expr)
+        return self._visit_filter_condition(node.expr)
+
+    def _visit_filter_condition(self, node: ast.Expr) -> str:
+        return self.visit(node)
 
     def visit_arithmetic_operation(self, node: ast.ArithmeticOperation):
         if node.op == ast.ArithmeticOperationOp.Add:
@@ -1149,6 +1178,12 @@ class BasePrinter(Visitor[str]):
                     f"Unsupported function call '{node.name}(...)'. Perhaps you meant '{cast_suggestion}(...)'?"
                 )
 
+            width_suggestion = _width_suffixed_conversion_suggestion(node.name)
+            if width_suggestion is not None:
+                raise QueryError(
+                    f"Unsupported function call '{node.name}(...)'. Perhaps you meant '{width_suggestion}(...)'?"
+                )
+
             close_matches = get_close_matches(node.name, ALL_EXPOSED_FUNCTION_NAMES, 1)
             if len(close_matches) > 0:
                 raise QueryError(
@@ -1239,7 +1274,7 @@ class BasePrinter(Visitor[str]):
                 if last_select and last_select.type
                 else None
             )
-        except ResolutionError:
+        except (AmbiguousFieldError, ResolutionError):
             # The name resolves to more than one source: it genuinely needs a table prefix to disambiguate.
             type_with_name_in_scope = None
             name_resolution_ambiguous = True
@@ -1355,8 +1390,14 @@ class BasePrinter(Visitor[str]):
         return self._unsafe_json_extract_trim_quotes(self.visit(node.expr), self._json_property_args(node.keys))
 
     def visit_sample_expr(self, node: ast.SampleExpr) -> Optional[str]:
-        # SAMPLE 1 means no sampling, skip it entirely
-        if node.sample_value.left.value == 1 and node.sample_value.right is None and node.offset_value is None:
+        # The parser accepts a placeholder (`{...}`) in place of the SAMPLE ratio and of its OFFSET, so
+        # `sample_value` and `offset_value` can hold a node that is not a ratio. The code below reads `left` and
+        # `right` from them, so any other node is refused here.
+        for ratio in (node.sample_value, node.offset_value):
+            if ratio is not None and not isinstance(ratio, ast.RatioExpr):
+                raise QueryError(ast.SAMPLE_RATIO_ERROR)
+
+        if node.samples_all_rows():
             return None
 
         sample_value = self.visit_ratio_expr(node.sample_value)
@@ -1367,7 +1408,11 @@ class BasePrinter(Visitor[str]):
 
         return f"SAMPLE {sample_value}{offset_clause}"
 
-    def visit_ratio_expr(self, node: ast.RatioExpr):
+    def visit_ratio_expr(self, node: ast.RatioExpr) -> str:
+        # The two operands are written into the SQL with only a `/` between them. `RatioExpr` checks that they are
+        # numbers when it is built, but an attribute can be assigned after that, so they are checked again here.
+        if not node.holds_only_numbers():
+            raise QueryError(ast.SAMPLE_RATIO_ERROR)
         return self.visit(node.left) if node.right is None else f"{self.visit(node.left)}/{self.visit(node.right)}"
 
     def visit_select_query_alias_type(self, type: ast.SelectQueryAliasType):
@@ -1384,6 +1429,9 @@ class BasePrinter(Visitor[str]):
 
     def visit_field_alias_type(self, type: ast.FieldAliasType):
         return self._print_identifier(type.alias)
+
+    def visit_array_join_alias_type(self, type: ast.ArrayJoinAliasType):
+        return self.visit_field_alias_type(type)
 
     def visit_expression_field_type(self, type: ast.ExpressionFieldType):
         return self.visit(type.expr)
@@ -1594,6 +1642,8 @@ class BasePrinter(Visitor[str]):
         return True
 
     def _collect_table_top_level_settings(self, table: Table) -> None:
+        if table.inherit_profile_spill:
+            self._inherit_profile_spill = True
         if table.top_level_settings is None:
             return
         for key, value in table.top_level_settings.model_dump().items():
@@ -1609,6 +1659,14 @@ class BasePrinter(Visitor[str]):
 
     def _merge_table_top_level_settings(self, settings: HogQLQuerySettings | None) -> dict[str, Any]:
         merged = dict(settings.model_dump()) if settings else {}
+        # Drop only HogQL's unset default of 0 (spill disabled); any value a caller set explicitly,
+        # including 0, is kept.
+        if (
+            self._inherit_profile_spill
+            and merged.get("max_bytes_before_external_group_by") == 0
+            and (settings is None or "max_bytes_before_external_group_by" not in settings.model_fields_set)
+        ):
+            merged["max_bytes_before_external_group_by"] = None
         if not self._table_top_level_settings:
             return merged
         for key, value in self._table_top_level_settings.items():
@@ -1620,27 +1678,33 @@ class BasePrinter(Visitor[str]):
             merged[key] = value
         return merged
 
-    def _print_settings(self, settings: HogQLQuerySettings | dict[str, Any]) -> str | None:
-        pairs = []
+    def _normalize_settings(self, settings: HogQLQuerySettings | dict[str, Any]) -> dict[str, bool | int | float | str]:
+        normalized: dict[str, bool | int | float | str] = {}
         items = settings.items() if isinstance(settings, dict) else settings
         for key, value in items:
             if value is None:
                 continue
             if not re.match(r"^[a-zA-Z0-9_]+$", key):
                 raise QueryError(f"Setting {key} is not supported")
-            if isinstance(value, bool):
-                pairs.append(f"{key}={1 if value else 0}")
-            elif isinstance(value, int) or isinstance(value, float):
-                pairs.append(f"{key}={value}")
-            elif isinstance(value, list):
+            if isinstance(value, list):
                 if not all(isinstance(item, str) and item for item in value):
                     raise QueryError(f"List setting {key} can only contain non-empty strings")
-                formatted_items = ", ".join(self._print_hogql_identifier_or_index(item) for item in value)
-                pairs.append(f"{key}={self._print_escaped_string(formatted_items)}")
-            elif isinstance(value, str):
-                pairs.append(f"{key}={self._print_escaped_string(value)}")
+                normalized[key] = ", ".join(self._print_hogql_identifier_or_index(item) for item in value)
+            elif isinstance(value, bool | int | float | str):
+                normalized[key] = value
             else:
                 raise QueryError(f"Setting {key} has unsupported type {type(value).__name__}")
+        return normalized
+
+    def _print_settings(self, settings: HogQLQuerySettings | dict[str, Any]) -> str | None:
+        pairs = []
+        for key, value in self._normalize_settings(settings).items():
+            if isinstance(value, bool):
+                pairs.append(f"{key}={1 if value else 0}")
+            elif isinstance(value, int | float):
+                pairs.append(f"{key}={value}")
+            else:
+                pairs.append(f"{key}={self._print_escaped_string(value)}")
         if len(pairs) > 0:
             return f"SETTINGS {', '.join(pairs)}"
         return None
@@ -1674,6 +1738,8 @@ class BasePrinter(Visitor[str]):
                 return f"toFloat64({self.visit(node.expr)})"
             case "text" | "varchar" | "char" | "string":
                 return f"toString({self.visit(node.expr)})"
+            case "nullable(string)":
+                return f"CAST({self.visit(node.expr)}, 'Nullable(String)')"
             case "boolean" | "bool":
                 return f"accurateCastOrNull({self.visit(node.expr)}, 'Bool')"
             case "date":

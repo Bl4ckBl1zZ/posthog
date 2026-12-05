@@ -2,8 +2,13 @@ from __future__ import annotations
 
 from typing import Any
 
-from anthropic import APIError
+from anthropic import APIError, AsyncAnthropic
+from anthropic.lib._parse._transform import transform_schema
+from pydantic import BaseModel
+from temporalio import activity
 from temporalio.exceptions import ApplicationError
+
+from posthog.llm.gateway_client import build_async_anthropic_client
 
 from products.conversations.backend.temporal.ai_reply.constants import LLM_REQUEST_TIMEOUT_SECONDS
 
@@ -13,20 +18,38 @@ def anthropic_text(message: Any) -> str:
     return "".join(block.text for block in message.content if getattr(block, "type", None) == "text")
 
 
-def tracing_kwargs(trace_id: str, ticket_id: str) -> dict[str, Any]:
-    """Per-ticket gateway attribution to splat into a `create_message(...)` call.
+def anthropic_json_schema(model: type[BaseModel]) -> dict[str, Any]:
+    """Schema Anthropic's structured-output grammar accepts.
 
-    `metadata.user_id` becomes the generation's `$ai_trace_id` (so every utility call for one
-    ticket shares a trace), and `x-posthog-property-ticket_id` is merged into the captured
-    `$ai_generation` properties. Each key is omitted when its value is empty so we never send a
-    null metadata/header; add another tracing property here and all callers pick it up.
+    A raw ``model_json_schema()`` is rejected (``additionalProperties``, defaults). The grammar
+    then forces a number field to be a number, so a token like ``medium`` cannot be emitted.
+    """
+    return transform_schema(model)
+
+
+def anthropic_output_config(model: type[BaseModel]) -> dict[str, Any]:
+    return {"output_config": {"format": {"type": "json_schema", "schema": anthropic_json_schema(model)}}}
+
+
+def tracing_kwargs(trace_id: str) -> dict[str, Any]:
+    """Per-ticket `metadata` to splat into a `create_message(...)` call, omitted when `trace_id` is empty.
+
+    The ticket id and trace reach the captured generation through the client from
+    `build_conversations_client`.
     """
     kwargs: dict[str, Any] = {}
     if trace_id:
         kwargs["metadata"] = {"user_id": trace_id}
-    if ticket_id:
-        kwargs["extra_headers"] = {"x-posthog-property-ticket_id": ticket_id}
     return kwargs
+
+
+def build_conversations_client(team_id: int, trace_id: str, ticket_id: str) -> AsyncAnthropic:
+    return build_async_anthropic_client(
+        ai_product="conversations",
+        team_id=team_id,
+        trace_id=trace_id or None,
+        properties={"ticket_id": ticket_id} if ticket_id else None,
+    )
 
 
 async def create_message(client: Any, **kwargs: Any) -> Any:
@@ -66,3 +89,11 @@ def strip_json_fence(text: str) -> str:
         if close != -1:
             s = s[:close]
     return s.strip()
+
+
+def llm_attempts() -> int:
+    """Temporal attempt number for this LLM activity, including retries already spent."""
+    try:
+        return max(1, int(activity.info().attempt))
+    except RuntimeError:
+        return 1

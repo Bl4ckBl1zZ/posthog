@@ -7,11 +7,13 @@ Also handles team membership checks for the ownership gate.
 
 import os
 import re
+import sys
 import json
 import tempfile
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 
 
@@ -35,12 +37,51 @@ class PRData:
     review_comments: list[dict]
     check_runs: list[dict]
     author_is_bot: bool = False
+    # GitHub's numeric account id, which survives a login rename. 0 when the source carried none.
+    author_id: int = 0
     pr_reactions: list[dict] = field(default_factory=list)
     body: str = ""
     discussion: list[dict] = field(default_factory=list)
     # The repo's default branch, so stacked-ness isn't tied to "master" (the hosted
     # runtime reviews repos whose trunk is "main").
     default_branch: str = "master"
+    # Set by the hosted server from GitHub's compare API. Its shallow checkout holds no history, so
+    # git cannot compute the merge base there (see diff_range).
+    merge_base_sha: str = ""
+    # Every path the diff touches, unquoted: a rename's old and new name both. `files` names a
+    # rename once, so a deny pattern would miss code moved out of a protected directory.
+    touched_paths: list[str] = field(default_factory=list)
+    # Set by the hosted server from the external reviewers it asked: one dict per reviewer with state,
+    # reviewer, review_kind, findings_count, published, head_sha, base_ref, base_sha and skipped_paths. Trusted
+    # metadata, never PR text. Empty for the Action, which has no such source.
+    review_evidence: list[dict] = field(default_factory=list)
+    # Changed paths a trusted root .gitattributes marks linguist-generated, which the size ceiling
+    # skips. Both runtimes read the default branch's copy: a CLI run from origin, a hosted run from the server.
+    generated_paths: frozenset[str] = frozenset()
+
+    def pending_review_evidence(self) -> list[dict]:
+        """The external reviews still running on the current head."""
+        return [
+            item
+            for item in self.review_evidence
+            if item.get("head_sha") == self.head_sha and item.get("state") == "pending"
+        ]
+
+    def completed_review_evidence(self) -> list[dict]:
+        """The completed external reviews of the current head against the current merge base.
+
+        A retarget keeps the head SHA but changes the diff, so a review of another merge base does
+        not count. The base branch SHA is no match key, because it moves on every merge to the base
+        while the diff stays the same. An unknown merge base on either side never matches.
+        """
+        return [
+            item
+            for item in self.review_evidence
+            if item.get("head_sha") == self.head_sha
+            and item.get("state") == "completed"
+            and self.merge_base_sha
+            and item.get("base_sha") == self.merge_base_sha
+        ]
 
     @property
     def stacked(self) -> bool:
@@ -50,6 +91,11 @@ class PRData:
     @property
     def file_paths(self) -> list[str]:
         return [f["filename"] for f in self.files]
+
+    @property
+    def deny_paths(self) -> list[str]:
+        """The paths the deny-list matches: the changed files plus every touched path."""
+        return list(dict.fromkeys([*self.file_paths, *self.touched_paths]))
 
     @property
     def lines_added(self) -> int:
@@ -66,6 +112,27 @@ class PRData:
     @property
     def has_new_files(self) -> bool:
         return any(f.get("status") == "A" for f in self.files)
+
+
+def describe_review_evidence(evidence: dict) -> str:
+    """One line on a completed external review of the current head, for the prompt and the verdict."""
+    count = int(evidence.get("findings_count") or 0)
+    if count == 0:
+        findings = "no findings"
+    elif evidence.get("published"):
+        findings = f"{count} finding{'' if count == 1 else 's'}, posted on the PR"
+    else:
+        findings = f"{count} finding{'' if count == 1 else 's'}, not posted on the PR"
+    reviewer = evidence.get("reviewer")
+    kind = evidence.get("review_kind")
+    name = f"{reviewer} ({kind})" if kind else str(reviewer)
+    skipped = len(evidence.get("skipped_paths") or [])
+    if skipped:
+        return (
+            f"{name} reviewed the current head ({findings}) but skipped {skipped} changed "
+            f"file{'' if skipped == 1 else 's'}, so it does not count as assurance"
+        )
+    return f"{name} reviewed the current head: {findings}"
 
 
 _TRUSTED_ASSOCIATIONS = {"MEMBER", "OWNER", "COLLABORATOR"}
@@ -86,6 +153,43 @@ TRUSTED_REACTOR_BOTS = {
     "veria-ai[bot]",
 }
 
+# A reviewer bot's 👀 outlives the review it announced when the bot fails
+# mid-run: reactions never expire, and no one can remove another app's
+# reaction. Past this age the 👀 is treated as abandoned instead of in flight,
+# so a wedged bot cannot block a PR forever. A reaction with no timestamp
+# counts as fresh, which fails toward waiting.
+BOT_EYES_MAX_AGE_SECONDS = 45 * 60
+
+
+def _reaction_age_seconds(created_at: str | None) -> float:
+    if not created_at:
+        return 0.0
+    try:
+        created = datetime.fromisoformat(created_at)
+    except ValueError:
+        return 0.0
+    return (datetime.now(UTC) - created).total_seconds()
+
+
+def _is_bot_eyes(reaction: dict) -> bool:
+    return reaction.get("emoji") == "👀" and (reaction.get("user") or "").lower() in TRUSTED_REACTOR_BOTS
+
+
+def is_in_flight_bot_eyes(reaction: dict) -> bool:
+    """True for a 👀 from an allowlisted reviewer bot that has not aged out."""
+    return _is_bot_eyes(reaction) and _reaction_age_seconds(reaction.get("created_at")) <= BOT_EYES_MAX_AGE_SECONDS
+
+
+def drop_abandoned_bot_eyes(reactions: list[dict] | None) -> list[dict]:
+    """Drop reviewer-bot 👀 that aged past the in-flight cutoff.
+
+    The wait gate stops waiting on these, so every reader of a reaction list
+    must hide them too. A stale 👀 left in the reviewer prompt makes the LLM
+    refuse over a review that finished days ago, and the author cannot clear
+    the reaction because it belongs to the bot.
+    """
+    return [r for r in reactions or [] if not _is_bot_eyes(r) or is_in_flight_bot_eyes(r)]
+
 
 def is_bot_author(user: dict) -> bool:
     """True when the PR author is a bot or machine account.
@@ -104,6 +208,11 @@ def is_bot_author(user: dict) -> bool:
 # the GitHub App (stamphog[bot]); APPROVE reviews post via the workflow's
 # GITHUB_TOKEN (github-actions[bot]) so they count toward branch protection.
 _SELF_REVIEW_LOGINS = {"stamphog[bot]", "github-actions[bot]"}
+
+# Mirrors ROUTING_COMMENT_MARKER in backend/logic/routing/comment.py. Reviewer routing posts that comment
+# as the PostHog App, so the login check above does not catch it. Its cut reasons are model text that the
+# PR description can steer, and as a bot comment they would read as independent assurance.
+_ROUTING_COMMENT_MARKER = "<!-- stamphog-reviewer-routing -->"
 
 
 def _prompt_worthy_author(login: str | None, association: str | None, is_bot: bool) -> bool:
@@ -158,7 +267,7 @@ def _normalize_discussion_for_prompt(comments_raw: list[dict]) -> list[dict]:
     """Normalize the PR's issue-comment timeline for the reviewer prompt.
 
     These are the general discussion comments (not inline review comments).
-    Stamphog's own bot comments are excluded and the same author-trust gate as
+    Stamphog's own bot comments, reviewer routing's included, are excluded and the same author-trust gate as
     reviews/inline comments applies, so an untrusted external commenter can't
     slip a fake maintainer hold or assurance claim into the prompt.
     """
@@ -166,6 +275,8 @@ def _normalize_discussion_for_prompt(comments_raw: list[dict]) -> list[dict]:
     for comment in comments_raw:
         user = comment.get("user") or {}
         if not _prompt_worthy_author(user.get("login"), comment.get("author_association"), user.get("type") == "Bot"):
+            continue
+        if user.get("type") == "Bot" and (comment.get("body") or "").startswith(_ROUTING_COMMENT_MARKER):
             continue
         normalized.append(
             {
@@ -415,30 +526,53 @@ def _fetch_threads_and_reactions(repo: str, pr_number: int, author: str) -> tupl
     return comments, pr_reactions
 
 
-def _git_diff_files(base_sha: str, head_sha: str, repo_root: Path) -> list[dict]:
+def diff_range(base_sha: str, head_sha: str, merge_base_sha: str = "") -> str:
+    """The git revision range of the PR's own changes.
+
+    ``base...head`` diffs from the merge base, which git computes by walking history. A known merge
+    base gives the same diff as ``merge_base..head`` and needs only the two commits, which is all a
+    shallow checkout holds.
+    """
+    if merge_base_sha:
+        return f"{merge_base_sha}..{head_sha}"
+    return f"{base_sha}...{head_sha}"
+
+
+def _git_diff_files(base_sha: str, head_sha: str, repo_root: Path, merge_base_sha: str = "") -> list[dict]:
     """Get changed files with line counts and status from the local checkout."""
-    diff_range = f"{base_sha}...{head_sha}"
+    revisions = diff_range(base_sha, head_sha, merge_base_sha)
     run_opts = {"capture_output": True, "text": True, "timeout": 30, "cwd": repo_root}
 
-    numstat = subprocess.run(["git", "diff", "--numstat", diff_range], **run_opts)
+    numstat = subprocess.run(["git", "diff", "--numstat", "-z", revisions], **run_opts)
     if numstat.returncode != 0:
         raise RuntimeError(f"git diff --numstat failed: {numstat.stderr.strip()}")
 
-    name_status = subprocess.run(["git", "diff", "--name-status", diff_range], **run_opts)
+    name_status = subprocess.run(["git", "diff", "--name-status", "-z", revisions], **run_opts)
+    if name_status.returncode != 0:
+        raise RuntimeError(f"git diff --name-status failed: {name_status.stderr.strip()}")
     status_map: dict[str, str] = {}
-    for line in name_status.stdout.strip().splitlines():
-        parts = line.split("\t", 1)
-        if len(parts) == 2:
-            status_map[parts[1]] = parts[0]
+    status_records = iter(name_status.stdout.split("\0"))
+    for status in status_records:
+        if not status:
+            continue
+        filename = next(status_records)
+        if status.startswith(("R", "C")):
+            filename = next(status_records)
+        status_map[filename] = status
 
     files = []
-    for line in numstat.stdout.strip().splitlines():
-        if not line:
+    numstat_records = iter(numstat.stdout.split("\0"))
+    for record in numstat_records:
+        if not record:
             continue
-        parts = line.split("\t", 2)
+        parts = record.split("\t", 2)
         if len(parts) != 3:
             continue
         added, deleted, filename = parts
+        if not filename:
+            # git_touched_paths keeps the old path for deny checks; file stats name only the destination.
+            next(numstat_records)
+            filename = next(numstat_records)
         is_binary = added == "-"
         files.append(
             {
@@ -450,6 +584,111 @@ def _git_diff_files(base_sha: str, head_sha: str, repo_root: Path) -> list[dict]
             }
         )
     return files
+
+
+def git_touched_paths(base_sha: str, head_sha: str, repo_root: Path, merge_base_sha: str = "") -> list[str]:
+    """Every path the diff touches, with renames split into their old and new names.
+
+    `-z` keeps git from quoting a path with a newline or a quote in it, which would put a `"` in
+    front of the path and defeat every anchored deny pattern.
+    """
+    result = subprocess.run(
+        ["git", "diff", "--name-only", "--no-renames", "-z", diff_range(base_sha, head_sha, merge_base_sha)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        cwd=repo_root,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(f"git diff --name-only failed: {result.stderr.strip()}")
+    return [path for path in result.stdout.split("\0") if path]
+
+
+GITATTRIBUTES_PATH = ".gitattributes"
+
+
+def linguist_generated_paths(paths: list[str], gitattributes: str) -> frozenset[str]:
+    """The paths that the ``gitattributes`` text marks ``linguist-generated``.
+
+    Only the repository's root .gitattributes counts. Nested .gitattributes files are never read, so
+    a hosted run and a CLI run judge a path by the same single file. git evaluates the text in a
+    scratch repository with no user or system config, so its pattern rules apply exactly and
+    nothing outside the text adds an attribute. Raises RuntimeError when git fails.
+    """
+    if not paths or not gitattributes.strip():
+        return frozenset()
+    with tempfile.TemporaryDirectory(prefix="stamphog-attributes-") as scratch:
+        root = Path(scratch)
+        env = {
+            "PATH": os.environ.get("PATH", ""),
+            # A HOME without git config keeps ~/.config/git/attributes out of the answer.
+            "HOME": scratch,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CEILING_DIRECTORIES": str(root.parent),
+        }
+        try:
+            subprocess.run(["git", "init", "-q", scratch], env=env, capture_output=True, timeout=30, check=True)
+            (root / GITATTRIBUTES_PATH).write_text(gitattributes, encoding="utf-8")
+            result = subprocess.run(
+                ["git", "check-attr", "-z", "--stdin", "linguist-generated"],
+                input="\0".join(paths),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                cwd=root,
+                env=env,
+                check=True,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"git check-attr failed: {exc}") from exc
+    # -z output is a flat run of (path, attribute, value) fields.
+    fields = result.stdout.split("\0")
+    generated = set()
+    for index in range(0, len(fields) - 2, 3):
+        path, value = fields[index], fields[index + 2]
+        if value in ("set", "true"):
+            generated.add(path)
+    return frozenset(generated)
+
+
+def _default_branch_gitattributes(default_branch: str, repo_root: Path) -> str:
+    """The root .gitattributes on ``origin/<default_branch>``, or "" when it has none or git cannot read it.
+
+    Not the merge base: a stacked PR's merge base can be an unmerged lower layer its author controls.
+    """
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        # A lazy fetch of a missing blob carries no credential, so on a private repository it can
+        # only fail. Without lazy fetches it fails at once.
+        env = {**os.environ, "GIT_NO_LAZY_FETCH": "1"}
+        return subprocess.run(["git", *args], capture_output=True, text=True, timeout=30, cwd=repo_root, env=env)
+
+    ref = f"origin/{default_branch}"
+    listed = git("ls-tree", "--name-only", ref, "--", GITATTRIBUTES_PATH)
+    if listed.returncode != 0:
+        print(f"warning: cannot read {ref}; no file counts as generated", file=sys.stderr)  # noqa: T201
+        return ""
+    if not listed.stdout.strip():
+        return ""
+    shown = git("show", f"{ref}:{GITATTRIBUTES_PATH}")
+    if shown.returncode != 0:
+        print(f"warning: cannot read .gitattributes on {ref}; no file counts as generated", file=sys.stderr)  # noqa: T201
+        return ""
+    return shown.stdout
+
+
+def default_branch_generated_paths(paths: list[str], default_branch: str, repo_root: Path) -> frozenset[str]:
+    """The CLI's generated paths: the default branch's root .gitattributes, the copy a hosted run reads.
+
+    A PR cannot mark its own files. Fails closed: when git cannot answer, no path counts as generated.
+    """
+    gitattributes = _default_branch_gitattributes(default_branch, repo_root)
+    try:
+        return linguist_generated_paths(paths, gitattributes)
+    except RuntimeError as exc:
+        print(f"warning: {exc}; no file counts as generated", file=sys.stderr)  # noqa: T201
+        return frozenset()
 
 
 def new_diff_file(directory: Path) -> Path:
@@ -465,8 +704,8 @@ def new_diff_file(directory: Path) -> Path:
     return Path(path)
 
 
-def write_pr_diff(base_sha: str, head_sha: str, repo_root: Path) -> Path:
-    """Write the base...head PR diff to a fresh file in the checkout and return its path.
+def write_pr_diff(base_sha: str, head_sha: str, repo_root: Path, merge_base_sha: str = "") -> Path:
+    """Write the PR diff (see diff_range) to a fresh file in the checkout and return its path.
 
     Shared by the reviewer (feeds the LLM the diff to read) and the familiarity
     signal (parses the same diff for base-side modified line ranges), so the
@@ -474,7 +713,7 @@ def write_pr_diff(base_sha: str, head_sha: str, repo_root: Path) -> Path:
     """
     dest = new_diff_file(repo_root)
     result = subprocess.run(
-        ["git", "diff", f"{base_sha}...{head_sha}"],
+        ["git", "diff", diff_range(base_sha, head_sha, merge_base_sha)],
         capture_output=True,
         text=True,
         timeout=60,
@@ -548,14 +787,15 @@ _GENERATED_BY_RE = re.compile(r"^generated-by:[ \t]*(.+?)[ \t]*$", re.IGNORECASE
 _TASK_ID_RE = re.compile(r"^task-id:[ \t]*(.+?)[ \t]*$", re.IGNORECASE | re.MULTILINE)
 
 
-def parse_provenance_trailers(log_output: str) -> CommitProvenance:
-    """Parse `Generated-By:` / `Task-Id:` trailers out of `git log --format=%B%x1e` output.
+def provenance_from_messages(raw_messages: list[str]) -> CommitProvenance:
+    """Parse `Generated-By:` / `Task-Id:` trailers out of the PR's commit messages.
 
     Agent tooling stamps these trailers on every commit it authors, so any
     commit carrying one marks the PR as agent-authored. Values are collected
-    de-duplicated in first-seen order.
+    de-duplicated in first-seen order. The messages come from `git log` on a
+    local run and from GitHub's PR commits API on a hosted one.
     """
-    messages = [m for m in (raw.strip() for raw in log_output.split(_COMMIT_RECORD_SEPARATOR)) if m]
+    messages = [m for m in (raw.strip() for raw in raw_messages) if m]
     agent_commits = 0
     generated_by: list[str] = []
     task_ids: list[str] = []
@@ -572,6 +812,11 @@ def parse_provenance_trailers(log_output: str) -> CommitProvenance:
         generated_by=tuple(generated_by),
         task_ids=tuple(task_ids),
     )
+
+
+def parse_provenance_trailers(log_output: str) -> CommitProvenance:
+    """Parse `Generated-By:` / `Task-Id:` trailers out of `git log --format=%B%x1e` output."""
+    return provenance_from_messages(log_output.split(_COMMIT_RECORD_SEPARATOR))
 
 
 def pr_provenance(base_sha: str, head_sha: str, repo_root: Path) -> CommitProvenance | None:
@@ -631,6 +876,8 @@ def fetch_pr(pr_number: int, repo: str, repo_root: Path | None = None) -> PRData
     git_root = repo_root or Path.cwd()
     ensure_commits(pr_number, head_sha, base_ref, base_sha, git_root)
     files = _git_diff_files(base_sha, head_sha, git_root)
+    touched_paths = git_touched_paths(base_sha, head_sha, git_root)
+    generated_paths = default_branch_generated_paths([f["filename"] for f in files], default_branch, git_root)
 
     review_comments, pr_reactions = _fetch_threads_and_reactions(repo, pr_number, pr["user"]["login"])
 
@@ -647,22 +894,25 @@ def fetch_pr(pr_number: int, repo: str, repo_root: Path | None = None) -> PRData
         base_sha=base_sha,
         head_sha=head_sha,
         files=files,
+        touched_paths=touched_paths,
         reviews=_normalize_reviews_for_prompt(reviews_raw, head_sha),
         review_comments=review_comments,
         check_runs=check_runs_resp.get("check_runs", []),
         author_is_bot=author_is_bot,
+        author_id=int((pr.get("user") or {}).get("id") or 0),
         pr_reactions=pr_reactions,
         body=pr.get("body") or "",
         discussion=discussion,
         default_branch=default_branch,
+        generated_paths=generated_paths,
     )
 
 
-def check_team_membership(author: str, team_slug: str) -> bool:
-    """Check if author is an active member of the given GitHub team."""
+def check_team_membership(org: str, author: str, team_slug: str) -> bool:
+    """Check if author is an active member of the given GitHub team in ``org``."""
     try:
         result = subprocess.run(
-            ["gh", "api", f"orgs/PostHog/teams/{team_slug}/memberships/{author}"],
+            ["gh", "api", f"orgs/{org}/teams/{team_slug}/memberships/{author}"],
             capture_output=True,
             text=True,
             timeout=10,

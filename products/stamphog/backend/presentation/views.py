@@ -5,19 +5,22 @@ Validate JSON via serializers, call facade methods,
 return serialized responses. No business logic here.
 """
 
+from datetime import timedelta
 from functools import cached_property
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import quote
+from uuid import UUID
 
 from django.conf import settings
 from django.core import signing
+from django.utils import timezone
 
 import structlog
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, extend_schema
 from rest_framework import viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied, ValidationError
 from rest_framework.permissions import BasePermission
 from rest_framework.request import Request
 from rest_framework.response import Response
@@ -25,6 +28,8 @@ from rest_framework.views import APIView
 
 from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.auth import OAuthAccessTokenAuthentication, PersonalAPIKeyAuthentication
+from posthog.credentials_service.callers import CredentialsCaller
+from posthog.credentials_service.settings_fallback import get_or_settings
 from posthog.models.scoping.manager import resolve_effective_team_id
 from posthog.models.team import Team
 from posthog.models.user import User
@@ -37,8 +42,9 @@ from products.stamphog.backend.facade import (
     api as facade_api,
     contracts,
 )
-from products.stamphog.backend.facade.enums import ReviewTrigger
+from products.stamphog.backend.facade.enums import BroadcastRequestSource, ReviewRequestRefusal, ReviewTrigger
 
+from ..facade import review_requests
 from ..facade.github import (
     StamphogGitHubError,
     exchange_oauth_code_for_user_token,
@@ -46,15 +52,30 @@ from ..facade.github import (
     sync_installation_repositories,
     user_can_access_installation,
 )
+from ..facade.tasks import create_trigger_label
 from .serializers import (
+    BROADCAST_CHANNEL_REQUIRED,
+    CodeReviewApprovalAddRepositorySerializer,
+    CodeReviewApprovalAvailableRepositoriesQuerySerializer,
+    CodeReviewApprovalAvailableRepositoriesSerializer,
+    CodeReviewApprovalInstallInfoSerializer,
+    CodeReviewApprovalOwnersFileSerializer,
+    CodeReviewApprovalProjectSettingsSerializer,
+    CodeReviewApprovalProjectSettingsWriteSerializer,
+    CodeReviewApprovalRepositorySerializer,
+    CodeReviewApprovalRepositoryWriteSerializer,
+    CodeReviewApprovalRoutingOwnersQuerySerializer,
+    CodeReviewApprovalRoutingRunsQuerySerializer,
+    CodeReviewApprovalSyncInstallationRequestSerializer,
+    CodeReviewApprovalSyncInstallationResponseSerializer,
     DigestRunSerializer,
     PullRequestSerializer,
+    ReviewRequestResponseSerializer,
+    ReviewRequestSerializer,
     ReviewRunSerializer,
-    StamphogInstallInfoSerializer,
-    StamphogRepoConfigSerializer,
-    StamphogRepoConfigWriteSerializer,
-    StamphogSyncInstallationRequestSerializer,
-    StamphogSyncInstallationResponseSerializer,
+    RoutingOwnerCountSerializer,
+    RoutingRunDetailSerializer,
+    RoutingRunSerializer,
 )
 
 logger = structlog.get_logger(__name__)
@@ -66,8 +87,42 @@ logger = structlog.get_logger(__name__)
 _INSTALL_STATE_SALT = "stamphog-install-state"
 _INSTALL_STATE_MAX_AGE_SECONDS = 60 * 60
 
-# These decide whether a pull request gets reviewed, so writing any of them takes the manager level.
-REVIEW_GATE_FIELDS = ("enabled", "review_mode", "trigger_label")
+# These decide when a pull request gets reviewed, so writing either of them takes the manager level.
+# `enabled` is split by direction: turning reviews on takes editor, turning them off takes manager.
+REVIEW_POLICY_FIELDS = ("review_mode", "trigger_label")
+# Reviewer requests decide which teams get asked on every pull request, and turning them off can leave
+# pull requests with no reviewer at all, so both directions take manager. A fork label replaces a
+# team's review request on fork pull requests, so it decides who gets asked too.
+# The clean-review switch starts reviews outside review_mode, so it decides when reviews run as well.
+# Broadcast requests send pull requests to a Slack channel for people to review, so they decide who gets asked too.
+MANAGER_FIELDS = (
+    *REVIEW_POLICY_FIELDS,
+    "routing_mode",
+    "routing_fork_labels",
+    "review_on_clean_external_review",
+    "broadcast_enabled",
+    "broadcast_slack_channel_id",
+    "broadcast_slack_channel_name",
+)
+
+# How far back the owner list looks when the caller names no window.
+ROUTING_OWNERS_WINDOW = timedelta(days=90)
+
+ReviewLevel = Literal["editor", "manager"]
+
+
+def _required_review_level(validated_data: dict[str, Any]) -> ReviewLevel | None:
+    """The stamphog level a write needs because of the review fields it names, or None for none.
+
+    A supplied value counts even when it matches the stored one: the view reads the row before the
+    facade refetches and saves it, so a value that looks unchanged can still overwrite a manager's
+    decision made in between. That is why a supplied `enabled=False` always takes manager.
+    """
+    if validated_data.get("enabled") is False or any(field in validated_data for field in MANAGER_FIELDS):
+        return "manager"
+    if validated_data.get("enabled") is True:
+        return "editor"
+    return None
 
 
 class StamphogCanonicalTeamAccessPermission(BasePermission):
@@ -124,6 +179,7 @@ class _StamphogTeamScopedViewSet(TeamAndOrgViewSetMixin):
 
     # Appended onto the default team/scope permission stack by get_permissions.
     permission_classes = [StamphogCanonicalTeamAccessPermission]
+    path_parameters = {"pk": UUID}
 
     @cached_property
     def canonical_team_id(self) -> int:
@@ -160,8 +216,31 @@ class _StamphogTeamScopedViewSet(TeamAndOrgViewSetMixin):
     @cached_property
     def stamphog_access_level(self) -> str | None:
         """The caller's resource-wide stamphog level, resolved once for the whole response."""
-        access = self.user_access_control.access_level_for_resource("stamphog")
+        access = self.user_access_control.access_level_for_resource("code_review_approval")
         return access.access_level if access else None
+
+    def _require_review_level(self, request: Request, level: ReviewLevel | None) -> None:
+        """Refuse a review-gating write below `level` on the stamphog resource.
+
+        Service credentials (project secret keys, team secret tokens) are synthetic users the RBAC
+        layer cannot resolve, so they are refused here rather than silently passed through by
+        AccessControlPermission's service-auth shortcut. A review decision needs a person.
+        """
+        if level is None:
+            return
+        if not is_service_auth(request) and self.user_access_control.check_access_level_for_resource(
+            "code_review_approval", level
+        ):
+            return
+        if level == "manager":
+            raise PermissionDenied(
+                "Only a manager of code review auto-approval can turn reviews off, change when they run, or change "
+                "who gets asked to review. "
+                "Ask an organization admin for manager access."
+            )
+        raise PermissionDenied(
+            "Only an editor of code review auto-approval can turn reviews on. Ask an organization admin for editor access."
+        )
 
     def get_serializer_context(self) -> dict[str, Any]:
         # The mixin sets context["team_id"] to the RAW url team, but a serializer validating a
@@ -180,53 +259,101 @@ class _StamphogTeamScopedViewSet(TeamAndOrgViewSetMixin):
         return True
 
 
-class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
-    """Per-repo stamphog settings — enable/disable review, GitHub App installation, policy overrides."""
+class StamphogProjectSettingsViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
+    """Auto-approval settings that apply to every repository of the project."""
 
-    scope_object = "stamphog"
-    serializer_class = StamphogRepoConfigSerializer
+    scope_object = "code_review_approval"
+    serializer_class = CodeReviewApprovalProjectSettingsSerializer
+    # One action serves a read and a write, so the scope follows the method.
+    request_dependent_scope_actions = frozenset({"project_settings"})
 
-    def _get_or_404(self, pk: str | None) -> contracts.RepoConfigDTO:
-        for config in facade_api.list_repo_configs(self.canonical_team_id):
-            if str(config.id) == str(pk):
-                return config
-        raise NotFound()
+    def dangerously_get_required_scopes(self, request: Request, view: APIView | None = None) -> list[str] | None:
+        if self.action != "project_settings":
+            return None
+        if request.method == "PATCH":
+            return ["code_review_approval:write"]
+        return ["code_review_approval:read"]
 
-    def _require_review_gate_manager(self, request: Request) -> None:
-        """Refuse a review-gating write below the manager level on the stamphog resource.
-
-        Service credentials (project secret keys, team secret tokens) are synthetic users the RBAC
-        layer cannot resolve, and a key is never a manager, so they are refused here rather than
-        silently passed through by AccessControlPermission's service-auth shortcut.
-        """
-        if not is_service_auth(request) and self.user_access_control.check_access_level_for_resource(
-            "stamphog", "manager"
-        ):
-            return
-        raise PermissionDenied(
-            "Only a Stamphog manager can change whether this repository is reviewed. "
-            "Ask an organization admin for manager access."
+    @extend_schema(
+        methods=["GET"],
+        responses={200: CodeReviewApprovalProjectSettingsSerializer},
+        description="The auto-approval settings that apply to every repository of the project.",
+    )
+    @extend_schema(
+        methods=["PATCH"],
+        request=CodeReviewApprovalProjectSettingsWriteSerializer,
+        responses={200: CodeReviewApprovalProjectSettingsSerializer},
+        description=(
+            "Change the project's auto-approval settings. Only the fields sent change. Needs the manager level, "
+            "because Broadcast decides who gets asked to review."
+        ),
+    )
+    @action(detail=False, methods=["GET", "PATCH"], url_path="project_settings")
+    def project_settings(self, request: Request, **kwargs) -> Response:
+        current = facade_api.get_project_settings(self.canonical_team_id)
+        if request.method != "PATCH":
+            return Response(self.get_serializer(current).data)
+        serializer = CodeReviewApprovalProjectSettingsWriteSerializer(
+            data=request.data, partial=True, current=current, context=self.get_serializer_context()
         )
+        serializer.is_valid(raise_exception=True)
+        if serializer.validated_data:
+            self._require_review_level(request, "manager")
+        try:
+            settings = facade_api.update_project_settings(self.canonical_team_id, **serializer.validated_data)
+        except contracts.BroadcastChannelRequiredError:
+            raise ValidationError({"broadcast_slack_channel_id": BROADCAST_CHANNEL_REQUIRED})
+        return Response(self.get_serializer(settings).data)
+
+
+class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
+    """Per-repository auto-approval settings: enable or disable review, GitHub App installation, policy overrides."""
+
+    scope_object = "code_review_approval"
+    serializer_class = CodeReviewApprovalRepositorySerializer
+
+    def _get_or_404(self, pk: UUID) -> contracts.RepoConfigDTO:
+        # A keyed lookup, not a scan: an installation can surface hundreds of repositories.
+        config = facade_api.get_repo_config_by_id(self.canonical_team_id, str(pk))
+        if config is None:
+            raise NotFound()
+        return config
+
+    def _queue_trigger_label_creation(self, config: contracts.RepoConfigDTO) -> None:
+        # Both modes act on the trigger label: LABEL mode for every review, ALL mode for a re-review.
+        if not config.enabled:
+            return
+        # The write already committed, so an unreachable broker must not turn it into a 500.
+        try:
+            create_trigger_label.delay(team_id=self.canonical_team_id, config_id=str(config.id))
+        except Exception:
+            logger.warning("stamphog_trigger_label_queue_failed", repository=config.repository, exc_info=True)
+
+    def _available_count(self) -> int:
+        return facade_api.list_available_repositories(self.canonical_team_id, limit=0).total_count
 
     def list(self, request: Request, **kwargs) -> Response:
         configs = facade_api.list_repo_configs(self.canonical_team_id)
         page = self.paginate_queryset(configs)
         return self.get_paginated_response(self.get_serializer(page, many=True).data)
 
-    def retrieve(self, request: Request, pk: str | None = None, **kwargs) -> Response:
+    def retrieve(self, request: Request, pk: UUID, **kwargs) -> Response:
         return Response(self.get_serializer(self._get_or_404(pk)).data)
 
-    @extend_schema(request=StamphogRepoConfigWriteSerializer, responses={201: StamphogRepoConfigSerializer})
+    @extend_schema(
+        request=CodeReviewApprovalRepositoryWriteSerializer, responses={201: CodeReviewApprovalRepositorySerializer}
+    )
     def create(self, request: Request, **kwargs) -> Response:
-        # Naming a gate field takes manager here for the same reason it does on update: a caller
-        # spelling out a review policy is making the review decision, whichever verb carries it.
-        # Leaving them out stays at editor. The row is created without an installation, which binds
-        # it disabled at sync time and keeps it out of the digest candidates, so the defaults reach
-        # nothing on their own.
-        serializer = StamphogRepoConfigWriteSerializer(data=request.data, context=self.get_serializer_context())
+        # Naming a review field takes the same level here as it does on update: a caller spelling out
+        # a review policy is making the review decision, whichever verb carries it. Leaving them out
+        # stays at editor. The row is created without an installation, which binds it disabled at
+        # sync time and keeps it out of the digest candidates, so the defaults reach nothing on their
+        # own. add_repository is the path that binds a repository from a connected installation.
+        serializer = CodeReviewApprovalRepositoryWriteSerializer(
+            data=request.data, context=self.get_serializer_context()
+        )
         serializer.is_valid(raise_exception=True)
-        if any(field in serializer.validated_data for field in REVIEW_GATE_FIELDS):
-            self._require_review_gate_manager(request)
+        self._require_review_level(request, _required_review_level(serializer.validated_data))
         try:
             config = facade_api.create_repo_config(self.canonical_team_id, **serializer.validated_data)
         except contracts.RepoAlreadyClaimedError:
@@ -235,10 +362,12 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
             )
         return Response(self.get_serializer(config).data, status=201)
 
-    @extend_schema(request=StamphogRepoConfigWriteSerializer, responses={200: StamphogRepoConfigSerializer})
-    def update(self, request: Request, pk: str | None = None, **kwargs) -> Response:
+    @extend_schema(
+        request=CodeReviewApprovalRepositoryWriteSerializer, responses={200: CodeReviewApprovalRepositorySerializer}
+    )
+    def update(self, request: Request, pk: UUID, **kwargs) -> Response:
         current = self._get_or_404(pk)
-        serializer = StamphogRepoConfigWriteSerializer(
+        serializer = CodeReviewApprovalRepositoryWriteSerializer(
             data=request.data,
             partial=kwargs.get("partial", False),
             partial_update=True,
@@ -246,27 +375,93 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
             context=self.get_serializer_context(),
         )
         serializer.is_valid(raise_exception=True)
-        # A supplied gate field always takes manager, even when it matches what `current` holds:
-        # that snapshot was read before the facade refetches and saves, so a value that looks
-        # unchanged can still overwrite a manager's decision made in between.
-        if any(field in serializer.validated_data for field in REVIEW_GATE_FIELDS):
-            self._require_review_gate_manager(request)
+        self._require_review_level(request, _required_review_level(serializer.validated_data))
         config = facade_api.update_repo_config(self.canonical_team_id, str(pk), **serializer.validated_data)
+        if any(field in serializer.validated_data for field in ("enabled", *REVIEW_POLICY_FIELDS)):
+            self._queue_trigger_label_creation(config)
         return Response(self.get_serializer(config).data)
 
-    @extend_schema(request=StamphogRepoConfigWriteSerializer, responses={200: StamphogRepoConfigSerializer})
-    def partial_update(self, request: Request, pk: str | None = None, **kwargs) -> Response:
+    @extend_schema(
+        request=CodeReviewApprovalRepositoryWriteSerializer, responses={200: CodeReviewApprovalRepositorySerializer}
+    )
+    def partial_update(self, request: Request, pk: UUID, **kwargs) -> Response:
         return self.update(request, pk=pk, partial=True, **kwargs)
 
-    def destroy(self, request: Request, pk: str | None = None, **kwargs) -> Response:
+    def destroy(self, request: Request, pk: UUID, **kwargs) -> Response:
         self._get_or_404(pk)
-        # A soft delete flips `enabled`, so it is a review-gating write like the PATCH above.
-        self._require_review_gate_manager(request)
+        # A soft delete turns reviews off, so it takes manager like a PATCH to enabled=False.
+        self._require_review_level(request, "manager")
         facade_api.disable_repo_config(self.canonical_team_id, str(pk))
         return Response(status=204)
 
-    @extend_schema(responses={200: StamphogInstallInfoSerializer})
-    @action(detail=False, methods=["GET"], url_path="install_info", required_scopes=["stamphog:read"])
+    @extend_schema(
+        description=(
+            "Check whether the repository's default branch has a root owners.yaml. Reviewer requests "
+            "(routing_mode) read the code owners from it. Makes one GitHub call, so ask only when needed."
+        ),
+        responses={200: CodeReviewApprovalOwnersFileSerializer},
+    )
+    @action(detail=True, methods=["GET"], url_path="owners_file", required_scopes=["code_review_approval:read"])
+    def owners_file(self, request: Request, pk: UUID, **kwargs) -> Response:
+        config = self._get_or_404(pk)
+        return Response(
+            CodeReviewApprovalOwnersFileSerializer({"owners_file": facade_api.check_owners_file(config)}).data
+        )
+
+    @extend_schema(
+        description=(
+            "List repositories from the project's connected GitHub installations that are not added to "
+            "auto-approval yet, so they can be added with add_repository."
+        ),
+        parameters=[CodeReviewApprovalAvailableRepositoriesQuerySerializer],
+        responses={200: CodeReviewApprovalAvailableRepositoriesSerializer},
+    )
+    @action(
+        detail=False, methods=["GET"], url_path="available_repositories", required_scopes=["code_review_approval:read"]
+    )
+    def available_repositories(self, request: Request, **kwargs) -> Response:
+        # Reads the snapshots a sync stored and makes no GitHub call, so the page can load it on every visit.
+        query = CodeReviewApprovalAvailableRepositoriesQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        available = facade_api.list_available_repositories(
+            self.canonical_team_id, search=query.validated_data["search"], limit=query.validated_data["limit"]
+        )
+        return Response(CodeReviewApprovalAvailableRepositoriesSerializer(available).data)
+
+    @extend_schema(
+        description=(
+            "Turn reviews on for a repository from the project's connected GitHub installations. Creates "
+            "the repo config, or turns an existing one back on. Needs the editor level on code review auto-approval."
+        ),
+        request=CodeReviewApprovalAddRepositorySerializer,
+        responses={200: CodeReviewApprovalRepositorySerializer, 201: CodeReviewApprovalRepositorySerializer},
+    )
+    @action(detail=False, methods=["POST"], url_path="add_repository", required_scopes=["code_review_approval:write"])
+    def add_repository(self, request: Request, **kwargs) -> Response:
+        # Turning reviews on takes editor. The installation and the connecting user come from the
+        # team's snapshot, never from the request, so an editor can only bind what a member proved.
+        serializer = CodeReviewApprovalAddRepositorySerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        self._require_review_level(request, "editor")
+        repository = serializer.validated_data["repository"]
+        try:
+            result = facade_api.add_repository(self.canonical_team_id, repository)
+        except contracts.RepositoryNotInstalledError:
+            raise ValidationError(
+                {
+                    "repository": "This repository is not in a connected GitHub installation. "
+                    "Connect GitHub or refresh the repository list, then try again."
+                }
+            )
+        except contracts.RepoAlreadyClaimedError:
+            raise ValidationError(
+                {"repository": "This repository is already configured under this GitHub installation by another team."}
+            )
+        self._queue_trigger_label_creation(result.config)
+        return Response(self.get_serializer(result.config).data, status=201 if result.created else 200)
+
+    @extend_schema(responses={200: CodeReviewApprovalInstallInfoSerializer})
+    @action(detail=False, methods=["GET"], url_path="install_info", required_scopes=["code_review_approval:read"])
     def install_info(self, request: Request, **kwargs) -> Response:
         # Deep link into GitHub's install page for the "Connect a repository" button. The state token
         # binds the eventual callback to THIS team and user: GitHub round-trips ?state=... back to the
@@ -274,7 +469,7 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
         # current team. Without it, an attacker could send a logged-in member a callback carrying the
         # attacker's own installation and bind it to the victim's team.
         slug = settings.STAMPHOG_GITHUB_APP_SLUG
-        client_id = settings.STAMPHOG_GITHUB_APP_CLIENT_ID
+        client_id = get_or_settings("STAMPHOG_GITHUB_APP_CLIENT_ID", CredentialsCaller.STAMPHOG)
         install_url = ""
         authorize_url = ""
         # One state token backs both URLs — either callback (install Setup URL or authorize Callback URL)
@@ -283,22 +478,25 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
         if slug:
             install_url = f"https://github.com/apps/{slug}/installations/new?state={quote(state)}"
         if client_id:
-            # Authorize-first: an already-installed user gets a silent instant redirect back with an OAuth
-            # code but no installation_id, so the connect button never dead-ends on GitHub's "update
-            # installation" screen. Discovery then finds the installations from the code, server-side.
+            # The connect button opens install_url, so the user can choose repositories on GitHub. GitHub's
+            # redirect after "Configure" on an existing installation carries no OAuth code, so the frontend
+            # sends the browser through authorize_url once: an installed App redirects back at once with a
+            # code, and the sync proves ownership from it.
             authorize_url = (
                 f"https://github.com/login/oauth/authorize?client_id={quote(client_id)}&state={quote(state)}"
             )
-        data = StamphogInstallInfoSerializer(
+        data = CodeReviewApprovalInstallInfoSerializer(
             {"app_slug": slug, "install_url": install_url, "authorize_url": authorize_url}
         ).data
         return Response(data)
 
     @extend_schema(
-        request=StamphogSyncInstallationRequestSerializer,
-        responses={200: StamphogSyncInstallationResponseSerializer},
+        request=CodeReviewApprovalSyncInstallationRequestSerializer,
+        responses={200: CodeReviewApprovalSyncInstallationResponseSerializer},
     )
-    @action(detail=False, methods=["POST"], url_path="sync_installation", required_scopes=["stamphog:write"])
+    @action(
+        detail=False, methods=["POST"], url_path="sync_installation", required_scopes=["code_review_approval:write"]
+    )
     def sync_installation(self, request: Request, **kwargs) -> Response:
         # Custom action names fall outside the default read/write action classification, so without
         # explicit required_scopes this write would be reachable with no scope check at all.
@@ -314,7 +512,7 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
         #     installed anywhere the user can see, signalled via app_not_installed.
         # Either way ownership is proven by the code, never the caller-supplied (forgeable) id. A repo
         # already owned by another team is skipped, not fatal, so one shared repo can't block the batch.
-        request_serializer = StamphogSyncInstallationRequestSerializer(data=request.data)
+        request_serializer = CodeReviewApprovalSyncInstallationRequestSerializer(data=request.data)
         request_serializer.is_valid(raise_exception=True)
         installation_id = request_serializer.validated_data["installation_id"]
         code = request_serializer.validated_data["code"]
@@ -390,8 +588,14 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
             if not discovered:
                 # The App isn't installed anywhere the user can see. Not an error: the frontend routes them
                 # to the GitHub install page (install_url) off app_not_installed.
-                data = StamphogSyncInstallationResponseSerializer(
-                    {"synced": [], "skipped": [], "app_not_installed": True, "installations": []},
+                data = CodeReviewApprovalSyncInstallationResponseSerializer(
+                    {
+                        "synced": [],
+                        "skipped": [],
+                        "available_count": self._available_count(),
+                        "app_not_installed": True,
+                        "installations": [],
+                    },
                     context=self.get_serializer_context(),
                 ).data
                 return Response(data)
@@ -401,8 +605,14 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
                 # here, and via the oldest-wins webhook resolution even blackhole another team's future
                 # connect. Bind nothing; the frontend re-runs the flow with an explicit installation_id
                 # (which the explicit path above verifies).
-                data = StamphogSyncInstallationResponseSerializer(
-                    {"synced": [], "skipped": [], "app_not_installed": False, "installations": discovered},
+                data = CodeReviewApprovalSyncInstallationResponseSerializer(
+                    {
+                        "synced": [],
+                        "skipped": [],
+                        "available_count": self._available_count(),
+                        "app_not_installed": False,
+                        "installations": discovered,
+                    },
                     context=self.get_serializer_context(),
                 ).data
                 return Response(data)
@@ -430,17 +640,39 @@ class StamphogRepoConfigViewSet(_StamphogTeamScopedViewSet, viewsets.GenericView
 
         # The nested repo config serializer reads user_access_level off the view, and DRF hands the
         # root's context down to it. Without the context every synced row reports a null level.
-        data = StamphogSyncInstallationResponseSerializer(
-            {"synced": synced, "skipped": skipped, "app_not_installed": False, "installations": []},
+        data = CodeReviewApprovalSyncInstallationResponseSerializer(
+            {
+                "synced": synced,
+                "skipped": skipped,
+                "available_count": self._available_count(),
+                "app_not_installed": False,
+                "installations": [],
+            },
             context=self.get_serializer_context(),
         ).data
         return Response(data)
 
 
-class ReviewRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
-    """Read-only history of stamphog review runs, filterable by repository, PR number, and status."""
+_REFUSAL_STATUS = {
+    ReviewRequestRefusal.NOT_FOUND: 404,
+    ReviewRequestRefusal.NOT_REVIEWABLE: 409,
+    ReviewRequestRefusal.GITHUB_UNAVAILABLE: 503,
+    ReviewRequestRefusal.BROADCAST_OFF: 409,
+}
 
-    scope_object = "stamphog"
+
+class ReviewRequestRefused(APIException):
+    """A refused review request, carrying the refusal as the error code so clients can branch on it."""
+
+    def __init__(self, error: contracts.ReviewRequestRefusedError) -> None:
+        super().__init__(detail=error.message, code=error.refusal.value)
+        self.status_code = _REFUSAL_STATUS[error.refusal]
+
+
+class ReviewRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
+    """History of auto-approval review runs, filterable by repository, PR number, and status, plus manual review requests."""
+
+    scope_object = "code_review_approval"
     serializer_class = ReviewRunSerializer
 
     def _runs(self) -> facade_api.LazyDTOList[contracts.ReviewRunDTO] | None:
@@ -461,11 +693,33 @@ class ReviewRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
             trigger=self.request.query_params.get("trigger"),
         )
 
-    def retrieve(self, request: Request, pk: str | None = None, **kwargs) -> Response:
+    def retrieve(self, request: Request, pk: UUID, **kwargs) -> Response:
         run = facade_api.get_review_run(self.canonical_team_id, str(pk))
         if run is None:
             raise NotFound()
-        return Response(self.get_serializer(run).data)
+        context = {**self.get_serializer_context(), "reasoning": facade_api.get_review_reasoning(run)}
+        return Response(ReviewRunSerializer(run, context=context).data)
+
+    @extend_schema(
+        request=ReviewRequestSerializer,
+        responses={200: ReviewRequestResponseSerializer, 201: ReviewRequestResponseSerializer},
+    )
+    def create(self, request: Request, **kwargs) -> Response:
+        serializer = ReviewRequestSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            result = review_requests.request_review(
+                self.canonical_team_id,
+                user_id=request.user.pk,
+                repository=serializer.validated_data["repository"],
+                pr_number=serializer.validated_data["pr_number"],
+                allow_broadcast=serializer.validated_data["allow_broadcast"],
+                note=serializer.validated_data["note"],
+                requested_via=BroadcastRequestSource.API,
+            )
+        except contracts.ReviewRequestRefusedError as error:
+            raise ReviewRequestRefused(error)
+        return Response(ReviewRequestResponseSerializer(result).data, status=201 if result.created else 200)
 
     @extend_schema(
         parameters=[
@@ -496,7 +750,16 @@ class ReviewRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
                 OpenApiParameter.QUERY,
                 required=False,
                 enum=[t.value for t in ReviewTrigger],
-                description="Filter by what caused the run: self_driving, label, or all.",
+                description=(
+                    "Filter by what caused the run. Leave it unset to include runs from every trigger. "
+                    "'all' is not a wildcard: it matches only runs in repos that review every pull request "
+                    "event. The other values: 'label' (the repo's trigger label opted the PR in), 'manual' "
+                    "(someone requested the review through the API or MCP), 'reviewhog_clean' (a clean PostHog "
+                    "Review run started a silent review, which posts only an approval), 'follow_up' (a push to "
+                    "a PR whose earlier review someone asked for, silent after a refusal), 'self_driving' "
+                    "(auto-approval reviewed a bot-authored PR from the inbox), and 'bot_admission' (the repo "
+                    "policy names the bot that authored the PR)."
+                ),
             ),
         ],
         responses={200: ReviewRunSerializer(many=True)},
@@ -508,9 +771,9 @@ class ReviewRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
 
 
 class PullRequestViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
-    """Read-only pull requests stamphog knows about, filterable by PR number and merge state."""
+    """Read-only pull requests auto-approval knows about, filterable by PR number and merge state."""
 
-    scope_object = "stamphog"
+    scope_object = "code_review_approval"
     serializer_class = PullRequestSerializer
 
     def _pull_requests(self) -> facade_api.LazyDTOList[contracts.PullRequestDTO] | None:
@@ -530,7 +793,7 @@ class PullRequestViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
             merged=None if merged is None else merged.lower() in ("true", "1"),
         )
 
-    def retrieve(self, request: Request, pk: str | None = None, **kwargs) -> Response:
+    def retrieve(self, request: Request, pk: UUID, **kwargs) -> Response:
         pull_request = facade_api.get_pull_request(self.canonical_team_id, str(pk))
         if pull_request is None:
             raise NotFound()
@@ -564,10 +827,10 @@ class PullRequestViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
 class DigestRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
     """Read-only history of posted (or attempted) digests, filterable by Slack channel."""
 
-    scope_object = "stamphog"
+    scope_object = "code_review_approval"
     serializer_class = DigestRunSerializer
 
-    def retrieve(self, request: Request, pk: str | None = None, **kwargs) -> Response:
+    def retrieve(self, request: Request, pk: UUID, **kwargs) -> Response:
         digest_run = facade_api.get_digest_run(self.canonical_team_id, str(pk))
         if digest_run is None:
             raise NotFound()
@@ -589,3 +852,59 @@ class DigestRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
         slack_channel_id = request.query_params.get("slack_channel_id") or None
         runs = facade_api.list_digest_runs(self.canonical_team_id, slack_channel_id=slack_channel_id)
         return self.get_paginated_response(self.get_serializer(self.paginate_queryset(runs), many=True).data)
+
+
+class RoutingRunViewSet(_StamphogTeamScopedViewSet, viewsets.GenericViewSet):
+    """Reviewer routing runs: which owners each run requested, cut or left out, and why."""
+
+    scope_object = "code_review_approval"
+    serializer_class = RoutingRunSerializer
+
+    @extend_schema(
+        description=(
+            "List reviewer routing runs, newest run first by default or newest merge first with ordering=-merged_at. Each run holds its decision for every owner of the "
+            "changed code: requested, cut, or not asked, with the reason, and the pull request it routed. Filter "
+            "by owner to answer why a team or person was or was not asked to review. With latest_per_pr, list "
+            "what landed in an owner's area. Get one run for the files each owner owns."
+        ),
+        parameters=[CodeReviewApprovalRoutingRunsQuerySerializer],
+        responses={200: RoutingRunSerializer(many=True)},
+    )
+    def list(self, request: Request, **kwargs) -> Response:
+        query = CodeReviewApprovalRoutingRunsQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        runs = facade_api.list_routing_runs(self.canonical_team_id, **query.validated_data)
+        page = self.paginate_queryset(runs)
+        return self.get_paginated_response(self.get_serializer(page, many=True).data)
+
+    @extend_schema(
+        description=(
+            "List the owners that routing runs decided about, with how many distinct pull requests each one "
+            "touched, most first. Defaults to the last 90 days of runs."
+        ),
+        parameters=[CodeReviewApprovalRoutingOwnersQuerySerializer],
+        responses={200: RoutingOwnerCountSerializer(many=True)},
+    )
+    @action(
+        detail=False,
+        methods=["GET"],
+        url_path="owners",
+        pagination_class=None,
+        required_scopes=["code_review_approval:read"],
+    )
+    def owners(self, request: Request, **kwargs) -> Response:
+        query = CodeReviewApprovalRoutingOwnersQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        created_after = query.validated_data.get("created_after") or timezone.now() - ROUTING_OWNERS_WINDOW
+        owners = facade_api.list_routing_owners(self.canonical_team_id, created_after=created_after)
+        return Response(RoutingOwnerCountSerializer(owners, many=True).data)
+
+    @extend_schema(
+        description="One reviewer routing run, with every changed file each owner owns.",
+        responses={200: RoutingRunDetailSerializer},
+    )
+    def retrieve(self, request: Request, pk: UUID, **kwargs) -> Response:
+        run = facade_api.get_routing_run(self.canonical_team_id, str(pk))
+        if run is None:
+            raise NotFound()
+        return Response(RoutingRunDetailSerializer(run, context=self.get_serializer_context()).data)

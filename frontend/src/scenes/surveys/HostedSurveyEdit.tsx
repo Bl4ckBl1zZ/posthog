@@ -1,4 +1,4 @@
-import '../../../public/surveys/hosted-survey.css'
+import '../../../../products/surveys/backend/templates/surveys/hosted-survey.css'
 
 import { DndContext, DragEndEvent } from '@dnd-kit/core'
 import { SortableContext, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable'
@@ -12,7 +12,6 @@ import {
     LemonButton,
     LemonCheckbox,
     LemonCollapse,
-    LemonDialog,
     LemonDropdown,
     LemonInput,
     LemonSwitch,
@@ -28,7 +27,12 @@ import { Customization } from 'scenes/surveys/survey-appearance/SurveyCustomizat
 import { SurveyTranslationFields } from 'scenes/surveys/SurveyTranslationFields'
 import { SurveyTranslations } from 'scenes/surveys/SurveyTranslations'
 import { getSurveyWithTranslatedContent } from 'scenes/surveys/surveyTranslationUtils'
-import { sanitizeSurveyAppearance, validateSurveyAppearance } from 'scenes/surveys/utils'
+import {
+    getFirstPreviewPageIndex,
+    sanitizeSurveyAppearance,
+    validateSurveyAppearance,
+    withIntroScreenEnabled,
+} from 'scenes/surveys/utils'
 import { urls } from 'scenes/urls'
 
 import { SceneContent } from '~/layout/scenes/components/SceneContent'
@@ -36,19 +40,15 @@ import { Survey, SurveyQuestion, SurveyQuestionType, SurveyType } from '~/types'
 
 import { SurveyBranchingFlowModal } from './branching-flow/SurveyBranchingFlowModal'
 import { SurveyPublicContentNotice } from './components/SurveyPublicContentNotice'
-import { defaultSurveyFieldValues, NewSurvey, SurveyQuestionLabel } from './constants'
-import { CopySurveyLink } from './CopySurveyLink'
+import { defaultSurveyFieldValues, INTRO_SCREEN_PAGE_INDEX, NewSurvey, SurveyQuestionLabel } from './constants'
+import { CopySurveyLink, getSurveyUrl } from './CopySurveyLink'
 import { HostedSurveyCanvas } from './hosted-canvas/HostedSurveyCanvas'
+import { getHostedSurveyPageKind } from './hosted-canvas/hostedSurveyPageKind'
 import { HostedSurveySettingsPanel } from './hosted-canvas/HostedSurveySettingsPanel'
+import { openConvertToInAppDialog } from './surveyDialogs'
 import { surveyLogic } from './surveyLogic'
 import { SurveyResponsesCollection } from './SurveyResponsesCollection'
 import { AddQuestionButton } from './wizard/AddQuestionButton'
-
-function getHostedSurveyUrl(surveyId: string): string {
-    const url = new URL(window.location.origin)
-    url.pathname = `/external_surveys/${surveyId}`
-    return url.toString()
-}
 
 function HostedSurveyQuestionRail({
     id,
@@ -57,6 +57,7 @@ function HostedSurveyQuestionRail({
     selectedPageIndex,
     onSelectPage,
     onAddQuestion,
+    onAddIntro,
     onAddConfirmation,
     onMoveQuestion,
     onDeleteQuestion,
@@ -68,6 +69,7 @@ function HostedSurveyQuestionRail({
     selectedPageIndex: number
     onSelectPage: (pageIndex: number) => void
     onAddQuestion: (type: SurveyQuestionType) => void
+    onAddIntro: () => void
     onAddConfirmation: () => void
     onMoveQuestion: (from: number, to: number) => void
     onDeleteQuestion: (index: number) => void
@@ -90,14 +92,26 @@ function HostedSurveyQuestionRail({
     }
 
     return (
-        <nav className="flex min-w-0 flex-col gap-3 rounded border bg-surface-primary p-3">
+        <nav className="flex min-h-0 min-w-0 flex-col gap-3 rounded border bg-surface-primary p-3">
             <div className="flex items-center justify-between gap-2 border-b pb-2">
                 <div>
                     <h3 className="mb-0 text-sm font-semibold uppercase tracking-wide text-secondary">Flow</h3>
                     <p className="mb-0 text-xs text-muted">{survey.questions.length} question steps</p>
                 </div>
             </div>
-            <div className="flex flex-col gap-2">
+            <div className="-mx-1 flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-1">
+                {survey.appearance?.displayIntroScreen ? (
+                    <HostedSurveyRailScreen
+                        title="Intro"
+                        subtitle="Start screen"
+                        isSelected={selectedPageIndex === INTRO_SCREEN_PAGE_INDEX}
+                        onSelect={() => onSelectPage(INTRO_SCREEN_PAGE_INDEX)}
+                    />
+                ) : (
+                    <LemonButton type="secondary" size="small" onClick={onAddIntro} className="mb-1" fullWidth>
+                        Add intro screen
+                    </LemonButton>
+                )}
                 <DndContext onDragEnd={handleDragEnd}>
                     <SortableContext
                         disabled={survey.questions.length <= 1}
@@ -122,18 +136,12 @@ function HostedSurveyQuestionRail({
                     </SortableContext>
                 </DndContext>
                 {survey.appearance?.displayThankYouMessage ? (
-                    <button
-                        type="button"
-                        className={`min-h-11 rounded border px-3 py-2 text-left text-sm transition-colors ${
-                            selectedPageIndex === survey.questions.length
-                                ? 'border-primary bg-primary-highlight text-primary'
-                                : 'bg-bg-light hover:bg-fill-highlight-50'
-                        }`}
-                        onClick={() => onSelectPage(survey.questions.length)}
-                    >
-                        <span className="block font-medium">Confirmation</span>
-                        <span className="block text-xs text-secondary">End screen</span>
-                    </button>
+                    <HostedSurveyRailScreen
+                        title="Confirmation"
+                        subtitle="End screen"
+                        isSelected={selectedPageIndex === survey.questions.length}
+                        onSelect={() => onSelectPage(survey.questions.length)}
+                    />
                 ) : (
                     <LemonButton type="secondary" size="small" onClick={onAddConfirmation} className="mt-1" fullWidth>
                         Add confirmation
@@ -148,6 +156,33 @@ function HostedSurveyQuestionRail({
                 onIframeEmbeddingChange={onIframeEmbeddingChange}
             />
         </nav>
+    )
+}
+
+function HostedSurveyRailScreen({
+    title,
+    subtitle,
+    isSelected,
+    onSelect,
+}: {
+    title: string
+    subtitle: string
+    isSelected: boolean
+    onSelect: () => void
+}): JSX.Element {
+    return (
+        <button
+            type="button"
+            className={`min-h-11 rounded border px-3 py-2 text-left text-sm transition-colors ${
+                isSelected
+                    ? 'border-primary bg-primary-highlight text-primary'
+                    : 'bg-bg-light hover:bg-fill-highlight-50'
+            }`}
+            onClick={onSelect}
+        >
+            <span className="block font-medium">{title}</span>
+            <span className="block text-xs text-secondary">{subtitle}</span>
+        </button>
     )
 }
 
@@ -422,10 +457,17 @@ export function HostedSurveyEdit({ id }: { id: string }): JSX.Element {
         [survey, activeLanguage]
     )
     const maxPageIndex = Math.max(survey.questions.length + (survey.appearance?.displayThankYouMessage ? 1 : 0) - 1, 0)
-    const activePageIndex = Math.min(selectedPageIndex ?? 0, maxPageIndex)
-    const isConfirmationSelected =
-        !!survey.appearance?.displayThankYouMessage && activePageIndex === survey.questions.length
-    const hostedSurveyUrl = id === 'new' ? null : getHostedSurveyUrl(id)
+    const activePageIndex = Math.min(Math.max(selectedPageIndex ?? 0, getFirstPreviewPageIndex(survey)), maxPageIndex)
+    const pageKind = getHostedSurveyPageKind(survey, activePageIndex)
+    const hostedSurveyUrl = id === 'new' ? null : getSurveyUrl(id)
+
+    const removeIntroScreen = (): void => {
+        setSurveyValue('appearance', {
+            ...survey.appearance,
+            displayIntroScreen: false,
+        })
+        setSelectedPageIndex(0)
+    }
 
     const removeConfirmationScreen = (): void => {
         setSurveyValue('appearance', {
@@ -481,25 +523,10 @@ export function HostedSurveyEdit({ id }: { id: string }): JSX.Element {
     }
 
     const convertToInAppSurvey = (): void => {
-        LemonDialog.open({
-            title: 'Convert to in-app survey?',
-            description: (
-                <p className="py-2">
-                    This keeps the questions and style, then switches the editor back to the in-app survey setup where
-                    display conditions and placement are available.
-                </p>
-            ),
-            primaryButton: {
-                children: 'Convert',
-                onClick: () => {
-                    setSurveyValue('type', SurveyType.Popover)
-                    setSurveyValue('enable_iframe_embedding', false)
-                    setSelectedPageIndex(0)
-                },
-            },
-            secondaryButton: {
-                children: 'Cancel',
-            },
+        openConvertToInAppDialog(survey, () => {
+            setSurveyValue('type', SurveyType.Popover)
+            setSurveyValue('enable_iframe_embedding', false)
+            setSelectedPageIndex(0)
         })
     }
 
@@ -517,7 +544,7 @@ export function HostedSurveyEdit({ id }: { id: string }): JSX.Element {
                     onConvertToInApp={convertToInAppSurvey}
                 />
                 <SurveyPublicContentNotice />
-                <div className="grid min-h-[640px] grid-cols-1 gap-4 xl:grid-cols-[300px_minmax(0,1fr)]">
+                <div className="HostedSurveyEditorGrid grid min-h-[640px] grid-cols-1 gap-4 xl:grid-cols-[300px_minmax(0,1fr)]">
                     <HostedSurveyQuestionRail
                         id={id}
                         survey={survey}
@@ -525,6 +552,10 @@ export function HostedSurveyEdit({ id }: { id: string }): JSX.Element {
                         selectedPageIndex={activePageIndex}
                         onSelectPage={setSelectedPageIndex}
                         onAddQuestion={addQuestion}
+                        onAddIntro={() => {
+                            setSurveyValue('appearance', withIntroScreenEnabled(survey.appearance))
+                            setSelectedPageIndex(INTRO_SCREEN_PAGE_INDEX)
+                        }}
                         onAddConfirmation={() => {
                             setSurveyValue('appearance', {
                                 ...survey.appearance,
@@ -540,14 +571,15 @@ export function HostedSurveyEdit({ id }: { id: string }): JSX.Element {
                         <HostedSurveyCanvas
                             survey={previewSurvey}
                             activePageIndex={activePageIndex}
-                            isConfirmation={isConfirmationSelected}
+                            pageKind={pageKind}
                             viewport={viewport}
                         />
                         <HostedSurveySettingsPanel
                             activePageIndex={activePageIndex}
-                            isConfirmation={isConfirmationSelected}
+                            pageKind={pageKind}
                             viewport={viewport}
                             onViewportChange={setViewport}
+                            onRemoveIntro={removeIntroScreen}
                             onRemoveConfirmation={removeConfirmationScreen}
                         />
                     </div>
@@ -590,9 +622,6 @@ export function HostedSurveyEdit({ id }: { id: string }): JSX.Element {
                                             survey={survey}
                                             hasBranchingLogic={hasBranchingLogic}
                                             deleteBranchingLogic={deleteBranchingLogic}
-                                            onTranslationsChange={(translations) =>
-                                                setSurveyValue('translations', translations)
-                                            }
                                             hasRatingButtons={survey.questions.some(
                                                 (question) => question.type === SurveyQuestionType.Rating
                                             )}

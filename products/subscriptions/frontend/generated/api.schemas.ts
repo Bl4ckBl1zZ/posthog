@@ -66,6 +66,32 @@ export interface AIPromptConfigApi {
     window?: AIWindowConfigApi
 }
 
+export interface SubscriptionDashboardContextApi {
+    /** Dashboard ID used to open the context dashboard. */
+    dashboard_id: number
+    /** Current display name of the context dashboard. */
+    dashboard_name: string
+}
+
+export interface SubscriptionInsightContextApi {
+    /** Database ID of the context insight. */
+    insight_id: number
+    /** Stable insight identifier used to open the context insight. */
+    insight_short_id: string
+    /** Current display name of the context insight. */
+    insight_name: string
+}
+
+export type SubscriptionContextApi = SubscriptionDashboardContextApi | SubscriptionInsightContextApi
+
+export type AIQueryPlanStatusEnumApi = (typeof AIQueryPlanStatusEnumApi)[keyof typeof AIQueryPlanStatusEnumApi]
+
+export const AIQueryPlanStatusEnumApi = {
+    Frozen: 'frozen',
+    NotFrozen: 'not_frozen',
+    PlannerUpdated: 'planner_updated',
+} as const
+
 /**
  * * `email` - Email
  * * `slack` - Slack
@@ -117,6 +143,17 @@ export const SubscriptionApiByweekdayItem = {
 } as const
 
 /**
+ * * `human` - Human
+ * * `service_account` - Service account
+ */
+export type UserTypeEnumApi = (typeof UserTypeEnumApi)[keyof typeof UserTypeEnumApi]
+
+export const UserTypeEnumApi = {
+    Human: 'human',
+    ServiceAccount: 'service_account',
+} as const
+
+/**
  * * `engineering` - Engineering
  * * `data` - Data
  * * `product` - Product Management
@@ -160,6 +197,11 @@ export interface UserBasicApi {
      * @nullable
      */
     distinct_id?: string | null
+    /** Whether this user is a human or a service account.
+     *
+     * * `human` - Human
+     * * `service_account` - Service account */
+    readonly type: UserTypeEnumApi
     /** @maxLength 150 */
     first_name?: string
     /** @maxLength 150 */
@@ -173,12 +215,39 @@ export interface UserBasicApi {
     role_at_organization?: RoleAtOrganizationEnumApi | BlankEnumApi | null
 }
 
+export interface ImageSizeApi {
+    /**
+     * Output width in pixels, from 320 to 4000. Omit or use null for automatic width.
+     * @minimum 320
+     * @maximum 4000
+     * @nullable
+     */
+    width?: number | null
+    /**
+     * Output height in pixels, from 200 to 5000. Omit or use null for automatic height. Content fits inside the requested size without stretching or cropping.
+     * @minimum 200
+     * @maximum 5000
+     * @nullable
+     */
+    height?: number | null
+}
+
 /**
  * Typed view over the Subscription.delivery_config JSON blob.
  */
 export interface DeliveryConfigApi {
-    /** Slack only: when true, upload all insight images together in the main Slack message instead of posting the first image in the main message and the rest as threaded replies. Defaults to false. */
+    /** PNG size for each image in an insight or dashboard subscription. Omit for automatic sizing. */
+    image_size?: ImageSizeApi
+    /** Slack subscriptions only. Insight and dashboard subscriptions: when true, upload all insight images together in the main Slack message instead of posting the first image in the main message and the rest as threaded replies. Prompt subscriptions: when true, post the chart images in the main message with the summary; when false, post them in the first thread reply. Defaults to false. The request is rejected when target_type is not 'slack', or when an insight or dashboard subscription's Slack integration does not hold the files:write permission. Omit it unless the user asks for all images or charts in the main message. */
     post_all_insights_in_main_message?: boolean
+    /** Prompt subscriptions only: include generated chart images. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that. */
+    include_images?: boolean
+    /** Prompt subscriptions only: include report feedback links. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that. */
+    include_feedback?: boolean
+    /** Prompt subscriptions only: include a link to manage the subscription. Defaults to true when omitted. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that. */
+    include_manage_link?: boolean
+    /** Prompt subscriptions only: include PostHog product guidance. Defaults to true when omitted. Only a Slack report renders the guidance. Email and Microsoft Teams reports leave it out and accept the option without an error, unlike post_all_insights_in_main_message. The request is rejected when the subscription sets insight or dashboard instead of prompt. It does not control the AI summary on an insight or dashboard subscription: use summary_enabled and summary_prompt_guide for that. */
+    include_posthog_hint?: boolean
 }
 
 /**
@@ -206,7 +275,7 @@ export interface SubscriptionApi {
     readonly insight_short_id: string | null
     /** @nullable */
     readonly resource_name: string | null
-    /** List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 10. */
+    /** List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 20. */
     dashboard_export_insights?: number[]
     /**
      * Free-text prompt that drives the AI-generated report. Required when resource_type is 'ai_prompt'. Max 4000 characters.
@@ -215,6 +284,10 @@ export interface SubscriptionApi {
     prompt?: string | null
     /** Configuration for AI report subscriptions (analysis window, future knobs). Only valid when resource_type is 'ai_prompt'. Replaced wholesale on writes. */
     ai_prompt_config?: AIPromptConfigApi
+    /** Dashboards and insights that ground this AI report. Deleted resources are omitted. */
+    readonly contexts: readonly SubscriptionContextApi[]
+    /** Query plan reuse state for AI prompt subscriptions: frozen, not_frozen, or planner_updated. Null for other subscription types. */
+    readonly ai_query_plan_status: AIQueryPlanStatusEnumApi | null
     /** Delivery channel: email, slack, or teams.
      *
      * * `email` - Email
@@ -297,7 +370,7 @@ export interface SubscriptionApi {
      * @maxLength 500
      */
     summary_prompt_guide?: string
-    /** Per-delivery rendering options. Each option documents which delivery targets it applies to. */
+    /** Per-delivery rendering options. Every option applies to one subscription kind or delivery target only, and each option's own description says where it applies and whether a mismatch is rejected or ignored. Omit this field unless the user asks for one of the options. */
     delivery_config?: DeliveryConfigApi
 }
 
@@ -310,6 +383,16 @@ export interface PaginatedSubscriptionListApi {
     results: SubscriptionApi[]
 }
 
+export type SubscriptionWriteApiContextsItem =
+    | {
+          /** @minimum 1 */
+          dashboard_id: number
+      }
+    | {
+          /** @minimum 1 */
+          insight_id: number
+      }
+
 /**
  * * `monday` - Monday
  * * `tuesday` - Tuesday
@@ -319,10 +402,10 @@ export interface PaginatedSubscriptionListApi {
  * * `saturday` - Saturday
  * * `sunday` - Sunday
  */
-export type PatchedSubscriptionApiByweekdayItem =
-    (typeof PatchedSubscriptionApiByweekdayItem)[keyof typeof PatchedSubscriptionApiByweekdayItem]
+export type SubscriptionWriteApiByweekdayItem =
+    (typeof SubscriptionWriteApiByweekdayItem)[keyof typeof SubscriptionWriteApiByweekdayItem]
 
-export const PatchedSubscriptionApiByweekdayItem = {
+export const SubscriptionWriteApiByweekdayItem = {
     Monday: 'monday',
     Tuesday: 'tuesday',
     Wednesday: 'wednesday',
@@ -335,7 +418,166 @@ export const PatchedSubscriptionApiByweekdayItem = {
 /**
  * Standard Subscription serializer.
  */
-export interface PatchedSubscriptionApi {
+export interface SubscriptionWriteApi {
+    readonly id: number
+    /** What the subscription delivers: 'insight' (snapshot of one insight), 'dashboard' (snapshot of one dashboard), or 'ai_prompt' (LLM-generated report). Read-only — derived from the populated target (insight → insight, dashboard → dashboard, prompt → ai_prompt).
+     *
+     * * `insight` - Insight
+     * * `dashboard` - Dashboard
+     * * `ai_prompt` - AI prompt */
+    readonly resource_type: SubscriptionResourceTypeEnumApi
+    /**
+     * Dashboard ID to subscribe to (mutually exclusive with insight on create).
+     * @nullable
+     */
+    dashboard?: number | null
+    /**
+     * Insight ID to subscribe to (mutually exclusive with dashboard on create).
+     * @nullable
+     */
+    insight?: number | null
+    /** @nullable */
+    readonly insight_short_id: string | null
+    /** @nullable */
+    readonly resource_name: string | null
+    /** List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 20. */
+    dashboard_export_insights?: number[]
+    /**
+     * Free-text prompt that drives the AI-generated report. Required when resource_type is 'ai_prompt'. Max 4000 characters.
+     * @nullable
+     */
+    prompt?: string | null
+    /** Configuration for AI report subscriptions (analysis window, future knobs). Only valid when resource_type is 'ai_prompt'. Replaced wholesale on writes. */
+    ai_prompt_config?: AIPromptConfigApi
+    /**
+     * Complete dashboard and insight context for an AI report. Omit on PATCH to preserve, pass an empty list to clear, or pass up to 3 items to replace all contexts.
+     * @maxItems 3
+     */
+    contexts?: SubscriptionWriteApiContextsItem[]
+    /** Query plan reuse state for AI prompt subscriptions: frozen, not_frozen, or planner_updated. Null for other subscription types. */
+    readonly ai_query_plan_status: AIQueryPlanStatusEnumApi | null
+    /** Delivery channel: email, slack, or teams.
+     *
+     * * `email` - Email
+     * * `slack` - Slack
+     * * `teams` - Microsoft Teams */
+    target_type: SubscriptionTargetEnumApi
+    /** Recipient(s): comma-separated email addresses for email, Slack channel name/ID for slack, or a Microsoft Teams webhook URL for teams. A Teams webhook URL is only ever returned as its host, because the URL authorizes a post to the channel by itself. On update, omit the field to keep the stored URL, or send a full URL to replace it. */
+    target_value: string
+    /** How often to deliver: daily, weekly, monthly, or yearly.
+     *
+     * * `daily` - Daily
+     * * `weekly` - Weekly
+     * * `monthly` - Monthly
+     * * `yearly` - Yearly */
+    frequency: RecurrenceIntervalEnumApi
+    /**
+     * Interval multiplier (e.g. 2 with weekly frequency means every 2 weeks). Required on create; must be 1 or greater.
+     * @minimum 1
+     * @maximum 2147483647
+     */
+    interval: number
+    /**
+     * Days of week for daily or weekly subscriptions: monday, tuesday, wednesday, thursday, friday, saturday, sunday.
+     * @nullable
+     */
+    byweekday?: SubscriptionWriteApiByweekdayItem[] | null
+    /**
+     * Position within byweekday set for monthly frequency (e.g. 1 for first, -1 for last).
+     * @minimum -2147483648
+     * @maximum 2147483647
+     * @nullable
+     */
+    bysetpos?: number | null
+    /**
+     * Total number of deliveries before the subscription stops. Null for unlimited.
+     * @minimum -2147483648
+     * @maximum 2147483647
+     * @nullable
+     */
+    count?: number | null
+    /** When to start delivering (ISO 8601 datetime). The date anchors the recurrence and may be in the past. Deliveries run on half-hour cycles at :00 and :30. Other minute values are accepted for backward compatibility, but delivery happens during the next cycle instead of at that exact minute. */
+    start_date: string
+    /**
+     * When to stop delivering (ISO 8601 datetime). Null for indefinite.
+     * @nullable
+     */
+    until_date?: string | null
+    readonly created_at: string
+    readonly created_by: UserBasicApi
+    /** Set to true to soft-delete. Subscriptions cannot be hard-deleted. */
+    deleted?: boolean
+    /** Whether the subscription is active. Set to false to pause delivery without deleting. Auto-set to false when the delivery integration becomes invalid. */
+    enabled?: boolean
+    /**
+     * Human-readable name for this subscription.
+     * @maxLength 100
+     * @nullable
+     */
+    title?: string | null
+    /** Human-readable schedule summary, e.g. 'sent daily'. */
+    readonly summary: string
+    /** @nullable */
+    readonly next_delivery_date: string | null
+    /**
+     * ID of a connected Slack integration. Required when target_type is slack.
+     * @nullable
+     */
+    integration_id?: number | null
+    /**
+     * Optional message included in the invitation email when adding new recipients.
+     * @nullable
+     */
+    invite_message?: string | null
+    /** Whether to immediately deliver the subscription once on save so the editor can confirm it looks right. Defaults to true on create. When omitted on update, a delivery is sent only if the edit changed what gets delivered (recipient, channel, source) or re-enabled the subscription. The recurring schedule is unaffected. */
+    send_test_now?: boolean
+    /** Whether to attach an AI-generated summary to each delivery (insight and dashboard subscriptions only). Requires the organization to have approved AI data processing, and is subject to the org's active-summary cap and AI credit budget; otherwise the write is rejected. Not applicable to prompt subscriptions, which are themselves AI-generated. */
+    summary_enabled?: boolean
+    /**
+     * Optional free-text guidance (max 500 chars) steering the AI summary, e.g. which metrics to emphasize. Only settable when AI summary context is enabled for the organization; clearing it (empty string) is always allowed.
+     * @maxLength 500
+     */
+    summary_prompt_guide?: string
+    /** Per-delivery rendering options. Every option applies to one subscription kind or delivery target only, and each option's own description says where it applies and whether a mismatch is rejected or ignored. Omit this field unless the user asks for one of the options. */
+    delivery_config?: DeliveryConfigApi
+}
+
+export type PatchedSubscriptionWriteApiContextsItem =
+    | {
+          /** @minimum 1 */
+          dashboard_id: number
+      }
+    | {
+          /** @minimum 1 */
+          insight_id: number
+      }
+
+/**
+ * * `monday` - Monday
+ * * `tuesday` - Tuesday
+ * * `wednesday` - Wednesday
+ * * `thursday` - Thursday
+ * * `friday` - Friday
+ * * `saturday` - Saturday
+ * * `sunday` - Sunday
+ */
+export type PatchedSubscriptionWriteApiByweekdayItem =
+    (typeof PatchedSubscriptionWriteApiByweekdayItem)[keyof typeof PatchedSubscriptionWriteApiByweekdayItem]
+
+export const PatchedSubscriptionWriteApiByweekdayItem = {
+    Monday: 'monday',
+    Tuesday: 'tuesday',
+    Wednesday: 'wednesday',
+    Thursday: 'thursday',
+    Friday: 'friday',
+    Saturday: 'saturday',
+    Sunday: 'sunday',
+} as const
+
+/**
+ * Standard Subscription serializer.
+ */
+export interface PatchedSubscriptionWriteApi {
     readonly id?: number
     /** What the subscription delivers: 'insight' (snapshot of one insight), 'dashboard' (snapshot of one dashboard), or 'ai_prompt' (LLM-generated report). Read-only — derived from the populated target (insight → insight, dashboard → dashboard, prompt → ai_prompt).
      *
@@ -357,7 +599,7 @@ export interface PatchedSubscriptionApi {
     readonly insight_short_id?: string | null
     /** @nullable */
     readonly resource_name?: string | null
-    /** List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 10. */
+    /** List of insight IDs from the dashboard to include. Required for dashboard subscriptions, max 20. */
     dashboard_export_insights?: number[]
     /**
      * Free-text prompt that drives the AI-generated report. Required when resource_type is 'ai_prompt'. Max 4000 characters.
@@ -366,6 +608,13 @@ export interface PatchedSubscriptionApi {
     prompt?: string | null
     /** Configuration for AI report subscriptions (analysis window, future knobs). Only valid when resource_type is 'ai_prompt'. Replaced wholesale on writes. */
     ai_prompt_config?: AIPromptConfigApi
+    /**
+     * Complete dashboard and insight context for an AI report. Omit on PATCH to preserve, pass an empty list to clear, or pass up to 3 items to replace all contexts.
+     * @maxItems 3
+     */
+    contexts?: PatchedSubscriptionWriteApiContextsItem[]
+    /** Query plan reuse state for AI prompt subscriptions: frozen, not_frozen, or planner_updated. Null for other subscription types. */
+    readonly ai_query_plan_status?: AIQueryPlanStatusEnumApi | null
     /** Delivery channel: email, slack, or teams.
      *
      * * `email` - Email
@@ -391,7 +640,7 @@ export interface PatchedSubscriptionApi {
      * Days of week for daily or weekly subscriptions: monday, tuesday, wednesday, thursday, friday, saturday, sunday.
      * @nullable
      */
-    byweekday?: PatchedSubscriptionApiByweekdayItem[] | null
+    byweekday?: PatchedSubscriptionWriteApiByweekdayItem[] | null
     /**
      * Position within byweekday set for monthly frequency (e.g. 1 for first, -1 for last).
      * @minimum -2147483648
@@ -448,8 +697,13 @@ export interface PatchedSubscriptionApi {
      * @maxLength 500
      */
     summary_prompt_guide?: string
-    /** Per-delivery rendering options. Each option documents which delivery targets it applies to. */
+    /** Per-delivery rendering options. Every option applies to one subscription kind or delivery target only, and each option's own description says where it applies and whether a mismatch is rejected or ignored. Omit this field unless the user asks for one of the options. */
     delivery_config?: DeliveryConfigApi
+}
+
+export interface SubscriptionTransferOwnershipApi {
+    /** New owner's user UUID. Must be an active organization member. Defaults to yourself. */
+    user_uuid?: string
 }
 
 /**
@@ -574,14 +828,52 @@ export interface SubscriptionDeliveryApi {
      * @nullable
      */
     readonly ai_report_prompt: string | null
+    /** Query plan state recorded for this delivery: frozen, not_frozen, or planner_updated. Null for older deliveries and non-AI deliveries. */
+    readonly ai_query_plan_status: AIQueryPlanStatusEnumApi | null
 }
 
 export interface PaginatedSubscriptionDeliveryListApi {
+    count: number
     /** @nullable */
     next?: string | null
     /** @nullable */
     previous?: string | null
     results: SubscriptionDeliveryApi[]
+}
+
+export interface SubscriptionSummaryApi {
+    /** ID of the delivery that included this summary. */
+    readonly id: string
+    /** ID of the subscription that generated this summary. */
+    readonly subscription: number
+    /**
+     * Title of the subscription that generated this summary. Null when the subscription has no title.
+     * @nullable
+     */
+    readonly subscription_title: string | null
+    /** Channel the summary was sent to: email, slack, or teams. */
+    readonly target_type: string
+    /**
+     * AI-generated summary text included in the delivery.
+     * @nullable
+     */
+    readonly change_summary: string | null
+    /**
+     * Start of the period this summary covers: the time of the previous completed delivery of the same subscription. Null for the first delivery, which has no earlier data to compare with.
+     * @nullable
+     */
+    readonly period_start: string | null
+    /** When the delivery started. This is also the end of the covered period. */
+    readonly created_at: string
+}
+
+export interface PaginatedSubscriptionSummaryListApi {
+    count: number
+    /** @nullable */
+    next?: string | null
+    /** @nullable */
+    previous?: string | null
+    results: SubscriptionSummaryApi[]
 }
 
 export type SubscriptionsListParams = {
@@ -607,6 +899,7 @@ export type SubscriptionsListParams = {
     insights?: string
     /**
      * Number of results to return per page.
+     * @maximum 1000
      */
     limit?: number
     /**
@@ -668,6 +961,23 @@ export const SubscriptionsDeliveriesListStatus = {
     Skipped: 'skipped',
     Starting: 'starting',
 } as const
+
+export type SubscriptionsSummariesListParams = {
+    /**
+     * The pagination cursor value.
+     */
+    cursor?: string
+    /**
+     * Dashboard ID. Returns summaries from the subscriptions on this dashboard. Set either dashboard or insight.
+     * @minimum 1
+     */
+    dashboard?: number
+    /**
+     * Insight ID. Returns summaries from the subscriptions on this insight. Set either insight or dashboard.
+     * @minimum 1
+     */
+    insight?: number
+}
 
 export type SubscriptionsSummaryQuotaRetrieve200 = {
     active_count: number

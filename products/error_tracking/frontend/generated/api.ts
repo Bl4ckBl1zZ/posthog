@@ -17,6 +17,7 @@ import type {
     ErrorTrackingAssignmentRuleCreateRequestApi,
     ErrorTrackingAssignmentRuleUpdateRequestApi,
     ErrorTrackingAssignmentRulesListParams,
+    ErrorTrackingBuiltInFilterApi,
     ErrorTrackingBypassRuleApi,
     ErrorTrackingBypassRuleCreateRequestApi,
     ErrorTrackingBypassRuleUpdateRequestApi,
@@ -37,21 +38,37 @@ import type {
     ErrorTrackingGroupingRuleListResponseApi,
     ErrorTrackingGroupingRuleUpdateRequestApi,
     ErrorTrackingIssueAssignResponseApi,
+    ErrorTrackingIssueBulkRequestApi,
+    ErrorTrackingIssueCohortRequestApi,
     ErrorTrackingIssueDetailApi,
     ErrorTrackingIssueEventsQueryRequestApi,
     ErrorTrackingIssueEventsResponseApi,
+    ErrorTrackingIssueExistsResponseApi,
     ErrorTrackingIssueMergeRequestApi,
     ErrorTrackingIssueMergeResponseApi,
     ErrorTrackingIssueQueryRequestApi,
     ErrorTrackingIssueReadApi,
     ErrorTrackingIssueSplitRequestApi,
     ErrorTrackingIssueSplitResponseApi,
+    ErrorTrackingIssueSuccessResponseApi,
+    ErrorTrackingIssueSummaryResponseApi,
+    ErrorTrackingIssueTagCorrectionApi,
+    ErrorTrackingIssueTagDefinitionsResponseApi,
+    ErrorTrackingIssueTagRuleApi,
+    ErrorTrackingIssueTagRuleCreateRequestApi,
+    ErrorTrackingIssueTagRuleListResponseApi,
+    ErrorTrackingIssueTagRuleUpdateRequestApi,
+    ErrorTrackingIssueValuesResponseApi,
     ErrorTrackingIssueWriteApi,
     ErrorTrackingIssuesListParams,
     ErrorTrackingIssuesListQueryRequestApi,
     ErrorTrackingIssuesListResponseApi,
+    ErrorTrackingIssuesRetrieveParams,
+    ErrorTrackingIssuesValuesRetrieveParams,
     ErrorTrackingRecommendationApi,
     ErrorTrackingRecommendationsListParams,
+    ErrorTrackingRecommendationsRefreshCreateParams,
+    ErrorTrackingRecommendationsSourceMapsExamplesRetrieveParams,
     ErrorTrackingReleaseApi,
     ErrorTrackingReleaseCreateRequestApi,
     ErrorTrackingReleaseUpdateRequestApi,
@@ -72,6 +89,8 @@ import type {
     ErrorTrackingSuppressionRuleUpdateRequestApi,
     ErrorTrackingSuppressionRulesListParams,
     ErrorTrackingSymbolSetApi,
+    ErrorTrackingSymbolSetBulkCheckUploadApi,
+    ErrorTrackingSymbolSetBulkCheckUploadResponseApi,
     ErrorTrackingSymbolSetBulkDeleteApi,
     ErrorTrackingSymbolSetBulkFinishUploadApi,
     ErrorTrackingSymbolSetBulkStartUploadApi,
@@ -79,6 +98,7 @@ import type {
     ErrorTrackingSymbolSetFinishUploadApi,
     ErrorTrackingSymbolSetsListParams,
     GitProviderFileLinkResolveResponseApi,
+    MissingSymbolsExamplesApi,
     PaginatedErrorTrackingAlertListApi,
     PaginatedErrorTrackingAssignmentRuleListApi,
     PaginatedErrorTrackingBypassRuleListApi,
@@ -92,21 +112,31 @@ import type {
     PaginatedErrorTrackingSuppressionRuleListApi,
     PaginatedErrorTrackingSymbolSetListApi,
     PatchedErrorTrackingAlertUpdateRequestApi,
-    PatchedErrorTrackingAssignmentRuleApi,
+    PatchedErrorTrackingAssignmentRuleReorderRequestApi,
     PatchedErrorTrackingAssignmentRuleUpdateRequestApi,
-    PatchedErrorTrackingBypassRuleApi,
+    PatchedErrorTrackingBuiltInFilterUpdateRequestApi,
+    PatchedErrorTrackingBypassRuleReorderRequestApi,
     PatchedErrorTrackingBypassRuleUpdateRequestApi,
-    PatchedErrorTrackingGroupingRuleApi,
+    PatchedErrorTrackingGroupingRuleReorderRequestApi,
     PatchedErrorTrackingGroupingRuleUpdateRequestApi,
     PatchedErrorTrackingIssueAssignRequestApi,
+    PatchedErrorTrackingIssueTagRuleReorderRequestApi,
+    PatchedErrorTrackingIssueTagRuleUpdateRequestApi,
+    PatchedErrorTrackingIssueTagWriteApi,
     PatchedErrorTrackingIssueWriteApi,
     PatchedErrorTrackingReleaseUpdateRequestApi,
     PatchedErrorTrackingSettingsApi,
     PatchedErrorTrackingSeverityRuleReorderRequestApi,
     PatchedErrorTrackingSeverityRuleUpdateRequestApi,
     PatchedErrorTrackingSpikeDetectionConfigApi,
-    PatchedErrorTrackingSuppressionRuleApi,
+    PatchedErrorTrackingSuppressionRuleReorderRequestApi,
     PatchedErrorTrackingSuppressionRuleUpdateRequestApi,
+    SentryConnectionRequestApi,
+    SentryMigrationApplyRequestApi,
+    SentryMigrationApplyResponseApi,
+    SentryMigrationPreviewResponseApi,
+    SentryProjectListResponseApi,
+    SentryProjectRequestApi,
     _SymbolSetDownloadResponseApi,
 } from './api.schemas'
 
@@ -359,14 +389,46 @@ export const getErrorTrackingAssignmentRulesReorderPartialUpdateUrl = (projectId
 
 export const errorTrackingAssignmentRulesReorderPartialUpdate = async (
     projectId: string,
-    patchedErrorTrackingAssignmentRuleApi?: NonReadonly<PatchedErrorTrackingAssignmentRuleApi>,
+    patchedErrorTrackingAssignmentRuleReorderRequestApi?: PatchedErrorTrackingAssignmentRuleReorderRequestApi,
     options?: RequestInit
 ): Promise<void> => {
     return apiMutator<void>(getErrorTrackingAssignmentRulesReorderPartialUpdateUrl(projectId), {
         ...options,
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(patchedErrorTrackingAssignmentRuleApi),
+        body: JSON.stringify(patchedErrorTrackingAssignmentRuleReorderRequestApi),
+    })
+}
+
+export const getErrorTrackingBuiltInFiltersListUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/built_in_filters/`
+}
+
+export const errorTrackingBuiltInFiltersList = async (
+    projectId: string,
+    options?: RequestInit
+): Promise<ErrorTrackingBuiltInFilterApi[]> => {
+    return apiMutator<ErrorTrackingBuiltInFilterApi[]>(getErrorTrackingBuiltInFiltersListUrl(projectId), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getErrorTrackingBuiltInFiltersPartialUpdateUrl = (projectId: string, key: string) => {
+    return `/api/projects/${projectId}/error_tracking/built_in_filters/${key}/`
+}
+
+export const errorTrackingBuiltInFiltersPartialUpdate = async (
+    projectId: string,
+    key: string,
+    patchedErrorTrackingBuiltInFilterUpdateRequestApi?: PatchedErrorTrackingBuiltInFilterUpdateRequestApi,
+    options?: RequestInit
+): Promise<ErrorTrackingBuiltInFilterApi> => {
+    return apiMutator<ErrorTrackingBuiltInFilterApi>(getErrorTrackingBuiltInFiltersPartialUpdateUrl(projectId, key), {
+        ...options,
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(patchedErrorTrackingBuiltInFilterUpdateRequestApi),
     })
 }
 
@@ -486,14 +548,14 @@ export const getErrorTrackingBypassRulesReorderPartialUpdateUrl = (projectId: st
 
 export const errorTrackingBypassRulesReorderPartialUpdate = async (
     projectId: string,
-    patchedErrorTrackingBypassRuleApi?: NonReadonly<PatchedErrorTrackingBypassRuleApi>,
+    patchedErrorTrackingBypassRuleReorderRequestApi?: PatchedErrorTrackingBypassRuleReorderRequestApi,
     options?: RequestInit
 ): Promise<void> => {
     return apiMutator<void>(getErrorTrackingBypassRulesReorderPartialUpdateUrl(projectId), {
         ...options,
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(patchedErrorTrackingBypassRuleApi),
+        body: JSON.stringify(patchedErrorTrackingBypassRuleReorderRequestApi),
     })
 }
 
@@ -907,14 +969,14 @@ export const getErrorTrackingGroupingRulesReorderPartialUpdateUrl = (projectId: 
 
 export const errorTrackingGroupingRulesReorderPartialUpdate = async (
     projectId: string,
-    patchedErrorTrackingGroupingRuleApi?: NonReadonly<PatchedErrorTrackingGroupingRuleApi>,
+    patchedErrorTrackingGroupingRuleReorderRequestApi?: PatchedErrorTrackingGroupingRuleReorderRequestApi,
     options?: RequestInit
 ): Promise<void> => {
     return apiMutator<void>(getErrorTrackingGroupingRulesReorderPartialUpdateUrl(projectId), {
         ...options,
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(patchedErrorTrackingGroupingRuleApi),
+        body: JSON.stringify(patchedErrorTrackingGroupingRuleReorderRequestApi),
     })
 }
 
@@ -945,16 +1007,33 @@ export const errorTrackingIssuesList = async (
     })
 }
 
-export const getErrorTrackingIssuesRetrieveUrl = (projectId: string, id: string) => {
-    return `/api/projects/${projectId}/error_tracking/issues/${id}/`
+export const getErrorTrackingIssuesRetrieveUrl = (
+    projectId: string,
+    id: string,
+    params?: ErrorTrackingIssuesRetrieveParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/error_tracking/issues/${id}/?${stringifiedParams}`
+        : `/api/projects/${projectId}/error_tracking/issues/${id}/`
 }
 
 export const errorTrackingIssuesRetrieve = async (
     projectId: string,
     id: string,
+    params?: ErrorTrackingIssuesRetrieveParams,
     options?: RequestInit
 ): Promise<ErrorTrackingIssueReadApi> => {
-    return apiMutator<ErrorTrackingIssueReadApi>(getErrorTrackingIssuesRetrieveUrl(projectId, id), {
+    return apiMutator<ErrorTrackingIssueReadApi>(getErrorTrackingIssuesRetrieveUrl(projectId, id, params), {
         ...options,
         method: 'GET',
     })
@@ -1057,14 +1136,14 @@ export const getErrorTrackingIssuesCohortUpdateUrl = (projectId: string, id: str
 export const errorTrackingIssuesCohortUpdate = async (
     projectId: string,
     id: string,
-    errorTrackingIssueReadApi: NonReadonly<ErrorTrackingIssueReadApi>,
+    errorTrackingIssueCohortRequestApi: ErrorTrackingIssueCohortRequestApi,
     options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getErrorTrackingIssuesCohortUpdateUrl(projectId, id), {
+): Promise<ErrorTrackingIssueSuccessResponseApi> => {
+    return apiMutator<ErrorTrackingIssueSuccessResponseApi>(getErrorTrackingIssuesCohortUpdateUrl(projectId, id), {
         ...options,
         method: 'PUT',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(errorTrackingIssueReadApi),
+        body: JSON.stringify(errorTrackingIssueCohortRequestApi),
     })
 }
 
@@ -1104,6 +1183,57 @@ export const errorTrackingIssuesSplitCreate = async (
     })
 }
 
+export const getErrorTrackingIssuesSummarizeCreateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/issues/${id}/summarize/`
+}
+
+/**
+ * Write an AI summary of an issue that has none. Each summary uses the organization's AI credits.
+ */
+export const errorTrackingIssuesSummarizeCreate = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueSummaryResponseApi> => {
+    return apiMutator<ErrorTrackingIssueSummaryResponseApi>(getErrorTrackingIssuesSummarizeCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+    })
+}
+
+export const getErrorTrackingIssuesSummaryRetrieveUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/issues/${id}/summary/`
+}
+
+export const errorTrackingIssuesSummaryRetrieve = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueSummaryResponseApi> => {
+    return apiMutator<ErrorTrackingIssueSummaryResponseApi>(getErrorTrackingIssuesSummaryRetrieveUrl(projectId, id), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getErrorTrackingIssuesTagPartialUpdateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/issues/${id}/tag/`
+}
+
+export const errorTrackingIssuesTagPartialUpdate = async (
+    projectId: string,
+    id: string,
+    patchedErrorTrackingIssueTagWriteApi?: PatchedErrorTrackingIssueTagWriteApi,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueTagCorrectionApi> => {
+    return apiMutator<ErrorTrackingIssueTagCorrectionApi>(getErrorTrackingIssuesTagPartialUpdateUrl(projectId, id), {
+        ...options,
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(patchedErrorTrackingIssueTagWriteApi),
+    })
+}
+
 export const getErrorTrackingIssuesAllActivityRetrieveUrl = (projectId: string) => {
     return `/api/projects/${projectId}/error_tracking/issues/activity/`
 }
@@ -1124,14 +1254,14 @@ export const getErrorTrackingIssuesBulkCreateUrl = (projectId: string) => {
 
 export const errorTrackingIssuesBulkCreate = async (
     projectId: string,
-    errorTrackingIssueReadApi: NonReadonly<ErrorTrackingIssueReadApi>,
+    errorTrackingIssueBulkRequestApi: ErrorTrackingIssueBulkRequestApi,
     options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getErrorTrackingIssuesBulkCreateUrl(projectId), {
+): Promise<ErrorTrackingIssueSuccessResponseApi> => {
+    return apiMutator<ErrorTrackingIssueSuccessResponseApi>(getErrorTrackingIssuesBulkCreateUrl(projectId), {
         ...options,
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(errorTrackingIssueReadApi),
+        body: JSON.stringify(errorTrackingIssueBulkRequestApi),
     })
 }
 
@@ -1139,19 +1269,58 @@ export const getErrorTrackingIssuesExistsRetrieveUrl = (projectId: string) => {
     return `/api/projects/${projectId}/error_tracking/issues/exists/`
 }
 
-export const errorTrackingIssuesExistsRetrieve = async (projectId: string, options?: RequestInit): Promise<void> => {
-    return apiMutator<void>(getErrorTrackingIssuesExistsRetrieveUrl(projectId), {
+export const errorTrackingIssuesExistsRetrieve = async (
+    projectId: string,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueExistsResponseApi> => {
+    return apiMutator<ErrorTrackingIssueExistsResponseApi>(getErrorTrackingIssuesExistsRetrieveUrl(projectId), {
         ...options,
         method: 'GET',
     })
 }
 
-export const getErrorTrackingIssuesValuesRetrieveUrl = (projectId: string) => {
-    return `/api/projects/${projectId}/error_tracking/issues/values/`
+export const getErrorTrackingIssuesTagDefinitionsRetrieveUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/issues/tag_definitions/`
 }
 
-export const errorTrackingIssuesValuesRetrieve = async (projectId: string, options?: RequestInit): Promise<void> => {
-    return apiMutator<void>(getErrorTrackingIssuesValuesRetrieveUrl(projectId), {
+export const errorTrackingIssuesTagDefinitionsRetrieve = async (
+    projectId: string,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueTagDefinitionsResponseApi> => {
+    return apiMutator<ErrorTrackingIssueTagDefinitionsResponseApi>(
+        getErrorTrackingIssuesTagDefinitionsRetrieveUrl(projectId),
+        {
+            ...options,
+            method: 'GET',
+        }
+    )
+}
+
+export const getErrorTrackingIssuesValuesRetrieveUrl = (
+    projectId: string,
+    params: ErrorTrackingIssuesValuesRetrieveParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/error_tracking/issues/values/?${stringifiedParams}`
+        : `/api/projects/${projectId}/error_tracking/issues/values/`
+}
+
+export const errorTrackingIssuesValuesRetrieve = async (
+    projectId: string,
+    params: ErrorTrackingIssuesValuesRetrieveParams,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueValuesResponseApi> => {
+    return apiMutator<ErrorTrackingIssueValuesResponseApi>(getErrorTrackingIssuesValuesRetrieveUrl(projectId, params), {
         ...options,
         method: 'GET',
     })
@@ -1162,7 +1331,7 @@ export const getErrorTrackingQueryIssueCreateUrl = (projectId: string) => {
 }
 
 /**
- * Fetch one error tracking issue with impact counts, top in_app frame, latest release, and optional sparkline.
+ * Fetch one error tracking issue with impact counts, trend, top in_app frame, first and latest release, and optional sparkline and event breakdown.
  * @summary Get compact error tracking issue details
  */
 export const errorTrackingQueryIssueCreate = async (
@@ -1268,19 +1437,39 @@ export const errorTrackingRecommendationsDismissCreate = async (
     })
 }
 
-export const getErrorTrackingRecommendationsRefreshCreateUrl = (projectId: string, id: string) => {
-    return `/api/projects/${projectId}/error_tracking/recommendations/${id}/refresh/`
+export const getErrorTrackingRecommendationsRefreshCreateUrl = (
+    projectId: string,
+    id: string,
+    params?: ErrorTrackingRecommendationsRefreshCreateParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/error_tracking/recommendations/${id}/refresh/?${stringifiedParams}`
+        : `/api/projects/${projectId}/error_tracking/recommendations/${id}/refresh/`
 }
 
 export const errorTrackingRecommendationsRefreshCreate = async (
     projectId: string,
     id: string,
+    params?: ErrorTrackingRecommendationsRefreshCreateParams,
     options?: RequestInit
 ): Promise<ErrorTrackingRecommendationApi> => {
-    return apiMutator<ErrorTrackingRecommendationApi>(getErrorTrackingRecommendationsRefreshCreateUrl(projectId, id), {
-        ...options,
-        method: 'POST',
-    })
+    return apiMutator<ErrorTrackingRecommendationApi>(
+        getErrorTrackingRecommendationsRefreshCreateUrl(projectId, id, params),
+        {
+            ...options,
+            method: 'POST',
+        }
+    )
 }
 
 export const getErrorTrackingRecommendationsRestoreCreateUrl = (projectId: string, id: string) => {
@@ -1296,6 +1485,43 @@ export const errorTrackingRecommendationsRestoreCreate = async (
         ...options,
         method: 'POST',
     })
+}
+
+export const getErrorTrackingRecommendationsSourceMapsExamplesRetrieveUrl = (
+    projectId: string,
+    params: ErrorTrackingRecommendationsSourceMapsExamplesRetrieveParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/error_tracking/recommendations/source_maps_examples/?${stringifiedParams}`
+        : `/api/projects/${projectId}/error_tracking/recommendations/source_maps_examples/`
+}
+
+/**
+ * List the files and builds whose recent stack frames miss source maps, mapping files or debug symbols on one platform, with the reason and how many frames each covers.
+ * @summary List frames missing symbols
+ */
+export const errorTrackingRecommendationsSourceMapsExamplesRetrieve = async (
+    projectId: string,
+    params: ErrorTrackingRecommendationsSourceMapsExamplesRetrieveParams,
+    options?: RequestInit
+): Promise<MissingSymbolsExamplesApi> => {
+    return apiMutator<MissingSymbolsExamplesApi>(
+        getErrorTrackingRecommendationsSourceMapsExamplesRetrieveUrl(projectId, params),
+        {
+            ...options,
+            method: 'GET',
+        }
+    )
 }
 
 export const getErrorTrackingReleasesListUrl = (projectId: string, params?: ErrorTrackingReleasesListParams) => {
@@ -1420,6 +1646,66 @@ export const errorTrackingReleasesHashRetrieve = async (
     return apiMutator<void>(getErrorTrackingReleasesHashRetrieveUrl(projectId, hashId), {
         ...options,
         method: 'GET',
+    })
+}
+
+export const getErrorTrackingSentryMigrationApplyCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/sentry_migration/apply/`
+}
+
+/**
+ * Imports Sentry inbound filters and rate limits as PostHog suppression rules and rate limits.
+ */
+export const errorTrackingSentryMigrationApplyCreate = async (
+    projectId: string,
+    sentryMigrationApplyRequestApi: SentryMigrationApplyRequestApi,
+    options?: RequestInit
+): Promise<SentryMigrationApplyResponseApi> => {
+    return apiMutator<SentryMigrationApplyResponseApi>(getErrorTrackingSentryMigrationApplyCreateUrl(projectId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(sentryMigrationApplyRequestApi),
+    })
+}
+
+export const getErrorTrackingSentryMigrationPreviewCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/sentry_migration/preview/`
+}
+
+/**
+ * Imports Sentry inbound filters and rate limits as PostHog suppression rules and rate limits.
+ */
+export const errorTrackingSentryMigrationPreviewCreate = async (
+    projectId: string,
+    sentryProjectRequestApi: SentryProjectRequestApi,
+    options?: RequestInit
+): Promise<SentryMigrationPreviewResponseApi> => {
+    return apiMutator<SentryMigrationPreviewResponseApi>(getErrorTrackingSentryMigrationPreviewCreateUrl(projectId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(sentryProjectRequestApi),
+    })
+}
+
+export const getErrorTrackingSentryMigrationProjectsCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/sentry_migration/projects/`
+}
+
+/**
+ * Imports Sentry inbound filters and rate limits as PostHog suppression rules and rate limits.
+ */
+export const errorTrackingSentryMigrationProjectsCreate = async (
+    projectId: string,
+    sentryConnectionRequestApi: SentryConnectionRequestApi,
+    options?: RequestInit
+): Promise<SentryProjectListResponseApi> => {
+    return apiMutator<SentryProjectListResponseApi>(getErrorTrackingSentryMigrationProjectsCreateUrl(projectId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(sentryConnectionRequestApi),
     })
 }
 
@@ -1575,8 +1861,8 @@ export const getErrorTrackingSpikeDetectionConfigListUrl = (projectId: string) =
 export const errorTrackingSpikeDetectionConfigList = async (
     projectId: string,
     options?: RequestInit
-): Promise<ErrorTrackingSpikeDetectionConfigApi[]> => {
-    return apiMutator<ErrorTrackingSpikeDetectionConfigApi[]>(getErrorTrackingSpikeDetectionConfigListUrl(projectId), {
+): Promise<ErrorTrackingSpikeDetectionConfigApi> => {
+    return apiMutator<ErrorTrackingSpikeDetectionConfigApi>(getErrorTrackingSpikeDetectionConfigListUrl(projectId), {
         ...options,
         method: 'GET',
     })
@@ -1695,7 +1981,7 @@ export const getErrorTrackingStackFramesBatchGetCreateUrl = (projectId: string) 
 
 export const errorTrackingStackFramesBatchGetCreate = async (
     projectId: string,
-    errorTrackingStackFrameBatchGetRequestApi: ErrorTrackingStackFrameBatchGetRequestApi,
+    errorTrackingStackFrameBatchGetRequestApi?: ErrorTrackingStackFrameBatchGetRequestApi,
     options?: RequestInit
 ): Promise<ErrorTrackingStackFrameBatchGetResponseApi> => {
     return apiMutator<ErrorTrackingStackFrameBatchGetResponseApi>(
@@ -1831,14 +2117,14 @@ export const getErrorTrackingSuppressionRulesReorderPartialUpdateUrl = (projectI
 
 export const errorTrackingSuppressionRulesReorderPartialUpdate = async (
     projectId: string,
-    patchedErrorTrackingSuppressionRuleApi?: NonReadonly<PatchedErrorTrackingSuppressionRuleApi>,
+    patchedErrorTrackingSuppressionRuleReorderRequestApi?: PatchedErrorTrackingSuppressionRuleReorderRequestApi,
     options?: RequestInit
 ): Promise<void> => {
     return apiMutator<void>(getErrorTrackingSuppressionRulesReorderPartialUpdateUrl(projectId), {
         ...options,
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(patchedErrorTrackingSuppressionRuleApi),
+        body: JSON.stringify(patchedErrorTrackingSuppressionRuleReorderRequestApi),
     })
 }
 
@@ -1935,6 +2221,29 @@ export const errorTrackingSymbolSetsFinishUploadUpdate = async (
     })
 }
 
+export const getErrorTrackingSymbolSetsBulkCheckUploadCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/symbol_sets/bulk_check_upload/`
+}
+
+/**
+ * Report which of the given symbol sets still need `bulk_start_upload`. Symbol sets already uploaded with identical content are omitted and marked as still in use.
+ */
+export const errorTrackingSymbolSetsBulkCheckUploadCreate = async (
+    projectId: string,
+    errorTrackingSymbolSetBulkCheckUploadApi: ErrorTrackingSymbolSetBulkCheckUploadApi,
+    options?: RequestInit
+): Promise<ErrorTrackingSymbolSetBulkCheckUploadResponseApi> => {
+    return apiMutator<ErrorTrackingSymbolSetBulkCheckUploadResponseApi>(
+        getErrorTrackingSymbolSetsBulkCheckUploadCreateUrl(projectId),
+        {
+            ...options,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...options?.headers },
+            body: JSON.stringify(errorTrackingSymbolSetBulkCheckUploadApi),
+        }
+    )
+}
+
 export const getErrorTrackingSymbolSetsBulkDeleteCreateUrl = (projectId: string) => {
     return `/api/projects/${projectId}/error_tracking/symbol_sets/bulk_delete/`
 }
@@ -1987,4 +2296,118 @@ export const errorTrackingSymbolSetsBulkStartUploadCreate = async (
             body: JSON.stringify(errorTrackingSymbolSetBulkStartUploadApi),
         }
     )
+}
+
+export const getErrorTrackingTagRulesListUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/tag_rules/`
+}
+
+export const errorTrackingTagRulesList = async (
+    projectId: string,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueTagRuleListResponseApi> => {
+    return apiMutator<ErrorTrackingIssueTagRuleListResponseApi>(getErrorTrackingTagRulesListUrl(projectId), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getErrorTrackingTagRulesCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/tag_rules/`
+}
+
+export const errorTrackingTagRulesCreate = async (
+    projectId: string,
+    errorTrackingIssueTagRuleCreateRequestApi: ErrorTrackingIssueTagRuleCreateRequestApi,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueTagRuleApi> => {
+    return apiMutator<ErrorTrackingIssueTagRuleApi>(getErrorTrackingTagRulesCreateUrl(projectId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(errorTrackingIssueTagRuleCreateRequestApi),
+    })
+}
+
+export const getErrorTrackingTagRulesRetrieveUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/tag_rules/${id}/`
+}
+
+export const errorTrackingTagRulesRetrieve = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<ErrorTrackingIssueTagRuleApi> => {
+    return apiMutator<ErrorTrackingIssueTagRuleApi>(getErrorTrackingTagRulesRetrieveUrl(projectId, id), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getErrorTrackingTagRulesUpdateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/tag_rules/${id}/`
+}
+
+export const errorTrackingTagRulesUpdate = async (
+    projectId: string,
+    id: string,
+    errorTrackingIssueTagRuleUpdateRequestApi?: ErrorTrackingIssueTagRuleUpdateRequestApi,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getErrorTrackingTagRulesUpdateUrl(projectId, id), {
+        ...options,
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(errorTrackingIssueTagRuleUpdateRequestApi),
+    })
+}
+
+export const getErrorTrackingTagRulesPartialUpdateUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/tag_rules/${id}/`
+}
+
+export const errorTrackingTagRulesPartialUpdate = async (
+    projectId: string,
+    id: string,
+    patchedErrorTrackingIssueTagRuleUpdateRequestApi?: PatchedErrorTrackingIssueTagRuleUpdateRequestApi,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getErrorTrackingTagRulesPartialUpdateUrl(projectId, id), {
+        ...options,
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(patchedErrorTrackingIssueTagRuleUpdateRequestApi),
+    })
+}
+
+export const getErrorTrackingTagRulesDestroyUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/error_tracking/tag_rules/${id}/`
+}
+
+export const errorTrackingTagRulesDestroy = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getErrorTrackingTagRulesDestroyUrl(projectId, id), {
+        ...options,
+        method: 'DELETE',
+    })
+}
+
+export const getErrorTrackingTagRulesReorderPartialUpdateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/error_tracking/tag_rules/reorder/`
+}
+
+export const errorTrackingTagRulesReorderPartialUpdate = async (
+    projectId: string,
+    patchedErrorTrackingIssueTagRuleReorderRequestApi?: PatchedErrorTrackingIssueTagRuleReorderRequestApi,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getErrorTrackingTagRulesReorderPartialUpdateUrl(projectId), {
+        ...options,
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(patchedErrorTrackingIssueTagRuleReorderRequestApi),
+    })
 }

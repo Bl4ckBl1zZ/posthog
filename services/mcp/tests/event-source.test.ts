@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest'
 
-import { EVENT_SOURCE, resolveEventSource } from '@/lib/event-source'
+import { EVENT_SOURCE, isCustomerFacingSurface, resolveEventSource } from '@/lib/event-source'
 
 // Every surface this server is allowed to stamp. `test_mcp_server_only_emits_sources_this_enum_knows`
 // in `posthog/test/test_event_usage.py` holds the same list against Django's EventSource, so adding
 // one here without adding it there fails on that side.
-const SURFACES_THE_API_KNOWS = ['mcp', 'cli', 'wizard', 'slack', 'posthog_ai', 'posthog_code', 'self_driving']
+const SURFACES_THE_API_KNOWS = ['mcp', 'cli', 'wizard', 'slack', 'posthog_ai', 'posthog_code', 'self_driving', 'webmcp']
 
 const SANDBOX_SCOPES = ['insight:read', 'internal_run:read']
 const CONSENTED_SCOPES = ['insight:read']
@@ -14,6 +14,7 @@ const CONSENTED_SCOPES = ['insight:read']
 const ARRAY_CLIENT_ID = 'DC5uRLVbGI02YQ82grxgnK6Qn12SXWpCqdPb60oZ'
 const POSTHOG_AI_CLIENT_ID = 'DD2ZLG6a2YEUtpPANSzSiIBPuUryYmbndLnKKUy1'
 const SIGNALS_CLIENT_ID = 'xMT3Nejjbi4lUdhJLkzmCVJKFsx0JsHXdU0pIjl8'
+const WEBMCP_CLIENT_ID = 'https://posthog.com/.well-known/oauth/webmcp/client-metadata.json'
 
 describe('resolveEventSource', () => {
     it.each([
@@ -63,6 +64,11 @@ describe('resolveEventSource', () => {
             EVENT_SOURCE.SELF_DRIVING,
         ],
         [
+            'the WebMCP proxy',
+            { mcpConsumer: 'webmcp', apiKeyScopes: CONSENTED_SCOPES, oauthClientId: WEBMCP_CLIENT_ID },
+            EVENT_SOURCE.WEBMCP,
+        ],
+        [
             'a third-party application declaring a first-party consumer',
             { mcpConsumer: 'slack', apiKeyScopes: CONSENTED_SCOPES, oauthClientId: 'some-third-party-client-id' },
             EVENT_SOURCE.MCP,
@@ -81,5 +87,43 @@ describe('resolveEventSource', () => {
         // A source the API's EventSource does not carry drops out of every breakdown that joins
         // the MCP events with the product events they cause.
         expect(Object.values(EVENT_SOURCE).sort()).toEqual([...SURFACES_THE_API_KNOWS].sort())
+    })
+})
+
+describe('isCustomerFacingSurface', () => {
+    it.each([
+        ["a person's own agent", { mcpConsumer: 'cursor' }, true],
+        ['a server-minted token that declares no consumer', { apiKeyScopes: SANDBOX_SCOPES }, false],
+        ['the Slack app', { mcpConsumer: 'slack', apiKeyScopes: SANDBOX_SCOPES, taskOriginProduct: 'slack' }, true],
+        [
+            'the local agent inside PostHog Desktop, which sends no task origin',
+            { mcpConsumer: 'posthog-code', apiKeyScopes: CONSENTED_SCOPES, oauthClientId: ARRAY_CLIENT_ID },
+            true,
+        ],
+        [
+            'a PostHog Code task that a person started',
+            { mcpConsumer: 'posthog-code', apiKeyScopes: SANDBOX_SCOPES, taskOriginProduct: 'user_created' },
+            true,
+        ],
+        [
+            'a run that PostHog started under the posthog-code consumer',
+            { mcpConsumer: 'posthog-code', apiKeyScopes: SANDBOX_SCOPES, taskOriginProduct: 'signal_report' },
+            false,
+        ],
+        [
+            'a scout',
+            {
+                mcpConsumer: 'posthog-code',
+                apiKeyScopes: SANDBOX_SCOPES,
+                oauthClientId: SIGNALS_CLIENT_ID,
+                taskOriginProduct: 'signals_scout',
+            },
+            false,
+        ],
+        ['PostHog AI', { mcpConsumer: 'posthog_ai', apiKeyScopes: SANDBOX_SCOPES }, true],
+        ['the CLI', { mcpConsumer: 'posthog-cli' }, true],
+        ['the wizard', { mcpConsumer: 'posthog-code', clientUserAgent: 'posthog/wizard 1.0' }, false],
+    ])('%s', (_name, input, expected) => {
+        expect(isCustomerFacingSurface(input)).toBe(expected)
     })
 })

@@ -1,4 +1,4 @@
-import { MOCK_TEAM_ID } from 'lib/api.mock'
+import { MOCK_DEFAULT_TEAM, MOCK_TEAM_ID } from 'lib/api.mock'
 
 import { getContext } from 'kea'
 import { expectLogic } from 'kea-test-utils'
@@ -19,14 +19,17 @@ import { TaxonomicFilterGroupType, TaxonomicFilterLogicProps } from 'lib/compone
 import { getMCPPropertyFilterOptions } from 'lib/components/TaxonomicFilter/utils/mcpProperties'
 import { FEATURE_FLAGS } from 'lib/constants'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
+import { teamLogic } from 'scenes/teamLogic'
 
+import { FlagEvaluationsModeEnumApi } from '~/generated/core/api.schemas'
 import { useMocks } from '~/mocks/jest'
 import { actionsModel } from '~/models/actionsModel'
+import { dashboardsModel } from '~/models/dashboardsModel'
 import { groupsModel } from '~/models/groupsModel'
 import { NodeKind } from '~/queries/schema/schema-general'
 import { CORE_FILTER_DEFINITIONS_BY_GROUP } from '~/taxonomy/taxonomy'
 import { initKeaTests } from '~/test/init'
-import { mockEventDefinitions, mockSessionPropertyDefinitions } from '~/test/mocks'
+import { mockEventDefinitions, mockEventPropertyDefinition, mockSessionPropertyDefinitions } from '~/test/mocks'
 import { AppContext, EventDefinition, PropertyDefinition, PropertyFilterType } from '~/types'
 
 import { infiniteListLogic } from './infiniteListLogic'
@@ -45,6 +48,15 @@ describe('taxonomicFilterLogic', () => {
         actionRequestCount = 0
         useMocks({
             get: {
+                '/api/environments/:team/dashboards/': () => [
+                    200,
+                    {
+                        count: 1,
+                        next: null,
+                        previous: null,
+                        results: [{ id: 1, name: 'Workflows', pinned: false }],
+                    },
+                ],
                 '/api/projects/:team/actions/': () => {
                     actionRequestCount++
                     return [200, { results: [], count: 0 }]
@@ -111,6 +123,32 @@ describe('taxonomicFilterLogic', () => {
         ).toBeFalsy()
     })
 
+    it.each([
+        [TaxonomicFilterGroupType.Events, 'test', false, 'true'],
+        [TaxonomicFilterGroupType.CustomEvents, 'test', false, 'true'],
+        [TaxonomicFilterGroupType.Events, 'test', true, 'false'],
+        [TaxonomicFilterGroupType.CustomEvents, 'test', true, 'false'],
+        [TaxonomicFilterGroupType.Events, 'control', false, 'false'],
+        [TaxonomicFilterGroupType.CustomEvents, 'control', false, 'false'],
+        [TaxonomicFilterGroupType.Events, false, false, 'false'],
+        [TaxonomicFilterGroupType.CustomEvents, false, false, 'false'],
+    ])(
+        'for %s with the flag %p and allowNonCapturedEvents %p, fuzzy_search is %p',
+        (groupType, flagValue, allowNonCapturedEvents, expected) => {
+            featureFlagLogic.actions.setFeatureFlags([], {
+                [FEATURE_FLAGS.TAXONOMIC_FILTER_FUZZY_EVENT_SEARCH]: flagValue,
+            })
+            const fuzzyLogic = taxonomicFilterLogic({
+                taxonomicFilterLogicKey: `fuzzy-${groupType}-${flagValue}-${allowNonCapturedEvents}`,
+                taxonomicGroupTypes: [groupType],
+                allowNonCapturedEvents,
+            })
+            fuzzyLogic.mount()
+            const group = fuzzyLogic.values.taxonomicGroups.find((item) => item.type === groupType)
+            expect(new URL(group!.endpoint!, 'http://localhost').searchParams.get('fuzzy_search')).toBe(expected)
+        }
+    )
+
     it('loads actions when a taxonomic filter mounts', async () => {
         await expectLogic(actionsModel).toDispatchActions(['loadActionsSuccess'])
         expect(actionRequestCount).toBe(1)
@@ -128,6 +166,44 @@ describe('taxonomicFilterLogic', () => {
         expect(actionRequestCount).toBe(actionRequestsBeforeMount)
 
         noActionsLogic.unmount()
+    })
+
+    it.each([
+        {
+            name: 'mounts dashboardsModel so the Dashboards group can read its items',
+            groupTypes: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.Dashboards],
+            expectsDashboardsModel: true,
+        },
+        {
+            name: 'leaves dashboardsModel unmounted for a filter without the Dashboards group',
+            groupTypes: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.EventProperties],
+            expectsDashboardsModel: false,
+        },
+    ])('$name', async ({ groupTypes, expectsDashboardsModel }) => {
+        const logicProps: TaxonomicFilterLogicProps = {
+            taxonomicFilterLogicKey: 'dashboardsGroupGate',
+            taxonomicGroupTypes: groupTypes,
+            initialSearchQuery: 'workflows',
+        }
+        const gatedLogic = taxonomicFilterLogic(logicProps)
+        gatedLogic.mount()
+
+        expect(dashboardsModel.isMounted()).toBe(expectsDashboardsModel)
+
+        if (expectsDashboardsModel) {
+            const dashboardsList = infiniteListLogic({
+                ...logicProps,
+                listGroupType: TaxonomicFilterGroupType.Dashboards,
+            })
+            dashboardsList.mount()
+
+            await expectLogic(dashboardsModel).toDispatchActions(['loadDashboardsSuccess'])
+            expect(dashboardsList.values.localItems.results).toEqual([expect.objectContaining({ name: 'Workflows' })])
+
+            dashboardsList.unmount()
+        }
+
+        gatedLogic.unmount()
     })
 
     it('keeps infiniteListCounts in sync', async () => {
@@ -170,6 +246,7 @@ describe('taxonomicFilterLogic', () => {
 
         // load the initial results
         await waitForRemoteResults()
+        logic.actions.setActiveTab(TaxonomicFilterGroupType.Events)
 
         await waitForRemoteResults(() => logic.actions.setSearchQuery('event'))
         await expectLogic(logic).toMatchValues({
@@ -226,6 +303,7 @@ describe('taxonomicFilterLogic', () => {
             ...logic.props,
             listGroupType: TaxonomicFilterGroupType.Events,
         })
+        logic.actions.setActiveTab(TaxonomicFilterGroupType.Events)
 
         await expectLogic(eventsListLogic, () => logic.actions.setSearchQuery('event')).toDispatchActions([
             'loadRemoteItemsSuccess',
@@ -270,6 +348,7 @@ describe('taxonomicFilterLogic', () => {
 
     it('tabs skip groups with no results', async () => {
         await expectLogic(logic).toDispatchActions(['infiniteListResultsReceived']).delay(1).clearHistory()
+        logic.actions.setActiveTab(TaxonomicFilterGroupType.Events)
 
         // move right from Events, skipping Actions (0 results)
         await expectLogic(logic, () => logic.actions.tabRight()).toMatchValues({
@@ -353,8 +432,7 @@ describe('taxonomicFilterLogic', () => {
             await expectLogic(quickLogic, () => {
                 quickLogic.actions.setSearchQuery(query)
             })
-                .toDispatchActions(['setSearchQuery', 'appendTopMatches'])
-                .delay(1)
+                .toFinishAllListeners()
                 .toMatchValues({
                     activeTab: TaxonomicFilterGroupType.SuggestedFilters,
                     topMatchItems: [
@@ -370,8 +448,7 @@ describe('taxonomicFilterLogic', () => {
             await expectLogic(quickLogic, () => {
                 quickLogic.actions.setSearchQuery('event')
             })
-                .toDispatchActions(['setSearchQuery', 'appendTopMatches'])
-                .delay(1)
+                .toFinishAllListeners()
                 .toMatchValues({
                     activeTab: TaxonomicFilterGroupType.SuggestedFilters,
                     topMatchItems: [
@@ -387,12 +464,26 @@ describe('taxonomicFilterLogic', () => {
                 })
         })
 
+        it('includes matching actions that load after the search settles', async () => {
+            const suggested = infiniteListLogic({
+                ...quickLogic.props,
+                listGroupType: TaxonomicFilterGroupType.SuggestedFilters,
+            })
+            await expectLogic(quickLogic, () => quickLogic.actions.setSearchQuery('sample')).toFinishAllListeners()
+            expect(suggested.values.showEmptyState).toBe(true)
+
+            actionsModel.actions.loadActionsSuccess([{ id: 123, name: 'sample action' } as any])
+
+            expect(suggested.values.results).toEqual(
+                expect.arrayContaining([expect.objectContaining({ id: 123, name: 'sample action' })])
+            )
+            expect(suggested.values.showEmptyState).toBe(false)
+        })
+
         it('clears top match items on new search', async () => {
             await expectLogic(quickLogic, () => {
                 quickLogic.actions.setSearchQuery('$pageview')
-            })
-                .toDispatchActions(['setSearchQuery', 'appendTopMatches'])
-                .delay(1)
+            }).toFinishAllListeners()
 
             expect(quickLogic.values.topMatchItems).toHaveLength(1)
 
@@ -401,24 +492,6 @@ describe('taxonomicFilterLogic', () => {
             }).toMatchValues({
                 topMatchItems: [],
             })
-        })
-
-        it.each([
-            { description: 'undefined first entry', payload: [undefined as any] },
-            { description: 'null first entry', payload: [null as any] },
-            { description: 'entry missing group', payload: [{ name: 'anything' } as any] },
-        ])('appendTopMatches is a no-op when $description', async ({ payload }) => {
-            await expectLogic(quickLogic, () => {
-                quickLogic.actions.setSearchQuery('$pageview')
-            })
-                .toDispatchActions(['setSearchQuery', 'appendTopMatches'])
-                .delay(1)
-
-            const before = quickLogic.values.topMatchItems
-            expect(before).toHaveLength(1)
-
-            expect(() => quickLogic.actions.appendTopMatches(payload)).not.toThrow()
-            expect(quickLogic.values.topMatchItems).toEqual(before)
         })
 
         it('promotes top match from groups without getValue', async () => {
@@ -443,8 +516,7 @@ describe('taxonomicFilterLogic', () => {
             await expectLogic(noGetValueLogic, () => {
                 noGetValueLogic.actions.setSearchQuery('activity')
             })
-                .toDispatchActions(['setSearchQuery', 'infiniteListResultsReceived'])
-                .delay(1)
+                .toFinishAllListeners()
                 .clearHistory()
                 .toMatchValues({
                     activeTab: TaxonomicFilterGroupType.SuggestedFilters,
@@ -462,9 +534,7 @@ describe('taxonomicFilterLogic', () => {
         it('selecting a top match dispatches selectItem with the correct group', async () => {
             await expectLogic(quickLogic, () => {
                 quickLogic.actions.setSearchQuery('$pageview')
-            })
-                .toDispatchActions(['setSearchQuery', 'appendTopMatches'])
-                .delay(1)
+            }).toFinishAllListeners()
 
             expect(quickLogic.values.topMatchItems).toHaveLength(1)
 
@@ -549,19 +619,24 @@ describe('taxonomicFilterLogic', () => {
 
             await expectLogic(demotedLogic, () => {
                 demotedLogic.actions.setSearchQuery('host')
-                demotedLogic.actions.appendTopMatches([
-                    {
-                        name: 'https://posthog.com/a/very/long/url',
-                        group: TaxonomicFilterGroupType.PageviewUrls,
-                    } as any,
-                    { name: '$host', group: TaxonomicFilterGroupType.EventProperties } as any,
-                ])
+                for (const [listGroupType, name] of [
+                    [TaxonomicFilterGroupType.PageviewUrls, 'https://example.com/host'],
+                    [TaxonomicFilterGroupType.EventProperties, '$host'],
+                ] as const) {
+                    const list = infiniteListLogic({ ...logicProps, listGroupType })
+                    list.mount()
+                    list.actions.loadRemoteItemsSuccess({
+                        results: [{ ...mockEventPropertyDefinition, name }],
+                        count: 1,
+                        searchQuery: 'host',
+                    })
+                }
                 demotedLogic.actions.openRevealBarrier()
             }).toMatchValues({
                 topMatchItemsWithSkeletons: [
                     expect.objectContaining({ name: '$host', group: TaxonomicFilterGroupType.EventProperties }),
                     expect.objectContaining({
-                        name: 'https://posthog.com/a/very/long/url',
+                        name: 'https://example.com/host',
                         group: TaxonomicFilterGroupType.PageviewUrls,
                     }),
                 ],
@@ -641,9 +716,21 @@ describe('taxonomicFilterLogic', () => {
                 barrierLogic.actions.setSearchQuery('whatever')
             }).toMatchValues({ revealBarrierOpen: false })
 
+            const captureSpy = jest.spyOn(posthog, 'capture')
             await expectLogic(eventsListLogic).toDispatchActions(['loadRemoteItemsSuccess'])
             await expectLogic(barrierLogic).toDispatchActions(['openRevealBarrier']).delay(1)
             expect(barrierLogic.values.revealBarrierOpen).toBe(true)
+
+            const latencyCalls = captureSpy.mock.calls.filter(([event]) => event === 'taxonomic filter search latency')
+            expect(latencyCalls).toHaveLength(1)
+            expect(latencyCalls[0][1]).toMatchObject({
+                groupType: TaxonomicFilterGroupType.SuggestedFilters,
+                searchQuery: 'whatever',
+                time_to_see_data_ms: expect.any(Number),
+                revealedBy: 'all_groups_settled',
+                pendingGroupTypes: [],
+            })
+            captureSpy.mockRestore()
         })
     })
 
@@ -745,7 +832,7 @@ describe('taxonomicFilterLogic', () => {
             await expectLogic(dedupeLogic, () => {
                 dedupeLogic.actions.setSearchQuery('event1')
             })
-                .toDispatchActions(['setSearchQuery', 'appendTopMatches', 'openRevealBarrier'])
+                .toDispatchActions(['setSearchQuery', 'infiniteListResultsReceived', 'openRevealBarrier'])
                 .delay(1)
 
             const suggestedListLogic = infiniteListLogic({
@@ -796,9 +883,7 @@ describe('taxonomicFilterLogic', () => {
             // events in the mocked event_definitions endpoint. WorkflowVariables must come first.
             await expectLogic(workflowLogicTest, () => {
                 workflowLogicTest.actions.setSearchQuery('event')
-            })
-                .toDispatchActions(['setSearchQuery', 'appendTopMatches'])
-                .delay(1)
+            }).toFinishAllListeners()
 
             const redistributed = workflowLogicTest.values.redistributedTopMatchItems
             const groupOrder = redistributed.map((item) => item.group)
@@ -852,8 +937,6 @@ describe('taxonomicFilterLogic', () => {
     })
 
     describe('MCP properties group by event scope', () => {
-        // Mirrors the rebuild-side assertions in utils/mcpProperties.test.ts — the two
-        // variants define the group independently, so both sides guard against drift.
         it.each([
             { eventNames: ['$mcp_tool_call'], expectPresent: true },
             { eventNames: ['$pageview'], expectPresent: false },
@@ -950,17 +1033,95 @@ describe('taxonomicFilterLogic', () => {
         )
     })
 
-    describe('SuggestedFilters presence by variant', () => {
-        afterEach(() => {
-            featureFlagLogic.actions.setFeatureFlags([], {
-                [FEATURE_FLAGS.TAXONOMIC_FILTER_CATEGORY_DROPDOWN]: 'control',
+    describe('events whose data is moving out of the events table', () => {
+        const HIDDEN_EVENT = '$feature_flag_called'
+
+        const eventsGroupExclusions = (
+            props: Record<string, any>,
+            mode: FlagEvaluationsModeEnumApi = FlagEvaluationsModeEnumApi.Number1
+        ): (string | null)[] => {
+            teamLogic.actions.loadCurrentTeamSuccess({ ...MOCK_DEFAULT_TEAM, flag_evaluations_mode: mode })
+            const testLogic = taxonomicFilterLogic({
+                taxonomicFilterLogicKey: `hidden-events-${JSON.stringify(props)}`,
+                taxonomicGroupTypes: [TaxonomicFilterGroupType.Events],
+                ...props,
             })
+            testLogic.mount()
+            const exclusions =
+                testLogic.values.taxonomicGroups.find((g) => g.type === TaxonomicFilterGroupType.Events)
+                    ?.excludedProperties ?? []
+            testLogic.unmount()
+            return exclusions
+        }
+
+        // Hiding is the picker's default, so a picker added later is covered without having to know
+        // about any of this. Surfaces that read live data opt back in explicitly.
+        it('hides them by default', () => {
+            expect(eventsGroupExclusions({})).toContain(HIDDEN_EVENT)
+        })
+
+        it.each([
+            ['a team on the Events mode', {}, FlagEvaluationsModeEnumApi.Number0],
+            ['a picker that opts out', { includeHiddenEvents: true }, FlagEvaluationsModeEnumApi.Number1],
+        ])('offers them to %s', (_label, props, mode) => {
+            expect(eventsGroupExclusions(props, mode)).not.toContain(HIDDEN_EVENT)
+        })
+
+        // Cohorts exclude "All events" and transformations exclude $exception; adding ours must not
+        // drop either.
+        it("keeps the picker's own exclusions", () => {
+            const exclusions = eventsGroupExclusions({
+                excludedProperties: { [TaxonomicFilterGroupType.Events]: [null, '$exception'] },
+            })
+            expect(exclusions).toContain('$exception')
+            expect(exclusions).toContain(HIDDEN_EVENT)
+        })
+    })
+
+    describe('SuggestedFilters presence', () => {
+        it.each([
+            { restriction: 'none', props: {}, expected: true },
+            {
+                restriction: 'exclusion',
+                props: { excludedProperties: { [TaxonomicFilterGroupType.EventProperties]: ['$pathname'] } },
+                expected: false,
+            },
+            {
+                restriction: 'allowlist mismatch',
+                props: { propertyAllowList: { [TaxonomicFilterGroupType.EventProperties]: ['$host'] } },
+                expected: false,
+            },
+            {
+                restriction: 'empty allowlist',
+                props: { propertyAllowList: { [TaxonomicFilterGroupType.EventProperties]: [] } },
+                expected: false,
+            },
+            {
+                restriction: 'allowlist match',
+                props: { propertyAllowList: { [TaxonomicFilterGroupType.EventProperties]: ['$pathname'] } },
+                expected: true,
+            },
+            { restriction: 'numeric properties only', props: { showNumericalPropsOnly: true }, expected: false },
+        ])('offers a primary property in Suggested with $restriction', ({ restriction, props, expected }) => {
+            const testLogic = taxonomicFilterLogic({
+                taxonomicFilterLogicKey: `testPrimary-${restriction}`,
+                taxonomicGroupTypes: [TaxonomicFilterGroupType.EventProperties],
+                eventNames: ['$pageview'],
+                ...props,
+            })
+            testLogic.mount()
+
+            const suggested = testLogic.values.taxonomicGroups.find(
+                (group) => group.type === TaxonomicFilterGroupType.SuggestedFilters
+            )
+            expect(suggested?.options?.some((option) => option.name === '$pathname')).toBe(expected)
+
+            testLogic.unmount()
         })
 
         it.each([
             {
-                description: 'control: includes SuggestedFilters when explicitly listed in a multi-group picker',
-                variant: 'control',
+                description: 'keeps SuggestedFilters when explicitly listed in a multi-group picker',
                 groupTypes: [
                     TaxonomicFilterGroupType.SuggestedFilters,
                     TaxonomicFilterGroupType.Events,
@@ -970,47 +1131,26 @@ describe('taxonomicFilterLogic', () => {
                 expectDefault: true,
             },
             {
-                description: 'control: does not auto-inject SuggestedFilters for a multi-group picker',
-                variant: 'control',
-                groupTypes: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.Actions],
-                expectPresent: false,
-                expectDefault: false,
-            },
-            {
-                description: 'pill: auto-injects SuggestedFilters as the default for a multi-group picker',
-                variant: 'pill',
+                description: 'adds SuggestedFilters as the default for a multi-group picker',
                 groupTypes: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.Actions],
                 expectPresent: true,
                 expectDefault: true,
             },
             {
-                description: 'pill: does not auto-inject SuggestedFilters for a single substantive group',
-                variant: 'pill',
+                description: 'adds SuggestedFilters after a single substantive group without making it the default',
                 groupTypes: [TaxonomicFilterGroupType.Events],
-                expectPresent: false,
+                expectPresent: true,
                 expectDefault: false,
             },
             {
-                description: 'control: strips explicitly-listed SuggestedFilters for a single substantive group',
-                variant: 'control',
+                description: 'moves explicitly listed SuggestedFilters after a single substantive group',
                 groupTypes: [TaxonomicFilterGroupType.SuggestedFilters, TaxonomicFilterGroupType.Events],
-                expectPresent: false,
+                expectPresent: true,
                 expectDefault: false,
             },
-            {
-                description: 'pill: strips explicitly-listed SuggestedFilters for a single substantive group',
-                variant: 'pill',
-                groupTypes: [TaxonomicFilterGroupType.SuggestedFilters, TaxonomicFilterGroupType.Events],
-                expectPresent: false,
-                expectDefault: false,
-            },
-        ])('$description', ({ variant, groupTypes, expectPresent, expectDefault }) => {
-            featureFlagLogic.actions.setFeatureFlags([], {
-                [FEATURE_FLAGS.TAXONOMIC_FILTER_CATEGORY_DROPDOWN]: variant,
-            })
-
+        ])('$description', ({ groupTypes, expectPresent, expectDefault }) => {
             const testLogicProps: TaxonomicFilterLogicProps = {
-                taxonomicFilterLogicKey: `testVariant-${variant}-${groupTypes.join('-')}`,
+                taxonomicFilterLogicKey: `testSuggested-${groupTypes.join('-')}`,
                 taxonomicGroupTypes: groupTypes,
             }
             const testLogic = taxonomicFilterLogic(testLogicProps)
@@ -1027,39 +1167,105 @@ describe('taxonomicFilterLogic', () => {
 
             testLogic.unmount()
         })
+    })
 
-        it('pill flag resolving after mount still makes SuggestedFilters the default tab', () => {
+    describe('search-only groups', () => {
+        it.each([
+            {
+                picker: 'property picker',
+                groupTypes: [
+                    TaxonomicFilterGroupType.EventProperties,
+                    TaxonomicFilterGroupType.PersonProperties,
+                    TaxonomicFilterGroupType.PageviewUrls,
+                    TaxonomicFilterGroupType.EmailAddresses,
+                ],
+                hidden: [TaxonomicFilterGroupType.EmailAddresses],
+                shown: [TaxonomicFilterGroupType.PersonProperties, TaxonomicFilterGroupType.PageviewUrls],
+            },
+            {
+                picker: 'series picker',
+                groupTypes: [
+                    TaxonomicFilterGroupType.Events,
+                    TaxonomicFilterGroupType.Actions,
+                    TaxonomicFilterGroupType.PageviewEvents,
+                    TaxonomicFilterGroupType.ScreenEvents,
+                    TaxonomicFilterGroupType.AutocaptureEvents,
+                ],
+                hidden: [
+                    TaxonomicFilterGroupType.PageviewEvents,
+                    TaxonomicFilterGroupType.ScreenEvents,
+                    TaxonomicFilterGroupType.AutocaptureEvents,
+                ],
+                shown: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.Actions],
+            },
+            {
+                picker: 'picker of a search-only group and a meta group',
+                groupTypes: [TaxonomicFilterGroupType.EmailAddresses, TaxonomicFilterGroupType.HogQLExpression],
+                hidden: [],
+                shown: [TaxonomicFilterGroupType.EmailAddresses],
+            },
+            {
+                picker: 'picker of only a search-only group',
+                groupTypes: [TaxonomicFilterGroupType.EmailAddresses],
+                hidden: [],
+                shown: [TaxonomicFilterGroupType.EmailAddresses],
+            },
+        ])(
+            'keeps search-only groups searched but out of the categories in a $picker',
+            ({ picker, groupTypes, hidden, shown }) => {
+                const testLogic = taxonomicFilterLogic({
+                    taxonomicFilterLogicKey: `testSearchOnly-${picker}`,
+                    taxonomicGroupTypes: groupTypes,
+                })
+                testLogic.mount()
+
+                for (const groupType of hidden) {
+                    expect(testLogic.values.categoryGroupTypes).not.toContain(groupType)
+                    expect(testLogic.values.taxonomicGroupTypes).toContain(groupType)
+                }
+                for (const groupType of shown) {
+                    expect(testLogic.values.categoryGroupTypes).toContain(groupType)
+                }
+
+                testLogic.unmount()
+            }
+        )
+    })
+
+    describe('searchPlaceholder', () => {
+        it.each([
+            { groupTypes: [TaxonomicFilterGroupType.Events], expected: 'events' },
+            {
+                groupTypes: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.Actions],
+                expected: 'events or actions',
+            },
+            {
+                groupTypes: [
+                    TaxonomicFilterGroupType.SuggestedFilters,
+                    TaxonomicFilterGroupType.Events,
+                    TaxonomicFilterGroupType.Actions,
+                    TaxonomicFilterGroupType.Cohorts,
+                ],
+                expected: 'events, actions or cohorts',
+            },
+            {
+                groupTypes: [
+                    TaxonomicFilterGroupType.SuggestedFilters,
+                    TaxonomicFilterGroupType.EventProperties,
+                    TaxonomicFilterGroupType.PersonProperties,
+                    TaxonomicFilterGroupType.Events,
+                    TaxonomicFilterGroupType.Cohorts,
+                ],
+                expected: 'event properties, person properties, and more',
+            },
+        ])('names $expected without meta groups', ({ groupTypes, expected }) => {
             const testLogic = taxonomicFilterLogic({
-                taxonomicFilterLogicKey: 'testLateFlagDefault',
-                taxonomicGroupTypes: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.Actions],
+                taxonomicFilterLogicKey: `testPlaceholder-${groupTypes.join('-')}`,
+                taxonomicGroupTypes: groupTypes,
             })
             testLogic.mount()
 
-            expect(testLogic.values.activeTab).toBe(TaxonomicFilterGroupType.Events)
-
-            featureFlagLogic.actions.setFeatureFlags([], {
-                [FEATURE_FLAGS.TAXONOMIC_FILTER_CATEGORY_DROPDOWN]: 'pill',
-            })
-
-            expect(testLogic.values.taxonomicGroupTypes).toContain(TaxonomicFilterGroupType.SuggestedFilters)
-            expect(testLogic.values.activeTab).toBe(TaxonomicFilterGroupType.SuggestedFilters)
-
-            testLogic.unmount()
-        })
-
-        it('an explicit tab choice made before the pill flag resolves is kept', () => {
-            const testLogic = taxonomicFilterLogic({
-                taxonomicFilterLogicKey: 'testLateFlagExplicit',
-                taxonomicGroupTypes: [TaxonomicFilterGroupType.Events, TaxonomicFilterGroupType.Actions],
-            })
-            testLogic.mount()
-
-            testLogic.actions.setActiveTab(TaxonomicFilterGroupType.Actions)
-            featureFlagLogic.actions.setFeatureFlags([], {
-                [FEATURE_FLAGS.TAXONOMIC_FILTER_CATEGORY_DROPDOWN]: 'pill',
-            })
-
-            expect(testLogic.values.activeTab).toBe(TaxonomicFilterGroupType.Actions)
+            expect(testLogic.values.searchPlaceholder).toBe(expected)
 
             testLogic.unmount()
         })
@@ -1093,7 +1299,7 @@ describe('taxonomicFilterLogic', () => {
                 ],
             },
             {
-                description: 'promotes shortcut groups after auto-injected meta groups when no SuggestedFilters',
+                description: 'promotes shortcut groups after the all and auto-injected meta groups',
                 groupTypes: [
                     TaxonomicFilterGroupType.Events,
                     TaxonomicFilterGroupType.Actions,
@@ -1102,6 +1308,7 @@ describe('taxonomicFilterLogic', () => {
                     TaxonomicFilterGroupType.EmailAddresses,
                 ],
                 expected: [
+                    TaxonomicFilterGroupType.SuggestedFilters,
                     TaxonomicFilterGroupType.RecentFilters,
                     TaxonomicFilterGroupType.PinnedFilters,
                     TaxonomicFilterGroupType.PageviewUrls,
@@ -1112,13 +1319,14 @@ describe('taxonomicFilterLogic', () => {
                 ],
             },
             {
-                description: 'auto-injects meta groups when no shortcut groups are present',
+                description: 'adds all and auto-injected meta groups when no shortcut groups are present',
                 groupTypes: [
                     TaxonomicFilterGroupType.Events,
                     TaxonomicFilterGroupType.Actions,
                     TaxonomicFilterGroupType.EventProperties,
                 ],
                 expected: [
+                    TaxonomicFilterGroupType.SuggestedFilters,
                     TaxonomicFilterGroupType.RecentFilters,
                     TaxonomicFilterGroupType.PinnedFilters,
                     TaxonomicFilterGroupType.Events,
@@ -1127,19 +1335,21 @@ describe('taxonomicFilterLogic', () => {
                 ],
             },
             {
-                description: 'single substantive group leads, with Recent/Pinned after it (no All)',
+                description: 'single substantive group leads, with Suggested then Recent/Pinned after it',
                 groupTypes: [TaxonomicFilterGroupType.Events],
                 expected: [
                     TaxonomicFilterGroupType.Events,
+                    TaxonomicFilterGroupType.SuggestedFilters,
                     TaxonomicFilterGroupType.RecentFilters,
                     TaxonomicFilterGroupType.PinnedFilters,
                 ],
             },
             {
-                description: 'single substantive group drops an explicitly-prepended All and still leads',
+                description: 'single substantive group moves an explicitly-prepended All after it',
                 groupTypes: [TaxonomicFilterGroupType.SuggestedFilters, TaxonomicFilterGroupType.Events],
                 expected: [
                     TaxonomicFilterGroupType.Events,
+                    TaxonomicFilterGroupType.SuggestedFilters,
                     TaxonomicFilterGroupType.RecentFilters,
                     TaxonomicFilterGroupType.PinnedFilters,
                 ],
@@ -1522,7 +1732,7 @@ describe('taxonomicFilterLogic', () => {
                 (g) => g.type === TaxonomicFilterGroupType.HogQLExpression
             )!
             const item = { name: 'properties.$current_url', value: 'properties.$current_url' }
-            // Mirror TaxonomicFilterMenu's handleCommit: the value is derived via group.getValue.
+            // The value is derived via group.getValue.
             const value = group.getValue?.(item as any) ?? null
 
             await expectLogic(hogqlLogic, () => {

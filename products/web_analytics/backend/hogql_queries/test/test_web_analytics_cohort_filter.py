@@ -1,5 +1,14 @@
-from freezegun import freeze_time
-from posthog.test.base import APIBaseTest, ClickhouseTestMixin, _create_event, _create_person, flush_persons_and_events
+from datetime import UTC, datetime, timedelta
+
+import time_machine
+from posthog.test.base import (
+    APIBaseTest,
+    ClickhouseTestMixin,
+    _create_event,
+    _create_flag_evaluations,
+    _create_person,
+    flush_persons_and_events,
+)
 
 from parameterized import parameterized
 
@@ -7,6 +16,7 @@ from posthog.schema import (
     CohortPropertyFilter,
     DateRange,
     HogQLQueryModifiers,
+    InlineCohortCalculation,
     WebGoalsQuery,
     WebOverviewQuery,
     WebStatsBreakdown,
@@ -15,8 +25,10 @@ from posthog.schema import (
 
 from posthog.models.utils import uuid7
 
-from products.actions.backend.models.action import Action
+from products.actions.backend.facade.testing import create_action
 from products.cohorts.backend.models.cohort import Cohort
+from products.feature_flags.backend.facade.enums import FlagEvaluationsMode
+from products.feature_flags.backend.models.organization_feature_flags_config import OrganizationFeatureFlagsConfig
 from products.web_analytics.backend.hogql_queries.stats_table import WebStatsTableQueryRunner
 from products.web_analytics.backend.hogql_queries.web_goals import WebGoalsQueryRunner
 from products.web_analytics.backend.hogql_queries.web_overview import WebOverviewQueryRunner
@@ -37,7 +49,7 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
     def _create_events(self, data, event="$pageview"):
         person_result = []
         for id, timestamps in data:
-            with freeze_time(timestamps[0][0]):
+            with time_machine.travel(timestamps[0][0], tick=False):
                 person_result.append(
                     _create_person(
                         team_id=self.team.pk,
@@ -70,7 +82,7 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
         cohort_id: int | None = None,
         use_preaggregated: bool = False,
     ):
-        with freeze_time(self.QUERY_TIMESTAMP):
+        with time_machine.travel(self.QUERY_TIMESTAMP, tick=False):
             properties = []
             if cohort_id is not None:
                 properties.append(CohortPropertyFilter(key="id", value=cohort_id, type="cohort"))
@@ -92,7 +104,7 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
         cohort_id: int | None = None,
         use_preaggregated: bool = False,
     ):
-        with freeze_time(self.QUERY_TIMESTAMP):
+        with time_machine.travel(self.QUERY_TIMESTAMP, tick=False):
             properties = []
             if cohort_id is not None:
                 properties.append(CohortPropertyFilter(key="id", value=cohort_id, type="cohort"))
@@ -113,7 +125,7 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
         date_to: str,
         cohort_id: int | None = None,
     ):
-        with freeze_time(self.QUERY_TIMESTAMP):
+        with time_machine.travel(self.QUERY_TIMESTAMP, tick=False):
             properties = []
             if cohort_id is not None:
                 properties.append(CohortPropertyFilter(key="id", value=cohort_id, type="cohort"))
@@ -318,7 +330,7 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
         )
         flush_persons_and_events()
 
-        Action.objects.create(
+        create_action(
             team=self.team,
             name="Visit Page 1",
             steps_json=[{"event": "$pageview", "url": "/page1", "url_matching": "contains"}],
@@ -339,7 +351,7 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
 
         cohort = self._create_cohort_with_person("p1")
 
-        with freeze_time(self.QUERY_TIMESTAMP):
+        with time_machine.travel(self.QUERY_TIMESTAMP, tick=False):
             properties = [CohortPropertyFilter(key="id", value=cohort.id, type="cohort")]
             modifiers = HogQLQueryModifiers(useWebAnalyticsPreAggregatedTables=True)
             query = WebOverviewQuery(
@@ -360,7 +372,7 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
 
         cohort = self._create_cohort_with_person("p1")
 
-        with freeze_time(self.QUERY_TIMESTAMP):
+        with time_machine.travel(self.QUERY_TIMESTAMP, tick=False):
             properties = [CohortPropertyFilter(key="id", value=cohort.id, type="cohort")]
             modifiers = HogQLQueryModifiers(useWebAnalyticsPreAggregatedTables=True)
             query = WebStatsTableQuery(
@@ -392,3 +404,64 @@ class TestWebAnalyticsCohortFilter(ClickhouseTestMixin, APIBaseTest):
         visitors = response.results[0]
         assert visitors.key == "visitors"
         assert visitors.value == 0
+
+    def test_behavioral_cohort_counts_flag_calls_that_only_flag_evaluations_holds(self) -> None:
+        OrganizationFeatureFlagsConfig.objects.update_or_create(
+            organization=self.organization,
+            defaults={"flag_evaluations_mode": FlagEvaluationsMode.FLAG_EVALUATIONS_ONLY},
+        )
+        timestamp = datetime.now(UTC) - timedelta(hours=1)
+        people = {
+            distinct_id: _create_person(team_id=self.team.pk, distinct_ids=[distinct_id])
+            for distinct_id in ("flag_caller", "other_visitor")
+        }
+        for distinct_id, person in people.items():
+            _create_event(
+                team=self.team,
+                event="$pageview",
+                distinct_id=distinct_id,
+                person_id=person.uuid,
+                timestamp=timestamp,
+                properties={
+                    "$session_id": str(uuid7(int(timestamp.timestamp() * 1000))),
+                    "$pathname": f"/{distinct_id}",
+                    "$current_url": f"https://example.com/{distinct_id}",
+                    "$host": "example.com",
+                },
+            )
+        flush_persons_and_events()
+        _create_flag_evaluations(
+            self.team.pk,
+            "checkout-flag",
+            timestamp=timestamp + timedelta(minutes=1),
+            distinct_id="flag_caller",
+            person_id=people["flag_caller"].uuid,
+        )
+        cohort = Cohort.objects.create(
+            team=self.team,
+            name="Called a flag",
+            filters={
+                "properties": {
+                    "type": "AND",
+                    "values": [
+                        {
+                            "key": "$feature_flag_called",
+                            "type": "behavioral",
+                            "value": "performed_event",
+                            "event_type": "events",
+                            "time_value": 7,
+                            "time_interval": "day",
+                        }
+                    ],
+                }
+            },
+        )
+        properties = [CohortPropertyFilter(key="id", value=cohort.id, type="cohort")]
+        modifiers = HogQLQueryModifiers(inlineCohortCalculation=InlineCohortCalculation.ALWAYS)
+        date_range = DateRange(date_from="-7d")
+
+        overview = WebOverviewQueryRunner(
+            team=self.team,
+            query=WebOverviewQuery(dateRange=date_range, properties=properties, modifiers=modifiers),
+        ).calculate()
+        assert {item.key: item.value for item in overview.results}["visitors"] == 1

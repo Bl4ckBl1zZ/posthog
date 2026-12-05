@@ -1,32 +1,14 @@
 import '@testing-library/jest-dom'
 
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { render } from '@testing-library/react'
 
-import {
-    createDefaultTooltipAccessor,
-    getHogChart,
-    hoverUntilTooltip,
-    setupJsdom,
-    setupSyncRaf,
-} from '@posthog/quill-charts/testing'
+import { findChart, getChart, setupChartTests } from '@posthog/quill-charts/testing'
 
 import { initKeaTests } from '~/test/init'
 
 import { Sparkline, SparklineProps } from './Sparkline'
 
-let cleanupJsdom: () => void
-let cleanupRaf: () => void
-
-beforeEach(() => {
-    cleanupJsdom = setupJsdom()
-    cleanupRaf = setupSyncRaf()
-})
-
-afterEach(() => {
-    cleanupRaf()
-    cleanupJsdom()
-    cleanup()
-})
+setupChartTests()
 
 function renderSparkline(props: SparklineProps): void {
     initKeaTests()
@@ -49,7 +31,7 @@ describe('Sparkline', () => {
         },
     ])('normalizes $shape into $seriesCount quill series', ({ data, seriesCount }) => {
         renderSparkline({ data, labels: LABELS })
-        expect(getHogChart().seriesCount).toBe(seriesCount)
+        expect(getChart().seriesCount).toBe(seriesCount)
     })
 
     it('wires tooltip formatting and zero-row filtering through to the quill tooltip', async () => {
@@ -64,13 +46,19 @@ describe('Sparkline', () => {
             renderLabel: (label) => `Day: ${label}`,
             renderTooltipValue: (value) => `$${value.toFixed(2)}`,
         })
-        const chart = getHogChart()
+        const tooltip = await (await findChart()).hoverTooltip(2)
 
-        const tooltip = createDefaultTooltipAccessor(await hoverUntilTooltip(chart.element, 2, LABELS.length))
-        // The portal mounts before its content commits, so poll until the header lands.
-        await waitFor(() => expect(tooltip.label()).toBe('Day: Wed'))
+        expect(tooltip.label()).toBe('Day: Wed')
         expect(tooltip.value('volume')).toBe('$3.00')
         expect(tooltip.rows()).toEqual(['volume'])
+    })
+
+    it('lets a width in className replace the default width', () => {
+        const days = Array.from({ length: 30 }, (_, i) => i % 7)
+        renderSparkline({ data: days, className: 'h-6 w-20' })
+        const wrapper = document.querySelector('.h-6')!
+        expect(wrapper).toHaveClass('w-20')
+        expect(wrapper).not.toHaveClass('w-64')
     })
 
     it('shows a skeleton instead of a chart while loading', () => {

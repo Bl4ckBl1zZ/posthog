@@ -1,13 +1,47 @@
 import pytest
 
+from django.test import override_settings
+
+import yaml
 from parameterized import parameterized
 
+from products.tasks.backend.logic.services.agentsh import (
+    _get_debug_only_domains,
+    _get_debug_only_ports,
+    enforced_egress_domains,
+    generate_policy_yaml,
+)
 from products.tasks.backend.logic.services.network_policy import (
     NetworkPolicyValidationError,
     compile_network_policy,
     domain_pattern_matches,
     normalize_requested_domains,
 )
+
+
+@parameterized.expand(
+    [
+        ("production", False, "https://gateway.example.com", "gateway.example.com", 443),
+        ("local", True, "http://localhost:8080", "host.docker.internal", 8080),
+    ]
+)
+def test_configured_gateway_reaches_sandbox_policy(
+    _name: str, debug: bool, gateway_url: str, host: str, port: int
+) -> None:
+    with override_settings(DEBUG=debug, SANDBOX_AI_GATEWAY_URL=gateway_url):
+        policy = compile_network_policy(
+            [],
+            infrastructure_domains=enforced_egress_domains(),
+            debug_domains=_get_debug_only_domains() if debug else [],
+            debug_ports=_get_debug_only_ports() if debug else [],
+        )
+        network_rules = yaml.safe_load(generate_policy_yaml([]))["network_rules"]
+
+    assert any(host in rule.get("domains", []) and port in rule.get("ports", []) for rule in network_rules)
+    if not debug:
+        assert host in policy.modal_domains
+        assert host in policy.agentsh_domains
+    assert network_rules[-1] == {"name": "default-deny-network", "domains": ["*"], "decision": "deny"}
 
 
 @parameterized.expand(
@@ -50,7 +84,7 @@ def test_requested_domains_are_canonicalized_without_changing_host_coverage(
 def test_effective_policy_matches_external_host_coverage_across_layers() -> None:
     policy = compile_network_policy(
         ["*.example.com", "api.service.test"],
-        infrastructure_domains=["*.posthog.com", "api.anthropic.com", "gateway.us.posthog.com"],
+        infrastructure_domains=["*.posthog.com", "api.anthropic.com", "ai-gateway.us.posthog.com"],
     )
 
     assert policy.modal_domains == ("*.example.com", "api.service.test", "*.posthog.com", "api.anthropic.com")
@@ -63,7 +97,7 @@ def test_effective_policy_matches_external_host_coverage_across_layers() -> None
         "deep.api.example.com",
         "api.service.test",
         "posthog.com",
-        "gateway.us.posthog.com",
+        "ai-gateway.us.posthog.com",
         "api.anthropic.com",
         "notexample.com",
         "example.org",

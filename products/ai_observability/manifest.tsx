@@ -5,11 +5,20 @@ import { urls } from 'scenes/urls'
 
 import { FileSystemIconType, ProductItemCategory, ProductKey } from '~/queries/schema/schema-general'
 
-import { FileSystemIconColor, ProductManifest } from '../../frontend/src/types'
+import { ActivityScope, FileSystemIconColor, ProductManifest } from '../../frontend/src/types'
 import { AI_OBSERVABILITY_CLUSTER_URL_PATTERN } from './frontend/clusters/constants'
+import { scorerFiltersFromSearchParams } from './frontend/scoreDefinitions/scoreDefinitionNavigation'
 
 export const manifest: ProductManifest = {
     name: 'AI observability',
+    activityDescribers: {
+        [ActivityScope.LLM_PROMPT]: () =>
+            import('./frontend/prompts/promptActivityDescriber').then((module) => module.promptActivityDescriber),
+        [ActivityScope.LLM_PROMPT_LABEL]: () =>
+            import('./frontend/prompts/promptLabelActivityDescriber').then(
+                (module) => module.promptLabelActivityDescriber
+            ),
+    },
     scenes: {
         AIObservability: {
             import: () => import('./frontend/AIObservabilityScene'),
@@ -21,7 +30,7 @@ export const manifest: ProductManifest = {
             docsHref: 'https://posthog.com/docs/ai-observability',
         },
         AIObservabilityTrace: {
-            import: () => import('./frontend/AIObservabilityTraceScene'),
+            import: () => import('./frontend/redesign/trace/TraceScene'),
             projectBased: true,
             name: 'AI observability trace',
             layout: 'app-container',
@@ -64,7 +73,7 @@ export const manifest: ProductManifest = {
             iconType: 'llm_datasets',
         },
         AIObservabilityEvaluations: {
-            import: () => import('./frontend/evaluations/AIObservabilityEvaluationsScene'),
+            import: () => import('./frontend/evaluations/EvaluationsScene'),
             projectBased: true,
             name: 'Evaluations',
             description: 'Configure and monitor automated LLM output evaluations.',
@@ -72,6 +81,42 @@ export const manifest: ProductManifest = {
             layout: 'app-container',
             iconType: 'llm_evaluations',
             docsHref: 'https://posthog.com/docs/ai-evals',
+        },
+        AIObservabilityScorers: {
+            import: () => import('./frontend/scoreDefinitions/AIObservabilityScorersScene'),
+            projectBased: true,
+            name: 'Scorers',
+            layout: 'app-container',
+            iconType: 'llm_evaluations',
+        },
+        AIObservabilityScorer: {
+            import: () => import('./frontend/scoreDefinitions/AIObservabilityScorerScene'),
+            projectBased: true,
+            name: 'Scorer',
+            layout: 'app-container',
+            iconType: 'llm_evaluations',
+        },
+        AIObservabilityOfflineExperiments: {
+            import: () => import('./frontend/offline-evaluations/OfflineExperimentsScene'),
+            projectBased: true,
+            name: 'Offline evals',
+            description: 'Manage datasets, follow score trends, and inspect offline experiment results.',
+            layout: 'app-container',
+            iconType: 'llm_evaluations',
+        },
+        AIObservabilityOfflineExperiment: {
+            import: () => import('./frontend/offline-evaluations/OfflineExperimentScene'),
+            projectBased: true,
+            name: 'Offline experiment',
+            layout: 'app-container',
+            iconType: 'llm_evaluations',
+        },
+        AIObservabilityOfflineScorerHistory: {
+            import: () => import('./frontend/offline-evaluations/OfflineScorerHistoryScene'),
+            projectBased: true,
+            name: 'Scorer history',
+            layout: 'app-container',
+            iconType: 'llm_evaluations',
         },
         AIObservabilityEvaluation: {
             import: () => import('./frontend/evaluations/AIObservabilityEvaluation'),
@@ -88,24 +133,6 @@ export const manifest: ProductManifest = {
             activityScope: 'AIObservability',
             layout: 'app-container',
             iconType: 'llm_evaluations',
-        },
-        AIObservabilityTags: {
-            import: () => import('./frontend/tags/AIObservabilityTagsScene'),
-            projectBased: true,
-            name: 'Taggers',
-            description: 'Add custom tags to your AI generations automatically.',
-            activityScope: 'AIObservability',
-            layout: 'app-container',
-            iconType: 'llm_tags',
-            docsHref: 'https://posthog.com/docs/ai-evals/taggers',
-        },
-        AIObservabilityTag: {
-            import: () => import('./frontend/tags/AIObservabilityTag'),
-            projectBased: true,
-            name: 'Tagger',
-            activityScope: 'AIObservability',
-            layout: 'app-container',
-            iconType: 'llm_tags',
         },
         AIObservabilityPrompts: {
             import: () => import('./frontend/prompts/LLMPromptsScene'),
@@ -157,19 +184,22 @@ export const manifest: ProductManifest = {
         '/ai-observability/clusters': ['AIObservabilityClusters', 'aiObservabilityClusters'],
         '/ai-observability/clusters/:runId': ['AIObservabilityClusters', 'aiObservabilityClusters'],
         [AI_OBSERVABILITY_CLUSTER_URL_PATTERN]: ['AIObservabilityCluster', 'aiObservabilityCluster'],
-        '/ai-evals/datasets': ['AIObservabilityDatasets', 'aiObservabilityDatasets'],
-        '/ai-evals/datasets/:id': ['AIObservabilityDataset', 'aiObservabilityDataset'],
-        '/ai-evals/taggers': ['AIObservabilityTags', 'aiObservabilityTags'],
-        '/ai-evals/taggers/:id': ['AIObservabilityTag', 'aiObservabilityTag'],
+        '/ai-evals/evaluations/offline/datasets/:id': ['AIObservabilityDataset', 'aiObservabilityDataset'],
         '/ai-evals/evaluations': ['AIObservabilityEvaluations', 'aiObservabilityEvaluations'],
         '/ai-evals/evaluations/offline/experiments': [
-            'AIObservabilityEvaluations',
+            'AIObservabilityOfflineExperiments',
             'aiObservabilityOfflineEvaluations',
         ],
         '/ai-evals/evaluations/offline/experiments/:experimentId': [
-            'AIObservabilityEvaluations',
+            'AIObservabilityOfflineExperiment',
             'aiObservabilityOfflineEvaluationExperiment',
         ],
+        '/ai-evals/evaluations/scorers': ['AIObservabilityScorers', 'aiObservabilityScorers'],
+        '/ai-evals/evaluations/scorers/:scorerId/offline': [
+            'AIObservabilityOfflineScorerHistory',
+            'aiObservabilityOfflineScorerHistory',
+        ],
+        '/ai-evals/evaluations/scorers/:scorerId': ['AIObservabilityScorer', 'aiObservabilityScorer'],
         '/ai-evals/evaluations/templates': ['AIObservabilityEvaluationTemplates', 'aiObservabilityEvaluationTemplates'],
         '/ai-evals/evaluations/:id': ['AIObservabilityEvaluation', 'aiObservabilityEvaluation'],
         '/prompt-management/prompts': ['AIObservabilityPrompts', 'aiObservabilityPrompts'],
@@ -196,12 +226,25 @@ export const manifest: ProductManifest = {
         },
         '/ai-evals': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
+        '/ai-evals/datasets': (_params, searchParams, hashParams) =>
+            combineUrl(urls.aiObservabilityDatasets(), { ...searchParams, tab: 'datasets' }, hashParams).url,
+        '/ai-evals/datasets/:id': (params, searchParams, hashParams) =>
+            combineUrl(urls.aiObservabilityDataset(params.id), searchParams, hashParams).url,
         '/ai-evals/evaluations/offline': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityOfflineEvaluations(), searchParams, hashParams).url,
+        // Taggers were retired in favor of categorical evaluations, so old tagger links land on evaluations.
+        '/ai-evals/taggers': (_params, searchParams, hashParams) =>
+            combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
+        '/ai-evals/taggers/:id': (_params, searchParams, hashParams) =>
+            combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
         '/ai-evals/tags': (_params, searchParams, hashParams) =>
-            combineUrl(urls.aiObservabilityTags(), searchParams, hashParams).url,
-        '/ai-evals/tags/:id': (params, searchParams, hashParams) =>
-            combineUrl(urls.aiObservabilityTag(params.id), searchParams, hashParams).url,
+            combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
+        '/ai-evals/tags/:id': (_params, searchParams, hashParams) =>
+            combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
+        '/llm-analytics/tags': (_params, searchParams, hashParams) =>
+            combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
+        '/llm-analytics/tags/:id': (_params, searchParams, hashParams) =>
+            combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
         '/prompt-management': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityPrompts(), searchParams, hashParams).url,
         '/llm-analytics': (_params, searchParams, hashParams) =>
@@ -227,7 +270,9 @@ export const manifest: ProductManifest = {
         '/llm-analytics/generations': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityGenerations(), searchParams, hashParams).url,
         '/llm-analytics/reviews': (_params, searchParams, hashParams) =>
-            combineUrl(urls.aiObservabilityReviews(), searchParams, hashParams).url,
+            searchParams.human_reviews_tab === 'scorers'
+                ? combineUrl(urls.aiObservabilityScorers(), scorerFiltersFromSearchParams(searchParams)).url
+                : combineUrl(urls.aiObservabilityReviews(), searchParams, hashParams).url,
         '/llm-analytics/traces': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityTraces(), searchParams, hashParams).url,
         '/llm-analytics/traces/:id': (params, searchParams, hashParams) =>
@@ -253,13 +298,9 @@ export const manifest: ProductManifest = {
         '/llm-analytics/clusters/:runId/:clusterId': (params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityCluster(params.runId, params.clusterId), searchParams, hashParams).url,
         '/llm-analytics/datasets': (_params, searchParams, hashParams) =>
-            combineUrl(urls.aiObservabilityDatasets(), searchParams, hashParams).url,
+            combineUrl(urls.aiObservabilityDatasets(), { ...searchParams, tab: 'datasets' }, hashParams).url,
         '/llm-analytics/datasets/:id': (params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityDataset(params.id), searchParams, hashParams).url,
-        '/llm-analytics/tags': (_params, searchParams, hashParams) =>
-            combineUrl(urls.aiObservabilityTags(), searchParams, hashParams).url,
-        '/llm-analytics/tags/:id': (params, searchParams, hashParams) =>
-            combineUrl(urls.aiObservabilityTag(params.id), searchParams, hashParams).url,
         '/llm-analytics/evaluations': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityEvaluations(), searchParams, hashParams).url,
         '/llm-analytics/evaluations/offline': (_params, searchParams, hashParams) =>
@@ -284,7 +325,9 @@ export const manifest: ProductManifest = {
         '/llm-observability/generations': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityGenerations(), searchParams, hashParams).url,
         '/llm-observability/reviews': (_params, searchParams, hashParams) =>
-            combineUrl(urls.aiObservabilityReviews(), searchParams, hashParams).url,
+            searchParams.human_reviews_tab === 'scorers'
+                ? combineUrl(urls.aiObservabilityScorers(), scorerFiltersFromSearchParams(searchParams)).url
+                : combineUrl(urls.aiObservabilityReviews(), searchParams, hashParams).url,
         '/llm-observability/traces': (_params, searchParams, hashParams) =>
             combineUrl(urls.aiObservabilityTraces(), searchParams, hashParams).url,
         '/llm-observability/traces/:id': (params, searchParams, hashParams) =>
@@ -354,17 +397,25 @@ export const manifest: ProductManifest = {
                 timestamp?: string
             }
         ): string => {
+            // kea-router runs decodeURI on the path before matching, so a character that would split the segment or
+            // fall outside the route's charset keeps a second encoded layer.
+            const segment = id.replace(/[^A-Za-z0-9\-_~.@()!'|:]/gu, (character) =>
+                character === ' ' ? '%20' : encodeURIComponent(encodeURIComponent(character))
+            )
             const queryParams = new URLSearchParams(params)
             const stringifiedParams = queryParams.toString()
-            return `/ai-observability/sessions/${id}${stringifiedParams ? `?${stringifiedParams}` : ''}`
+            return `/ai-observability/sessions/${segment}${stringifiedParams ? `?${stringifiedParams}` : ''}`
         },
         aiObservabilityPlayground: (): string => '/ai-observability/playground',
-        aiObservabilityDatasets: (): string => '/ai-evals/datasets',
+        aiObservabilityDatasets: (): string => '/ai-evals/evaluations/offline/experiments?tab=datasets',
         aiObservabilityDataset: (id: string, params?: { item?: string }): string =>
-            combineUrl(`/ai-evals/datasets/${id}`, params).url,
-        aiObservabilityTags: (): string => '/ai-evals/taggers',
-        aiObservabilityTag: (id: string): string => `/ai-evals/taggers/${id}`,
+            combineUrl(`/ai-evals/evaluations/offline/datasets/${id}`, params).url,
         aiObservabilityEvaluations: (): string => '/ai-evals/evaluations',
+        aiObservabilityScorers: (): string => '/ai-evals/evaluations/scorers',
+        aiObservabilityScorer: (scorerId: string, params?: { duplicate?: string }): string =>
+            combineUrl(`/ai-evals/evaluations/scorers/${encodeURIComponent(scorerId)}`, params).url,
+        aiObservabilityOfflineScorerHistory: (scorerId: string, encode: boolean = true): string =>
+            `/ai-evals/evaluations/scorers/${encode ? encodeURIComponent(scorerId) : scorerId}/offline`,
         aiObservabilityOfflineEvaluations: (): string => '/ai-evals/evaluations/offline/experiments',
         aiObservabilityOfflineEvaluationExperiment: (experimentId: string, encode: boolean = true): string =>
             `/ai-evals/evaluations/offline/experiments/${encode ? encodeURIComponent(experimentId) : experimentId}`,
@@ -394,8 +445,22 @@ export const manifest: ProductManifest = {
             visualOrder: 1,
             type: 'llm_analytics',
             iconType: 'llm_analytics' as FileSystemIconType,
-            iconColor: ['var(--color-product-llm-analytics-light)'] as FileSystemIconColor,
+            iconColor: [
+                'var(--color-product-llm-analytics-light)',
+                'var(--color-product-llm-analytics-dark)',
+            ] as FileSystemIconColor,
             href: urls.aiObservabilityDashboard(),
+            searchKeywords: ['llm analytics', 'llm observability', 'llm costs', 'token usage'],
+            searchTabs: [
+                { name: 'Traces', href: urls.aiObservabilityTraces() },
+                { name: 'Generations', href: urls.aiObservabilityGenerations() },
+                { name: 'Sessions', href: urls.aiObservabilitySessions() },
+                { name: 'Users', href: urls.aiObservabilityUsers() },
+                { name: 'Errors', href: urls.aiObservabilityErrors() },
+                { name: 'Tools', href: urls.aiObservabilityTools() },
+                { name: 'Sentiment', href: urls.aiObservabilitySentiment() },
+                { name: 'Reviews', href: urls.aiObservabilityReviews() },
+            ],
             sceneKey: 'AIObservability',
         },
         {
@@ -404,8 +469,9 @@ export const manifest: ProductManifest = {
             category: ProductItemCategory.AI_ENGINEERING,
             type: 'llm_playground',
             iconType: 'llm_playground' as FileSystemIconType,
-            iconColor: ['var(--color-product-llm-analytics-light)'] as FileSystemIconColor,
+            iconColor: ['var(--color-product-llm-playground-light)', 'var(--color-product-llm-playground-dark)'],
             href: urls.aiObservabilityPlayground(),
+            searchKeywords: ['prompt testing', 'model comparison'],
             sceneKey: 'AIObservabilityPlayground',
         },
         {
@@ -414,43 +480,26 @@ export const manifest: ProductManifest = {
             category: ProductItemCategory.AI_ENGINEERING,
             type: 'llm_clusters',
             iconType: 'llm_clusters' as FileSystemIconType,
-            iconColor: ['var(--color-product-llm-clusters-light)'] as FileSystemIconColor,
+            iconColor: ['var(--color-product-llm-clusters-light)', 'var(--color-product-llm-clusters-dark)'],
             href: urls.aiObservabilityClusters(),
+            searchKeywords: ['topics'],
             sceneKey: 'AIObservabilityClusters',
         },
         {
-            path: 'Datasets',
-            intents: [ProductKey.LLM_DATASETS],
-            category: ProductItemCategory.AI_ENGINEERING,
-            type: 'llm_datasets',
-            iconType: 'llm_datasets' as FileSystemIconType,
-            iconColor: ['var(--color-product-llm-datasets-light)'] as FileSystemIconColor,
-            href: urls.aiObservabilityDatasets(),
-            flag: FEATURE_FLAGS.LLM_ANALYTICS_DATASETS,
-            tags: ['beta'],
-            sceneKey: 'AIObservabilityDatasets',
-        },
-        {
             path: 'Evaluations',
-            intents: [ProductKey.LLM_EVALUATIONS],
+            intents: [ProductKey.LLM_EVALUATIONS, ProductKey.LLM_DATASETS],
             category: ProductItemCategory.AI_ENGINEERING,
             type: 'llm_evaluations',
             iconType: 'llm_evaluations' as FileSystemIconType,
-            iconColor: ['var(--color-product-llm-evaluations-light)'] as FileSystemIconColor,
+            iconColor: ['var(--color-product-llm-evaluations-light)', 'var(--color-product-llm-evaluations-dark)'],
             href: urls.aiObservabilityEvaluations(),
+            searchKeywords: ['evals', 'llm judge', 'llm as a judge', 'grading', 'datasets', 'test sets', 'golden set'],
+            searchTabs: [
+                { name: 'Offline evals', href: urls.aiObservabilityOfflineEvaluations() },
+                { name: 'Datasets', href: urls.aiObservabilityDatasets(), flag: FEATURE_FLAGS.LLM_ANALYTICS_DATASETS },
+                { name: 'Scorers', href: urls.aiObservabilityScorers() },
+            ],
             sceneKey: 'AIObservabilityEvaluations',
-        },
-        {
-            path: 'Taggers',
-            intents: [ProductKey.AI_OBSERVABILITY],
-            category: ProductItemCategory.AI_ENGINEERING,
-            type: 'llm_tags',
-            iconType: 'llm_tags' as FileSystemIconType,
-            iconColor: ['var(--color-product-llm-analytics-light)'] as FileSystemIconColor,
-            href: urls.aiObservabilityTags(),
-            flag: FEATURE_FLAGS.LLM_ANALYTICS_TAGS,
-            tags: ['alpha'],
-            sceneKey: 'AIObservabilityTags',
         },
         {
             path: 'Prompts',
@@ -458,8 +507,9 @@ export const manifest: ProductManifest = {
             category: ProductItemCategory.AI_ENGINEERING,
             type: 'llm_prompts',
             iconType: 'llm_prompts' as FileSystemIconType,
-            iconColor: ['var(--color-product-llm-analytics-light)'] as FileSystemIconColor,
+            iconColor: ['var(--color-product-llm-prompts-light)', 'var(--color-product-llm-prompts-dark)'],
             href: urls.aiObservabilityPrompts(),
+            searchKeywords: ['prompt management', 'prompt templates'],
             sceneKey: 'AIObservabilityPrompts',
         },
     ],

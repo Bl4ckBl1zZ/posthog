@@ -2,13 +2,23 @@ import uuid
 
 import pytest
 
-import posthog.egress.limiter.backends as backends_module
+from prometheus_client import REGISTRY
+
+import posthog.rate_budgets.backends as backends_module
+import posthog.rate_budgets.policies as policies_module
 import posthog.egress.limiter.outbound as outbound_module
-import posthog.egress.limiter.policies as policies_module
 from posthog.egress.github.limiter import GitHubRateResource, acquire_github_installation, github_installation_key
-from posthog.egress.limiter.backends import LimitsBackend
 from posthog.egress.limiter.outbound import OutboundRateLimiter
-from posthog.egress.limiter.policies import Priority, RatePolicy, register_policy, resolve_policy
+from posthog.egress.limiter.policies import (
+    Priority,
+    RatePolicy,
+    per_minute_and_window_policy,
+    register_policy,
+    resolve_policy,
+)
+from posthog.rate_budgets.backends import LimitsBackend
+from posthog.rate_budgets.limiter import RateBudgetLimiter
+from posthog.rate_budgets.policies import BudgetPolicy
 
 
 @pytest.fixture(autouse=True)
@@ -26,7 +36,7 @@ def _reset_limiter_state():
 
 def _fresh_limiter() -> OutboundRateLimiter:
     # Fresh backend per test so in-memory fallback state never leaks budget across tests.
-    return OutboundRateLimiter(LimitsBackend())
+    return OutboundRateLimiter(RateBudgetLimiter(LimitsBackend()))
 
 
 def _unique_key(domain: str) -> str:
@@ -73,6 +83,28 @@ async def test_unique_keys_do_not_share_budget():
     assert await limiter.acquire("test-isolation:scope:B", 1) is True
 
 
+@pytest.mark.parametrize("scope_in_metrics", [True, False])
+def test_denied_decision_records_its_scope_only_when_the_policy_opts_in(scope_in_metrics: bool) -> None:
+    # A denial must trace to the installation it hit, but a key scoped per PostHog team must not add a
+    # metric series per team.
+    domain = f"test-decision-scope-{scope_in_metrics}"
+    register_policy(domain, RatePolicy(limits=((1, 3600.0),), scope_in_metrics=scope_in_metrics))
+    limiter = _fresh_limiter()
+    key = _unique_key(domain)
+    labels = {
+        "domain": domain,
+        "scope": key.rpartition(":")[2] if scope_in_metrics else "",
+        "source": "probe",
+        "priority": "normal",
+        "granted": "false",
+    }
+
+    limiter.consume_sync(key, source="probe")
+    limiter.consume_sync(key, source="probe")
+
+    assert REGISTRY.get_sample_value("outbound_rate_limit_decisions_total", labels) == 1
+
+
 def test_policy_rejects_empty_limits():
     # A limit-less policy would let every call through; it must fail at definition time rather than
     # surfacing an opaque min() error on first acquire.
@@ -94,10 +126,26 @@ def test_provider_receives_the_full_limiter_key() -> None:
     assert seen == ["test-keyed:scope:42"]
 
 
-@pytest.mark.parametrize("bad_key", ["totally-unregistered:scope:1", "nocolon"])
+def test_window_policy_reads_both_counts_from_settings(settings) -> None:
+    settings.TEST_EGRESS_PER_MINUTE_BUDGET = 7
+    settings.TEST_EGRESS_DAILY_BUDGET = 900
+    provider = per_minute_and_window_policy(
+        per_minute_setting="TEST_EGRESS_PER_MINUTE_BUDGET",
+        per_minute_default=1,
+        window_setting="TEST_EGRESS_DAILY_BUDGET",
+        window_default=1,
+        window_seconds=86400.0,
+    )
+
+    assert provider("test-daily:account:default").limits == ((7, 60.0), (900, 86400.0))
+
+
+@pytest.mark.parametrize("bad_key", ["totally-unregistered:scope:1", "nocolon", "test-engine-only:scope:1"])
 def test_resolve_policy_rejects_bad_keys(bad_key):
     # Fail-closed: an unregistered domain or a malformed (colon-less) key must raise rather than
-    # silently egress unlimited or resolve the whole string as a domain.
+    # silently egress unlimited or resolve the whole string as a domain. A plain engine budget has
+    # no lanes, so the egress limiter must refuse it rather than admit every lane to the full window.
+    policies_module.register_policy("test-engine-only", BudgetPolicy(limits=((10, 3600.0),)))
     with pytest.raises(ValueError):
         resolve_policy(bad_key)
 
@@ -149,9 +197,6 @@ async def test_github_search_resource_meter_is_independent_of_core():
     assert await limiter.acquire(core_key, 1, priority=Priority.CRITICAL) is True
 
 
-_RESERVE = {Priority.NORMAL: 0.1, Priority.BATCH: 0.3}
-
-
 @pytest.mark.parametrize(
     "priority,grantable",
     [
@@ -165,7 +210,7 @@ _RESERVE = {Priority.NORMAL: 0.1, Priority.BATCH: 0.3}
 async def test_reserved_floor_caps_each_priority(priority, grantable):
     # The whole point of the lane: a lower priority is denied while headroom is still owed to higher
     # ones, even though all three draw from the same counter.
-    register_policy("test-reserve", RatePolicy(limits=((10, 3600.0),), reserve=_RESERVE))
+    register_policy("test-reserve", RatePolicy(limits=((10, 3600.0),)))
     limiter = _fresh_limiter()
     # Distinct scope per case — parametrize cases share one Redis-backed counter otherwise.
     key = f"test-reserve:scope:{priority.value}"
@@ -186,12 +231,11 @@ async def test_batch_shed_before_critical_on_shared_counter():
 
 
 @pytest.mark.parametrize("priority", [Priority.CRITICAL, Priority.NORMAL, Priority.BATCH])
-async def test_no_reserve_policy_is_priority_blind(priority):
-    # An empty reserve must reproduce the pre-priority behavior for every lane — no headroom held back.
-    register_policy("test-noreserve", RatePolicy(limits=((2, 3600.0),)))
+async def test_explicitly_flat_policy_is_priority_blind(priority):
+    register_policy("test-flat", RatePolicy(limits=((10, 3600.0),), reserve={}))
     limiter = _fresh_limiter()
-    key = f"test-noreserve:scope:{priority.value}"
-    assert [await limiter.acquire(key, priority=priority) for _ in range(3)] == [True, True, False]
+    key = _unique_key("test-flat")
+    assert [await limiter.acquire(key, priority=priority) for _ in range(11)] == [True] * 10 + [False]
 
 
 def test_reserve_inflated_weight_validation():
@@ -272,6 +316,24 @@ def test_pacing_follows_the_tightest_window(limits):
 
     # The minute window is barely touched. The hourly one is down to 4 of 10 and governs.
     assert limiter.pace_seconds(key) > 0.0
+
+
+@pytest.mark.parametrize(
+    "limits,priority,expected",
+    [
+        (((10, 60.0),), Priority.NORMAL, 6.0),
+        # The reserved floor is not part of the share, so BATCH spreads 7 of the 10 over the window.
+        (((10, 60.0),), Priority.BATCH, 60.0 / 7),
+        # The tightest window governs, whichever position it holds.
+        (((100, 60.0), (10, 3600.0)), Priority.NORMAL, 360.0),
+        (((10, 3600.0), (100, 60.0)), Priority.NORMAL, 360.0),
+    ],
+)
+def test_admission_interval_spreads_the_priority_share_over_the_tightest_window(limits, priority, expected):
+    register_policy("test-interval", RatePolicy(limits=limits, reserve={Priority.BATCH: 0.3}))
+    limiter = _fresh_limiter()
+
+    assert limiter.admission_interval_seconds("test-interval:scope:1", priority=priority) == pytest.approx(expected)
 
 
 def test_pace_seconds_answers_zero_when_the_store_is_unavailable(monkeypatch):

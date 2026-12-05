@@ -1,5 +1,11 @@
 version: 1
 owners: []
 rules:
-    - match: '/ingestion-*/'
+    - match:
+          - '/calling-the-ai-gateway/'
+      owners: team-agent-infrastructure
+      sensitive: true
+    - match:
+          - '/ingestion-*/'
+          - '/building-on-capture-v1/'
       owners: team-ingestion

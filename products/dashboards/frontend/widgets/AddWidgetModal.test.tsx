@@ -2,14 +2,16 @@ import { MOCK_DEFAULT_TEAM } from 'lib/api.mock'
 
 import '@testing-library/jest-dom'
 
-import { cleanup, render, screen } from '@testing-library/react'
+import { cleanup, render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { BindLogic } from 'kea'
 
+import { FEATURE_FLAGS } from 'lib/constants'
+import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import { dashboardLogic } from 'scenes/dashboard/dashboardLogic'
 
 import { initKeaTests } from '~/test/init'
-import { AccessControlLevel, DashboardType, QueryBasedInsightModel } from '~/types'
+import { AccessControlLevel, DashboardType } from '~/types'
 
 import { AddWidgetModal } from './AddWidgetModal'
 
@@ -21,7 +23,7 @@ jest.mock('./previews/dashboardWidgetPreviews', () => ({
     },
 }))
 
-const MOCK_DASHBOARD: DashboardType<QueryBasedInsightModel> = {
+const MOCK_DASHBOARD: DashboardType = {
     id: 5,
     name: 'Test Dashboard',
     description: 'A test dashboard',
@@ -30,6 +32,7 @@ const MOCK_DASHBOARD: DashboardType<QueryBasedInsightModel> = {
     tags: [],
     created_at: '2020-01-01T00:00:00Z',
     created_by: {
+        type: 'human',
         id: 1,
         first_name: 'Test',
         last_name: 'User',
@@ -77,9 +80,10 @@ describe('AddWidgetModal', () => {
         expect(screen.getByText('Error tracking', { selector: 'h5' })).toBeInTheDocument()
         expect(screen.getByLabelText('Top issues')).toBeInTheDocument()
         expect(screen.getByText(/Ranked list of the most impactful error tracking issues/i)).toBeInTheDocument()
+        expect(screen.queryByText('Notebook widget')).not.toBeInTheDocument()
     })
 
-    it('shows alphabetized badges for each widget product section', () => {
+    it('shows alphabetized product badges', () => {
         renderAddWidgetModal()
 
         const badges = screen.getByTestId('dashboard-widget-product-badges')
@@ -88,10 +92,63 @@ describe('AddWidgetModal', () => {
             'Error tracking',
             'Experiments',
             'Logs',
+            'Metrics',
             'Session replay',
             'Support',
             'Surveys',
         ])
+        expect(screen.getByText('Metrics', { selector: 'h5' })).toBeInTheDocument()
+    })
+
+    it('filters widget sections to the selected product badges', async () => {
+        renderAddWidgetModal()
+
+        const badges = screen.getByTestId('dashboard-widget-product-badges')
+        const sectionHeadings = (): string[] =>
+            screen.getAllByRole('heading', { level: 5 }).map((heading) => heading.textContent ?? '')
+
+        await userEvent.click(within(badges).getByText('Logs'))
+        expect(sectionHeadings()).toEqual(['Logs'])
+
+        await userEvent.click(within(badges).getByText('Error tracking'))
+        expect(sectionHeadings()).toEqual(expect.arrayContaining(['Error tracking', 'Logs']))
+        expect(sectionHeadings()).toHaveLength(2)
+
+        await userEvent.click(within(badges).getByText('Logs'))
+        await userEvent.click(within(badges).getByText('Error tracking'))
+        expect(sectionHeadings()).toHaveLength(8)
+    })
+
+    it('hides the canvas app widget unless its creation flag is on', () => {
+        renderAddWidgetModal()
+        expect(screen.queryByText('Canvas app')).not.toBeInTheDocument()
+        cleanup()
+
+        featureFlagLogic.actions.setFeatureFlags([FEATURE_FLAGS.SMALL_SOFTWARE_APPS], {
+            [FEATURE_FLAGS.SMALL_SOFTWARE_APPS]: true,
+        })
+        renderAddWidgetModal()
+        expect(screen.getByText('Canvas', { selector: 'h5' })).toBeInTheDocument()
+        expect(screen.getByLabelText('Canvas app')).toBeInTheDocument()
+    })
+
+    it('drops a stored canvas app selection once its creation flag turns off', async () => {
+        featureFlagLogic.actions.setFeatureFlags([FEATURE_FLAGS.SMALL_SOFTWARE_APPS], {
+            [FEATURE_FLAGS.SMALL_SOFTWARE_APPS]: true,
+        })
+        renderAddWidgetModal()
+        await userEvent.click(screen.getByLabelText('Canvas app'))
+        await userEvent.click(screen.getByLabelText('Top issues'))
+        expect(screen.getByTestId('add-widget-submit')).toHaveTextContent('Add 2 widgets')
+        cleanup()
+
+        featureFlagLogic.actions.setFeatureFlags([], { [FEATURE_FLAGS.SMALL_SOFTWARE_APPS]: false })
+        const onAdd = jest.fn().mockResolvedValue(undefined)
+        renderAddWidgetModal({ onAdd })
+        expect(screen.getByTestId('add-widget-submit')).toHaveTextContent('Add widget')
+        await userEvent.click(screen.getByTestId('add-widget-submit'))
+
+        expect(onAdd).toHaveBeenCalledWith([expect.objectContaining({ widgetType: 'error_tracking_list' })])
     })
 
     it('allows multi-select checkbox behavior within grouped layout', async () => {

@@ -450,8 +450,16 @@ export interface ActionStepJSONApi {
      * @nullable
      */
     selector?: string | null
-    /** @nullable */
+    /**
+     * Compiled regex the selector matches against the event elements chain. Null when no selector is set.
+     * @nullable
+     */
     readonly selector_regex: string | null
+    /**
+     * Set when the selector compiles to a matcher that cannot match any event. Null when the selector is valid or absent.
+     * @nullable
+     */
+    readonly selector_warning: string | null
     /**
      * HTML tag name to match (e.g. "button", "a", "input").
      * @nullable
@@ -491,6 +499,17 @@ export interface ActionStepJSONApi {
      * * `exact` - exact */
     url_matching?: ActionStepMatchingEnumApi | null
 }
+
+/**
+ * * `human` - Human
+ * * `service_account` - Service account
+ */
+export type UserTypeEnumApi = (typeof UserTypeEnumApi)[keyof typeof UserTypeEnumApi]
+
+export const UserTypeEnumApi = {
+    Human: 'human',
+    ServiceAccount: 'service_account',
+} as const
 
 /**
  * * `engineering` - Engineering
@@ -536,6 +555,11 @@ export interface UserBasicApi {
      * @nullable
      */
     distinct_id?: string | null
+    /** Whether this user is a human or a service account.
+     *
+     * * `human` - Human
+     * * `service_account` - Service account */
+    readonly type: UserTypeEnumApi
     /** @maxLength 150 */
     first_name?: string
     /** @maxLength 150 */
@@ -596,12 +620,10 @@ export interface ActionApi {
     readonly user_access_level: string | null
 }
 
-export interface PaginatedActionListApi {
+export interface ActionListResponseApi {
+    /** Number of actions that match the filters. Without `limit`, it is `offset` plus the number of actions returned. */
     count: number
-    /** @nullable */
-    next?: string | null
-    /** @nullable */
-    previous?: string | null
+    /** Actions on this page, or every matching action without `limit`. */
     results: ActionApi[]
 }
 
@@ -695,7 +717,11 @@ export interface BulkUpdateTagsRequestApi {
      * * `remove` - remove
      * * `set` - set */
     action: BulkUpdateTagsActionEnumApi
-    /** Tag names to add, remove, or set. */
+    /**
+     * Tag names to add, remove, or set (up to 100 per request, 255 characters each).
+     * @maxItems 100
+     * @items.maxLength 255
+     */
     tags: string[]
 }
 

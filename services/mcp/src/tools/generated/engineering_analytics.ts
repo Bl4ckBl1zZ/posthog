@@ -3,6 +3,10 @@ import { z } from 'zod'
 
 import type { Schemas } from '@/api/generated'
 import * as orvalSchemas from '@/generated/engineering_analytics/api'
+import hooks_engineeringAnalyticsBrokenTests from '@/tools/engineeringAnalytics/redactFailureLogsHooks'
+import hooks_engineeringAnalyticsCiFailureLogs from '@/tools/engineeringAnalytics/redactFailureLogsHooks'
+import hooks_engineeringAnalyticsRunFailureLogs from '@/tools/engineeringAnalytics/redactFailureLogsHooks'
+import { withToolHooks } from '@/tools/tool-hooks'
 import { withPostHogUrl, type WithPostHogUrl } from '@/tools/tool-utils'
 import type { Context, ToolBase, ZodObjectAny } from '@/tools/types'
 
@@ -17,18 +21,23 @@ const engineeringAnalyticsBrokenTests = (): ToolBase<
 > => ({
     name: 'engineering-analytics-broken-tests',
     schema: EngineeringAnalyticsBrokenTestsSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof EngineeringAnalyticsBrokenTestsSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.BrokenTestsResult>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/broken_tests/`,
-            query: {
-                repo: params.repo,
-                source_id: params.source_id,
-            },
-        })
-        return result
-    },
+    handler: withToolHooks(
+        hooks_engineeringAnalyticsBrokenTests,
+        async (context: Context, params: z.infer<ReturnType<typeof EngineeringAnalyticsBrokenTestsSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const result = await context.api.request<Schemas.BrokenTestsResult>({
+                method: 'GET',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/broken_tests/`,
+                query: {
+                    branch: params.branch,
+                    repo: params.repo,
+                    source_id: params.source_id,
+                    test: params.test,
+                },
+            })
+            return result
+        }
+    ),
 })
 
 const EngineeringAnalyticsCiFailureLogsSchema = () => {
@@ -42,19 +51,22 @@ const engineeringAnalyticsCiFailureLogs = (): ToolBase<
 > => ({
     name: 'engineering-analytics-ci-failure-logs',
     schema: EngineeringAnalyticsCiFailureLogsSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof EngineeringAnalyticsCiFailureLogsSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.CIFailureLogs>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/ci_failure_logs/`,
-            query: {
-                pr_number: params.pr_number,
-                repo: params.repo,
-                source_id: params.source_id,
-            },
-        })
-        return result
-    },
+    handler: withToolHooks(
+        hooks_engineeringAnalyticsCiFailureLogs,
+        async (context: Context, params: z.infer<ReturnType<typeof EngineeringAnalyticsCiFailureLogsSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const result = await context.api.request<Schemas.CIFailureLogs>({
+                method: 'GET',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/ci_failure_logs/`,
+                query: {
+                    pr_number: params.pr_number,
+                    repo: params.repo,
+                    source_id: params.source_id,
+                },
+            })
+            return result
+        }
+    ),
 })
 
 const EngineeringAnalyticsFlakyTestsSchema = () => {
@@ -74,13 +86,16 @@ const engineeringAnalyticsFlakyTests = (): ToolBase<
             method: 'GET',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/flaky_tests/`,
             query: {
+                branch: params.branch,
                 date_from: params.date_from,
                 date_to: params.date_to,
                 limit: params.limit,
                 min_failed_prs: params.min_failed_prs,
+                pr_number: params.pr_number,
                 repo: params.repo,
                 runner: params.runner,
                 source_id: params.source_id,
+                test: params.test,
             },
         })
         return await withPostHogUrl(context, result, '/engineering-analytics')
@@ -124,19 +139,23 @@ const engineeringAnalyticsRunFailureLogs = (): ToolBase<
 > => ({
     name: 'engineering-analytics-run-failure-logs',
     schema: EngineeringAnalyticsRunFailureLogsSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof EngineeringAnalyticsRunFailureLogsSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.RunFailureLogs>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/run_failure_logs/`,
-            query: {
-                repo: params.repo,
-                run_id: params.run_id,
-                source_id: params.source_id,
-            },
-        })
-        return result
-    },
+    handler: withToolHooks(
+        hooks_engineeringAnalyticsRunFailureLogs,
+        async (context: Context, params: z.infer<ReturnType<typeof EngineeringAnalyticsRunFailureLogsSchema>>) => {
+            const projectId = await context.stateManager.getProjectId()
+            const result = await context.api.request<Schemas.RunFailureLogs>({
+                method: 'GET',
+                path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/run_failure_logs/`,
+                query: {
+                    ci_engine: params.ci_engine,
+                    repo: params.repo,
+                    run_id: params.run_id,
+                    source_id: params.source_id,
+                },
+            })
+            return result
+        }
+    ),
 })
 
 const EngineeringAnalyticsSourcesSchema = () => z.object({})
@@ -179,6 +198,7 @@ const engineeringAnalyticsTeamCiHealth = (): ToolBase<
                 limit: params.limit,
                 min_failed_prs: params.min_failed_prs,
                 owner_team: params.owner_team,
+                repo: params.repo,
                 source_id: params.source_id,
             },
         })
@@ -203,6 +223,7 @@ const engineeringAnalyticsWorkflowJobs = (): ToolBase<
             method: 'GET',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/engineering_analytics/workflow_jobs/`,
             query: {
+                ci_engine: params.ci_engine,
                 repo: params.repo,
                 run_attempt: params.run_attempt,
                 run_id: params.run_id,
@@ -238,6 +259,7 @@ const engineeringAnalyticsWorkflowRunnerCosts = (): ToolBase<
                 date_from: params.date_from,
                 date_to: params.date_to,
                 repo: params.repo,
+                run_scope: params.run_scope,
                 source_id: params.source_id,
                 workflow_name: params.workflow_name,
             },
@@ -273,7 +295,7 @@ const PullRequestsSchema = () => {
     const EngineeringAnalyticsPullRequestsQueryParams = orvalSchemas.EngineeringAnalyticsPullRequestsQueryParams()
     return EngineeringAnalyticsPullRequestsQueryParams.extend({
         date_from: EngineeringAnalyticsPullRequestsQueryParams.shape['date_from'].describe(
-            "Recency floor for merged/closed PRs — relative ('-30d', '-8w') or ISO8601. Open PRs are always included regardless of age. Defaults to -30d."
+            "Recency floor for merged/closed PRs: relative ('-30d', '-8w') or ISO8601. Open PRs are always included regardless of age. Defaults to -30d. Any other value returns 400."
         ),
     })
 }
@@ -289,8 +311,12 @@ const pullRequests = (): ToolBase<ReturnType<typeof PullRequestsSchema>, WithPos
             query: {
                 author: params.author,
                 date_from: params.date_from,
+                date_to: params.date_to,
+                limit: params.limit,
+                offset: params.offset,
                 repo: params.repo,
                 source_id: params.source_id,
+                state: params.state,
             },
         })
         return await withPostHogUrl(context, result, '/engineering-analytics')
@@ -299,17 +325,7 @@ const pullRequests = (): ToolBase<ReturnType<typeof PullRequestsSchema>, WithPos
 
 const WorkflowHealthSchema = () => {
     const EngineeringAnalyticsWorkflowHealthQueryParams = orvalSchemas.EngineeringAnalyticsWorkflowHealthQueryParams()
-    return EngineeringAnalyticsWorkflowHealthQueryParams.extend({
-        date_from: EngineeringAnalyticsWorkflowHealthQueryParams.shape['date_from'].describe(
-            "Window start — relative ('-24h', '-7d') or ISO8601. Defaults to -24h."
-        ),
-        date_to: EngineeringAnalyticsWorkflowHealthQueryParams.shape['date_to'].describe(
-            'Window end — relative or ISO8601. Defaults to now.'
-        ),
-        run_scope: EngineeringAnalyticsWorkflowHealthQueryParams.shape['run_scope'].describe(
-            'Run scope. Use "pull_request" for PR CI runs (excludes default-branch master/main runs; same-repo PRs only, since fork PRs carry no PR attribution); omit or pass "all" for every run.'
-        ),
-    })
+    return EngineeringAnalyticsWorkflowHealthQueryParams
 }
 
 const workflowHealth = (): ToolBase<
@@ -330,6 +346,7 @@ const workflowHealth = (): ToolBase<
                 repo: params.repo,
                 run_scope: params.run_scope,
                 source_id: params.source_id,
+                workflow_name: params.workflow_name,
             },
         })
         return await withPostHogUrl(context, result, '/engineering-analytics/workflows')

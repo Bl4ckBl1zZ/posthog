@@ -13,7 +13,10 @@ rules:
       severity: ERROR
       message: |
           IDOR: User input flows to team-scoped model lookup without team filter.
-          Fix: Add team__project_id=team.project_id to the query.
+          Fix: Add team_id=team_id to the query.
+          Use team__project_id=team.project_id only for project-level models (RootTeamMixin,
+          TeamScopedRootMixin), whose rows live on the project's root team. ProductTeamModel has
+          no team relation: filter it by its canonical team_id.
       pattern-sources:
           - patterns:
                 - pattern-either:
@@ -56,16 +59,31 @@ rules:
                           (?x)(
                               AccessControl
                               |Account
+                              |AccountAuditAdmission
                               |AccountChannelSummary
                               |AccountRelationship
+                              |AccountRelationshipControl
                               |AccountRelationshipDefinition
                               |AccountTrackRuleRun
+                              |AccountView
                               |Action
+                              |AEOBrand
+                              |AEOCheckBrand
+                              |AEOCheckCitation
+                              |AEOCheckKeyword
+                              |AEOCheckSearch
+                              |AEOCitationCheck
+                              |AEOEngineSetting
+                              |AEOKeyword
+                              |AEOPrompt
+                              |AEOPromptVersion
+                              |AEORun
+                              |AEORunStat
+                              |AEOTeamConfig
                               |AgentApplication
                               |AgentArtifact
                               |AgentIdentityCredential
                               |AgentIdentityLinkState
-                              |AgentPeerMessage
                               |AgentRevision
                               |AgentSandboxInstance
                               |AgentSession
@@ -74,8 +92,10 @@ rules:
                               |AgentTransportBinding
                               |AgentUser
                               |AIObservabilityChecklistItemState
+                              |AITrainingDeletionRequest
                               |Alert
                               |AlertConfiguration
+                              |InsightAlertInvestigation
                               |Annotation
                               |Announcement
                               |AnnouncementDelivery
@@ -86,6 +106,9 @@ rules:
                               |AutoresearchRun
                               |AutoresearchSuggestion
                               |AutoresearchTrainingRun
+                              |BaselineApproval
+                              |BaselineCommit
+                              |BaselineEntry
                               |BatchExport
                               |BatchExportBackfill
                               |BatchExportFileDownload
@@ -94,6 +117,8 @@ rules:
                               |BatchImport
                               |BriefConfig
                               |ButtonTile
+                              |WorkloadTrustPolicy
+                              |WorkloadTrustPolicyRequest
                               |Canvas
                               |CanvasBuild
                               |CanvasHomePreference
@@ -102,18 +127,26 @@ rules:
                               |ChangeRequest
                               |ChannelContextGeneration
                               |ChannelInstructions
+                              |ChannelMembership
                               |ChannelStar
                               |ClusteringConfig
                               |ClusteringJob
                               |Cohort
                               |CohortBackfillChunk
+                              |CohortBackfillRefusal
                               |CohortBackfillRun
                               |CohortBackfillRunCohort
+                              |RealtimeCohortRequest
                               |Comment
+                              |ContentAutopilotOpportunity
                               |ContentAutopilotProposal
                               |ContentAutopilotRun
                               |ContentAutopilotSiteProfile
+                              |ConversionRecommendationRun
                               |Conversation
+                              |ConversationDelivery
+                              |ConversationDeliveryPart
+                              |ConversationInboundEvent
                               |ConversationRestoreToken
                               |CoreMemory
                               |CustomerJourney
@@ -126,10 +159,18 @@ rules:
                               |CustomPropertySyncRun
                               |CustomPropertyValue
                               |DAG
+                              |TodayHighlights
+                              |TodayPlaces
+                              |TodayPulsePins
+                              |TodaySeasonalProgress
+                              |UserInterfaceFragment
                               |Dashboard
-                              |DashboardSavedView
                               |DashboardTemplate
+                              |DashboardV2Board
                               |DashboardWidget
+                              |DashboardV2Board
+                              |DashboardV2BoardVersion
+                              |TeamHomeTabDashboardConfig
                               |DataColorTheme
                               |DataModelingJob
                               |DataQualityCheck
@@ -143,7 +184,6 @@ rules:
                               |DataWarehouseExpression
                               |DataWarehouseJoin
                               |DataWarehouseManagedViewSet
-                              |DataWarehouseModelPath
                               |DataWarehouseSavedQuery
                               |DataWarehouseSavedQueryColumnAnnotation
                               |DataWarehouseSavedQueryDraft
@@ -163,9 +203,9 @@ rules:
                               |EvaluationContext
                               |Edge
                               |Endpoint
-                              |EnterpriseEventDefinition
-                              |EnterprisePropertyDefinition
+                              |EventDefinitionMetadata
                               |EventFilterConfig
+                              |EventFilterPipelineOverride
                               |EventStream
                               |EventStreamMember
                               |ErrorTrackingAlert
@@ -175,7 +215,11 @@ rules:
                               |ErrorTrackingBypassRule
                               |ErrorTrackingGroupingRule
                               |ErrorTrackingIssue
+                              |ErrorTrackingIssueChange
                               |ErrorTrackingIssueFingerprintV2
+                              |ErrorTrackingIssueSummary
+                              |ErrorTrackingIssueTag
+                              |ErrorTrackingIssueTagRule
                               |ErrorTrackingRelease
                               |ErrorTrackingRecommendation
                               |ErrorTrackingSettings
@@ -187,13 +231,16 @@ rules:
                               |ErrorTrackingSymbolSet
                               |Evaluation
                               |EvaluationDirectory
+                              |EventsHealthDaily
                               |Experiment
                               |ExperimentHoldout
                               |ExperimentMetricsRecalculation
                               |ExperimentSavedMetric
+                              |ExperimentScoreSuiteDefault
                               |ExportedAsset
                               |ExportedRecording
                               |ExternalDataDestination
+                              |ExternalDataDestinationDelivery
                               |ExternalDataJob
                               |ExternalDataSchema
                               |ExternalDataSchemaDestination
@@ -201,9 +248,13 @@ rules:
                               |ExternalDataSource
                               |ExternalDataSourceDestination
                               |FeatureFlag
+                              |FeatureFlagCodeAnalysis
+                              |FeatureFlagReplica
+                              |FeatureFlagReplicationLink
                               |FeatureRequest
                               |FeatureRequestAccountLink
                               |FeatureRequestEvidence
+                              |FeatureRequestGitHubLink
                               |FeatureRequestHistory
                               |FeatureRequestProductArea
                               |FeatureRequestProductAreaLink
@@ -220,6 +271,7 @@ rules:
                               |FileSystem
                               |FileSystemFolderInstructions
                               |FileSystemFolderContextGeneration
+                              |FirstCodeSend
                               |GithubCommentMapping
                               |GitHubSyncConfig
                               |GitHubSyncPlan
@@ -227,6 +279,9 @@ rules:
                               |HealthIssue
                               |HogFlow
                               |HogFlowBatchJob
+                              |HogFlowBatchJobAudienceMember
+                              |HogFlowConversionGoal
+                              |HogFlowOptimization
                               |HogFlowRevision
                               |HogFlowSchedule
                               |HogFlowTemplate
@@ -234,6 +289,7 @@ rules:
                               |HogFunctionRevision
                               |Hook
                               |Insight
+                              |InsightExplanation
                               |InsightVariable
                               |Integration
                               |IntegrationRepositoryCacheEntry
@@ -241,20 +297,32 @@ rules:
                               |KnowledgeChunk
                               |KnowledgeDocument
                               |KnowledgeGapSuggestion
+                              |KnowledgeKeyLibrary
+                              |KnowledgeLearningRun
+                              |KnowledgeLibrary
+                              |KnowledgeLibraryRepository
+                              |KnowledgeLibrarySource
+                              |KnowledgeRunCitation
                               |KnowledgeSource
+                              |KnowledgeUsageRecord
+                              |PlaygroundChat
+                              |PlaygroundTurn
                               |Link
                               |LiveDebuggerBreakpoint
                               |LogsAlertConfiguration
                               |LogsExclusionRule
                               |LogsMetricRule
                               |LogsRetentionRule
+                              |LogsSigningSecret
                               |LogsView
                               |Loop
                               |LoopFire
                               |NotebookWidgetInstance
+                              |NotebookWidgetSnapshot
                               |LoopTrigger
                               |LLMModelConfiguration
                               |LLMPrompt
+                              |LLMPromptDependency
                               |LLMPromptLabel
                               |LLMProviderKey
                               |LLMSkill
@@ -270,14 +338,26 @@ rules:
                               |MessageRecipientPreference
                               |MessageSuppression
                               |MessageTemplate
+                              |MembershipCleanupCandidate
+                              |MembershipCleanupScan
                               |Metric
+                              |MetricDailyQueryCount
+                              |MetricPrecomputedChunk
+                              |MetricPrecomputedMetric
+                              |MetricRecordingRule
+                              |MetricsDashboardDiscovery
+                              |MetricsDashboardSuggestion
                               |RelationshipProposal
+                              |UsageSnapshot
                               |MCPAnalyticsSubmission
+                              |MCPAnalyticsWrapped
                               |MCPAuditEvent
+                              |MCPCustomHarness
                               |MCPGatewayServer
                               |MCPIntentClusterSnapshot
                               |MCPIntentEmbeddingCache
                               |MCPMeasuredStats
+                              |MCPMemberAutoConnectOptOut
                               |MCPMemberServerRevocation
                               |MCPOrgRule
                               |MCPServiceAccount
@@ -289,73 +369,155 @@ rules:
                               |Node
                               |NotificationEvent
                               |Notebook
+                              |NotebookAppRelease
                               |NotebookNodeRun
+                              |NotebookRun
                               |ObjectMediaPreview
+                              |OfflineEvaluationResult
+                              |OfflineEvaluationResultPayload
+                              |OfflineEvaluationUsageLedger
+                              |OfflineExperiment
+                              |OfflineExperimentItem
+                              |OfflineExperimentItemPayload
                               |ParserRecipe
                               |PendingSourceCredential
                               |PluginConfig
                               |ProductBrief
                               |ProductTour
+                              |ProviderImportRun
                               |ProjectSecretAPIKey
                               |PropertyAccessControl
+                              |PropertyDefinitionMetadata
                               |PullRequestAudience
+                              |PurgedTicketThread
+                              |QuarantineLiftRequest
                               |QuarantinedIdentifier
                               |QueryTabState
+                              |QueueJob
+                              |RevokedTeamSecretToken
+                              |QueueSchedulerDecision
+                              |QueueSchedulerState
                               |QuickFilter
                               |QuickFilterContext
+                              |RecommendationResolution
+                              |Release
+                              |ReleaseImportState
+                              |ReleaseAutoLinkedFlag
+                              |ReplayHighlightFeedEntry
+                              |ReplayHighlightFeedState
                               |ReplayObservation
+                              |ReplayObservationFeedDismissal
+                              |ReplayObservationFeedImpression
                               |ReplayObservationLabel
+                              |ReplayObservationMedia
+                              |ReplayObservationRank
+                              |ReplayObservationRequest
                               |ReplayObservationUsage
+                              |ReplayObservationView
                               |ReplayScanner
                               |ReplayScannerBackfill
-                              |ReplayScannerPromptSuggestion
+                              |ReplayScannerSweepState
+                              |ReplayScannerFeedGroup
+                              |ReplayScannerSearchTheme
+                              |ReplayScannerSemanticCenter
+                              |ReplayVisionLearnedRuleset
                               |Repo
                               |RepoRoutingRule
+                              |ReviewInstallationClaim
+                              |ReviewProjectSettings
                               |ReviewReport
                               |ReviewReportArtefact
+                              |ReviewRepository
+                              |ReviewRepositoryPerson
                               |ReviewSkillConfig
                               |ReviewUserSettings
+                              |ReviewUserRepositoryChoice
                               |SandboxCustomImage
                               |SandboxEnvironment
                               |SandboxSession
                               |ResourceLink
                               |ScoreDefinition
+                              |ScoreDefinitionInput
                               |SavedHeatmap
+                              |HeatmapCaptureConfigVersion
+                              |HeatmapCaptureRequest
+                              |HeatmapScreenshotHistory
+                              |HostProxyDaily
                               |ScheduledChange
+                              |SdkVersionsDaily
                               |SessionGroupSummary
                               |SessionRecording
                               |SessionRecordingPlaylist
                               |SharingConfiguration
                               |SignalEmissionRecord
+                              |SignalGroupingRecord
+                              |SignalFirstReportNotification
+                              |SignalRatedUsage
                               |SignalReport
                               |SignalReportAction
                               |SignalReportArtefact
+                              |SignalReportCheck
+                              |SignalReportMonitoringAttempt
+                              |SignalReportMonitoringResult
+                              |SignalReportGithubComment
+                              |SignalReportPullRequest
                               |SignalReportAssignment
                               |SignalReportRefund
+                              |SignalReportSlackThread
+                              |SignalReportSuggestedReviewer
                               |SignalReportTask
+                              |SignalReportTrackerIssue
+                              |SignalReviewerExclusion
+                              |SignalReviewerExclusionRevision
                               |SignalRepositoryAreaActivity
                               |SignalTeamConfig
                               |SignalSourceConfig
+                              |SignalSourceFilterState
                               |SignalScoutConfig
                               |SignalScoutRun
                               |SignalScoutEmission
                               |SignalScoutNote
                               |SignalScoutStructuredOutput
+                              |SignalScoutMessage
+                              |SignalScoutMessageDelivery
+                              |SignalScoutPendingTrigger
                               |SignalScoutSuggestionSet
+                              |SignalScoutBackgroundBand
+                              |SignalSpend
+                              |SignalTrialGrant
+                              |LegacySignalSpend
+
+                              |AnomalyScoringState
+                              |AnomalyScoringDueInsight
+                              |PushTokenImport
                               |SignalScratchpad
+                              |SignalScratchpadRevision
                               |SignalProjectProfile
                               |SingleSessionSummary
                               |SlackThreadTaskMapping
+                              |SlackThreadJoin
+                              |SlackDailyFocus
                               |SourceBatch
                               |SourceGroupLease
                               |StreamlitApp
                               |Subscription
+                              |SubscriptionContext
                               |SubscriptionDelivery
+                              |PlatformAlert
+                              |PlatformAlertConfiguration
+                              |PlatformAlertDeliveryHold
+                              |PlatformAlertDeliveryPath
+                              |PlatformAlertThread
+                              |PlatformOccurrence
+                              |PlatformOccurrenceCursor
+                              |AlertDestination
+                              |AlertReceiver
+                              |AlertRoute
+                              |SupabaseAuthEmailConfig
                               |Survey
                               |SurveyResponseArchive
                               |TableCertification
                               |Tag
-                              |Tagger
                               |Task
                               |TaskActivity
                               |TaskArtifact
@@ -363,6 +525,9 @@ rules:
                               |TaskAutomation
                               |TaskPresence
                               |TaskRun
+                              |TaskRunGatewayRequest
+                              |AgentEgressRegistration
+                              |TaskStatusChange
                               |TaskWorkflowDispatch
                               |TaskSearchDocument
                               |TaskSession
@@ -373,6 +538,10 @@ rules:
                               |ChannelFeedMessage
                               |EmailChannel
                               |EvaluationReport
+                              |EvaluationBackfill
+                              |EvalSuggestion
+                              |EvalSuggestionRun
+                              |EvalSuggestionTeamState
                               |Text
                               |Threshold
                               |ToleratedHash
@@ -380,29 +549,47 @@ rules:
                               |SigningSecret
                               |Ticket
                               |TicketView
+                              |TicketExternalReference
+                              |TicketMacro
                               |TicketViewFavorite
                               |ZendeskImportJob
+                              |IntercomImportJob
+                              |PylonImportJob
                               |ReviewQueue
                               |ReviewQueueItem
                               |TraceReview
                               |TraceReviewScore
+                              |TracesRetentionRule
                               |TracingView
+                              |TransactionalEmailKey
                               |UploadedMedia
+                              |UptimeMonitor
                               |UserInterview
+                              |UserActivitySummaryQueueState
+                              |UserActivitySummaryVersion
                               |UserInterviewTopic
                               |UserRepoPreference
                               |VisionAlertConfiguration
                               |VisionAlertMatch
+                              |WikiPageProposal
                               |WarehouseColumnAnnotation
                               |WarehouseColumnStatistics
+                              |WarehouseMigration
+                              |WarehouseMigrationItem
+                              |WarehouseSuggestion
                               |WebAnalyticsAchievementProgress
                               |WebAnalyticsFilterPreset
                               |WebAnalyticsInteraction
                               |WebAnalyticsVisit
+                              |WizardDetectedTool
                               |WizardRun
                               |WizardRunArtifact
+                              |WizardScan
                               |WizardSession
                               |WizardWorker
+                              |WorkflowIdea
+                              |WorkflowImport
+                              |WorkflowProposal
                           )$
                 - focus-metavariable: $SINK
       pattern-sanitizers:
@@ -412,6 +599,10 @@ rules:
           - pattern: $M.objects. ... .$METHOD(..., team_id=$T, ...)
           # for_team() is the team filter on fail-closed (TeamScopedManager) models
           - pattern: $M.objects.for_team(...). ... .$METHOD(...)
+          # on_exact_team() and in_project() are the team and project filters of a queryset that names its scopes,
+          # such as ExperimentQuerySet. They filter team= and team__project_id=, which the patterns above accept.
+          - pattern: $M.objects.on_exact_team(...). ... .$METHOD(...)
+          - pattern: $M.objects.in_project(...). ... .$METHOD(...)
           # get_object_or_404
           - pattern: get_object_or_404($M, ..., team__project_id=$T, ...)
           - pattern: get_object_or_404($M, ..., effective_project_id=$T, ...)
@@ -460,16 +651,18 @@ rules:
                     (?x)(
                         AccessControl
                         |Account
+                        |AccountAuditAdmission
                         |AccountChannelSummary
                         |AccountRelationship
+                        |AccountRelationshipControl
                         |AccountRelationshipDefinition
                         |AccountTrackRuleRun
+                        |AccountView
                         |Action
                         |AgentApplication
                         |AgentArtifact
                         |AgentIdentityCredential
                         |AgentIdentityLinkState
-                        |AgentPeerMessage
                         |AgentRevision
                         |AgentSandboxInstance
                         |AgentSession
@@ -478,8 +671,10 @@ rules:
                         |AgentTransportBinding
                         |AgentUser
                         |AIObservabilityChecklistItemState
+                        |AITrainingDeletionRequest
                         |Alert
                         |AlertConfiguration
+                        |InsightAlertInvestigation
                         |Annotation
                         |Announcement
                         |AnnouncementDelivery
@@ -490,6 +685,9 @@ rules:
                         |AutoresearchRun
                         |AutoresearchSuggestion
                         |AutoresearchTrainingRun
+                        |BaselineApproval
+                        |BaselineCommit
+                        |BaselineEntry
                         |BatchExport
                         |BatchExportBackfill
                         |BatchExportFileDownload
@@ -498,6 +696,8 @@ rules:
                         |BatchImport
                         |BriefConfig
                         |ButtonTile
+                        |WorkloadTrustPolicy
+                        |WorkloadTrustPolicyRequest
                         |Canvas
                         |CanvasBuild
                         |CanvasHomePreference
@@ -506,18 +706,26 @@ rules:
                         |ChangeRequest
                         |ChannelContextGeneration
                         |ChannelInstructions
+                        |ChannelMembership
                         |ChannelStar
                         |ClusteringConfig
                         |ClusteringJob
                         |Cohort
                         |CohortBackfillChunk
+                        |CohortBackfillRefusal
                         |CohortBackfillRun
                         |CohortBackfillRunCohort
+                        |RealtimeCohortRequest
                         |Comment
+                        |ContentAutopilotOpportunity
                         |ContentAutopilotProposal
                         |ContentAutopilotRun
                         |ContentAutopilotSiteProfile
+                        |ConversionRecommendationRun
                         |Conversation
+                        |ConversationDelivery
+                        |ConversationDeliveryPart
+                        |ConversationInboundEvent
                         |ConversationRestoreToken
                         |CoreMemory
                         |CustomerJourney
@@ -530,10 +738,18 @@ rules:
                         |CustomPropertySyncRun
                         |CustomPropertyValue
                         |DAG
+                        |TodayHighlights
+                        |TodayPlaces
+                        |TodayPulsePins
+                        |TodaySeasonalProgress
+                        |UserInterfaceFragment
                         |Dashboard
-                        |DashboardSavedView
                         |DashboardTemplate
+                        |DashboardV2Board
                         |DashboardWidget
+                        |DashboardV2Board
+                        |DashboardV2BoardVersion
+                        |TeamHomeTabDashboardConfig
                         |DataColorTheme
                         |DataModelingJob
                         |DataQualityCheck
@@ -547,7 +763,6 @@ rules:
                         |DataWarehouseExpression
                         |DataWarehouseJoin
                         |DataWarehouseManagedViewSet
-                        |DataWarehouseModelPath
                         |DataWarehouseSavedQuery
                         |DataWarehouseSavedQueryColumnAnnotation
                         |DataWarehouseSavedQueryDraft
@@ -567,9 +782,9 @@ rules:
                         |EvaluationContext
                         |Edge
                         |Endpoint
-                        |EnterpriseEventDefinition
-                        |EnterprisePropertyDefinition
+                        |EventDefinitionMetadata
                         |EventFilterConfig
+                        |EventFilterPipelineOverride
                         |EventStream
                         |EventStreamMember
                         |ErrorTrackingAlert
@@ -579,7 +794,11 @@ rules:
                         |ErrorTrackingBypassRule
                         |ErrorTrackingGroupingRule
                         |ErrorTrackingIssue
+                        |ErrorTrackingIssueChange
                         |ErrorTrackingIssueFingerprintV2
+                        |ErrorTrackingIssueSummary
+                        |ErrorTrackingIssueTag
+                        |ErrorTrackingIssueTagRule
                         |ErrorTrackingRelease
                         |ErrorTrackingRecommendation
                         |ErrorTrackingSettings
@@ -591,10 +810,12 @@ rules:
                         |ErrorTrackingSymbolSet
                         |Evaluation
                         |EvaluationDirectory
+                        |EventsHealthDaily
                         |Experiment
                         |ExperimentHoldout
                         |ExperimentMetricsRecalculation
                         |ExperimentSavedMetric
+                        |ExperimentScoreSuiteDefault
                         |ExportedAsset
                         |ExportedRecording
                         |ExternalDataJob
@@ -602,9 +823,13 @@ rules:
                         |ExternalDataSchemaOOMEvent
                         |ExternalDataSource
                         |FeatureFlag
+                        |FeatureFlagCodeAnalysis
+                        |FeatureFlagReplica
+                        |FeatureFlagReplicationLink
                         |FeatureRequest
                         |FeatureRequestAccountLink
                         |FeatureRequestEvidence
+                        |FeatureRequestGitHubLink
                         |FeatureRequestHistory
                         |FeatureRequestProductArea
                         |FeatureRequestProductAreaLink
@@ -621,6 +846,7 @@ rules:
                         |FileSystem
                         |FileSystemFolderInstructions
                         |FileSystemFolderContextGeneration
+                        |FirstCodeSend
                         |GithubCommentMapping
                         |GitHubSyncConfig
                         |GitHubSyncPlan
@@ -628,6 +854,9 @@ rules:
                         |HealthIssue
                         |HogFlow
                         |HogFlowBatchJob
+                        |HogFlowBatchJobAudienceMember
+                        |HogFlowConversionGoal
+                        |HogFlowOptimization
                         |HogFlowRevision
                         |HogFlowSchedule
                         |HogFlowTemplate
@@ -635,6 +864,7 @@ rules:
                         |HogFunctionRevision
                         |Hook
                         |Insight
+                        |InsightExplanation
                         |InsightVariable
                         |Integration
                         |IntegrationRepositoryCacheEntry
@@ -642,15 +872,26 @@ rules:
                         |KnowledgeChunk
                         |KnowledgeDocument
                         |KnowledgeGapSuggestion
+                        |KnowledgeKeyLibrary
+                        |KnowledgeLearningRun
+                        |KnowledgeLibrary
+                        |KnowledgeLibraryRepository
+                        |KnowledgeLibrarySource
+                        |KnowledgeRunCitation
                         |KnowledgeSource
+                        |KnowledgeUsageRecord
+                        |PlaygroundChat
+                        |PlaygroundTurn
                         |Link
                         |LiveDebuggerBreakpoint
                         |Loop
                         |LoopFire
                         |LoopTrigger
                         |NotebookWidgetInstance
+                        |NotebookWidgetSnapshot
                         |LLMModelConfiguration
                         |LLMPrompt
+                        |LLMPromptDependency
                         |LLMPromptLabel
                         |LLMProviderKey
                         |LLMSkill
@@ -666,12 +907,23 @@ rules:
                         |MessageRecipientPreference
                         |MessageSuppression
                         |MessageTemplate
+                        |MembershipCleanupCandidate
+                        |MembershipCleanupScan
                         |Metric
+                        |MetricDailyQueryCount
+                        |MetricPrecomputedChunk
+                        |MetricPrecomputedMetric
+                        |MetricsDashboardDiscovery
+                        |MetricsDashboardSuggestion
                         |RelationshipProposal
+                        |UsageSnapshot
+                        |MCPAnalyticsWrapped
                         |MCPAuditEvent
+                        |MCPCustomHarness
                         |MCPGatewayServer
                         |MCPIntentClusterSnapshot
                         |MCPIntentEmbeddingCache
+                        |MCPMemberAutoConnectOptOut
                         |MCPMemberServerRevocation
                         |MCPOrgRule
                         |MCPServiceAccount
@@ -683,73 +935,155 @@ rules:
                         |Node
                         |NotificationEvent
                         |Notebook
+                        |NotebookAppRelease
                         |NotebookNodeRun
+                        |NotebookRun
                         |ObjectMediaPreview
+                        |OfflineEvaluationResult
+                        |OfflineEvaluationResultPayload
+                        |OfflineEvaluationUsageLedger
+                        |OfflineExperiment
+                        |OfflineExperimentItem
+                        |OfflineExperimentItemPayload
                         |ParserRecipe
                         |PendingSourceCredential
                         |PluginConfig
                         |ProductBrief
                         |ProductTour
+                        |ProviderImportRun
                         |ProjectSecretAPIKey
                         |PropertyAccessControl
+                        |PropertyDefinitionMetadata
                         |PullRequestAudience
+                        |PurgedTicketThread
+                        |QuarantineLiftRequest
                         |QuarantinedIdentifier
                         |QueryTabState
+                        |QueueJob
+                        |RevokedTeamSecretToken
+                        |QueueSchedulerDecision
+                        |QueueSchedulerState
                         |QuickFilter
                         |QuickFilterContext
+                        |RecommendationResolution
+                        |Release
+                        |ReleaseImportState
+                        |ReleaseAutoLinkedFlag
+                        |ReplayHighlightFeedEntry
+                        |ReplayHighlightFeedState
                         |ReplayObservation
+                        |ReplayObservationFeedDismissal
+                        |ReplayObservationFeedImpression
                         |ReplayObservationLabel
+                        |ReplayObservationMedia
+                        |ReplayObservationRank
+                        |ReplayObservationRequest
                         |ReplayObservationUsage
+                        |ReplayObservationView
                         |ReplayScanner
                         |ReplayScannerBackfill
-                        |ReplayScannerPromptSuggestion
+                        |ReplayScannerSweepState
+                        |ReplayScannerFeedGroup
+                        |ReplayScannerSearchTheme
+                        |ReplayScannerSemanticCenter
+                        |ReplayVisionLearnedRuleset
                         |Repo
                         |RepoRoutingRule
+                        |ReviewInstallationClaim
+                        |ReviewProjectSettings
                         |ReviewReport
                         |ReviewReportArtefact
+                        |ReviewRepository
+                        |ReviewRepositoryPerson
                         |ReviewSkillConfig
                         |ReviewUserSettings
+                        |ReviewUserRepositoryChoice
                         |SandboxCustomImage
                         |SandboxEnvironment
                         |SandboxSession
                         |ResourceLink
                         |ScoreDefinition
+                        |ScoreDefinitionInput
                         |SavedHeatmap
+                        |HeatmapCaptureConfigVersion
+                        |HeatmapCaptureRequest
+                        |HeatmapScreenshotHistory
+                        |HostProxyDaily
                         |ScheduledChange
+                        |SdkVersionsDaily
                         |SessionGroupSummary
                         |SessionRecording
                         |SessionRecordingPlaylist
                         |SharingConfiguration
                         |SignalEmissionRecord
+                        |SignalGroupingRecord
+                        |SignalFirstReportNotification
+                        |SignalRatedUsage
                         |SignalReport
                         |SignalReportAction
                         |SignalReportArtefact
+                        |SignalReportCheck
+                        |SignalReportMonitoringAttempt
+                        |SignalReportMonitoringResult
+                        |SignalReportGithubComment
+                        |SignalReportPullRequest
                         |SignalReportAssignment
                         |SignalReportRefund
+                        |SignalReportSlackThread
+                        |SignalReportSuggestedReviewer
                         |SignalReportTask
+                        |SignalReportTrackerIssue
+                        |SignalReviewerExclusion
+                        |SignalReviewerExclusionRevision
                         |SignalRepositoryAreaActivity
                         |SignalTeamConfig
                         |SignalSourceConfig
+                        |SignalSourceFilterState
                         |SignalScoutConfig
                         |SignalScoutRun
                         |SignalScoutEmission
                         |SignalScoutNote
                         |SignalScoutStructuredOutput
+                        |SignalScoutMessage
+                        |SignalScoutMessageDelivery
+                        |SignalScoutPendingTrigger
                         |SignalScoutSuggestionSet
+                        |SignalScoutBackgroundBand
+                        |SignalSpend
+                        |SignalTrialGrant
+                        |LegacySignalSpend
+
+                        |AnomalyScoringState
+                        |AnomalyScoringDueInsight
+                        |PushTokenImport
                         |SignalScratchpad
+                        |SignalScratchpadRevision
                         |SignalProjectProfile
                         |SingleSessionSummary
                         |SlackThreadTaskMapping
+                        |SlackThreadJoin
+                        |SlackDailyFocus
                         |SourceBatch
                         |SourceGroupLease
                         |StreamlitApp
                         |Subscription
+                        |SubscriptionContext
                         |SubscriptionDelivery
+                        |PlatformAlert
+                        |PlatformAlertConfiguration
+                        |PlatformAlertDeliveryHold
+                        |PlatformAlertDeliveryPath
+                        |PlatformAlertThread
+                        |PlatformOccurrence
+                        |PlatformOccurrenceCursor
+                        |AlertDestination
+                        |AlertReceiver
+                        |AlertRoute
+                        |SupabaseAuthEmailConfig
                         |Survey
                         |SurveyResponseArchive
                         |TableCertification
                         |Tag
-                        |Tagger
                         |Task
                         |TaskActivity
                         |TaskArtifact
@@ -757,6 +1091,9 @@ rules:
                         |TaskAutomation
                         |TaskPresence
                         |TaskRun
+                        |TaskRunGatewayRequest
+                        |AgentEgressRegistration
+                        |TaskStatusChange
                         |TaskWorkflowDispatch
                         |TaskSession
                         |UserTasksConfig
@@ -766,6 +1103,10 @@ rules:
                         |ChannelFeedMessage
                         |EmailChannel
                         |EvaluationReport
+                        |EvaluationBackfill
+                        |EvalSuggestion
+                        |EvalSuggestionRun
+                        |EvalSuggestionTeamState
                         |Text
                         |Threshold
                         |ToleratedHash
@@ -773,29 +1114,47 @@ rules:
                         |SigningSecret
                         |Ticket
                         |TicketView
+                        |TicketExternalReference
+                        |TicketMacro
                         |TicketViewFavorite
                         |ZendeskImportJob
+                        |IntercomImportJob
+                        |PylonImportJob
                         |ReviewQueue
                         |ReviewQueueItem
                         |TraceReview
                         |TraceReviewScore
+                        |TracesRetentionRule
                         |TracingView
+                        |TransactionalEmailKey
                         |UploadedMedia
+                        |UptimeMonitor
                         |UserInterview
+                        |UserActivitySummaryQueueState
+                        |UserActivitySummaryVersion
                         |UserInterviewTopic
                         |UserRepoPreference
                         |VisionAlertConfiguration
                         |VisionAlertMatch
+                        |WikiPageProposal
                         |WarehouseColumnAnnotation
                         |WarehouseColumnStatistics
+                        |WarehouseMigration
+                        |WarehouseMigrationItem
+                        |WarehouseSuggestion
                         |WebAnalyticsAchievementProgress
                         |WebAnalyticsFilterPreset
                         |WebAnalyticsInteraction
                         |WebAnalyticsVisit
+                        |WizardDetectedTool
                         |WizardRun
                         |WizardRunArtifact
+                        |WizardScan
                         |WizardSession
                         |WizardWorker
+                        |WorkflowIdea
+                        |WorkflowImport
+                        |WorkflowProposal
                     )$
           # Exclude when team filter is present
           - pattern-not: $M.objects. ... .$METHOD2(..., team__project_id=$T, ...)
@@ -804,6 +1163,10 @@ rules:
           - pattern-not: $M.objects. ... .$METHOD2(..., team_id=$T, ...)
           # for_team() is the team filter on fail-closed (TeamScopedManager) models
           - pattern-not: $M.objects.for_team(...). ... .$METHOD2(...)
+          # on_exact_team() and in_project() are the team and project filters of a queryset that names its scopes,
+          # such as ExperimentQuerySet. They filter team= and team__project_id=, which the patterns above accept.
+          - pattern-not: $M.objects.on_exact_team(...). ... .$METHOD2(...)
+          - pattern-not: $M.objects.in_project(...). ... .$METHOD2(...)
           # get_object_or_404
           - pattern-not: get_object_or_404($M, ..., team__project_id=$T, ...)
           - pattern-not: get_object_or_404($M, ..., effective_project_id=$T, ...)
@@ -816,7 +1179,10 @@ rules:
           - pattern-not: $M.objects. ... .$METHOD2(id=$X.id, ...)
       message: |
           IDOR risk: Lookup on team-scoped model without team filter.
-          Fix: Add team_id=team_id or team__project_id=team.project_id to the query.
+          Fix: Add team_id=team_id to the query.
+          Use team__project_id=team.project_id only for project-level models (RootTeamMixin,
+          TeamScopedRootMixin), whose rows live on the project's root team. ProductTeamModel has
+          no team relation: filter it by its canonical team_id.
       languages: [python]
       severity: WARNING
       metadata:
@@ -839,6 +1205,291 @@ rules:
               - '**/backend/admin.py'
               - '**/backend/admin/**'
 
+    # Environment-scoped models keep one set of rows per environment. A project holds
+    # several environments, so a team__project_id filter on these models also returns
+    # rows of sibling environments.
+    - id: environment-model-scoped-by-project
+      languages: [python]
+      severity: ERROR
+      message: |
+          $M is environment-scoped, so team__project_id also returns rows of sibling environments in the same project.
+          Fix: Filter by team_id (the environment's own id).
+          A route under /api/projects/ is still team-scoped unless it is registered with ["project_id"].
+          If project-wide access is intended, add `# nosemgrep: environment-model-scoped-by-project -- <why>`.
+      patterns:
+          - pattern-either:
+                - pattern: $M.$MGR. ... .$METHOD(..., team__project_id=$P, ...)
+                - pattern: $M.$MGR. ... .$METHOD(..., team__project_id__in=$P, ...)
+                - pattern: get_object_or_404($M, ..., team__project_id=$P, ...)
+                - pattern: get_object_or_404($M, ..., team__project_id__in=$P, ...)
+          # Generated list. Regenerate with:
+          # python .github/scripts/check-idor-model-coverage.py --regenerate-environment-models
+          - metavariable-regex:
+                metavariable: $M
+                regex: |
+                    (?x)^(
+                        AccessControl
+                        |ActivityLog
+                        |AgentArtifact
+                        |AgentEgressRegistration
+                        |AgentMemory
+                        |AITrainingDeletionRequest
+                        |Alert
+                        |AlertConfiguration
+                        |Annotation
+                        |ApprovalPolicy
+                        |AsyncDeletion
+                        |BatchExport
+                        |BatchExportBackfill
+                        |BatchExportFileDownload
+                        |BatchImport
+                        |ButtonTile
+                        |ChangeRequest
+                        |ClusteringConfig
+                        |ClusteringJob
+                        |ColumnConfiguration
+                        |Conversation
+                        |ConversationRestoreToken
+                        |ConversionRecommendationRun
+                        |CoreEvent
+                        |CoreMemory
+                        |CustomerJourney
+                        |CustomerProfileConfig
+                        |DAG
+                        |DashboardTile
+                        |DataDeletionRequest
+                        |DataModelingJob
+                        |Dataset
+                        |DatasetItem
+                        |DatasetItemVersion
+                        |DatasetRevision
+                        |DataWarehouseCredential
+                        |DataWarehouseJoin
+                        |DataWarehouseManagedViewSet
+                        |DataWarehouseSavedQuery
+                        |DataWarehouseSavedQueryDraft
+                        |DataWarehouseSavedQueryFolder
+                        |DataWarehouseTable
+                        |DataWarehouseViewLink
+                        |Edge
+                        |ElementGroup
+                        |EmailChannel
+                        |EmailMessageMapping
+                        |EmailOutboxMessage
+                        |Endpoint
+                        |EndpointVersion
+                        |ErrorTrackingAssignmentRule
+                        |ErrorTrackingAutoCaptureControls
+                        |ErrorTrackingBypassRule
+                        |ErrorTrackingGroup
+                        |ErrorTrackingGroupingRule
+                        |ErrorTrackingIssue
+                        |ErrorTrackingIssueAssignment
+                        |ErrorTrackingIssueFingerprint
+                        |ErrorTrackingIssueFingerprintV2
+                        |ErrorTrackingRecommendation
+                        |ErrorTrackingRelease
+                        |ErrorTrackingSettings
+                        |ErrorTrackingSpikeDetectionConfig
+                        |ErrorTrackingSpikeEvent
+                        |ErrorTrackingStackFrame
+                        |ErrorTrackingSuppressionRule
+                        |ErrorTrackingSymbolSet
+                        |EvalSuggestion
+                        |EvalSuggestionRun
+                        |EvalSuggestionTeamState
+                        |Evaluation
+                        |EvaluationConfig
+                        |EvaluationContext
+                        |EvaluationReport
+                        |Event
+                        |EventDefinitionMetadata
+                        |EventFilterConfig
+                        |EventFilterPipelineOverride
+                        |EventsHealthDaily
+                        |ExperimentScoreSuiteDefault
+                        |ExperimentTimeseriesRecalculation
+                        |ExplicitTeamMembership
+                        |ExportedAsset
+                        |ExportedRecording
+                        |ExternalDataJob
+                        |ExternalDataSchema
+                        |ExternalDataSource
+                        |FeatureFlagHashKeyOverride
+                        |FeatureFlagOverride
+                        |FileSystemShortcut
+                        |FileSystemViewLog
+                        |FlatPersonOverride
+                        |GithubCommentMapping
+                        |GitHubSyncConfig
+                        |GitHubSyncedModel
+                        |GitHubSyncPlan
+                        |Group
+                        |GroupUsageMetric
+                        |HealthIssue
+                        |HogFlow
+                        |HogFlowTemplate
+                        |HogFunction
+                        |Hook
+                        |HostProxyDaily
+                        |InsightViewed
+                        |Integration
+                        |IntegrationRepositoryCacheEntry
+                        |IntervieweeContext
+                        |KernelRuntime
+                        |KnowledgeChunk
+                        |KnowledgeDocument
+                        |KnowledgeSource
+                        |KnowledgeUsageRecord
+                        |Link
+                        |LiveDebuggerBreakpoint
+                        |LLMModelConfiguration
+                        |LLMPrompt
+                        |LLMPromptDependency
+                        |LLMPromptLabel
+                        |LLMProviderKey
+                        |LLMSkill
+                        |LLMSkillOwner
+                        |LLMTraceSummary
+                        |LogsAlertConfiguration
+                        |LogsExclusionRule
+                        |LogsRetentionRule
+                        |LogsSigningSecret
+                        |LogsView
+                        |MarketingAnalyticsGoalMapping
+                        |MaterializedColumnSlot
+                        |MCPAnalyticsSubmission
+                        |MCPMeasuredStats
+                        |MCPOAuthState
+                        |MCPServerInstallation
+                        |MessageCategory
+                        |MessageRecipientPreference
+                        |MessageTemplate
+                        |Node
+                        |NotificationEvent
+                        |ObjectMediaPreview
+                        |OfflineEvaluationResult
+                        |OfflineEvaluationResultPayload
+                        |OfflineEvaluationUsageLedger
+                        |OfflineExperiment
+                        |OfflineExperimentItem
+                        |OfflineExperimentItemPayload
+                        |OptOutSyncConfig
+                        |PendingPersonOverride
+                        |Person
+                        |PersonalAPIKey
+                        |PersonDistinctId
+                        |PersonOverride
+                        |PersonOverrideMapping
+                        |PluginAttachment
+                        |PluginConfig
+                        |PreaggregationJob
+                        |ProductTour
+                        |ProjectSecretAPIKey
+                        |PropertyAccessControl
+                        |PropertyDefinitionMetadata
+                        |QueryTabState
+                        |QueueJob
+                        |QueueSchedulerDecision
+                        |QueueSchedulerState
+                        |QuickFilter
+                        |QuickFilterContext
+                        |RealtimeCohortTeamAccess
+                        |RemoteConfig
+                        |ReplayObservation
+                        |ReplayObservationLabel
+                        |ReplayObservationUsage
+                        |ReplayScanner
+                        |RepoRoutingRule
+                        |ResourceTransfer
+                        |ReviewQueue
+                        |ReviewQueueItem
+                        |RevokedTeamSecretToken
+                        |SandboxEnvironment
+                        |SavedHeatmap
+                        |ScoreDefinition
+                        |SdkVersionsDaily
+                        |SessionRecording
+                        |SessionRecordingEvent
+                        |SessionRecordingPlaylist
+                        |SessionRecordingPlaylistViewed
+                        |SessionRecordingViewed
+                        |SharingConfiguration
+                        |SignalEmissionRecord
+                        |SignalFirstReportNotification
+                        |SignalReport
+                        |SignalReportArtefact
+                        |SignalReportCheck
+                        |SignalReportMonitoringAttempt
+                        |SignalReportMonitoringResult
+                        |SignalReportSlackThread
+                        |SignalReportTask
+                        |SignalSourceConfig
+                        |SignalTeamConfig
+                        |SigningSecret
+                        |SlackThreadTaskMapping
+                        |SourceBatch
+                        |SourceGroupLease
+                        |Subscription
+                        |SubscriptionDelivery
+                        |SurveyResponseArchive
+                        |TableCertification
+                        |TaggedItem
+                        |Task
+                        |TaskRun
+                        |TeamAccessControlConfig
+                        |TeamBusinessKnowledgeConfig
+                        |TeamConversationsSlackConfig
+                        |TeamConversationsTeamsConfig
+                        |TeamConversationsTicketConfig
+                        |TeamCustomerAnalyticsConfig
+                        |TeamDataQualityConfig
+                        |TeamDataWarehouseConfig
+                        |TeamDefaultEvaluationContext
+                        |TeamEventsPlanDeletion
+                        |TeamEventsRetentionConfig
+                        |TeamEventVolume
+                        |TeamExperimentsConfig
+                        |TeamFeatureFlagDefaultsConfig
+                        |TeamFeatureFlagPolicyConfig
+                        |TeamFeatureFlagsConfig
+                        |TeamHeatmapConfig
+                        |TeamHomeTabDashboardConfig
+                        |TeamJsSnippetConfig
+                        |TeamLogsConfig
+                        |TeamMarketingAnalyticsConfig
+                        |TeamProvisioningConfig
+                        |TeamReplayVisionConfig
+                        |TeamRevenueAnalyticsConfig
+                        |TeamTasksConfig
+                        |TeamTracingConfig
+                        |TeamWorkflowsConfig
+                        |Text
+                        |Threshold
+                        |Ticket
+                        |TicketView
+                        |TraceReview
+                        |TraceReviewScore
+                        |TracesRetentionRule
+                        |TransactionalEmailKey
+                        |User
+                        |UserGroup
+                        |UserInterview
+                        |UserInterviewTopic
+                        |UserRepoPreference
+                        |WarehouseSuggestionTeamConfig
+                        |WebAnalyticsFilterPreset
+                    )$
+      metadata:
+          category: security
+          cwe: 'CWE-639: Authorization Bypass Through User-Controlled Key'
+          confidence: HIGH
+      paths:
+          exclude:
+              - '**/test*/**'
+              - '**/migrations/**'
+              - '**/.semgrep/**'
+
     # Organization-scoped model taint rule
     - id: idor-taint-user-input-to-org-model
       mode: taint
@@ -848,6 +1499,7 @@ rules:
           IDOR: User input flows to organization-scoped model lookup without organization filter.
           Fix: Add organization=organization or organization_id=organization_id to the query.
           For RoleMembership, use role__organization= or role__organization_id=.
+          For IdJagIdentity, use identity_provider_config= or identity_provider_config_id=.
       pattern-sources:
           - patterns:
                 - pattern-either:
@@ -884,28 +1536,40 @@ rules:
                       metavariable: $MODEL
                       regex: |
                           (?x)(
-                              BillingAlertConfiguration
+                              AgentTranscriptSubmission
+                              |BillingAlertConfiguration
                               |BillingAlertEvaluationClaim
                               |BillingAlertEvent
                               |CIMDVerificationToken
                               |ContextLayerConfig
+                              |CrossProjectDashboard
+                              |CrossProjectDashboardTile
                               |DesktopBetaTermsAcceptance
+                              |IdJagIdentity
                               |IdentityProviderConfig
                               |LegalDocument
+                              |ManagedWarehouseOrgSettings
                               |ManagedWarehouseSourceLifecycle
                               |ManagedWarehouseViewTranslationJob
                               |OrganizationMembership
                               |OrganizationMemberNotificationLock
                               |OrganizationDomain
+                              |OrganizationIPRestrictions
+                              |OrganizationEntitlementAppliedState
+                              |OrganizationEventsRetentionConfig
+                              |OrganizationExternalProjectLink
+                              |OrganizationFeatureFlagsConfig
                               |OrganizationIntegration
                               |OrganizationInvite
                               |Plugin
                               |Project
                               |ProxyRecord
-                              |ReplayQuotaGrant
+                              |ReplayVisionAdmissionBudget
                               |Role
                               |RoleExternalReference
                               |RoleMembership
+                              |SandboxSenderOrganizationBlock
+                              |SlackChannelSettings
                           )$
                 - focus-metavariable: $SINK
       pattern-sanitizers:
@@ -914,6 +1578,8 @@ rules:
           - pattern: $M.objects. ... .$METHOD(..., organization__id=$O, ...)
           - pattern: $M.objects. ... .$METHOD(..., role__organization=$O, ...)
           - pattern: $M.objects. ... .$METHOD(..., role__organization_id=$O, ...)
+          - pattern: $M.objects. ... .$METHOD(..., identity_provider_config=$C, ...)
+          - pattern: $M.objects. ... .$METHOD(..., identity_provider_config_id=$C, ...)
           # get_object_or_404
           - pattern: get_object_or_404($M, ..., organization=$O, ...)
           - pattern: get_object_or_404($M, ..., organization_id=$O, ...)
@@ -960,34 +1626,48 @@ rules:
                 metavariable: $MODEL
                 regex: |
                     (?x)(
-                        BillingAlertConfiguration
+                        AgentTranscriptSubmission
+                        |BillingAlertConfiguration
                         |BillingAlertEvaluationClaim
                         |BillingAlertEvent
                         |CIMDVerificationToken
                         |ContextLayerConfig
+                        |CrossProjectDashboard
+                        |CrossProjectDashboardTile
                         |DesktopBetaTermsAcceptance
+                        |IdJagIdentity
                         |IdentityProviderConfig
                         |LegalDocument
+                        |ManagedWarehouseOrgSettings
                         |ManagedWarehouseSourceLifecycle
                         |ManagedWarehouseViewTranslationJob
                         |OrganizationMembership
                         |OrganizationMemberNotificationLock
                         |OrganizationDomain
+                        |OrganizationIPRestrictions
+                        |OrganizationEntitlementAppliedState
+                        |OrganizationEventsRetentionConfig
+                        |OrganizationExternalProjectLink
+                        |OrganizationFeatureFlagsConfig
                         |OrganizationIntegration
                         |OrganizationInvite
                         |Plugin
                         |Project
                         |ProxyRecord
-                        |ReplayQuotaGrant
+                        |ReplayVisionAdmissionBudget
                         |Role
                         |RoleExternalReference
                         |RoleMembership
+                        |SandboxSenderOrganizationBlock
+                        |SlackChannelSettings
                     )$
           - pattern-not: $M.objects. ... .$METHOD2(..., organization=$O, ...)
           - pattern-not: $M.objects. ... .$METHOD2(..., organization_id=$O, ...)
           - pattern-not: $M.objects. ... .$METHOD2(..., organization__id=$O, ...)
           - pattern-not: $M.objects. ... .$METHOD2(..., role__organization=$O, ...)
           - pattern-not: $M.objects. ... .$METHOD2(..., role__organization_id=$O, ...)
+          - pattern-not: $M.objects. ... .$METHOD2(..., identity_provider_config=$C, ...)
+          - pattern-not: $M.objects. ... .$METHOD2(..., identity_provider_config_id=$C, ...)
           # get_object_or_404
           - pattern-not: get_object_or_404($M, ..., organization=$O, ...)
           - pattern-not: get_object_or_404($M, ..., organization_id=$O, ...)
@@ -1003,6 +1683,7 @@ rules:
           IDOR risk: Lookup on organization-scoped model without organization filter.
           Fix: Add organization_id=organization_id or organization=organization to the query.
           For RoleMembership, use role__organization= or role__organization_id=.
+          For IdJagIdentity, use identity_provider_config= or identity_provider_config_id=.
       languages: [python]
       severity: WARNING
       metadata:
@@ -1069,9 +1750,10 @@ rules:
                       metavariable: $MODEL
                       regex: |
                           (?x)(
-                              CommunitySkillVote
-                              |DashboardPrivilege
+                              AccountAuditCredential
+                              |CommunitySkillVote
                               |GitHubInstallRequest
+                              |IdentityProviderEmailVerification
                               |PersonalAPIKey
                               |ScoreDefinitionVersion
                               |SignalUserAutonomyConfig
@@ -1126,9 +1808,10 @@ rules:
                 metavariable: $MODEL
                 regex: |
                     (?x)(
-                        CommunitySkillVote
-                        |DashboardPrivilege
+                        AccountAuditCredential
+                        |CommunitySkillVote
                         |GitHubInstallRequest
+                        |IdentityProviderEmailVerification
                         |PersonalAPIKey
                         |ScoreDefinitionVersion
                         |SignalUserAutonomyConfig
@@ -1216,17 +1899,20 @@ rules:
                       regex: |
                           (?x)(
                               AgentMemory
+                              |DevGatewayToken
+                              |FileSystemHomeFolder
                               |FileSystemShortcut
                               |FileSystemViewLog
+                              |InsightAgentRead
                               |InsightViewed
                               |KernelRuntime
                               |MCPServerInstallation
-                              |PersistedFolder
+                              |PersonalInboxRanking
                               |Reminder
                               |SessionRecordingViewed
+                              |UserActivitySummary
                               |UserFacetSettings
                               |UserHomeSettings
-                              |UserProductList
                               |UserScenePersonalisation
                               |WebAnalyticsUserConfig
                           )$
@@ -1291,16 +1977,19 @@ rules:
                 regex: |
                     (?x)(
                         AgentMemory
+                        |DevGatewayToken
+                        |FileSystemHomeFolder
                         |FileSystemShortcut
                         |FileSystemViewLog
+                        |InsightAgentRead
                         |InsightViewed
                         |KernelRuntime
-                        |PersistedFolder
+                        |PersonalInboxRanking
                         |Reminder
                         |SessionRecordingViewed
+                        |UserActivitySummary
                         |UserFacetSettings
                         |UserHomeSettings
-                        |UserProductList
                         |UserScenePersonalisation
                         |WebAnalyticsUserConfig
                     )$

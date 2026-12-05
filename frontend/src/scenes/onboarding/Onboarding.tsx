@@ -1,24 +1,22 @@
 import { useValues } from 'kea'
 
+import { FEATURE_FLAGS } from 'lib/constants'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import { SceneExport } from 'scenes/sceneTypes'
 
-import { onboardingLogic } from './legacy/onboardingLogic'
-import { onboardingVariantRegistry } from './onboardingVariantRegistry'
-import { resolveOnboardingFlowVariant } from './onboardingVariants'
+import { ControlOnboarding } from './flows/control/ControlOnboarding'
 
 export const scene: SceneExport = {
     component: Onboarding,
-    logic: onboardingLogic,
 }
 
-/**
- * Onboarding scene shell.
- */
-export function Onboarding(): JSX.Element | null {
-    const { featureFlags } = useValues(featureFlagLogic)
-    const onboardingFlowVariant = resolveOnboardingFlowVariant(featureFlags)
+// pinned: keys are the variants of the `onboarding-flow-selector` flag. Each flow mounts its own logic.
+const ONBOARDING_FLOWS: Record<string, () => JSX.Element> = {
+    control: ControlOnboarding,
+}
 
-    const VariantComponent = onboardingVariantRegistry[onboardingFlowVariant] ?? onboardingVariantRegistry.legacy
-    return <VariantComponent />
+export function Onboarding(): JSX.Element {
+    const { featureFlags } = useValues(featureFlagLogic)
+    const Flow = ONBOARDING_FLOWS[String(featureFlags[FEATURE_FLAGS.ONBOARDING_FLOW_SELECTOR])] ?? ControlOnboarding
+    return <Flow />
 }

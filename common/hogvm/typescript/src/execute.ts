@@ -16,6 +16,7 @@ import {
     ExecOptions,
     ExecResult,
     HogUpValue,
+    STLFunction,
     Telemetry,
     ThrowFrame,
     VMState,
@@ -32,7 +33,57 @@ import {
     unifyComparisonTypes,
 } from './utils'
 
+const ORDERING_OPERATIONS = new Set([Operation.GT, Operation.GT_EQ, Operation.LT, Operation.LT_EQ])
+
+/**
+ * The standard library reports a bad argument with a plain Error, or lets the engine throw a
+ * TypeError when a value of the wrong type meets a method call. Both depend on the event, so both
+ * become Hog data errors. A ReferenceError can only come from the library's own code and stays
+ * what it is. Checked by name, because an error from a native module or another realm fails
+ * instanceof against this realm's Error.
+ */
+function asDataError(error: unknown): unknown {
+    if (error instanceof HogVMException || typeof error !== 'object' || error === null) {
+        return error
+    }
+    const { name, message } = error as { name?: unknown; message?: unknown }
+    if (typeof message !== 'string' || name === 'ReferenceError') {
+        return error
+    }
+    return new HogVMException(message, 'data', { cause: error })
+}
+
+function callStl(
+    fn: (args: any[], name: string, options?: ExecOptions) => any,
+    args: any[],
+    name: string,
+    options?: ExecOptions
+): any {
+    try {
+        return fn(args, name, options)
+    } catch (error) {
+        throw asDataError(error)
+    }
+}
+
+/** For an operator whose failure depends on the values it met, such as `in` on a non-container. */
+function onValues<T>(fn: () => T): T {
+    try {
+        return fn()
+    } catch (error) {
+        throw asDataError(error)
+    }
+}
+
 function compareValues(left: any, right: any, operation: Operation): boolean {
+    // SQL semantics: a null on either side of an ordering comparison is no match. Without this the
+    // native operator reads null as 0, so `length(missing) < 3` would match.
+    if (
+        ORDERING_OPERATIONS.has(operation) &&
+        (left === null || left === undefined || right === null || right === undefined)
+    ) {
+        return false
+    }
     ;[left, right] = unifyComparisonTypes(left, right)
 
     if (Array.isArray(left) && Array.isArray(right) && left.every(Number.isFinite) && right.every(Number.isFinite)) {
@@ -77,7 +128,7 @@ function compareValues(left: any, right: any, operation: Operation): boolean {
         case Operation.LT_EQ:
             return left <= right
         default:
-            throw new HogVMException(`Invalid comparison operation: ${operation}`)
+            throw new HogVMException(`Invalid comparison operation: ${operation}`, 'contract')
     }
 }
 
@@ -89,7 +140,7 @@ export function execSync(bytecode: any[] | VMState | Bytecodes, options?: ExecOp
     if (response.error) {
         throw response.error
     }
-    throw new HogVMException('Unexpected async function call: ' + response.asyncFunctionName)
+    throw new HogVMException('Unexpected async function call: ' + response.asyncFunctionName, 'contract')
 }
 
 export async function execAsync(bytecode: any[] | VMState | Bytecodes, options?: ExecOptions): Promise<ExecResult> {
@@ -118,12 +169,35 @@ export async function execAsync(bytecode: any[] | VMState | Bytecodes, options?:
                 )
                 vmState.stack.push(result)
             } else {
-                throw new HogVMException('Invalid async function call: ' + response.asyncFunctionName)
+                throw new HogVMException('Invalid async function call: ' + response.asyncFunctionName, 'contract')
             }
         } else {
-            throw new HogVMException('Invalid async function call')
+            throw new HogVMException('Invalid async function call', 'contract')
         }
     }
+}
+
+const isIndex = (value: unknown): boolean => Number.isInteger(value) && (value as number) >= 0
+
+// GET_LOCAL/SET_LOCAL and TRY add these fields to bytecode operands and index JS arrays with the
+// result, so a non-integer one reaches array properties such as `constructor`.
+function hasValidFrames(state: VMState): boolean {
+    return (
+        Array.isArray(state.stack) &&
+        Array.isArray(state.upvalues) &&
+        state.upvalues.every((u) => isIndex(u?.id)) &&
+        Array.isArray(state.callStack) &&
+        state.callStack.every(
+            (f) =>
+                !!f &&
+                isIndex(f.ip) &&
+                isIndex(f.stackStart) &&
+                (f.argCount === undefined || isIndex(f.argCount)) &&
+                (f.chunk === undefined || typeof f.chunk === 'string')
+        ) &&
+        Array.isArray(state.throwStack) &&
+        state.throwStack.every((t) => !!t && isIndex(t.callStackLen) && isIndex(t.stackLen) && isIndex(t.catchIp))
+    )
 }
 
 export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions): ExecResult {
@@ -133,6 +207,9 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
     let bytecodes: Record<string, BytecodeEntry>
     if (!Array.isArray(input)) {
         if ('stack' in input) {
+            if (!hasValidFrames(input)) {
+                throw new HogVMException('Invalid call frame in VM state', 'contract')
+            }
             vmState = input
         }
         bytecodes = (input as VMState).bytecode
@@ -143,7 +220,7 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
     }
     const rootBytecode = bytecodes.root.bytecode
     if (!rootBytecode || rootBytecode.length === 0 || (rootBytecode[0] !== '_h' && rootBytecode[0] !== '_H')) {
-        throw new HogVMException("Invalid HogQL bytecode, must start with '_H'")
+        throw new HogVMException("Invalid HogQL bytecode, must start with '_H'", 'contract')
     }
     const version = rootBytecode[0] === '_H' ? (rootBytecode[1] ?? 0) : 0
 
@@ -157,6 +234,11 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
     const sortedUpValues: HogUpValue[] = vmState
         ? vmState.upvalues.map((v) => ({ ...v, value: convertJSToHog(v.value) }))
         : []
+    for (const upvalue of sortedUpValues) {
+        if (!isHogUpValue(upvalue)) {
+            throw new HogVMException('Invalid upvalue in VM state', 'contract')
+        }
+    }
     const upvaluesById: Record<number, HogUpValue> = {}
     for (const upvalue of sortedUpValues) {
         upvaluesById[upvalue.id] = upvalue
@@ -166,7 +248,6 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
     const callStack: CallFrame[] = vmState
         ? vmState.callStack.map((v) => ({ ...v, closure: convertJSToHog(v.closure) }))
         : []
-    const throwStack: ThrowFrame[] = vmState ? vmState.throwStack : []
     const declaredFunctions: Record<string, [number, number]> = vmState ? vmState.declaredFunctions : {}
     let memUsed = memStack.reduce((acc, val) => acc + val, 0)
     let maxMemUsed = Math.max(vmState ? vmState.maxMemUsed : 0, memUsed)
@@ -196,6 +277,7 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
             ),
         } satisfies CallFrame)
     }
+    const throwStack: ThrowFrame[] = vmState ? vmState.throwStack.filter((t) => t.callStackLen <= callStack.length) : []
     let frame: CallFrame = callStack[callStack.length - 1]
     let chunkBytecode: any[] = rootBytecode
     let chunkGlobals = rootGlobals
@@ -221,10 +303,10 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                 chunkBytecode = chunk.bytecode
                 chunkGlobals = chunk.globals ?? {}
             } else {
-                throw new HogVMException(`Unknown chunk: ${frame.chunk}`)
+                throw new HogVMException(`Unknown chunk: ${frame.chunk}`, 'contract')
             }
         } else {
-            throw new HogVMException(`Unknown chunk: ${frame.chunk}`)
+            throw new HogVMException(`Unknown chunk: ${frame.chunk}`, 'contract')
         }
         if (frame.ip === 0 && (chunkBytecode[0] === '_H' || chunkBytecode[0] === '_h')) {
             // TODO: store chunkVersion
@@ -236,10 +318,17 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
     function popStack(): any {
         if (stack.length === 0) {
             logTelemetry()
-            throw new HogVMException('Invalid HogQL bytecode, stack is empty, can not pop')
+            throw new HogVMException('Invalid HogQL bytecode, stack is empty, can not pop', 'contract')
         }
         memUsed -= memStack.pop() ?? 0
         return stack.pop()
+    }
+
+    function memoryLimitExceeded(attempted: number): HogVMException {
+        return new HogVMException(
+            `Memory limit of ${memLimit} bytes exceeded. Tried to allocate ${attempted} bytes.`,
+            'limit'
+        )
     }
 
     function pushStack(value: any): any {
@@ -247,9 +336,20 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
         memUsed += memStack[memStack.length - 1]
         maxMemUsed = Math.max(maxMemUsed, memUsed)
         if (memUsed > memLimit && memLimit > 0) {
-            throw new HogVMException(`Memory limit of ${memLimit} bytes exceeded. Tried to allocate ${memUsed} bytes.`)
+            throw memoryLimitExceeded(memUsed)
         }
         return stack.push(value)
+    }
+
+    // pushStack charges a result after it is built, which is too late for a result the heap cannot hold.
+    function callStlWithinMemory(stlFn: STLFunction, args: any[], name: string): any {
+        if (stlFn.memoryCost && memLimit > 0) {
+            const attempted = memUsed + stlFn.memoryCost(args)
+            if (attempted > memLimit) {
+                throw memoryLimitExceeded(attempted)
+            }
+        }
+        return callStl(stlFn.fn, args, name, options)
     }
 
     function spliceStack2(start: number, deleteCount?: number): any[] {
@@ -257,9 +357,16 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
         return stack.splice(start, deleteCount)
     }
 
+    function openUpvalueLocation(upvalue: HogUpValue): number {
+        if (upvalue.location >= stack.length) {
+            throw new HogVMException(`Invalid upvalue location: ${upvalue.location}`, 'contract')
+        }
+        return upvalue.location
+    }
+
     function stackKeepFirstElements(count: number): any[] {
         if (count < 0 || stack.length < count) {
-            throw new HogVMException('Stack underflow')
+            throw new HogVMException('Stack underflow', 'contract')
         }
         for (let i = sortedUpValues.length - 1; i >= 0; i--) {
             if (sortedUpValues[i].location >= count) {
@@ -276,16 +383,25 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
         return stack.splice(count)
     }
 
+    function unwindThrowStack(): void {
+        while (throwStack.length > 0 && throwStack[throwStack.length - 1].callStackLen > callStack.length) {
+            throwStack.pop()
+        }
+    }
+
     function next(): any {
         if (frame.ip >= chunkBytecode.length - 1) {
-            throw new HogVMException('Unexpected end of bytecode')
+            throw new HogVMException('Unexpected end of bytecode', 'contract')
         }
         return chunkBytecode[++frame.ip]
     }
 
     function checkTimeout(): void {
         if (syncDuration + Date.now() - startTime > timeout) {
-            throw new HogVMException(`Execution timed out after ${timeout / 1000} seconds. Performed ${ops} ops.`)
+            throw new HogVMException(
+                `Execution timed out after ${timeout / 1000} seconds. Performed ${ops} ops.`,
+                'limit'
+            )
         }
     }
 
@@ -332,10 +448,19 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
 
     function regexMatch(): (regex: string, value: string) => boolean {
         if (!options?.external?.regex?.match) {
-            throw new HogVMException('Set options.external.regex.match for RegEx support')
+            throw new HogVMException('Set options.external.regex.match for RegEx support', 'contract')
         }
-        return (regex: string, value: string): boolean =>
-            regex && value ? !!options.external?.regex?.match(regex, value) : false
+        return (regex: string, value: string): boolean => {
+            if (!regex || !value) {
+                return false
+            }
+            try {
+                return !!options.external?.regex?.match(regex, value)
+            } catch (error) {
+                // The pattern is a value the program supplied, so a pattern the engine refuses is a data error.
+                throw asDataError(error)
+            }
+        }
     }
 
     const logTelemetry = (): void => {
@@ -387,6 +512,7 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
             // Return or jump back to the previous call frame if ran out of bytecode to execute in this one
             if (frame.ip >= chunkBytecode.length) {
                 const lastCallFrame = callStack.pop()
+                unwindThrowStack()
                 // Also ran out of call frames. We're done.
                 if (!lastCallFrame || callStack.length === 0) {
                     return {
@@ -476,24 +602,24 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                     pushStack(compareValues(popStack(), popStack(), Operation.LT_EQ))
                     break
                 case Operation.LIKE:
-                    pushStack(like(popStack(), popStack(), false, options?.external?.regex?.match))
+                    pushStack(onValues(() => like(popStack(), popStack(), false, options?.external?.regex?.match)))
                     break
                 case Operation.ILIKE:
-                    pushStack(like(popStack(), popStack(), true, options?.external?.regex?.match))
+                    pushStack(onValues(() => like(popStack(), popStack(), true, options?.external?.regex?.match)))
                     break
                 case Operation.NOT_LIKE:
-                    pushStack(!like(popStack(), popStack(), false, options?.external?.regex?.match))
+                    pushStack(!onValues(() => like(popStack(), popStack(), false, options?.external?.regex?.match)))
                     break
                 case Operation.NOT_ILIKE:
-                    pushStack(!like(popStack(), popStack(), true, options?.external?.regex?.match))
+                    pushStack(!onValues(() => like(popStack(), popStack(), true, options?.external?.regex?.match)))
                     break
                 case Operation.IN:
                     temp = popStack()
-                    pushStack(popStack().includes(temp))
+                    pushStack(onValues(() => popStack().includes(temp)))
                     break
                 case Operation.NOT_IN:
                     temp = popStack()
-                    pushStack(!popStack().includes(temp))
+                    pushStack(!onValues(() => popStack().includes(temp)))
                     break
                 case Operation.REGEX:
                     temp = popStack()
@@ -573,7 +699,7 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                             )
                         )
                     } else {
-                        throw new HogVMException(`Global variable not found: ${chain.join('.')}`)
+                        throw new HogVMException(`Global variable not found: ${chain.join('.')}`, 'contract')
                     }
                     break
                 }
@@ -586,6 +712,7 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                 case Operation.RETURN: {
                     const result = popStack()
                     const lastCallFrame = callStack.pop()
+                    unwindThrowStack()
                     if (callStack.length === 0 || !lastCallFrame) {
                         return {
                             result,
@@ -614,16 +741,16 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                     break
                 case Operation.GET_PROPERTY:
                     temp = popStack() // property
-                    pushStack(getNestedValue(popStack(), [temp]))
+                    pushStack(onValues(() => getNestedValue(popStack(), [temp])))
                     break
                 case Operation.GET_PROPERTY_NULLISH:
                     temp = popStack() // property
-                    pushStack(getNestedValue(popStack(), [temp], true))
+                    pushStack(onValues(() => getNestedValue(popStack(), [temp], true)))
                     break
                 case Operation.SET_PROPERTY:
                     temp = popStack() // value
                     temp2 = popStack() // field
-                    setNestedValue(popStack(), [temp2], temp)
+                    onValues(() => setNestedValue(popStack(), [temp2], temp))
                     break
                 case Operation.DICT:
                     temp = next() * 2 // number of elements to remove from the stack
@@ -689,13 +816,14 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                 case Operation.CLOSURE: {
                     const callable = popStack()
                     if (!isHogCallable(callable)) {
-                        throw new HogVMException(`Invalid callable: ${JSON.stringify(callable)}`)
+                        throw new HogVMException(`Invalid callable: ${JSON.stringify(callable)}`, 'contract')
                     }
                     const upvalueCount = next()
                     const closureUpValues: number[] = []
                     if (upvalueCount !== callable.upvalueCount) {
                         throw new HogVMException(
-                            `Invalid upvalue count. Expected ${callable.upvalueCount}, got ${upvalueCount}`
+                            `Invalid upvalue count. Expected ${callable.upvalueCount}, got ${upvalueCount}`,
+                            'contract'
                         )
                     }
                     const stackStart = frame.stackStart
@@ -713,32 +841,32 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                 case Operation.GET_UPVALUE: {
                     const index = next()
                     if (index >= frame.closure.upvalues.length) {
-                        throw new HogVMException(`Invalid upvalue index: ${index}`)
+                        throw new HogVMException(`Invalid upvalue index: ${index}`, 'contract')
                     }
                     const upvalue = upvaluesById[frame.closure.upvalues[index]]
                     if (!isHogUpValue(upvalue)) {
-                        throw new HogVMException(`Invalid upvalue: ${upvalue}`)
+                        throw new HogVMException(`Invalid upvalue: ${upvalue}`, 'contract')
                     }
                     if (upvalue.closed) {
                         pushStack(upvalue.value)
                     } else {
-                        pushStack(stack[upvalue.location])
+                        pushStack(stack[openUpvalueLocation(upvalue)])
                     }
                     break
                 }
                 case Operation.SET_UPVALUE: {
                     const index = next()
                     if (index >= frame.closure.upvalues.length) {
-                        throw new HogVMException(`Invalid upvalue index: ${index}`)
+                        throw new HogVMException(`Invalid upvalue index: ${index}`, 'contract')
                     }
                     const upvalue = upvaluesById[frame.closure.upvalues[index]]
                     if (!isHogUpValue(upvalue)) {
-                        throw new HogVMException(`Invalid upvalue: ${upvalue}`)
+                        throw new HogVMException(`Invalid upvalue: ${upvalue}`, 'contract')
                     }
                     if (upvalue.closed) {
                         upvalue.value = popStack()
                     } else {
-                        stack[upvalue.location] = popStack()
+                        stack[openUpvalueLocation(upvalue)] = popStack()
                     }
                     break
                 }
@@ -775,10 +903,10 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                         continue // resume the loop without incrementing frame.ip
                     } else {
                         if (temp > stack.length) {
-                            throw new HogVMException('Not enough arguments on the stack')
+                            throw new HogVMException('Not enough arguments on the stack', 'contract')
                         }
                         if (temp > MAX_FUNCTION_ARGS_LENGTH) {
-                            throw new HogVMException('Too many arguments')
+                            throw new HogVMException('Too many arguments', 'contract')
                         }
 
                         if (name === 'import') {
@@ -789,7 +917,7 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                                           .map(() => popStack())
                                     : stackKeepFirstElements(stack.length - temp)
                             if (args.length !== 1) {
-                                throw new HogVMException(`Function ${name} requires exactly 1 argument`)
+                                throw new HogVMException(`Function ${name} requires exactly 1 argument`, 'contract')
                             }
                             frame.ip += 1 // advance for when we return
                             frame = {
@@ -830,7 +958,10 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                                 Object.hasOwn(ASYNC_STL, name))
                         ) {
                             if (asyncSteps >= maxAsyncSteps) {
-                                throw new HogVMException(`Exceeded maximum number of async steps: ${maxAsyncSteps}`)
+                                throw new HogVMException(
+                                    `Exceeded maximum number of async steps: ${maxAsyncSteps}`,
+                                    'limit'
+                                )
                             }
 
                             const args =
@@ -855,10 +986,16 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                         } else if (Object.hasOwn(STL, name)) {
                             const stlFn = STL[name]
                             if (stlFn.minArgs !== undefined && temp < stlFn.minArgs) {
-                                throw new HogVMException(`Function ${name} requires at least ${stlFn.minArgs} arguments`)
+                                throw new HogVMException(
+                                    `Function ${name} requires at least ${stlFn.minArgs} arguments`,
+                                    'contract'
+                                )
                             }
                             if (stlFn.maxArgs !== undefined && temp > stlFn.maxArgs) {
-                                throw new HogVMException(`Function ${name} requires at most ${stlFn.maxArgs} arguments`)
+                                throw new HogVMException(
+                                    `Function ${name} requires at most ${stlFn.maxArgs} arguments`,
+                                    'contract'
+                                )
                             }
                             const args =
                                 version === 0
@@ -866,12 +1003,13 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                                           .fill(null)
                                           .map(() => popStack())
                                     : stackKeepFirstElements(stack.length - temp)
-                            pushStack(stlFn.fn(args, name, options))
+                            pushStack(callStlWithinMemory(stlFn, args, name))
                         } else if (Object.hasOwn(BYTECODE_STL, name)) {
                             const argNames = BYTECODE_STL[name][0]
                             if (argNames.length !== temp) {
                                 throw new HogVMException(
-                                    `Function ${name} requires exactly ${argNames.length} arguments`
+                                    `Function ${name} requires exactly ${argNames.length} arguments`,
+                                    'contract'
                                 )
                             }
                             frame.ip += 1 // advance for when we return
@@ -893,11 +1031,14 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                             setChunkBytecode()
                             callStack.push(frame)
                             if (callStack.length > CALLSTACK_LENGTH) {
-                                throw new HogVMException(`Call stack exceeded maximum length of ${CALLSTACK_LENGTH}`)
+                                throw new HogVMException(
+                                    `Call stack exceeded maximum length of ${CALLSTACK_LENGTH}`,
+                                    'limit'
+                                )
                             }
                             continue // resume the loop without incrementing frame.ip
                         } else {
-                            throw new HogVMException(`Unsupported function call: ${name}`)
+                            throw new HogVMException(`Unsupported function call: ${name}`, 'contract')
                         }
                     }
                     break
@@ -906,17 +1047,17 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                     checkTimeout()
                     const closure = popStack()
                     if (!isHogClosure(closure)) {
-                        throw new HogVMException(`Invalid closure: ${JSON.stringify(closure)}`)
+                        throw new HogVMException(`Invalid closure: ${JSON.stringify(closure)}`, 'contract')
                     }
                     if (!isHogCallable(closure.callable)) {
-                        throw new HogVMException(`Invalid callable: ${JSON.stringify(closure.callable)}`)
+                        throw new HogVMException(`Invalid callable: ${JSON.stringify(closure.callable)}`, 'contract')
                     }
                     temp = next() // args.length
                     if (temp > stack.length) {
-                        throw new HogVMException('Not enough arguments on the stack')
+                        throw new HogVMException('Not enough arguments on the stack', 'contract')
                     }
                     if (temp > MAX_FUNCTION_ARGS_LENGTH) {
-                        throw new HogVMException('Too many arguments')
+                        throw new HogVMException('Too many arguments', 'contract')
                     }
                     if (closure.callable.__hogCallable__ === 'local') {
                         if (closure.callable.argCount > temp) {
@@ -925,7 +1066,8 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                             }
                         } else if (closure.callable.argCount < temp) {
                             throw new HogVMException(
-                                `Too many arguments. Passed ${temp}, expected ${closure.callable.argCount}`
+                                `Too many arguments. Passed ${temp}, expected ${closure.callable.argCount}`,
+                                'contract'
                             )
                         }
                         frame.ip += 1 // advance for when we return
@@ -939,22 +1081,27 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                         setChunkBytecode()
                         callStack.push(frame)
                         if (callStack.length > CALLSTACK_LENGTH) {
-                            throw new HogVMException(`Call stack exceeded maximum length of ${CALLSTACK_LENGTH}`)
+                            throw new HogVMException(
+                                `Call stack exceeded maximum length of ${CALLSTACK_LENGTH}`,
+                                'limit'
+                            )
                         }
                         continue // resume the loop without incrementing frame.ip
                     } else if (closure.callable.__hogCallable__ === 'stl') {
                         if (!closure.callable.name || !Object.hasOwn(STL, closure.callable.name)) {
-                            throw new HogVMException(`Unsupported function call: ${closure.callable.name}`)
+                            throw new HogVMException(`Unsupported function call: ${closure.callable.name}`, 'contract')
                         }
                         const stlFn = STL[closure.callable.name]
                         if (stlFn.minArgs !== undefined && temp < stlFn.minArgs) {
                             throw new HogVMException(
-                                `Function ${closure.callable.name} requires at least ${stlFn.minArgs} arguments`
+                                `Function ${closure.callable.name} requires at least ${stlFn.minArgs} arguments`,
+                                'contract'
                             )
                         }
                         if (stlFn.maxArgs !== undefined && temp > stlFn.maxArgs) {
                             throw new HogVMException(
-                                `Function ${closure.callable.name} requires at most ${stlFn.maxArgs} arguments`
+                                `Function ${closure.callable.name} requires at most ${stlFn.maxArgs} arguments`,
+                                'contract'
                             )
                         }
                         const args = Array(temp)
@@ -968,10 +1115,13 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                                 args.push(null)
                             }
                         }
-                        pushStack(stlFn.fn(args, closure.callable.name, options))
+                        pushStack(callStlWithinMemory(stlFn, args, closure.callable.name))
                     } else if (closure.callable.__hogCallable__ === 'async') {
                         if (asyncSteps >= maxAsyncSteps) {
-                            throw new HogVMException(`Exceeded maximum number of async steps: ${maxAsyncSteps}`)
+                            throw new HogVMException(
+                                `Exceeded maximum number of async steps: ${maxAsyncSteps}`,
+                                'limit'
+                            )
                         }
                         const args = Array(temp)
                             .fill(null)
@@ -981,10 +1131,13 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                             finished: false,
                             asyncFunctionName: closure.callable.name,
                             asyncFunctionArgs: args.map((v) => convertHogToJS(v)),
-                            state: { ...getVMState(), asyncSteps: asyncSteps + 1 },
+                            state: {
+                                ...getVMState(),
+                                asyncSteps: asyncSteps + 1,
+                            },
                         } satisfies ExecResult
                     } else {
-                        throw new HogVMException(`Unsupported function call: ${closure.callable.name}`)
+                        throw new HogVMException(`Unsupported function call: ${closure.callable.name}`, 'contract')
                     }
                     break
                 }
@@ -999,7 +1152,7 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                     if (throwStack.length > 0) {
                         throwStack.pop()
                     } else {
-                        throw new HogVMException('Invalid operation POP_TRY: no try block to pop')
+                        throw new HogVMException('Invalid operation POP_TRY: no try block to pop', 'contract')
                     }
                     break
                 case Operation.THROW: {
@@ -1023,7 +1176,8 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
                 }
                 default:
                     throw new HogVMException(
-                        `Unexpected node while running bytecode in chunk "${frame.chunk}": ${chunkBytecode[frame.ip]}`
+                        `Unexpected node while running bytecode in chunk "${frame.chunk}": ${chunkBytecode[frame.ip]}`,
+                        'contract'
                     )
             }
 
@@ -1031,6 +1185,11 @@ export function exec(input: any[] | VMState | Bytecodes, options?: ExecOptions):
             frame.ip++
         }
     } catch (e) {
-        return { result: null, finished: false, error: e, state: getVMState() } satisfies ExecResult
+        return {
+            result: null,
+            finished: false,
+            error: e,
+            state: getVMState(),
+        } satisfies ExecResult
     }
 }

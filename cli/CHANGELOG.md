@@ -1,5 +1,134 @@
 # posthog-cli
 
+## 0.20.2 — 2026-11-30
+
+### Patch changes
+
+- [7079d785c9b](https://github.com/PostHog/posthog/commit/7079d785c9b364dd3624124f6f1e6511622e46ae) Show tools that require AI consent in API discovery and explain when organization consent blocks a call. — Thanks @richardsolomou!
+
+## 0.20.1 — 2026-11-18
+
+### Patch changes
+
+- [64886c46414](https://github.com/PostHog/posthog/commit/64886c464147779d82a3d430586660374836c5a4) Send the CLI's usage and error telemetry with posthog-rs 1.x, which uses PostHog's v1 capture API — Thanks @eli-r-ph!
+
+## 0.20.0 — 2026-11-12
+
+### Minor changes
+
+- [174526c9f05](https://github.com/PostHog/posthog/commit/174526c9f0577b193f4e1391c8ec9fa45e49db20) Add `--sdk none` to `exp schema pull --language typescript`, which generates only the event types, with no posthog-js dependency, for posthog-react-native or any other SDK. `--language` picks the language without a prompt — Thanks @kyleswank!
+
+## 0.19.4 — 2026-11-12
+
+### Patch changes
+
+- [390eab75e40](https://github.com/PostHog/posthog/commit/390eab75e40c02098a64e7df527e6cd39e08cdf7) Limit request diagnostics to metadata. Outside CI, API errors still show PostHog's error details and endpoint `--debug` still prints request and response bodies. In CI, both are hidden. — Thanks @marandaneto!
+
+## 0.19.3 — 2026-11-11
+
+### Patch changes
+
+- [83f1feb2b24](https://github.com/PostHog/posthog/commit/83f1feb2b2447410b3caed7c2c38df85f1e7e695) Keep presigned S3 credentials out of upload and download error logs — Thanks @jakesciotto!
+
+## 0.19.2 — 2026-11-10
+
+### Patch changes
+
+- [721abaaaaf9](https://github.com/PostHog/posthog/commit/721abaaaaf964528281ff5df90afd9a372d3e5b6) Update dependencies: `dirs` 7, `inquire` 0.8, `similar` 3 and `posthog-rs` 0.30 — Thanks @rnegron!
+
+## 0.19.1 — 2026-11-10
+
+### Patch changes
+
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Return a credentials error that names `POSTHOG_HOME` and the env credential variables, instead of panicking, when no home directory can be found — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Allow sourcemap uploads without a release when Git metadata cannot complete the release coordinates — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Remove the `--env-file` alias of `--dotenv-file`. Use `--dotenv-file` or `POSTHOG_CLI_DOTENV_FILE` instead. `posthog-cli api` now starts the API tools with `node --`. — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Do not write through a symlink in the output directory of `symbol-sets extract` and `symbol-sets download` — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Keep all files from `symbol-sets extract` and `symbol-sets download` inside the output directory — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Keep the release that `hermes inject` stamped when `hermes clone` runs in symbol-set mode without release flags — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Open only http and https server URLs with expected characters, and open them on Windows without `cmd` — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Stop shipping an npm-shrinkwrap.json in the npm package, so installing `@posthog/cli` no longer adds its own `prettier` to the project's `node_modules` and `package-lock.json` — Thanks @ioannisj!
+- [781721f2218](https://github.com/PostHog/posthog/commit/781721f2218c57a31380dfdb4203bbf3646e2511) Stop reporting Next.js Turbopack server page stubs as a possible bundler misconfiguration when `sourcemap upload` skips their empty source maps — Thanks @ioannisj!
+
+## 0.19.0 — 2026-10-28
+
+### Minor changes
+
+- [e1e70f8e4f9](https://github.com/PostHog/posthog/commit/e1e70f8e4f95a6cca62e0610a2846af65251dc88) Support Flutter AOT symbols and opt-in app source context — Thanks @hpouillot!
+
+## 0.18.12 — 2026-10-21
+
+### Patch changes
+
+- [ecfc9561b36](https://github.com/PostHog/posthog/commit/ecfc9561b36d36d2db98f5ec3f85abe4c22e5980) Correlate symbol set upload batches within a CLI run — Thanks @hpouillot!
+
+## 0.18.11 — 2026-10-20
+
+### Patch changes
+
+- [3408b7cabcf](https://github.com/PostHog/posthog/commit/3408b7cabcf7b34d4941838cff08232c3e3e8359) Update posthog-symbol-data to v0.5.2 — Thanks @hpouillot!
+
+## 0.18.10 — 2026-10-07
+
+### Patch changes
+
+- [7c55058c01a](https://github.com/PostHog/posthog/commit/7c55058c01ae8b9b85f3ec47838b255cf8eba829) Upload native bundler debug IDs without rewriting source files, and skip files without uploadable IDs instead of failing CI — Thanks @hpouillot!
+
+## 0.18.9 — 2026-09-28
+
+### Patch changes
+
+- [3587ad4eb53](https://github.com/PostHog/posthog/commit/3587ad4eb53fa404a8cd00871e30a3a19b01c326) Upload symbol sets with a presigned PUT when the server offers one. Presigned POST is an AWS S3 extension, so instances whose object storage does not implement it rejected every symbol set upload with 501 NotImplemented. The multipart POST stays in place for older servers. — Thanks @hpouillot!
+
+## 0.18.8 — 2026-09-28
+
+### Patch changes
+
+- [09644fddca4](https://github.com/PostHog/posthog/commit/09644fddca4814ae7e95b67353c9c1a13f29bfbc) Read the remote URL from the `[remote "..."]` sections of the Git config only, and prefer `origin`. A repository that records another URL in its config, such as a superproject that records the URL of a submodule, no longer gets the wrong remote URL and repository name in its release metadata. — Thanks @hpouillot!
+- [69a47659037](https://github.com/PostHog/posthog/commit/69a4765903776a5e70d4633590673395b1eaec2f) In event release mode, `sourcemap upload` no longer uploads unchanged chunks again when the bundler names chunks by content, as Vite does by default. Every chunk carries the release id, so every release renamed every chunk, and the content hash covered those names: the map's `file`, the `sourceMappingURL` comment and imports of other chunks. The hash now leaves out script file paths (ending in `.js`, `.mjs` or `.cjs`). Hashes stored by earlier versions include the paths, so the first upload after updating sends each chunk once more. — Thanks @ablaszkiewicz!
+
+## 0.18.7 — 2026-09-24
+
+### Patch changes
+
+- [0298cb7450a](https://github.com/PostHog/posthog/commit/0298cb7450ac6480b26f1c170806ab048d5e0f34) Add `posthog-cli update`. It updates in place when you installed with the install script, and prints the right command when npm, Homebrew or cargo owns the binary. The old `posthog-cli-update` is no longer installed; it could not reach a release and never worked. — Thanks @hpouillot!
+
+## 0.18.6 — 2026-09-24
+
+### Patch changes
+
+- [4dedd8363d1](https://github.com/PostHog/posthog/commit/4dedd8363d1505e376bfc0269375b935f95d6e41) Publish to crates.io again, so `cargo install posthog-cli` gets the current version. The crate had been left on 0.5.11 since December. — Thanks @hpouillot!
+
+## 0.18.5 — 2026-09-23
+
+### Patch changes
+
+- [d9d6409aa72](https://github.com/PostHog/posthog/commit/d9d6409aa72c8a4ee0d446d6009d6d753efc9de1) Install with Homebrew: `brew install posthog/tap/posthog-cli`. Installers now download from releases.posthog.com, falling back to GitHub Releases. — Thanks @hpouillot!
+
+## 0.18.4 — 2026-09-23
+
+### Patch changes
+
+- [52ffa0e76a3](https://github.com/PostHog/posthog/commit/52ffa0e76a3fbfa5298bb8bcf5743f8c5f44bbcf) Publish release artifacts to releases.posthog.com alongside GitHub Releases. The install script now has a stable URL, https://releases.posthog.com/posthog-cli/install.sh, which always installs the current version. — Thanks @hpouillot!
+
+## 0.18.3 — 2026-09-16
+
+### Patch changes
+
+- [b6486bfe18a](https://github.com/PostHog/posthog/commit/b6486bfe18a1476a5959e6334c916faf79309f2e) Stop reporting expected sourcemap upload outcomes as warnings. Missing releases and skipped empty sourcemaps now use lower log levels when uploads continue. — Thanks @posthog[bot]!
+
+## 0.18.2 — 2026-09-11
+
+### Patch changes
+
+- [342f1f1c551](https://github.com/PostHog/posthog/commit/342f1f1c551caeb5883ec191fd5400240f5683e0) Ask the server which chunks it still needs before starting upload batches. A build whose chunks are mostly already uploaded now makes a few API calls instead of two per batch of 50. — Thanks @ablaszkiewicz!
+
+## 0.18.1 — 2026-09-07
+
+### Patch changes
+
+- [fcbcec2ef4d](https://github.com/PostHog/posthog/commit/fcbcec2ef4d1123d985c66dffbc45933a6742558) Remove credentials from the git remote URL stored in release metadata. Rotate any token an earlier version stored. — Thanks @ablaszkiewicz!
+
 ## 0.18.0 — 2026-09-02
 
 ### Minor changes

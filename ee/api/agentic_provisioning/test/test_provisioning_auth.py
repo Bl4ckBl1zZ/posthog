@@ -1,19 +1,32 @@
 import json
-from ipaddress import ip_address
 
 from unittest.mock import MagicMock, patch
 
 from django.core.cache import cache as real_cache
 
 from parameterized import parameterized
+from rest_framework.parsers import JSONParser
+from rest_framework.request import Request
+from rest_framework.test import APIRequestFactory
 
 from posthog.api.oauth.cimd import _cache_key, fetch_and_upsert_cimd_application
+from posthog.api.oauth.client_assertion import PRIVATE_KEY_REQUIRED_MESSAGE
+from posthog.api.oauth.provisioning_review import ORGANIZATION_LINK_REQUIRED_MESSAGE
+from posthog.models.activity_logging.utils import ActivityCredential, activity_storage
 from posthog.models.oauth import OAuthApplication
+from posthog.models.organization_ip_restrictions import OrganizationIPRestrictions
 from posthog.models.personal_api_key import PersonalAPIKey
 from posthog.models.user import User
+from posthog.test.anti_ssrf import mock_anti_ssrf_dns_lookup
 
 from ee.api.agentic_provisioning.authentication import ProvisioningAuthentication
-from ee.api.agentic_provisioning.test.base import TEST_PARTNER_CLIENT_SECRET, ProvisioningTestBase, provisioning_config
+from ee.api.agentic_provisioning.test.base import (
+    TEST_CIMD_VERIFICATION_TOKEN,
+    TEST_PARTNER_CLIENT_SECRET,
+    TEST_PARTNER_JWKS_URI,
+    ProvisioningTestBase,
+    provisioning_config,
+)
 
 WIZARD_CLIENT_ID = "test-wizard-client"
 
@@ -26,8 +39,9 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
         self.wizard_app = OAuthApplication.objects.create(
             client_id=WIZARD_CLIENT_ID,
             name="PostHog Wizard",
-            client_secret=TEST_PARTNER_CLIENT_SECRET,
+            client_secret="",
             client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+            jwks_uri=TEST_PARTNER_JWKS_URI,
             authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
             redirect_uris="http://localhost:8239/callback",
             algorithm="RS256",
@@ -36,6 +50,18 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
             _provisioning_config=provisioning_config(
                 active=True, can_create_accounts=True, can_provision_resources=True
             ),
+        )
+        # Every provisioning partner signs, so a client secret identifies this partner but isn't enough.
+        self.secret_partner = OAuthApplication.objects.create(
+            client_id="test-client-secret-partner",
+            name="Client Secret Partner",
+            client_secret=TEST_PARTNER_CLIENT_SECRET,
+            client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+            redirect_uris="https://partner.example.com/callback",
+            algorithm="RS256",
+            is_provisioning_partner=True,
+            _provisioning_config=provisioning_config(active=True, can_create_accounts=False),
         )
 
     def _wizard_account_request(self, request_id: str, email: str, challenge: str):
@@ -46,7 +72,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
                 "email": email,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
-                **self._client_credentials(self.wizard_app),
+                **self._client_auth(self.wizard_app),
             },
         )
 
@@ -57,7 +83,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
                 "grant_type": "authorization_code",
                 "code": code,
                 "code_verifier": verifier,
-                **self._client_credentials(partner or self.wizard_app),
+                **self._client_auth(partner or self.wizard_app),
             },
         )
 
@@ -67,16 +93,31 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
     def test_client_secret_partner_identified(self, transport):
         payload = {"id": f"req_secret_{transport}", "email": f"{transport}-new-user@example.com"}
         if transport == "body":
-            res = self._post_with_client_secret("/api/agentic/provisioning/account_requests", payload)
+            res = self._post_as_partner("/api/agentic/provisioning/account_requests", payload, self.secret_partner)
         else:
             res = self._post_api(
                 "/api/agentic/provisioning/account_requests",
-                {**payload, "client_id": self.partner.client_id},
-                HTTP_AUTHORIZATION=self._basic_auth_header(),
+                {**payload, "client_id": self.secret_partner.client_id},
+                HTTP_AUTHORIZATION=self._basic_auth_header(self.secret_partner),
             )
 
-        assert res.status_code == 200
-        assert res.json()["type"] == "oauth"
+        # Identified by its secret, then refused because it doesn't sign.
+        assert res.status_code == 401, res.json()
+        assert res.json()["error"] == {"code": "unauthorized", "message": PRIVATE_KEY_REQUIRED_MESSAGE}
+
+    def test_signed_partner_is_recorded_by_id(self):
+        request = Request(
+            APIRequestFactory().post("/", self._client_auth(self.partner), format="json"), parsers=[JSONParser()]
+        )
+
+        activity_storage.mark_request_scoped()
+        try:
+            assert ProvisioningAuthentication().authenticate(request) == (None, self.partner)
+            credential = activity_storage.get_credential()
+        finally:
+            activity_storage.clear_all()
+
+        assert credential == ActivityCredential(type="partner", id=str(self.partner.id))
 
     @parameterized.expand(
         [
@@ -90,7 +131,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
             {
                 "id": "req_bad_secret",
                 "email": "bad-secret@example.com",
-                "client_id": self.partner.client_id,
+                "client_id": self.secret_partner.client_id,
                 "client_secret": secret,
             },
         )
@@ -105,7 +146,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
             {
                 "id": "req_no_secret",
                 "email": "no-secret@example.com",
-                "client_id": self.partner.client_id,
+                "client_id": self.secret_partner.client_id,
                 "code_challenge": "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
                 "code_challenge_method": "S256",
             },
@@ -125,11 +166,12 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
         assert res.json()["error"]["code"] == "unauthorized"
 
     def test_inactive_client_secret_partner_rejected(self):
-        self.partner.update_provisioning(active=False)
+        self.secret_partner.update_provisioning(active=False)
 
-        res = self._post_with_client_secret(
+        res = self._post_as_partner(
             "/api/agentic/provisioning/account_requests",
             {"id": "req_inactive_secret", "email": "inactive-secret@example.com"},
+            self.secret_partner,
         )
         assert res.status_code == 401
         assert res.json()["error"]["code"] == "unauthorized"
@@ -209,26 +251,12 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
     # --- can_create_accounts enforcement ---
 
     def test_partner_without_can_create_accounts_rejected(self):
-        OAuthApplication.objects.create(
-            name="Disabled Partner",
-            client_id="disabled-partner",
-            client_secret=TEST_PARTNER_CLIENT_SECRET,
-            client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
-            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
-            redirect_uris="https://localhost",
-            algorithm="RS256",
-            is_provisioning_partner=True,
-            _provisioning_config=provisioning_config(active=True, can_create_accounts=False),
-        )
+        self.partner.update_provisioning(can_create_accounts=False)
 
-        res = self._post_api(
+        res = self._post_as_partner(
             "/api/agentic/provisioning/account_requests",
-            {
-                "id": "req_disabled",
-                "email": "disabled@example.com",
-                "client_id": "disabled-partner",
-                "client_secret": TEST_PARTNER_CLIENT_SECRET,
-            },
+            {"id": "req_disabled", "email": "disabled@example.com"},
+            self.partner,
         )
         assert res.status_code == 403
         assert res.json()["error"]["code"] == "forbidden"
@@ -273,6 +301,35 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
         res = self._wizard_account_request("req_inactive_pkce", "inactive-pkce@example.com", challenge)
         assert res.status_code == 401
 
+    @parameterized.expand([("203.0.113.7", 200), ("198.51.100.7", 403)])
+    def test_bearer_checks_organization_ip_policy(self, ip: str, expected_status: int) -> None:
+        token = self._get_bearer_token()
+        OrganizationIPRestrictions.objects.create(organization=self.organization, ip_restrictions=["203.0.113.0/24"])
+
+        response = self._post_with_bearer("/api/agentic/provisioning/resources", {}, token=token, REMOTE_ADDR=ip)
+
+        assert response.status_code == expected_status, response.content
+        if expected_status == 403:
+            assert response.json()["status"] == "error"
+            assert response.json()["error"]["code"] == "forbidden"
+            assert "IP address" in response.json()["error"]["message"]
+
+    @patch("posthog.api.oauth.cimd.refresh_cimd_metadata_task")
+    def test_bearer_from_unlinked_self_registered_partner_is_refused_and_rechecked(self, mock_refresh):
+        token = self._get_bearer_token()
+        OAuthApplication.objects.filter(pk=self.partner.pk).update(
+            is_cimd_client=True, organization=None, organization_link_issuer=""
+        )
+        self.addCleanup(real_cache.delete, _cache_key(self.partner.client_id))
+        real_cache.delete(_cache_key(self.partner.client_id))
+
+        res = self._post_with_bearer("/api/agentic/provisioning/resources", {}, token=token)
+
+        assert res.status_code == 401
+        assert res.json()["error"]["message"] == ORGANIZATION_LINK_REQUIRED_MESSAGE
+        # Without the re-read, a partner that links its organization later keeps getting this refusal.
+        mock_refresh.delay.assert_called_once_with(self.partner.client_id)
+
     def test_deactivated_user_bearer_token_rejected(self):
         token = self._get_bearer_token()
 
@@ -282,15 +339,28 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
         res = self._post_with_bearer("/api/agentic/provisioning/resources", {}, token=token)
         assert res.status_code == 401
 
-    # --- can_provision_resources enforcement ---
+    # --- partner config changes apply to tokens minted before them ---
 
-    def test_partner_without_can_provision_resources_rejected(self):
+    @parameterized.expand(
+        [
+            ("cannot_provision_resources", {"can_provision_resources": False}, False, 403),
+            ("dropped_its_private_key", {}, True, 401),
+            ("dropped_its_private_key_without_creating_accounts", {"can_create_accounts": False}, True, 401),
+        ]
+    )
+    def test_bearer_after_partner_changes(
+        self, _name: str, change: dict[str, bool], drop_key: bool, expected_status: int
+    ) -> None:
         token = self._get_bearer_token()
 
-        self.partner.update_provisioning(can_provision_resources=False)
+        if change:
+            self.partner.update_provisioning(**change)
+        if drop_key:
+            self.partner.jwks_uri = None
+            self.partner.save(update_fields=["jwks_uri"])
 
         res = self._post_with_bearer("/api/agentic/provisioning/resources", {}, token=token)
-        assert res.status_code == 403
+        assert res.status_code == expected_status
 
     # --- CIMD URL-based PKCE identification ---
 
@@ -299,6 +369,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
         cimd_url = "https://example.com/api/oauth/wizard/client-metadata"
         OAuthApplication.objects.create(
             name="CIMD Wizard",
+            organization=self.organization,
             client_secret="",
             client_type=OAuthApplication.CLIENT_PUBLIC,
             authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
@@ -308,7 +379,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
             is_cimd_client=True,
             is_provisioning_partner=True,
             _provisioning_config=provisioning_config(
-                active=True, can_create_accounts=True, can_provision_resources=True
+                active=True, can_create_accounts=False, can_provision_resources=True
             ),
         )
 
@@ -323,8 +394,9 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
                 "code_challenge_method": "S256",
             },
         )
-        assert res.status_code == 200
-        assert res.json()["type"] == "oauth"
+        # Identified by its CIMD URL, then refused for not signing. An unknown client_id gets a different message.
+        assert res.status_code == 401, res.json()
+        assert res.json()["error"] == {"code": "unauthorized", "message": PRIVATE_KEY_REQUIRED_MESSAGE}
 
     @patch("posthog.api.oauth.cimd.refresh_cimd_metadata_task")
     def test_cimd_url_inactive_partner_rejected(self, mock_refresh):
@@ -357,13 +429,15 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
 
     @parameterized.expand(
         [
-            ("stale_cache_fires_refresh", False, 1),
-            ("fresh_cache_skips_refresh", True, 0),
+            ("stale_cache_fires_refresh", False, True, 1),
+            ("fresh_cache_skips_refresh", True, True, 0),
+            # The re-read is how this region learns of a link made since its last one, so refusing first would refuse forever.
+            ("refused_without_organization_still_fires_refresh", False, False, 1),
         ]
     )
     @patch("posthog.api.oauth.cimd.refresh_cimd_metadata_task")
     def test_cimd_provisioning_partner_refreshes_metadata_only_when_stale(
-        self, _name, cache_is_fresh, expected_delay_calls, mock_refresh
+        self, _name, cache_is_fresh, linked, expected_delay_calls, mock_refresh
     ):
         cimd_url = "https://example.com/api/oauth/wizard/refresh-on-auth"
         cimd_app = OAuthApplication.objects.create(
@@ -376,6 +450,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
             client_id=cimd_url,
             is_cimd_client=True,
             is_provisioning_partner=True,
+            organization=self.organization if linked else None,
             _provisioning_config=provisioning_config(
                 active=True, can_create_accounts=True, can_provision_resources=True
             ),
@@ -389,7 +464,7 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
 
         partner = ProvisioningAuthentication()._identify_pkce_partner(cimd_url)
 
-        assert partner == cimd_app
+        assert partner == (cimd_app if linked else None)
         assert mock_refresh.delay.call_count == expected_delay_calls
         if expected_delay_calls:
             mock_refresh.delay.assert_called_once_with(cimd_url)
@@ -404,11 +479,67 @@ class TestProvisioningAuthentication(ProvisioningTestBase):
                 "email": "plain-pkce@example.com",
                 "code_challenge": "some_challenge",
                 "code_challenge_method": "plain",
-                **self._client_credentials(self.wizard_app),
+                **self._client_auth(self.wizard_app),
             },
         )
         assert res.status_code == 400
         assert "S256" in res.json()["error"]["message"]
+
+
+class TestUnsignedProvisioning(ProvisioningTestBase):
+    def _public_partner(
+        self, *, capabilities: dict[str, bool] | None = None, first_party: bool = False
+    ) -> OAuthApplication:
+        return OAuthApplication.objects.create(
+            client_id="unsigned-public-partner",
+            name="Unsigned partner",
+            client_type=OAuthApplication.CLIENT_PUBLIC,
+            authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
+            redirect_uris="https://partner.example.com/callback",
+            algorithm="RS256",
+            is_first_party=first_party,
+            is_provisioning_partner=True,
+            _provisioning_config=provisioning_config(**(capabilities or {})),
+        )
+
+    def _account_request(self, partner: OAuthApplication, email: str):
+        _, challenge = self._pkce_pair()
+        with patch("ee.api.agentic_provisioning.authentication.capture_auth_event") as capture_auth_event:
+            res = self._post_api(
+                "/api/agentic/provisioning/account_requests",
+                {
+                    "id": f"req_{email}",
+                    "email": email,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "client_id": partner.client_id,
+                },
+            )
+        signing = capture_auth_event.call_args.kwargs.get("provisioning_signing") if capture_auth_event.called else None
+        return res, signing
+
+    def _assert_refused(self, res, email: str) -> None:
+        assert res.status_code == 401, res.json()
+        assert res.json()["error"] == {"code": "unauthorized", "message": PRIVATE_KEY_REQUIRED_MESSAGE}
+        assert not User.objects.filter(email=email).exists()
+
+    @parameterized.expand(
+        [
+            ("creates_accounts", {}, False),
+            ("pays_for_customers", {"can_create_accounts": False, "pays_for_customers": True}, False),
+            ("only_provisions_resources", {"can_create_accounts": False}, False),
+            ("first_party_app", {"can_create_accounts": False}, True),
+        ]
+    )
+    def test_partner_that_must_sign_is_refused_unsigned(
+        self, name: str, capabilities: dict[str, bool], first_party: bool
+    ) -> None:
+        email = f"new-partner-{name}@example.com"
+        partner = self._public_partner(capabilities=capabilities, first_party=first_party)
+        res, signing = self._account_request(partner, email)
+
+        assert signing == "refused"
+        self._assert_refused(res, email)
 
 
 CIMD_PROV_URL = "https://partner.example.com/.well-known/oauth-client-metadata.json"
@@ -421,8 +552,10 @@ def _make_cimd_metadata(url: str = CIMD_PROV_URL, **overrides) -> dict:
         "redirect_uris": ["http://127.0.0.1:3000/callback"],
         "grant_types": ["authorization_code"],
         "response_types": ["code"],
-        "token_endpoint_auth_method": "none",
+        "token_endpoint_auth_method": "private_key_jwt",
+        "jwks_uri": TEST_PARTNER_JWKS_URI,
         "com.posthog": {"provisioning": True},
+        "posthog_verification_token": TEST_CIMD_VERIFICATION_TOKEN,
     }
     metadata.update(overrides)
     return metadata
@@ -431,7 +564,7 @@ def _make_cimd_metadata(url: str = CIMD_PROV_URL, **overrides) -> dict:
 def _cimd_mock_response(metadata: dict | None, status_code: int = 200):
     resp = MagicMock()
     resp.status_code = status_code
-    resp.headers = {}
+    resp.headers = {"Content-Type": "application/json"}
     resp.is_redirect = False
     resp.is_permanent_redirect = False
     resp.close = MagicMock()
@@ -440,12 +573,13 @@ def _cimd_mock_response(metadata: dict | None, status_code: int = 200):
     return resp
 
 
-@patch("posthog.security.url_validation.resolve_host_ips", return_value={ip_address("93.184.216.34")})
+@mock_anti_ssrf_dns_lookup()
 class TestCimdProvisioningRegistration(ProvisioningTestBase):
     def setUp(self):
         super().setUp()
         OAuthApplication.objects.filter(client_id=CIMD_PROV_URL).delete()
         real_cache.clear()
+        self._issue_cimd_verification_token(CIMD_PROV_URL)
 
     def _register(self) -> OAuthApplication:
         """Register the partner the way client_registration does, so the promotion depends on
@@ -466,18 +600,17 @@ class TestCimdProvisioningRegistration(ProvisioningTestBase):
         assert app.provisioning.can_provision_resources
 
         _, challenge = self._pkce_pair()
-        res = self.client.post(
+        res = self._post_as_partner(
             "/api/agentic/provisioning/account_requests",
-            data={
+            {
                 "id": "req_cimd_auto",
                 "email": "cimd-auto@example.com",
-                "client_id": CIMD_PROV_URL,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
             },
-            content_type="application/json",
+            partner=app,
         )
-        assert res.status_code == 200
+        assert res.status_code == 200, res.json()
         assert res.json()["type"] == "oauth"
 
     @patch("posthog.api.oauth.cimd.requests.Session.get")
@@ -499,34 +632,35 @@ class TestCimdProvisioningRegistration(ProvisioningTestBase):
         # A later agentic provisioning auth request must propagate the edit — the bug was that
         # this raw-lookup path never refreshed, so the ceiling stayed frozen at registration.
         _, challenge = self._pkce_pair()
-        res = self.client.post(
+        res = self._post_as_partner(
             "/api/agentic/provisioning/account_requests",
-            data={
+            {
                 "id": "req_cimd_refresh_e2e",
                 "email": "cimd-refresh-e2e@example.com",
-                "client_id": CIMD_PROV_URL,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
             },
-            content_type="application/json",
+            partner=app,
         )
-        assert res.status_code == 200
+        assert res.status_code == 200, res.json()
 
         app.refresh_from_db()
         assert app.scopes == ["insight:read", "dashboard:read"]
 
     @patch("posthog.api.oauth.cimd.refresh_cimd_metadata_task")
     def test_partner_rate_limit_enforced_after_threshold(self, mock_refresh, _url_mock):
-        OAuthApplication.objects.create(
+        partner = OAuthApplication.objects.create(
             name="Rate Limit Test CIMD",
             client_secret="",
-            client_type=OAuthApplication.CLIENT_PUBLIC,
+            client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+            jwks_uri=TEST_PARTNER_JWKS_URI,
             authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
             redirect_uris="http://127.0.0.1:3000/callback",
             algorithm="RS256",
             client_id=CIMD_PROV_URL,
             is_cimd_client=True,
             is_provisioning_partner=True,
+            organization=self.organization,
             _provisioning_config=provisioning_config(
                 active=True,
                 can_create_accounts=True,
@@ -538,21 +672,19 @@ class TestCimdProvisioningRegistration(ProvisioningTestBase):
         _, challenge = self._pkce_pair()
 
         def post_account_request(email: str):
-            return self.client.post(
+            return self._post_as_partner(
                 "/api/agentic/provisioning/account_requests",
-                data={
+                {
                     "id": f"req_{email}",
                     "email": email,
-                    "client_id": CIMD_PROV_URL,
                     "code_challenge": challenge,
                     "code_challenge_method": "S256",
                 },
-                content_type="application/json",
+                partner=partner,
             )
 
         assert post_account_request("ratelimit-1@example.com").status_code == 200
 
-        partner = OAuthApplication.objects.get(client_id=CIMD_PROV_URL)
         partner.update_provisioning_rate_limits(account_requests=2)
 
         assert post_account_request("ratelimit-2@example.com").status_code == 200
@@ -631,44 +763,47 @@ class TestCimdProvisioningRegistration(ProvisioningTestBase):
             OAuthApplication.objects.create(
                 name=f"Existing CIMD {i}",
                 client_secret="",
-                client_type=OAuthApplication.CLIENT_PUBLIC,
+                client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+                jwks_uri=TEST_PARTNER_JWKS_URI,
                 authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
                 redirect_uris="http://127.0.0.1:3000/callback",
                 algorithm="RS256",
                 client_id=url,
                 is_cimd_client=True,
                 is_provisioning_partner=True,
+                organization=self.organization,
                 _provisioning_config=provisioning_config(
                     active=True, can_create_accounts=True, can_provision_resources=True
                 ),
             )
 
         url = f"https://{base_domain}/path-0/metadata.json"
-        res = self.client.post(
+        res = self._post_as_partner(
             "/api/agentic/provisioning/account_requests",
-            data={
+            {
                 "id": "req_existing_domain",
                 "email": "existing-domain@example.com",
-                "client_id": url,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
             },
-            content_type="application/json",
+            partner=OAuthApplication.objects.get(client_id=url),
         )
-        assert res.status_code == 200
+        assert res.status_code == 200, res.json()
 
     @patch("posthog.api.oauth.cimd.refresh_cimd_metadata_task")
     def test_self_serve_org_named_after_client_name(self, mock_refresh, _url_mock):
-        OAuthApplication.objects.create(
+        partner = OAuthApplication.objects.create(
             name="Partner App",
             client_secret="",
-            client_type=OAuthApplication.CLIENT_PUBLIC,
+            client_type=OAuthApplication.CLIENT_CONFIDENTIAL,
+            jwks_uri=TEST_PARTNER_JWKS_URI,
             authorization_grant_type=OAuthApplication.GRANT_AUTHORIZATION_CODE,
             redirect_uris="http://127.0.0.1:3000/callback",
             algorithm="RS256",
             client_id=CIMD_PROV_URL,
             is_cimd_client=True,
             is_provisioning_partner=True,
+            organization=self.organization,
             _provisioning_config=provisioning_config(
                 active=True, can_create_accounts=True, can_provision_resources=True
             ),
@@ -676,16 +811,15 @@ class TestCimdProvisioningRegistration(ProvisioningTestBase):
 
         email = "cimd-org-name@example.com"
         _, challenge = self._pkce_pair()
-        self.client.post(
+        self._post_as_partner(
             "/api/agentic/provisioning/account_requests",
-            data={
+            {
                 "id": "req_cimd_org",
                 "email": email,
-                "client_id": CIMD_PROV_URL,
                 "code_challenge": challenge,
                 "code_challenge_method": "S256",
             },
-            content_type="application/json",
+            partner=partner,
         )
 
         user = User.objects.get(email=email)

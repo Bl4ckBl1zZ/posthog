@@ -1,3 +1,5 @@
+import subprocess
+
 import pytest
 from unittest.mock import MagicMock, patch
 
@@ -92,6 +94,29 @@ class TestHoglandSandboxCreate:
         assert kwargs["env"]["IS_SANDBOX"] == "override"
         assert sandbox.id == "box-abc123def456"
         assert config.snapshot_restored is False
+
+    @parameterized.expand(
+        [
+            ("fixed golden by default", False, "alias:posthog-tasks-default"),
+            ("pluggable golden when the flag is on", True, "alias:posthog-tasks-hotplug"),
+        ]
+    )
+    def test_create_selects_the_golden_by_hotplug_flag(self, _name, use_hotplug, expected_alias):
+        config = SandboxConfig(name="sandbox-task-1", use_hotplug_golden=use_hotplug)
+        _, client = self._create(config)
+        assert client.create.call_args.kwargs["snapshot_id"] == expected_alias
+
+    def test_create_bounds_tags_to_the_hogland_length_limit(self):
+        # Hogland rejects the whole create when any tag exceeds 64 characters, and a task
+        # workflow id is longer than that on its own.
+        workflow_id = f"task-processing-{'a' * 36}-{'b' * 36}"
+        config = SandboxConfig(name="sandbox-task-1", metadata={"task_id": "t1", "workflow_id": workflow_id})
+        _sandbox, client = self._create(config)
+
+        tags = client.create.call_args.kwargs["tags"]
+        assert all(len(tag) <= 64 for tag in tags)
+        assert "task_id=t1" in tags
+        assert f"workflow_id={workflow_id[:52]}" in tags
 
     def test_create_records_the_read_back_box_shape_for_the_ledger(self):
         # The box ignores per-task overrides, so the ledger must reflect the shape the box
@@ -218,7 +243,7 @@ class TestHoglandSandboxLifecycle:
         with pytest.raises(SnapshotCreationError):
             sandbox.create_snapshot()
         with pytest.raises(SnapshotCreationError):
-            sandbox.create_directory_snapshot("/tmp/workspace")
+            sandbox.create_directory_snapshot("/tmp/workspace", ttl_seconds=3600)
 
 
 class TestSandboxIdPrefixDispatch:
@@ -348,3 +373,31 @@ class TestHoglandBedrockDisabled:
         prefix = build_agent_runtime_env_prefix()
         assert "CLAUDE_CODE_USE_BEDROCK" not in prefix
         assert "AWS_CONTAINER_CREDENTIALS_FULL_URI" not in prefix
+
+
+class TestClaudeAutoModeEnv:
+    def _resolved_env(self, prefix: str) -> str:
+        return subprocess.run(["bash", "-c", f"{prefix}env"], capture_output=True, text=True, check=True).stdout
+
+    def test_gateway_model_disables_server_checks(self):
+        prefix = build_agent_runtime_env_prefix(runtime_adapter="claude", model="deepseek-ai/deepseek-v4-flash-0731")
+        assert "CLAUDE_CODE_AUTO_MODE_SERVER=0" in prefix
+
+    @parameterized.expand([("claude-sonnet-5",), ("anthropic/claude-opus-5",)])
+    def test_anthropic_model_keeps_server_checks(self, model: str):
+        prefix = build_agent_runtime_env_prefix(runtime_adapter="claude", model=model)
+        assert "CLAUDE_CODE_AUTO_MODE" not in prefix
+
+    def test_codex_run_is_untouched(self):
+        prefix = build_agent_runtime_env_prefix(runtime_adapter="codex", model="gpt-5")
+        assert "CLAUDE_CODE_AUTO_MODE" not in prefix
+
+    def test_model_pin_is_set_for_gateway_models(self):
+        prefix = build_agent_runtime_env_prefix(runtime_adapter="claude", model="deepseek-ai/deepseek-v4-flash-0731")
+        assert "CLAUDE_CODE_AUTO_MODE_MODEL=deepseek-ai/deepseek-v4-flash-0731" in prefix
+
+    def test_model_pin_keeps_a_hostile_model_id_in_one_argument(self):
+        prefix = build_agent_runtime_env_prefix(runtime_adapter="claude", model="x /bin/sh -c id")
+        env = self._resolved_env(prefix)
+        assert "CLAUDE_CODE_AUTO_MODE_MODEL=x /bin/sh -c id" in env
+        assert "uid=" not in env

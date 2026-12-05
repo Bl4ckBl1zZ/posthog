@@ -2,11 +2,13 @@ from typing import cast
 from urllib.parse import parse_qs, urlencode
 
 from django.core.cache import cache
+from django.core.exceptions import PermissionDenied
 from django.http import HttpRequest
 from django.utils.crypto import get_random_string
 
 import requests
 import structlog
+from rest_framework.exceptions import PermissionDenied as DRFPermissionDenied
 
 from posthog.api.github_callback import state
 from posthog.api.github_callback.install_requests import record_install_request
@@ -15,13 +17,15 @@ from posthog.api.github_callback.types import (
     FlowKind,
     GitHubAuthorizeState,
     github_app_install_url,
-    github_oauth_authorize_url,
     github_oauth_redirect_uri,
     is_valid_github_installation_id,
 )
 from posthog.egress.github.transport import github_request
+from posthog.egress.limiter.policies import Priority
+from posthog.integrations import IntegrationManager, IntegrationRecord
+from posthog.ip_restrictions import enforce_ip_restrictions
 from posthog.models import User
-from posthog.models.integration import GitHubInstallationAccessFetchError, GitHubIntegration, Integration
+from posthog.models.integration import GitHubInstallationAccessFetchError, GitHubIntegration
 from posthog.models.user_integration import (
     UserIntegration,
     refresh_user_github_installation_access,
@@ -40,10 +44,13 @@ def finish_personal(request: HttpRequest) -> FinishResult:
     """Complete personal GitHub App install or OAuth flows."""
     user = cast(User, request.user)
     connect_from_value: str | None = None
+    next_url_value: str | None = None
 
     def _error(reason: str) -> FinishResult:
         logger.warning("github_link: redirecting with error", reason=reason, user_id=user.id)
-        return FinishResult(redirect_kind="personal_finish", connect_from=connect_from_value, error=reason)
+        return FinishResult(
+            redirect_kind="personal_finish", connect_from=connect_from_value, next_url=next_url_value, error=reason
+        )
 
     code = request.GET.get("code")
     state_raw = request.GET.get("state")
@@ -52,11 +59,37 @@ def finish_personal(request: HttpRequest) -> FinishResult:
         return _error("missing_params")
 
     token = _github_state_token(state_raw)
-    authorize_state = state.consume_authorize_state(token, user_id=user.id)
+    authorize_state = state.load_authorize_state(token, user_id=user.id)
     if authorize_state is None:
         return _error("invalid_state")
 
+    if authorize_state.flow.creates_team_integration:
+        team_id = authorize_state.team_id
+        if team_id is None:
+            return _error("invalid_state")
+        team = user.teams.select_related("organization").filter(id=team_id).first()
+        if team is None:
+            return _error("insufficient_permissions")
+        existing_integration = IntegrationManager.github.oauth.find(
+            team.id, external_id=str(authorize_state.installation_id)
+        )
+        has_required_access = (
+            state.has_team_management_access(user, team)
+            if existing_integration is not None
+            else state.has_team_membership_access(user, team)
+        )
+        if not has_required_access:
+            return _error("insufficient_permissions")
+        try:
+            enforce_ip_restrictions(request, user, organization_id=str(team.organization_id))
+        except DRFPermissionDenied as error:
+            raise PermissionDenied(str(error.detail)) from error
+
+    if state.consume_authorize_state(token, user_id=user.id) is None:
+        return _error("invalid_state")
+
     connect_from_value = authorize_state.connect_from
+    next_url_value = authorize_state.personal_finish_next_url
     flow = authorize_state.flow
     installation_ids: list[str] = []
     redirect_uri = github_oauth_redirect_uri() if flow.is_oauth_redirect else None
@@ -75,17 +108,14 @@ def finish_personal(request: HttpRequest) -> FinishResult:
         # instead of a fresh-install authorization. Bounce through OAuth-discover to
         # mint a code, then link the installation(s) the user can already access.
         if flow == FlowKind.PERSONAL_INSTALL and request.GET.get("installation_id"):
-            discover_token = get_random_string(48)
-            discover_state = urlencode({"token": discover_token, "source": "user_integration"})
-            state.store_unified_authorize_state(
-                GitHubAuthorizeState(
-                    token=discover_token,
-                    flow=FlowKind.OAUTH_DISCOVER,
-                    user_id=user.id,
-                    connect_from=connect_from_value,
-                ),
+            oauth_url = state.build_oauth_discover_authorize_url(
+                user_id=user.id,
+                originating_organization_id=authorize_state.originating_organization_id,
+                connect_from=connect_from_value,
+                next_url=next_url_value,
+                flow_id=authorize_state.flow_id,
             )
-            return FinishResult(redirect_kind="oauth_url", oauth_url=github_oauth_authorize_url(discover_state))
+            return FinishResult(redirect_kind="oauth_url", oauth_url=oauth_url)
         return _error("missing_params")
 
     match flow:
@@ -93,9 +123,9 @@ def finish_personal(request: HttpRequest) -> FinishResult:
             installation_id = authorize_state.installation_id
             if not installation_id:
                 return _error("missing_params")
-            if not Integration.objects.filter(
-                kind="github", integration_id=installation_id, team__in=user.teams.all()
-            ).exists():
+            if not IntegrationManager.github.oauth.exists(
+                team_ids=user.teams.values_list("id", flat=True), external_id=str(installation_id)
+            ):
                 return _error("invalid_installation")
             installation_ids = [installation_id]
         case FlowKind.TEAM_OAUTH:
@@ -104,9 +134,6 @@ def finish_personal(request: HttpRequest) -> FinishResult:
                 return _error("missing_params")
             if authorize_state.team_id is None:
                 return _error("invalid_state")
-            # `user.teams` membership is no longer re-checked here — losing access between
-            # OAuth-trigger and OAuth-return is a rare timing edge case. If it happens,
-            # `integration_from_installation_id` below will raise rather than emit a typed code.
             installation_ids = [installation_id]
         case FlowKind.OAUTH_DISCOVER:
             pass
@@ -133,6 +160,7 @@ def finish_personal(request: HttpRequest) -> FinishResult:
                 headers={"Authorization": f"Bearer {authorization.access_token}"},
                 params={"per_page": 100},
                 timeout=10,
+                priority=Priority.CRITICAL,
             )
             if response.status_code != 200:
                 logger.warning("github_link: failed to list user installations", status_code=response.status_code)
@@ -152,8 +180,11 @@ def finish_personal(request: HttpRequest) -> FinishResult:
                 GitHubAuthorizeState(
                     token=token,
                     flow=FlowKind.PERSONAL_INSTALL,
+                    originating_organization_id=authorize_state.originating_organization_id,
+                    flow_id=authorize_state.flow_id,
                     user_id=user.id,
                     connect_from=connect_from_value,
+                    next_url=next_url_value,
                 ),
             )
             return FinishResult(
@@ -195,12 +226,17 @@ def finish_personal(request: HttpRequest) -> FinishResult:
                 logger.warning("github_link: failed to fetch installation info", exc_info=True)
             return _error(exc.code)
 
-        user_github_integration_from_installation(user, installation_access, authorization)
+        user_github_integration_from_installation(
+            user,
+            installation_access,
+            authorization,
+            originating_organization_id=authorize_state.originating_organization_id,
+        )
 
     if flow.creates_team_integration and authorize_state.team_id is not None:
         installation_id = str(installation_ids[0])
         try:
-            team_integration = GitHubIntegration.integration_from_installation_id(
+            team_integration: IntegrationRecord = GitHubIntegration.integration_from_installation_id(
                 installation_id, authorize_state.team_id, user
             )
         except (GitHubInstallationAccessFetchError, requests.RequestException):
@@ -212,8 +248,11 @@ def finish_personal(request: HttpRequest) -> FinishResult:
             )
             return _error("integration_create_failed")
 
-        team_integration.config["connecting_user_github_login"] = authorization.gh_login
-        team_integration.save(update_fields=["config"])
+        team_integration = IntegrationManager.github.oauth.update(
+            team_integration.team_id,
+            team_integration.id,
+            config_patch={"connecting_user_github_login": authorization.gh_login},
+        )
 
         return FinishResult(
             redirect_kind="team_oauth_success",
@@ -222,7 +261,7 @@ def finish_personal(request: HttpRequest) -> FinishResult:
             integration_id=str(team_integration.id),
         )
 
-    return FinishResult(redirect_kind="personal_finish", connect_from=connect_from_value)
+    return FinishResult(redirect_kind="personal_finish", connect_from=connect_from_value, next_url=next_url_value)
 
 
 def finish_personal_setup_update(request: HttpRequest) -> FinishResult:

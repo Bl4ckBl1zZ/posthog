@@ -95,6 +95,11 @@ const organizationSecuritySettings = feature(
     'Organization security settings',
     'Configure security permissions for organization members.'
 )
+const memberGovernance = feature(
+    'member_governance',
+    'Member governance',
+    'Give admins more control over the members of your organization.'
+)
 const sessionReplayDataRetention = (months: number): AddonPlanFeature =>
     feature(
         'session_replay_data_retention',
@@ -147,8 +152,8 @@ const roleBasedAccess = feature(
 const scim = feature('scim', 'SCIM', 'Automatically sync users and roles from your identity provider to PostHog.')
 const xaaAuthentication = feature(
     AvailableFeature.XAA_AUTHENTICATION,
-    'Cross App Access (XAA)',
-    'Automate API and MCP access to PostHog.'
+    'XAA authentication',
+    'Let tools automatically provision API and MCP access for your users via the XAA protocol.'
 )
 const dedicatedSupport = feature(
     'dedicated_support',
@@ -188,6 +193,7 @@ const TEAMS_FEATURES: AddonPlanFeature[] = [
     dataColorThemes,
     organizationInviteSettings,
     organizationSecuritySettings,
+    memberGovernance,
     sessionReplayDataRetention(12),
     highFrequencyAlerts,
 ]
@@ -205,6 +211,7 @@ const BOOST_FEATURES: AddonPlanFeature[] = [
     supportResponseTime('48 hours'),
     organizationInviteSettings,
     organizationSecuritySettings,
+    memberGovernance,
     sessionReplayDataRetention(12),
     highFrequencyAlerts,
 ]
@@ -226,6 +233,8 @@ const SCALE_FEATURES: AddonPlanFeature[] = [
     supportResponseTime('24 hours'),
     organizationInviteSettings,
     organizationSecuritySettings,
+    memberGovernance,
+    xaaAuthentication,
     sessionReplayDataRetention(12),
     highFrequencyAlerts,
     realTimeAlerts,
@@ -254,6 +263,7 @@ const ENTERPRISE_FEATURES: AddonPlanFeature[] = [
     supportResponseTime('8 hours'),
     organizationInviteSettings,
     organizationSecuritySettings,
+    memberGovernance,
     prioritySupport('Target response time 8 hours'),
     saml,
     approvals,

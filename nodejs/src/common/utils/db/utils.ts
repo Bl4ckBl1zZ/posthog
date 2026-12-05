@@ -1,23 +1,11 @@
 import { Counter } from 'prom-client'
 
-import { PERSONS_OUTPUT } from '~/common/outputs'
-import { PersonMessage } from '~/common/persons/person-message'
 import { eventToPersonProperties } from '~/common/persons/person-property-utils'
 import { Properties } from '~/plugin-scaffold'
-import { BasePerson, InternalPerson, RawPerson, TimestampFormat } from '~/types'
 
 import { defaultConfig } from '../../config/config'
 import { logger } from '../../utils/logger'
-import { castTimestampOrNow } from '../../utils/utils'
 import { captureException } from '../posthog'
-
-export function unparsePersonPartial(person: Partial<InternalPerson>): Partial<RawPerson> {
-    return {
-        ...(person as BasePerson),
-        ...(person.created_at ? { created_at: person.created_at.toISO() ?? undefined } : {}),
-        ...(person.last_seen_at !== undefined ? { last_seen_at: person.last_seen_at?.toISO() ?? null } : {}),
-    }
-}
 
 export function escapeQuotes(input: string): string {
     return input.replace(/"/g, '\\"')
@@ -26,7 +14,7 @@ export function escapeQuotes(input: string): string {
 export function sanitizeEventName(eventName: any): string {
     if (typeof eventName !== 'string') {
         try {
-            eventName = JSON.stringify(eventName)
+            eventName = JSON.stringify(eventName) ?? String(eventName)
         } catch {
             eventName = String(eventName)
         }
@@ -131,45 +119,12 @@ export function personInitialAndUTMProperties(properties: Properties): Propertie
     return properties
 }
 
-// Deletion call sites own the version they emit (the +100 fudge for hard deletes,
-// the exact stamped death version for tombstones), so a deletion must state it
-// explicitly — a stale person.version can never become a no-headroom death row.
-export function generateKafkaPersonUpdateMessage(person: InternalPerson, isDeleted?: false): PersonMessage
-export function generateKafkaPersonUpdateMessage(
-    person: InternalPerson,
-    isDeleted: true,
-    deletedVersion: number
-): PersonMessage
-export function generateKafkaPersonUpdateMessage(
-    person: InternalPerson,
-    isDeleted = false,
-    deletedVersion?: number
-): PersonMessage {
-    return {
-        output: PERSONS_OUTPUT,
-        value: Buffer.from(
-            JSON.stringify({
-                id: person.uuid,
-                created_at: castTimestampOrNow(person.created_at, TimestampFormat.ClickHouseSecondPrecision),
-                properties: JSON.stringify(person.properties),
-                team_id: person.team_id,
-                is_identified: Number(person.is_identified),
-                is_deleted: Number(isDeleted),
-                version: isDeleted ? deletedVersion : person.version,
-                last_seen_at: person.last_seen_at
-                    ? castTimestampOrNow(person.last_seen_at, TimestampFormat.ClickHouseSecondPrecision)
-                    : null,
-            })
-        ),
-    }
-}
-
 // Very useful for debugging queries
 export function getFinalPostgresQuery(queryString: string, values: any[]): string {
     return queryString.replace(/\$([0-9]+)/g, (m, v) => JSON.stringify(values[parseInt(v) - 1]))
 }
 
-// keep in sync with posthog/posthog/api/utils.py::safe_clickhouse_string
+// keep in sync with posthog/api/utils.py::safe_clickhouse_string
 export function safeClickhouseString(str: string): string {
     // character is a surrogate
     return str.replace(/[\ud800-\udfff]/gu, (match) => {
@@ -200,6 +155,13 @@ export function sanitizeJsonbValue(value: any): any {
 
 export function sanitizeString(value: string) {
     return value.replace(/\u0000/g, '\uFFFD')
+}
+
+// The pg driver sends an object parameter as JSON text and everything else via
+// String(), so this is the text Postgres receives. String() alone throws on an
+// object whose toString is not callable, which a sender controls.
+export function asPostgresParameterText(value: unknown): string {
+    return typeof value === 'object' ? JSON.stringify(value) : String(value)
 }
 
 export const surrogatesSubstitutedCounter = new Counter({

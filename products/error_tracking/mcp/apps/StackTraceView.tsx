@@ -27,6 +27,9 @@ export interface ExceptionData {
     stacktrace?: {
         type?: string
         frames?: StackFrame[]
+        frames_omitted?: number
+        same_as_event?: string
+        same_as_exception?: number
     }
 }
 
@@ -62,7 +65,9 @@ function FrameContextLines({ context }: { context: NonNullable<StackFrame['conte
                     <span className="inline-block w-10 text-right text-muted-foreground select-none pr-3 tabular-nums">
                         {l.number}
                     </span>
-                    <span className={l.type === 'error' ? 'text-destructive font-medium' : 'text-foreground'}>
+                    <span
+                        className={l.type === 'error' ? 'text-destructive-foreground font-medium' : 'text-foreground'}
+                    >
                         {l.line}
                     </span>
                 </div>
@@ -144,6 +149,11 @@ function ExceptionSection({ exception, index }: { exception: ExceptionData; inde
                                 {inAppCount > 0 && (
                                     <span className="text-xs text-muted-foreground">({inAppCount} in-app)</span>
                                 )}
+                                {exception.stacktrace?.frames_omitted ? (
+                                    <span className="text-xs text-muted-foreground">
+                                        ({exception.stacktrace.frames_omitted} older frames not shown)
+                                    </span>
+                                ) : null}
                             </div>
                             <div className="rounded-lg border overflow-hidden">
                                 <Accordion multiple defaultValue={getDefaultExpanded(displayFrames)}>

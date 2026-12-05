@@ -6,30 +6,25 @@ name: Turbo CI
 on:
     workflow_call:
 
+env:
+    # Turbo sends usage events to telemetry.vercel.com on every run, CI included, unless this is set.
+    TURBO_TELEMETRY_DISABLED: '1'
+
 jobs:
     turbo-affected-4:
         timeout-minutes: 30
         name: Turbo Affected
-        runs-on: ${{ matrix.os }}
-        strategy:
-            matrix:
-                # os: [ubuntu-22.04, ubuntu-22.04]
-                os: [ubuntu-22.04]
+        # Keep merge-queue runs on Depot to avoid hosted-runner queue delays.
+        runs-on: ${{ github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'trunk-merge/') && 'ubuntu-22.04' || 'ubuntu-22.04' }}
         permissions:
             contents: read
 
         steps:
             - name: Check out code
-              uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+              uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
               with:
                   # Just fetch the current commit/PR head
                   fetch-depth: 1
-
-            - name: Detect architecture
-              if: ${{ runner.os == 'Linux' || runner.os == 'macOS' }}
-              run: |
-                  ARCH=$(uname -m)
-                  echo "ARCH=$ARCH" >> $GITHUB_ENV
 
             # Conditionally fetch the base branch so Turborepo can compare against it
             - name: Fetch base branch
@@ -49,25 +44,32 @@ jobs:
                     echo "TURBO_SCM_BASE=master" >> $GITHUB_ENV
                   fi
 
-            - name: Mint setup-action GitHub token
-              id: setup-gh-token
-              if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-              continue-on-error: true
-              uses: actions/create-github-app-token@1b10c78c7865c340bc4f6099eb2f838309f1e8c3 # v3.1.1
-              with:
-                  client-id: ${{ vars.GH_APP_POSTHOG_SETUP_ACTIONS_APP_ID }}
-                  private-key: ${{ secrets.GH_APP_POSTHOG_SETUP_ACTIONS_PRIVATE_KEY }}
-                  skip-token-revoke: true
-
-            - name: Install pnpm dependencies
-              uses: ./.github/actions/pnpm-install
-              with:
-                  install-command: pnpm install --frozen-lockfile --filter=@posthog/root
-                  token: ${{ steps.setup-gh-token.outputs.token || github.token }}
+            # Turbo only, not the workspace. The dry run builds the task graph
+            # from the package manifests, turbo.json and the lockfile. It runs no
+            # task, so it never reads node_modules.
+            #
+            # The version comes from package.json, so a bump there cannot leave
+            # this job on an older Turbo than the workspace pins. Turbo warns
+            # that it found no local install. That warning is expected here.
+            #
+            # Turbo ships a prebuilt binary, and this job runs no package
+            # script, so the runner's own Node is enough to start it and the job
+            # needs no setup-node step.
+            - name: Install turbo
+              env:
+                  # Keep a registry blip from failing the job.
+                  npm_config_fetch_retries: 3
+                  npm_config_fetch_retry_mintimeout: 10000
+                  npm_config_fetch_retry_maxtimeout: 60000
+              # Installed under RUNNER_TEMP, which is always writable, rather
+              # than into the workspace, where a node_modules directory would
+              # change what Turbo hashes.
+              run: |
+                  version="$(jq -re '.devDependencies.turbo | ltrimstr("^")' package.json)"
+                  npm install --prefix "$RUNNER_TEMP/turbo" --no-audit --no-fund --no-save "turbo@$version"
+                  echo "$RUNNER_TEMP/turbo/node_modules/.bin" >> "$GITHUB_PATH"
 
             - name: Turbo Affected
-              run: |
-                  bin/turbo build --affected --dry-run
+              run: turbo build --affected --dry-run
               env:
-                  NODE_OPTIONS: --max-old-space-size=8192
                   TURBO_SCM_BASE: ${{ env.TURBO_SCM_BASE }}

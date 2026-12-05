@@ -133,6 +133,32 @@ describe('MemoryCachedKeyStore', () => {
         })
     })
 
+    describe('retained memory', () => {
+        it.each([
+            ['generateKey', (store: MemoryCachedKeyStore) => store.generateKey('session-123', 1, 30)],
+            ['getKey', (store: MemoryCachedKeyStore) => store.getKey('session-123', 1)],
+        ])(
+            'should cache a %s result in buffers that do not share memory with the delegate key',
+            async (_method, fetchKey) => {
+                const slab = new ArrayBuffer(64 * 1024)
+                const delegateKey: SessionKey = {
+                    plaintextKey: Buffer.from(slab, 0, 32).fill(7),
+                    encryptedKey: Buffer.from(slab, 32, 184).fill(9),
+                    sessionState: 'ciphertext',
+                }
+                mockDelegate.generateKey.mockResolvedValue(delegateKey)
+                mockDelegate.getKey.mockResolvedValue(delegateKey)
+
+                await fetchKey(cachedKeyStore)
+                const cached = await fetchKey(cachedKeyStore)
+
+                expect(cached).toEqual(delegateKey)
+                expect(cached.plaintextKey.buffer.byteLength).toBe(32)
+                expect(cached.encryptedKey.buffer.byteLength).toBe(184)
+            }
+        )
+    })
+
     describe('deleteKey', () => {
         it('should clear cache and call delegate', async () => {
             // First, populate the cache
@@ -223,23 +249,40 @@ describe('MemoryCachedKeyStore', () => {
         })
 
         it('should expire cached items after ttlMs', async () => {
-            const ttlMs = 50 // Short TTL for testing
-            const customCachedKeyStore = new MemoryCachedKeyStore(mockDelegate, { ttlMs })
+            const ttlMs = 50
+            // lru-cache reads the clock through the performance object it captured at import, so
+            // Jest's fake timers cannot reach it: they replace that global object instead of
+            // patching it. A spy on the method does reach it. Drive the clock by hand, because on
+            // a loaded runner the wall clock can pass ttlMs between the two reads below.
+            let now = performance.now()
+            const nowSpy = jest.spyOn(performance, 'now').mockImplementation(() => now)
 
-            // First call populates cache
-            await customCachedKeyStore.getKey('session-123', 1)
-            mockDelegate.getKey.mockClear()
+            try {
+                const customCachedKeyStore = new MemoryCachedKeyStore(mockDelegate, { ttlMs })
 
-            // Immediate second call should use cache
-            await customCachedKeyStore.getKey('session-123', 1)
-            expect(mockDelegate.getKey).not.toHaveBeenCalled()
+                // First call populates cache
+                await customCachedKeyStore.getKey('session-123', 1)
+                mockDelegate.getKey.mockClear()
 
-            // Wait for TTL to expire
-            await new Promise((resolve) => setTimeout(resolve, ttlMs + 10))
+                // Baseline: still cached while the clock has not moved
+                await customCachedKeyStore.getKey('session-123', 1)
+                expect(mockDelegate.getKey).not.toHaveBeenCalled()
 
-            // After TTL - should call delegate
-            await customCachedKeyStore.getKey('session-123', 1)
-            expect(mockDelegate.getKey).toHaveBeenCalledWith('session-123', 1)
+                // Move past the TTL
+                now += ttlMs + 10
+
+                // The read above made lru-cache keep its staleness reading for ttlResolution, which
+                // is 1 ms by default, and only a timer clears it. Wait for a timer that expires
+                // after that one, so the next staleness check reads the clock above. Elapsed time
+                // is all this wait needs, so a slow runner cannot break it.
+                await new Promise((resolve) => setTimeout(resolve, 5))
+
+                // After TTL - should call delegate
+                await customCachedKeyStore.getKey('session-123', 1)
+                expect(mockDelegate.getKey).toHaveBeenCalledWith('session-123', 1)
+            } finally {
+                nowSpy.mockRestore()
+            }
         })
     })
 

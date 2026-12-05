@@ -14,12 +14,22 @@ const nonNegativeIntString = (fieldName: string) =>
         .string({ error: `Missing ${fieldName} query parameter` })
         .regex(/^\d+$/, `Invalid ${fieldName} query parameter`)
         .transform(Number)
-        .pipe(z.number().nonnegative())
+        .pipe(z.number().int().nonnegative().lte(Number.MAX_SAFE_INTEGER))
 
 // Shared schema for recording path params
 export const RecordingParamsSchema = z.object({
     team_id: positiveIntString('team_id'),
     session_id: z.string({ error: 'Missing session_id parameter' }).min(1, 'Invalid session_id parameter'),
+})
+
+// Path params for a block named by its ref. A ref is short, so the length cap only rejects junk early.
+export const BlockRefParamsSchema = RecordingParamsSchema.extend({
+    ref: z.string().regex(/^v1\.[A-Za-z0-9_-]{1,1024}$/, 'Invalid block ref'),
+})
+
+// Path params for the browser block route.
+export const ReplayBlockParamsSchema = BlockRefParamsSchema.extend({
+    viewer: z.string().regex(/^[A-Za-z0-9_-]{1,64}$/, 'Invalid viewer'),
 })
 
 // Path params with team_id only (no session_id)

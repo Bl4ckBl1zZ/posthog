@@ -1,4 +1,7 @@
-import { OnboardingComponentsContext, createInstallation } from 'scenes/onboarding/shared/OnboardingDocsContentWrapper'
+import {
+    OnboardingComponentsContext,
+    createInstallation,
+} from 'scenes/settings/environment/OnboardingDocsContentWrapper'
 
 import { StepDefinition } from '../steps'
 import { GO_OTEL_TAB } from './_snippets/go-otel-tab'
@@ -30,14 +33,14 @@ export const getGoogleSteps = (ctx: OnboardingComponentsContext): StepDefinition
                                 language: 'bash',
                                 file: 'Python',
                                 code: dedent`
-                                    pip install posthog google-genai
+                                    pip install posthog~=8.0 google-genai
                                 `,
                             },
                             {
                                 language: 'bash',
                                 file: 'Node',
                                 code: dedent`
-                                    npm install @posthog/ai posthog-node @google/genai
+                                    npm install @posthog/ai@8 posthog-node@6 @google/genai
                                 `,
                             },
                             GO_OTEL_TAB,
@@ -93,6 +96,42 @@ export const getGoogleSteps = (ctx: OnboardingComponentsContext): StepDefinition
                             },
                         ]}
                     />
+
+                    <Markdown>
+                        {dedent`
+                            To call Gemini through Vertex AI, pass your Google Cloud project and location instead of an
+                            API key. The Google Gen AI client then authenticates with your Google Cloud credentials.
+                        `}
+                    </Markdown>
+
+                    <CodeBlock
+                        blocks={[
+                            {
+                                language: 'python',
+                                file: 'Python',
+                                code: dedent`
+                                    client = Client(
+                                        vertexai=True,
+                                        project="your_gcp_project_id",
+                                        location="us-central1",
+                                        posthog_client=posthog,
+                                    )
+                                `,
+                            },
+                            {
+                                language: 'typescript',
+                                file: 'Node',
+                                code: dedent`
+                                    const client = new GoogleGenAI({
+                                      vertexai: true,
+                                      project: 'your_gcp_project_id',
+                                      location: 'us-central1',
+                                      posthog,
+                                    })
+                                `,
+                            },
+                        ]}
+                    />
                 </>
             ),
         },
@@ -105,6 +144,17 @@ export const getGoogleSteps = (ctx: OnboardingComponentsContext): StepDefinition
                         {dedent`
                             When you use the wrapped client to call Gemini, PostHog automatically captures an
                             \`$ai_generation\` event.
+                        `}
+                    </Markdown>
+
+                    <Markdown>
+                        {dedent`
+                            Audio output usage is captured separately from text output when Gemini reports the
+                            modality breakdown. Dedicated standard Gemini Developer API audio pricing is available
+                            for \`gemini-2.5-pro-preview-tts\` and \`gemini-3.1-flash-tts-preview\`. Other audio models,
+                            including newer TTS and Live models, need their own catalog rates or custom pricing;
+                            capturing their usage alone does not establish accurate audio pricing. Unlisted providers
+                            use the catalog's default estimate, rather than a verified provider-specific rate.
                         `}
                     </Markdown>
 
@@ -149,6 +199,15 @@ export const getGoogleSteps = (ctx: OnboardingComponentsContext): StepDefinition
                         ]}
                     />
 
+                    <Markdown>
+                        {dedent`
+                            Calls that share a \`posthog_trace_id\` (\`posthogTraceId\` in Node) appear as one trace.
+                            If you omit it, the wrapper creates a new trace ID for each call, so each call appears as
+                            its own trace. To see a multi-step task as one trace, create one trace ID for the task and
+                            pass it to every call in that task.
+                        `}
+                    </Markdown>
+
                     <Blockquote>
                         <Markdown>
                             **Note:** If you want to capture LLM events anonymously, omit `posthog_distinct_id` from the
@@ -189,7 +248,7 @@ export const getGoogleSteps = (ctx: OnboardingComponentsContext): StepDefinition
                                         start = time.time()
                                         result = run_tool(call.name, call.args)
 
-                                        posthog.capture(
+                                        posthog.capture_ai(
                                             distinct_id="user_123",
                                             event="$ai_span",
                                             properties={
@@ -212,7 +271,7 @@ export const getGoogleSteps = (ctx: OnboardingComponentsContext): StepDefinition
                                       const start = Date.now()
                                       const result = await runTool(call.name, call.args)
 
-                                      posthog.capture({
+                                      posthog.captureAi({
                                         distinctId: 'user_123',
                                         event: '$ai_span',
                                         properties: {

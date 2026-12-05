@@ -9,9 +9,11 @@
 # The stages are used to:
 #
 # - node-base: shared Node.js base with pnpm already provisioned
+# - product-manifests: collect the package.json of each products/* workspace package
 # - frontend-build: build the frontend (static assets)
-# - sourcemap-upload: upload sourcemaps to PostHog (isolated, no artifacts)
+# - frontend-dist: the frontend/dist that ships, which CI replaces once it uploaded the sourcemaps
 # - node-scripts-build: build plugin transpiler and other Node.js build artifacts
+# - cli-catalog-build: build the API tool catalog that hog downloads from /api/cli/catalog.json
 # - posthog-build: fetch PostHog (Django app) dependencies & build Django collectstatic
 # - fetch-geoip-db: fetch the GeoIP database
 #
@@ -25,7 +27,8 @@
 #
 # ---------------------------------------------------------
 #
-FROM node:24.13.0-bookworm-slim AS node-base
+# Digest-pinned because the runtime stage copies its `node` binary out of this stage.
+FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS node-base
 WORKDIR /code
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 
@@ -34,14 +37,30 @@ SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
 # off every source change: only a root package.json edit re-runs this layer. Then take corepack off
 # the network, so a pin this layer does not cover fails in milliseconds naming the URL it wanted.
 COPY package.json ./
-RUN corepack enable && corepack install
+RUN npm install -g corepack@0.36.0 && corepack enable && corepack install
 ENV COREPACK_ENABLE_NETWORK=0
+# Turbo sends usage events to telemetry.vercel.com on every run unless this is set.
+ENV TURBO_TELEMETRY_DISABLED=1
+
+
+#
+# ---------------------------------------------------------
+#
+# Only the package.json files, so a product source change does not rerun the frontend pnpm install.
+FROM node:26.13.1-bookworm-slim@sha256:5df79989ed685e09f0a98019db4cebfb22fb9df1a53c0161664a011f7ff6b0f1 AS product-manifests
+COPY products/ /tmp/products/
+RUN cd /tmp/products && for manifest in */package.json; do install -D -m 644 "$manifest" "/manifests/products/$manifest"; done
 
 
 #
 # ---------------------------------------------------------
 #
 FROM node-base AS frontend-build
+
+# re2's prebuilt Node 26 binaries need glibc 2.38 and bookworm ships 2.36, so re2 compiles from source here.
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends python3 make g++ && \
+    rm -rf /var/lib/apt/lists/*
 
 COPY turbo.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
 COPY frontend/package.json frontend/
@@ -54,11 +73,13 @@ COPY common/replay-shared/ common/replay-shared/
 COPY common/tailwind/ common/tailwind/
 COPY packages/quill/ packages/quill/
 COPY packages/llm-normalizer/ packages/llm-normalizer/
-COPY products/ products/
+COPY packages/agent/packages/agent-contracts/src/ packages/agent/packages/agent-contracts/src/
+COPY --from=product-manifests /manifests/products/ products/
 COPY docs/onboarding/ docs/onboarding/
 RUN --mount=type=cache,id=pnpm,target=/tmp/pnpm-store-v24 \
     CI=1 pnpm --filter=@posthog/frontend... install --frozen-lockfile --store-dir /tmp/pnpm-store-v24
 
+COPY products/ products/
 COPY frontend/ frontend/
 RUN bin/turbo --filter=@posthog/frontend build
 
@@ -66,70 +87,17 @@ RUN bin/turbo --filter=@posthog/frontend build
 #
 # ---------------------------------------------------------
 #
-# Isolated stage for sourcemap upload - keeps secrets and external network calls
-# out of the main build cache. This stage produces no artifacts for the final image.
+# The frontend/dist that ships, and products.json. This build uploads nothing and keeps the .map files.
+# CI exports this stage with `--target frontend-dist --output type=local` and uploads the sourcemaps
+# from the job, where its credentials never enter a build (see
+# .github/scripts/upload-frontend-sourcemaps.sh). hog deletes each map it uploaded and the reference to
+# it, and CI passes that tree back as a build context named frontend-dist, which replaces this stage.
+# Later stages read the frontend only from this stage, so with that context the image build never runs
+# frontend-build, for any platform.
 #
-FROM node:24.13.0-bookworm-slim AS sourcemap-upload
-WORKDIR /code
-SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
-
-ARG COMMIT_HASH
-
+FROM scratch AS frontend-dist
 COPY --from=frontend-build /code/frontend/dist /code/frontend/dist
-
-# Upload sourcemaps to error tracking, recording whether it GENUINELY succeeded so the later strip
-# only deletes the .map files when an uploaded copy exists. The build never fails on a sourcemap
-# problem (missing secret, CLI download / network / auth failure): in that case the status is
-# "retained" and the .map files are kept in the image. Uses explicit && chaining rather than `set -e`,
-# which bash ignores inside a `||`-guarded subshell — any failing link drops us into the retained branch.
-#
-# The CLI installer is pinned to an immutable release tag and checksum-verified before execution:
-# the processed frontend/dist ships in the final image, so the CLI must not be mutable remote code.
-# To upgrade, change POSTHOG_CLI_VERSION and recompute the hash:
-#   curl -LsSf "https://github.com/PostHog/posthog/releases/download/posthog-cli%2Fv<X.Y.Z>/posthog-cli-installer.sh" | sha256sum
-ARG POSTHOG_CLI_VERSION=0.11.2
-ARG POSTHOG_CLI_INSTALLER_SHA256=69ace33b5e153bd7678bea4e1e565f6baa67ca76660e2aca653ed80ea7f6c725
-# The CLI stamps the release it creates with git metadata (branch, remote, repo name) read from the
-# GitHub Actions environment. Only frontend/dist is copied into this stage, so there is no .git
-# directory to fall back on: without these the release is created with no link back to the code it
-# was built from, and the CLI skips the metadata silently because --release-name/--release-version
-# already let it create the release. The CLI treats empty values as absent, so local builds that
-# pass none of these behave as before.
-ARG GITHUB_ACTIONS
-ARG GITHUB_SHA
-ARG GITHUB_REF_NAME
-ARG GITHUB_REPOSITORY
-ARG GITHUB_SERVER_URL
-ENV GITHUB_ACTIONS=$GITHUB_ACTIONS \
-    GITHUB_SHA=$GITHUB_SHA \
-    GITHUB_REF_NAME=$GITHUB_REF_NAME \
-    GITHUB_REPOSITORY=$GITHUB_REPOSITORY \
-    GITHUB_SERVER_URL=$GITHUB_SERVER_URL
-RUN --mount=type=secret,id=posthog_upload_sourcemaps_cli_api_key \
-    if ( \
-        [ -f /run/secrets/posthog_upload_sourcemaps_cli_api_key ] && \
-        apt-get update && \
-        apt-get install -y --no-install-recommends ca-certificates curl && \
-        curl --proto '=https' --tlsv1.2 -LsSf -o /tmp/posthog-cli-installer.sh \
-            "https://github.com/PostHog/posthog/releases/download/posthog-cli%2Fv${POSTHOG_CLI_VERSION}/posthog-cli-installer.sh" && \
-        echo "${POSTHOG_CLI_INSTALLER_SHA256}  /tmp/posthog-cli-installer.sh" | sha256sum -c - && \
-        sh /tmp/posthog-cli-installer.sh && \
-        export PATH="/root/.posthog:$PATH" && \
-        export POSTHOG_CLI_TOKEN="$(cat /run/secrets/posthog_upload_sourcemaps_cli_api_key)" && \
-        export POSTHOG_CLI_ENV_ID=2 && \
-        posthog-cli sourcemap process \
-            --directory /code/frontend/dist \
-            --public-path-prefix /static \
-            --release-mode event \
-            --release-name posthog \
-            --release-version "${COMMIT_HASH:-unknown}" \
-    ); then \
-        echo uploaded > /tmp/.sourcemaps-status; \
-    else \
-        echo "WARNING: sourcemaps not uploaded (no secret or upload failed); .map files will be retained in the image" >&2; \
-        echo retained > /tmp/.sourcemaps-status; \
-    fi && \
-    touch /tmp/.sourcemaps-processed
+COPY --from=frontend-build /code/frontend/src/products.json /code/frontend/src/products.json
 
 
 #
@@ -166,10 +134,31 @@ RUN cd /code/common/plugin_transpiler && \
 #
 # ---------------------------------------------------------
 #
-FROM ghcr.io/astral-sh/uv:0.11.14 AS uv
+# The API tool catalog that hog downloads from /api/cli/catalog.json, built from the MCP tool code of
+# this commit. The script exits non-zero when it can't build the catalog, which fails the image build.
+#
+FROM node-base AS cli-catalog-build
+COPY pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
+COPY patches/ patches/
+COPY services/mcp/package.json services/mcp/
+COPY tools/openapi-codegen/package.json tools/openapi-codegen/
+COPY packages/ packages/
+# No install scripts: the catalog build only needs esbuild and tsx, which run from their platform packages.
+RUN --mount=type=cache,id=pnpm,target=/tmp/pnpm-store-v24 \
+    CI=1 pnpm --filter=@posthog/mcp... install --frozen-lockfile --ignore-scripts --store-dir /tmp/pnpm-store-v24
+COPY services/mcp/ services/mcp/
+# The tool code imports a few files from products/.
+COPY products/ products/
+RUN cd services/mcp && pnpm run build:cli:catalog && test -s dist/cli-catalog.json
+
+
+#
+# ---------------------------------------------------------
+#
+FROM ghcr.io/astral-sh/uv:0.13.10 AS uv
 
 # Same as pyproject.toml so that uv can pick it up and doesn't need to download a different Python version.
-FROM python:3.13.13-slim-bookworm@sha256:355bfa66770995d7e9a0da4b3473b44d0cb451f6b56f5615ad9c39e3c4eca03f AS posthog-build
+FROM python:3.14.10-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d AS posthog-build
 COPY --from=uv /uv /uvx /bin/
 WORKDIR /code
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
@@ -183,31 +172,64 @@ ENV UV_PROJECT_ENVIRONMENT=/python-runtime
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
     "build-essential" \
+    "bzip2" \
+    "curl" \
     "git" \
     "libpq-dev" \
-    "libxmlsec1=1.2.37-2" \
-    "libxmlsec1-dev=1.2.37-2" \
+    "libssl-dev" \
     "libffi-dev" \
     "zlib1g-dev" \
     "pkg-config" \
     && \
     rm -rf /var/lib/apt/lists/*
 
+# pymssql is built from source below and links this FreeTDS statically, in place of the copy in its wheels.
+# Bumping FREETDS_VERSION also needs the uv cache id below changed, or uv reuses the pymssql wheel it built before.
+ARG FREETDS_VERSION=1.5.22
+ARG FREETDS_SHA256=b31cbc50f9e2ad4adf8dd3958807e4e7b8f4e588b080f8dbddbe465ceefb9231
+# Setting CFLAGS drops autoconf's default -O2, so the optimisation and hardening flags are spelled out.
+# The nm check fails the build if the stack protector did not make it into the archive.
+RUN curl -fsSL -o /tmp/freetds.tar.bz2 "https://github.com/FreeTDS/freetds/releases/download/v${FREETDS_VERSION}/freetds-${FREETDS_VERSION}.tar.bz2" && \
+    echo "${FREETDS_SHA256}  /tmp/freetds.tar.bz2" | sha256sum -c - && \
+    mkdir /tmp/freetds && \
+    tar -xjf /tmp/freetds.tar.bz2 -C /tmp/freetds --strip-components=1 && \
+    cd /tmp/freetds && \
+    CFLAGS="-fPIC -O2 -fstack-protector-strong" CPPFLAGS="-D_FORTIFY_SOURCE=2" ./configure --prefix=/opt/freetds \
+        --enable-msdblib --disable-server --disable-pool --disable-odbc --disable-apps \
+        --with-openssl=yes --with-gnutls=no --enable-static --disable-shared && \
+    make -j"$(nproc)" && \
+    make install && \
+    nm /opt/freetds/lib/libsybdb.a | grep -c __stack_chk_fail >/dev/null && \
+    rm -rf /tmp/freetds /tmp/freetds.tar.bz2
+
 # Install Python dependencies using cache mount for faster rebuilds
-# Cache ID includes libxmlsec1 version to bust cache when system library changes
-RUN --mount=type=cache,id=uv-libxmlsec1.2.37-2,target=/root/.cache/uv \
+# Cache ID includes the FreeTDS version to bust cache when that library changes
+RUN --mount=type=cache,id=uv-freetds1.5.22,target=/root/.cache/uv \
     --mount=type=bind,source=uv.lock,target=uv.lock \
     --mount=type=bind,source=pyproject.toml,target=pyproject.toml \
     --mount=type=bind,source=tools/hogli,target=tools/hogli \
     # uv sync validates workspace membership even with --no-dev, so every workspace member must be
-    # present in the build context. tools/owners is also a real install source here: posthog-owners
+    # present in the build context. packages/owners-yaml is also a real install source here: owners-yaml
     # is a runtime dependency (stamphog's digest reads owners.yaml through it), and --no-editable
     # copies it into the venv so the image never depends on this bind mount's path surviving.
-    --mount=type=bind,source=tools/owners,target=tools/owners \
-    uv sync --locked --no-dev --no-editable --no-install-project --no-binary-package lxml --no-binary-package xmlsec
+    --mount=type=bind,source=packages/owners-yaml,target=packages/owners-yaml \
+    --mount=type=bind,source=packages/personhog-proto,target=packages/personhog-proto \
+    # The FreeTDS build above has no Kerberos support, so pymssql must not link krb5.
+    PYMSSQL_FREETDS=/opt/freetds LINK_KRB5=NO \
+    # lxml and xmlsec install from their PyPI wheels, which bundle libxml2, libxslt and xmlsec1. A source
+    # build would link Debian's libxml2 instead, and bookworm and trixie both ship 2.9.14.
+    uv sync --locked --no-dev --no-editable --no-install-project --no-binary-package pymssql
 
 ENV PATH=/python-runtime/bin:$PATH \
     PYTHONPATH=/python-runtime
+
+# Fails the build if pymssql came from a PyPI wheel instead of linking the FreeTDS built above.
+RUN python -c "import pymssql, sys; v = pymssql.get_dbversion(); print(v); sys.exit(0 if 'v${FREETDS_VERSION}' in v else v)"
+
+# Fails the build if lxml and xmlsec do not carry the same libxml2, or carry one older than 2.11. xmlsec
+# passes lxml's nodes to its own libxml2, so the two copies must be the same version. A libxml2 older
+# than 2.11 means one of the packages was built against Debian's library.
+RUN python -c "import sys, lxml.etree as etree, xmlsec; got = {etree.LIBXML_VERSION, etree.LIBXML_COMPILED_VERSION, xmlsec.get_libxml_version(), xmlsec.get_libxml_compiled_version()}; print(got, xmlsec.get_libxmlsec_version()); sys.exit(0 if len(got) == 1 and min(got) >= (2, 11) else f'lxml and xmlsec need one libxml2 at 2.11 or later, got {got}')"
 
 # Pre-warm the tiktoken BPE encoding cache into the image so runtime token counting reads the
 # blobs from disk instead of fetching them from OpenAI's blob host on first use, which fails under
@@ -223,30 +245,29 @@ COPY manage.py manage.py
 COPY common/esbuilder common/esbuilder
 COPY common/hogvm common/hogvm/
 COPY common/migration_utils common/migration_utils/
+COPY common/log-scrubbing/credentials.txt common/log-scrubbing/
 COPY posthog posthog/
 COPY products/ products/
 COPY ee ee/
 
-# Copy the sourcemap-processed frontend assets and also the products.json file. The CLI injects
-# chunk IDs into JS before uploading maps, so the runtime JS must come from the same processed tree.
-COPY --from=sourcemap-upload /code/frontend/dist /code/frontend/dist
-COPY --from=frontend-build /code/frontend/src/products.json /code/frontend/src/products.json
+# Copy the frontend assets and also the products.json file. hog injects chunk IDs into the JS before it
+# uploads the maps, so the runtime JS must come from the same processed tree.
+COPY --from=frontend-dist /code/frontend/dist /code/frontend/dist
+COPY --from=frontend-dist /code/frontend/src/products.json /code/frontend/src/products.json
 
 # Make sure we build the static files
 RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 STATIC_COLLECTION=1 DATABASE_URL='postgres:///' REDIS_URL='redis:///' python manage.py collectstatic --noinput
 
-# Strip JS sourcemaps (~2.8GB) from the artifacts that ship in the final image — but ONLY when the
-# isolated sourcemap-upload stage confirmed a real upload to error tracking (status "uploaded"). If the
-# upload failed or no secret was provided, the .map files are kept so the only remaining copy isn't
-# lost. Done here (not in the final stage) so the bytes never enter the COPYed layers.
-COPY --from=sourcemap-upload /tmp/.sourcemaps-status /tmp/.sourcemaps-status
-RUN if [ "$(cat /tmp/.sourcemaps-status)" = uploaded ]; then \
-        echo "sourcemaps uploaded — stripping .map files from the image"; \
-        find /code/staticfiles /code/frontend/dist \( -name '*.map' -o -name '*.map.gz' -o -name '*.map.br' \) -delete; \
-    else \
-        echo "sourcemaps NOT uploaded — retaining .map files in the image"; \
-    fi
+# Render the wizard tool catalog from the warehouse source declarations. Web workers serve this file,
+# so they never import every source module, and a source module that fails to import fails the build.
+RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 STATIC_COLLECTION=1 DATABASE_URL='postgres:///' REDIS_URL='redis:///' python manage.py render_wizard_tool_catalog
 
+# No sourcemap ships as a static file. Error tracking reads the maps that CI uploads, and Python
+# packages such as Django REST framework bring maps that nothing uploads. When CI could not upload,
+# /code/frontend/dist keeps the only copy of the frontend maps, so this deletes only the collected
+# duplicates and their compressed variants. This runs here, not in the final stage, so that the bytes
+# never enter the COPYed layers.
+RUN find /code/staticfiles \( -name '*.map' -o -name '*.map.gz' -o -name '*.map.br' \) -delete
 
 
 #
@@ -272,123 +293,62 @@ RUN apt-get update && \
 #
 # ---------------------------------------------------------
 #
-# NOTE: v1.32 is running bullseye, v1.33+ is running bookworm
-FROM unit:1.34.2-python3.13
+# Same digest as the posthog-build stage, so the interpreter matches the one the wheels were built against.
+FROM python:3.14.10-slim-bookworm@sha256:e60ad028afdcdd14772a3d46decf0eaf616720f9102aeb4397a2045ff6718c3d
 WORKDIR /code
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
-ENV PYTHONUNBUFFERED 1
-# Unit embeds libpython instead of launching the python3 CLI, so PEP 538 C-locale
+ENV PYTHONUNBUFFERED=1
+# Granian embeds libpython instead of launching the python3 CLI, so PEP 538 C-locale
 # coercion never runs and open() defaults to ASCII under the container's bare locale.
 # Force UTF-8 so file reads with non-ASCII bytes don't raise UnicodeDecodeError.
-ENV PYTHONUTF8 1
-ENV LANG C.UTF-8
-ARG UNIT_GIT_TAG=1.35.0
-ARG UNIT_GIT_REF=28404105810f53c570523c3e70006ad0ca210e58
-
-# Build Unit from the upstream 1.35.0 release ref to ensure the Django 5 ASGI fix is present even when Docker tags lag.
-RUN apt-get update && \
-    apt-get install -y --no-install-recommends \
-    "build-essential" \
-    "git" \
-    "libpcre2-dev" \
-    "zlib1g-dev" \
-    && \
-    git clone --depth 1 --branch "$UNIT_GIT_TAG" https://github.com/nginx/unit.git /tmp/unit && \
-    cd /tmp/unit && \
-    test "$(git rev-parse HEAD)" = "$UNIT_GIT_REF" && \
-    NCPU="$(getconf _NPROCESSORS_ONLN)" && \
-    DEB_HOST_MULTIARCH="$(gcc -print-multiarch)" && \
-    CONFIGURE_ARGS="--prefix=/usr \
-        --statedir=/var/lib/unit \
-        --control=unix:/var/run/control.unit.sock \
-        --runstatedir=/var/run \
-        --pid=/var/run/unit.pid \
-        --logdir=/var/log \
-        --log=/var/log/unit.log \
-        --tmpdir=/var/tmp \
-        --user=unit \
-        --group=unit \
-        --openssl \
-        --libdir=/usr/lib/$DEB_HOST_MULTIARCH \
-        --modulesdir=/usr/lib/unit/modules" && \
-    ./configure $CONFIGURE_ARGS && \
-    make -j "$NCPU" unitd && \
-    install -pm755 build/sbin/unitd /usr/sbin/unitd && \
-    make clean && \
-    ./configure $CONFIGURE_ARGS && \
-    ./configure python --config=/usr/local/bin/python3-config && \
-    make -j "$NCPU" python3-install && \
-    rm -rf /tmp/unit && \
-    apt-get purge -y --auto-remove "build-essential" "git" "libpcre2-dev" "zlib1g-dev" && \
-    rm -rf /var/lib/apt/lists/*
-
+ENV PYTHONUTF8=1
+ENV LANG=C.UTF-8
 # Install OS runtime dependencies.
 # Note: please add in this stage runtime dependences only!
-# Runtime-only shared libs: lxml/xmlsec are compiled --no-binary in the build stage (which keeps
-# its own -dev headers), so the final image needs the runtime .so, not the -dev headers/static libs.
-# libxmlsec1-openssl provides the OpenSSL crypto backend that libxmlsec1-dev used to pull in.
+# libxml2 and libxmlsec1 are not installed here: the lxml and xmlsec wheels bundle their own copies.
 RUN apt-get update && \
     apt-get install -y --no-install-recommends --allow-downgrades \
-    "gettext-base" \
+    # Upgrades the CA bundle that the pinned base image freezes.
+    "ca-certificates" \
+    # The deploy chart's asset-upload hook runs in this image and downloads s5cmd with curl.
+    "curl" \
     "git" \
     "libpq5" \
-    "libxmlsec1=1.2.37-2" \
-    "libxmlsec1-openssl=1.2.37-2" \
-    "libxml2" \
     # libssl pinned to the 3.0 series (ABI-stable), not an exact version: Debian rotates
     # point releases out of the security archive, which breaks exact pins on uncached builds.
     "libssl3=3.0.*" \
     "libjemalloc2" \
+    # The node binary copied from node-base links libatomic from Node 26 on.
+    "libatomic1" \
+    # Numba's OpenMP backend needs the system libgomp runtime.
+    "libgomp1" \
+    # Python's mimetypes uses /etc/mime.types for artifact content types.
+    "media-types" \
+    # psutil is not installed, so joblib's loky kills worker process trees with pgrep.
+    # Operators also need ps to find a PID for py-spy.
+    "procps" \
+    # Kubernetes runs the container command as PID 1, and PID 1 drops a signal that it has no
+    # handler for. Deployments that run their command under tini get a PID 1 that always handles
+    # SIGTERM, forwards it to the command and reaps orphaned processes.
+    "tini" \
+    # The base image digest freezes its tzdata. HogQL prints datetime constants as local time in
+    # the team's timezone, and ClickHouse resolves them with its own tz rules. When a zone's rules
+    # change and this image lags, both sides disagree on the UTC offset and queries shift their
+    # time bounds. Listing tzdata here upgrades it to the newest Debian release whenever this
+    # layer is rebuilt. A cached layer keeps the tzdata it was built with.
+    "tzdata" \
     && \
     rm -rf /var/lib/apt/lists/*
 
 # Note: no MS SQL ODBC driver is installed — the data-warehouse MSSQL source uses pymssql, which
-# bundles FreeTDS in its wheel and does not use msodbcsql18/unixodbc (there is no pyodbc in the tree).
+# links FreeTDS statically in the posthog-build stage and does not use msodbcsql18/unixodbc (there is
+# no pyodbc in the tree). Its OpenSSL link is satisfied by libssl3 above.
 
-# Install Node.js 24.13.0 for standalone scripts with architecture detection and verification.
-# Only the `node` binary is used at runtime (the plugin transpiler subprocess), so npm/npx/corepack/
-# headers are stripped after install. Note: the dev-only `create_channel_definitions_file` management
-# command shells out to `npx prettier` to regenerate a checked-in file; it is not run in this image.
-ENV NODE_VERSION 24.13.0
-
-RUN ARCH= && dpkgArch="$(dpkg --print-architecture)" \
-    && case "${dpkgArch##*-}" in \
-    amd64) ARCH='x64';; \
-    ppc64el) ARCH='ppc64le';; \
-    s390x) ARCH='s390x';; \
-    arm64) ARCH='arm64';; \
-    armhf) ARCH='armv7l';; \
-    i386) ARCH='x86';; \
-    *) echo "unsupported architecture"; exit 1 ;; \
-    esac \
-    && export GNUPGHOME="$(mktemp -d)" \
-    && set -ex \
-    && for key in \
-    5BE8A3F6C8A5C01D106C0AD820B1A390B168D356 \
-    C0D6248439F1D5604AAFFB4021D900FFDB233756 \
-    DD792F5973C6DE52C432CBDAC77ABFA00DDBF2B7 \
-    CC68F5A3106FF448322E48ED27F5E38D5B0A215F \
-    8FCCA13FEF1D0C2E91008E09770F7A9A5AE15600 \
-    890C08DB8579162FEE0DF9DB8BEAB4DFCF555EF4 \
-    C82FA3AE1CBEDC6BE46B9360C43CEC45C17AB93C \
-    108F52B48DB57BB0CC439B2997B01419BD92F80A \
-    A363A499291CBBC940DD62E41F10027AF002F8B0 \
-    ; do \
-    { gpg --batch --keyserver hkps://keys.openpgp.org --recv-keys "$key" && gpg --batch --fingerprint "$key"; } || \
-    { gpg --batch --keyserver keyserver.ubuntu.com --recv-keys "$key" && gpg --batch --fingerprint "$key"; } ; \
-    done \
-    && curl -fsSLO --compressed "https://nodejs.org/dist/v$NODE_VERSION/node-v$NODE_VERSION-linux-$ARCH.tar.xz" \
-    && curl -fsSLO --compressed "https://nodejs.org/dist/v$NODE_VERSION/SHASUMS256.txt.asc" \
-    && gpg --batch --decrypt --output SHASUMS256.txt SHASUMS256.txt.asc \
-    && gpgconf --kill all \
-    && rm -rf "$GNUPGHOME" \
-    && grep " node-v$NODE_VERSION-linux-$ARCH.tar.xz\$" SHASUMS256.txt | sha256sum -c - \
-    && tar -xJf "node-v$NODE_VERSION-linux-$ARCH.tar.xz" -C /usr/local --strip-components=1 --no-same-owner \
-    && rm "node-v$NODE_VERSION-linux-$ARCH.tar.xz" SHASUMS256.txt.asc SHASUMS256.txt \
-    && ln -s /usr/local/bin/node /usr/local/bin/nodejs \
-    && node --version \
-    && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /usr/local/include/node \
-    && rm -rf /tmp/*
+# Only the `node` binary is used at runtime (the plugin transpiler subprocess). Note: the dev-only
+# `create_channel_definitions_file` management command shells out to `npx prettier` to regenerate a
+# checked-in file; it is not run in this image.
+COPY --from=node-base /usr/local/bin/node /usr/local/bin/node
+RUN ln -s /usr/local/bin/node /usr/local/bin/nodejs && node --version
 
 # Install and use a non-root user.
 # Pin uid/gid to a fixed, host-safe value (avoid 1000, which maps to ec2-user on the nodes).
@@ -397,26 +357,12 @@ RUN groupadd -g 10001 posthog && \
     chown posthog:posthog /code
 USER posthog
 
-# Add the commit hash
-ARG COMMIT_HASH
-RUN echo $COMMIT_HASH > /code/commit.txt
+# Rarely changed layers go first. A changed layer forces a rebuild of every layer after it.
 
-# Copy the Python dependencies and Django staticfiles from the posthog-build stage.
-COPY --from=posthog-build --chown=posthog:posthog /code/staticfiles /code/staticfiles
+# Copy the Python dependencies from the posthog-build stage.
 COPY --from=posthog-build --chown=posthog:posthog /python-runtime /python-runtime
 ENV PATH=/python-runtime/bin:$PATH \
     PYTHONPATH=/python-runtime
-
-# frontend/dist is read at runtime (Django template DIR in settings/web.py + the array.js disk
-# fallback in js_snippet_versioning.py), so this COPY is load-bearing. Sourced from posthog-build,
-# where the JS sourcemaps have already been stripped.
-COPY --from=posthog-build --chown=posthog:posthog /code/frontend/dist /code/frontend/dist
-
-# Ensure sourcemap-upload stage runs (the file itself is not needed in the final image).
-COPY --from=sourcemap-upload /tmp/.sourcemaps-processed /tmp/.sourcemaps-processed
-
-# Copy products.json from the frontend-build stage
-COPY --from=frontend-build --chown=posthog:posthog /code/frontend/src/products.json /code/frontend/src/products.json
 
 # Copy the GeoLite2-City database from the fetch-geoip-db stage.
 COPY --from=fetch-geoip-db --chown=posthog:posthog /code/share/GeoLite2-City.mmdb /code/share/GeoLite2-City.mmdb
@@ -434,27 +380,51 @@ COPY --from=node-scripts-build --chown=posthog:posthog /code/common/plugin_trans
 COPY --from=node-scripts-build --chown=posthog:posthog /code/common/plugin_transpiler/package.json /code/common/plugin_transpiler/package.json
 COPY --from=node-scripts-build --chown=posthog:posthog /code/products/canvas/packages/canvas_builder /code/products/canvas/packages/canvas_builder
 
+# Copy the Django staticfiles from the posthog-build stage.
+COPY --from=posthog-build --chown=posthog:posthog /code/staticfiles /code/staticfiles
+
+# frontend/dist is read at runtime (Django template DIR in settings/web.py + the array.js disk
+# fallback in js_snippet_versioning.py), so this COPY is load-bearing. Sourced from posthog-build,
+# so it is the tree collectstatic read.
+COPY --from=posthog-build --chown=posthog:posthog /code/frontend/dist /code/frontend/dist
+
+# Copy products.json from the frontend-dist stage
+COPY --from=frontend-dist --chown=posthog:posthog /code/frontend/src/products.json /code/frontend/src/products.json
+
 # Add in custom bin files and Django deps.
 COPY --chown=posthog:posthog ./bin ./bin/
 # Persons SQL migration files (read by apply_persons_migrations management command for hobby deploys)
 COPY --chown=posthog:posthog ./rust/persons_migrations ./rust/persons_migrations/
+COPY --chown=posthog:posthog ./rust/persons_migrations_hobby ./rust/persons_migrations_hobby/
 COPY --chown=posthog:posthog manage.py manage.py
 COPY --chown=posthog:posthog posthog posthog/
 COPY --chown=posthog:posthog ee ee/
 COPY --chown=posthog:posthog common/hogvm common/hogvm/
 COPY --chown=posthog:posthog common/migration_utils common/migration_utils/
+COPY --chown=posthog:posthog common/log-scrubbing/credentials.txt common/log-scrubbing/
 COPY --chown=posthog:posthog products products/
+COPY --from=posthog-build --chown=posthog:posthog /code/products/wizard/tool-catalog.json /code/products/wizard/tool-catalog.json
 # Stamphog ships the review engine + owners resolver from this checkout into its sandbox at
 # runtime (products/stamphog/backend/temporal/activities.py), so both must exist in the image as
-# source. The engine arrives with products/ above, and only tools/owners needs its own COPY. This
-# differs from the installation of posthog-owners into the venv as a library: the sandbox receives
+# source, the engine with its default policy files. The engine arrives with products/ above, and only packages/owners-yaml needs its own COPY. This
+# differs from the installation of owners-yaml into the venv as a library: the sandbox receives
 # files copied into a checkout, and not an import.
-COPY --chown=posthog:posthog tools/owners tools/owners/
-RUN test -f products/stamphog/packages/pr-approval-agent/review_local.py && test -d tools/owners/posthog_owners
+COPY --chown=posthog:posthog packages/owners-yaml packages/owners-yaml/
+RUN test -f products/stamphog/packages/pr-approval-agent/review_local.py && test -f products/stamphog/packages/pr-approval-agent/defaults/policy.yml && test -d packages/owners-yaml/owners_yaml
 # Generated MCP tool catalog, read at runtime from BASE_DIR by the OAuth consent page
 # (posthog/api/oauth/mcp_resource_scopes.py) and the tasks permission broker. The rest of
 # services/ is a Node build (Dockerfile.node) and deliberately stays out of this image.
 COPY --chown=posthog:posthog services/mcp/schema services/mcp/schema/
+# Served by posthog/api/cli_catalog.py.
+COPY --from=cli-catalog-build --chown=posthog:posthog /code/services/mcp/dist/cli-catalog.json /code/services/mcp/dist/cli-catalog.json
+
+# Pre-compile first-party bytecode. Site-packages are already compiled (UV_COMPILE_BYTECODE=1), but
+# the app runs as `nobody` (bin/docker-server), which cannot write __pycache__ under the posthog-owned
+# /code, so without this every process compiled ~1300 first-party modules in memory at every start.
+# Test modules are skipped to keep the layer small. Default (timestamp) validation: one stat per
+# module, and a later COPY of edited .py files still takes effect. See docs/internal/django-startup-time.md.
+RUN /python-runtime/bin/python -m compileall -q -j 0 -x '/tests?/' \
+    manage.py posthog ee common/hogvm common/migration_utils products packages/owners-yaml
 
 # Validate the Playwright client library (used to drive the remote browserless service over CDP —
 # no browser binary ships in this image).
@@ -469,7 +439,20 @@ EXPOSE 8000
 
 # Expose the port from which we serve OpenMetrics data.
 EXPOSE 8001
-COPY unit.json.tpl /docker-entrypoint.d/unit.json.tpl
+
+# Add the commit hash
+ARG COMMIT_HASH
+RUN echo $COMMIT_HASH > /code/commit.txt
+
+# The error tracking release this build belongs to. The CD workflow creates the release before the
+# build and passes its id in (see "Resolve error tracking release" in
+# .github/workflows/container-images-cd.yml). The Python SDK reads POSTHOG_RELEASE_ID and sends it as
+# $release_id on every event, so a backend exception resolves to the same release as the frontend
+# bundles. Empty in every other build, which the SDK treats as unset.
+ARG POSTHOG_RELEASE_ID
+ENV POSTHOG_RELEASE_ID=$POSTHOG_RELEASE_ID
+
+# Root is needed only so bin/docker-server can drop the app to nobody with setpriv.
 # nosemgrep: dockerfile.security.last-user-is-root.last-user-is-root
 USER root
 CMD ["./bin/docker"]

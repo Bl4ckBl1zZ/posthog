@@ -65,9 +65,7 @@ class TestExperimentRetentionMetricEventsPreaggregation(ExperimentQueryRunnerBas
     def _build_lazy_computation_builder(
         self, experiment, feature_flag, metric, as_of: datetime | None = None
     ) -> ExperimentQueryBuilder:
-        exposure_params = get_exposure_config_params_for_builder(
-            experiment.exposure_criteria, experiment.team, experiment.start_date
-        )
+        exposure_params = get_exposure_config_params_for_builder(experiment.exposure_criteria, experiment.start_date)
         as_of = as_of if as_of is not None else datetime.now(UTC)
         date_range = experiment_window(experiment, self.team, as_of)
         return ExperimentQueryBuilder(
@@ -284,8 +282,13 @@ class TestExperimentRetentionMetricEventsPreaggregation(ExperimentQueryRunnerBas
 
         assert first_result.ready is True
         assert second_result.ready is True
-        assert first_result.job_ids == second_result.job_ids
-        assert mock_sync_execute.call_count == len(first_result.job_ids)
+        # The stable hash shares the complete day-aligned jobs across as_of values;
+        # only the final partial day, claimed up to each as_of, is rebuilt.
+        first_jobs = set(first_result.job_ids)
+        second_jobs = set(second_result.job_ids)
+        assert len(second_jobs) == len(first_jobs)
+        assert len(first_jobs & second_jobs) == len(first_jobs) - 1
+        assert mock_sync_execute.call_count == len(first_jobs) + 1
 
     @patch("products.analytics_platform.backend.lazy_computation.lazy_computation_executor.sync_execute")
     def test_retention_metric_events_precomputation_hash_tracks_retention_window(self, mock_sync_execute):
@@ -317,20 +320,20 @@ class TestExperimentRetentionMetricEventsPreaggregation(ExperimentQueryRunnerBas
 
     @parameterized.expand(
         [
-            ("events_nodes", _retention_metric(), True),
-            ("data_warehouse_start", _retention_metric(start_event=DW_NODE), False),
-            ("data_warehouse_completion", _retention_metric(completion_event=DW_NODE), False),
+            ("events_nodes", _retention_metric(), None),
+            ("data_warehouse_start", _retention_metric(start_event=DW_NODE), "data_warehouse"),
+            ("data_warehouse_completion", _retention_metric(completion_event=DW_NODE), "data_warehouse"),
             (
                 "breakdown",
                 _retention_metric(breakdown_filter=BreakdownFilter(breakdowns=[Breakdown(property="$browser")])),
-                False,
+                "breakdown",
             ),
             # retention_window_end is an unrestricted user input; an absurd window must
             # not stretch the precompute horizon into thousands of daily build jobs
-            ("window_beyond_precompute_horizon", _retention_metric(retention_window_end=10_000), False),
+            ("window_beyond_precompute_horizon", _retention_metric(retention_window_end=10_000), "retention_window"),
         ]
     )
-    def test_retention_metric_events_precompute_gate(self, _name, metric, applicable):
+    def test_retention_metric_events_precompute_gate(self, _name, metric, skip_reason):
         feature_flag = self.create_feature_flag(key="retention-metric-events-gate")
         experiment = self.create_experiment(
             feature_flag=feature_flag,
@@ -340,19 +343,5 @@ class TestExperimentRetentionMetricEventsPreaggregation(ExperimentQueryRunnerBas
 
         runner = self._build_runner(experiment, metric)
 
-        with patch.object(ExperimentQueryRunner, "_retention_metric_events_precomputation_enabled", return_value=True):
-            assert runner._metric_events_precompute_applicable() is applicable
-
-    def test_retention_metric_events_precompute_disabled_without_flag(self):
-        feature_flag = self.create_feature_flag(key="retention-metric-events-kill-switch")
-        experiment = self.create_experiment(
-            feature_flag=feature_flag,
-            start_date=datetime(2024, 1, 1),
-            end_date=datetime(2024, 1, 10),
-        )
-
-        runner = self._build_runner(experiment, _retention_metric())
-
-        # Fail-safe kill switch: with the flag absent/unevaluable, an otherwise
-        # eligible retention metric must stay on the direct-scan path.
-        assert runner._metric_events_precompute_applicable() is False
+        assert runner._metric_events_ineligibility_reason() == skip_reason
+        assert runner._metric_events_precompute_applicable() is (skip_reason is None)

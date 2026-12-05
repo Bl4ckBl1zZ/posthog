@@ -1,9 +1,10 @@
 """Tests for batch trace summarization workflow and sampling."""
 
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 
 import pytest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from posthog.hogql.context import HogQLContext
 from posthog.hogql.placeholders import replace_placeholders
@@ -66,11 +67,8 @@ class TestSampleItemsInWindowActivity:
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
-    async def test_sample_traces_passes_size_filter(self, mock_team):
-        from posthog.temporal.ai_observability.trace_summarization.constants import (
-            MAX_TRACE_EVENTS_LIMIT,
-            MAX_TRACE_PROPERTIES_SIZE,
-        )
+    async def test_sample_traces_passes_event_count_filter(self, mock_team):
+        from posthog.temporal.ai_observability.trace_summarization.constants import MAX_TRACE_EVENTS_LIMIT
 
         inputs = BatchSummarizationInputs(
             team_id=mock_team.id,
@@ -89,7 +87,6 @@ class TestSampleItemsInWindowActivity:
 
             placeholders = mock_execute.call_args.kwargs["placeholders"]
             assert placeholders["max_events"].value == MAX_TRACE_EVENTS_LIMIT
-            assert placeholders["max_properties_size"].value == MAX_TRACE_PROPERTIES_SIZE
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
@@ -119,11 +116,8 @@ class TestSampleItemsInWindowActivity:
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
-    async def test_sample_generations_passes_size_filter(self, mock_team):
-        from posthog.temporal.ai_observability.trace_summarization.constants import (
-            MAX_TRACE_EVENTS_LIMIT,
-            MAX_TRACE_PROPERTIES_SIZE,
-        )
+    async def test_sample_generations_passes_event_count_filter(self, mock_team):
+        from posthog.temporal.ai_observability.trace_summarization.constants import MAX_TRACE_EVENTS_LIMIT
 
         inputs = BatchSummarizationInputs(
             team_id=mock_team.id,
@@ -143,7 +137,6 @@ class TestSampleItemsInWindowActivity:
 
             placeholders = mock_execute.call_args.kwargs["placeholders"]
             assert placeholders["max_events"].value == MAX_TRACE_EVENTS_LIMIT
-            assert placeholders["max_properties_size"].value == MAX_TRACE_PROPERTIES_SIZE
 
     @pytest.mark.django_db(transaction=True)
     @pytest.mark.asyncio
@@ -350,6 +343,30 @@ class TestSampleItemsInWindowActivity:
 
 
 class TestBatchTraceSummarizationWorkflow:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("consent_unavailable", [False, True], ids=["denied", "unavailable"])
+    async def test_does_not_process_items_without_verified_consent(self, consent_unavailable: bool) -> None:
+        consent_error = RuntimeError("Consent unavailable")
+        execute_activity = AsyncMock(side_effect=consent_error if consent_unavailable else [False])
+        workflow_path = "posthog.temporal.ai_observability.trace_summarization.workflow"
+
+        with (
+            patch(f"{workflow_path}.temporalio.workflow.now", return_value=datetime(2026, 1, 1, tzinfo=UTC)),
+            patch(f"{workflow_path}.temporalio.workflow.patched", return_value=True),
+            patch(f"{workflow_path}.temporalio.workflow.execute_activity", execute_activity),
+            patch(f"{workflow_path}.increment_workflow_started"),
+            patch(f"{workflow_path}.increment_workflow_finished"),
+        ):
+            if consent_unavailable:
+                with pytest.raises(RuntimeError, match="Consent unavailable"):
+                    await BatchTraceSummarizationWorkflow().run(BatchSummarizationInputs(team_id=1))
+            else:
+                result = await BatchTraceSummarizationWorkflow().run(BatchSummarizationInputs(team_id=1))
+                assert result.metrics.items_queried == 0
+                assert result.metrics.summaries_generated == 0
+
+        assert execute_activity.await_count == 1
+
     def test_parse_inputs_minimal(self):
         inputs = BatchTraceSummarizationWorkflow.parse_inputs(["123"])
 

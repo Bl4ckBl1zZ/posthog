@@ -11,6 +11,7 @@ from django.core.validators import DomainNameValidator
 import yaml
 
 from products.tasks.backend.constants import SANDBOX_AGENT_LAUNCH_UNSET_ENV_VARS
+from products.tasks.backend.logic.services.mcp_url import resolve_mcp_url
 
 logger = logging.getLogger(__name__)
 
@@ -37,13 +38,16 @@ def read_gh_guard_script() -> bytes:
 
 
 AGENTSH_AUDIT_DB = "/var/lib/agentsh/events.db"
+RUN_INFRASTRUCTURE_DOMAINS = [
+    "ai-gateway.us.posthog.com",
+    "ai-gateway.eu.posthog.com",
+]
+# The wildcard also admits public ingestion, and both it and the provider accept a caller's own credential, so a
+# profile that reads untrusted input opts out of this set and keeps only the run's own hosts.
 INFRASTRUCTURE_DOMAINS = [
     "*.posthog.com",
     "api.anthropic.com",
-    "gateway.us.posthog.com",
-    "gateway.eu.posthog.com",
-    "ai-gateway.us.posthog.com",
-    "ai-gateway.eu.posthog.com",
+    *RUN_INFRASTRUCTURE_DOMAINS,
 ]
 
 
@@ -81,13 +85,12 @@ def _port_from_url(url: str | None) -> int | None:
 # sandbox as a URL it must call, so its hostname joins the enforced allow rule
 # in every environment (dev's ai-gateway.dev.posthog.dev is outside
 # *.posthog.com, so the static infrastructure list alone can't cover it).
-# Non-standard ports (llm-gateway on 3308, MCP wrangler on 8787) feed the
+# Non-standard ports (local ai-gateway on 8080, MCP wrangler on 8787) feed the
 # DEBUG-only rule; the enforced rule stays on cloud-routing ports.
 _SANDBOX_URL_SETTINGS = (
     "SANDBOX_API_URL",
-    "SANDBOX_LLM_GATEWAY_URL",
     "SANDBOX_AI_GATEWAY_URL",
-    "SANDBOX_MCP_URL",
+    "TASKS_AGENT_PROXY_INGEST_URL",
 )
 
 # Sandbox-host URLs that stay out of the enforced rule: telemetry export is not
@@ -134,6 +137,21 @@ def _is_loopback(hostname: str) -> bool:
         return False
 
 
+def _sandbox_url_values(*, include_debug_only: bool = False) -> list[tuple[str, str | None]]:
+    setting_names = _SANDBOX_URL_SETTINGS + (_DEBUG_ONLY_URL_SETTINGS if include_debug_only else ())
+    values = [(setting_name, getattr(settings, setting_name, None)) for setting_name in setting_names]
+    if not getattr(settings, "SANDBOX_API_URL", None):
+        values.append(("SITE_URL", getattr(settings, "SITE_URL", None)))
+    sandbox_mcp_url = getattr(settings, "SANDBOX_MCP_URL", None)
+    mcp_server_url = getattr(settings, "MCP_SERVER_URL", None)
+    try:
+        mcp_url = resolve_mcp_url(sandbox_mcp_url=sandbox_mcp_url, mcp_server_url=mcp_server_url)
+    except ValueError:
+        mcp_url = sandbox_mcp_url or mcp_server_url
+    values.append(("SANDBOX_MCP_URL" if sandbox_mcp_url else "MCP_SERVER_URL", mcp_url))
+    return values
+
+
 def sandbox_url_setting_domains() -> list[str]:
     """Hostnames parsed from the `SANDBOX_*_URL` settings that are usable on
     the enforced allow rule. Loopback hosts are skipped silently (agentsh
@@ -143,8 +161,7 @@ def sandbox_url_setting_domains() -> list[str]:
     this function exists to prevent.
     """
     domains: list[str] = []
-    for setting_name in _SANDBOX_URL_SETTINGS:
-        value = getattr(settings, setting_name, None)
+    for setting_name, value in _sandbox_url_values():
         if not value:
             continue
         hostname = _hostname_from_url(value)
@@ -171,13 +188,13 @@ def sandbox_url_setting_domains() -> list[str]:
     return domains
 
 
-def enforced_egress_domains() -> list[str]:
+def enforced_egress_domains(*, shared_infrastructure: bool = True) -> list[str]:
     """The full non-DEBUG egress source set: baked-in infrastructure plus
     settings-derived hosts. Both enforcement layers (the agentsh allow rule
     and Modal's outbound allowlist) build from this one assembly so a new
     source cannot land in one layer and miss the other.
     """
-    domains = list(INFRASTRUCTURE_DOMAINS)
+    domains = list(INFRASTRUCTURE_DOMAINS if shared_infrastructure else RUN_INFRASTRUCTURE_DOMAINS)
     for domain in sandbox_url_setting_domains():
         if domain not in domains:
             domains.append(domain)
@@ -190,8 +207,8 @@ def _get_debug_only_domains() -> list[str]:
     the dev ports those services listen on.
     """
     domains: list[str] = ["localhost", "host.docker.internal"]
-    for setting_name in _SANDBOX_URL_SETTINGS + _DEBUG_ONLY_URL_SETTINGS:
-        hostname = _hostname_from_url(getattr(settings, setting_name, None))
+    for _setting_name, value in _sandbox_url_values(include_debug_only=True):
+        hostname = _hostname_from_url(value)
         if hostname and hostname not in domains:
             domains.append(hostname)
     return domains
@@ -201,13 +218,13 @@ def _get_debug_only_ports() -> list[int]:
     """Ports added ONLY when DEBUG is on. The prod-safe set is
     `[443, 80, 22]` (cloud routing only); in DEBUG we additionally expose
     Django (8000) and Caddy (8010), plus any non-standard ports parsed from
-    `SANDBOX_*_URL` (e.g. llm-gateway 3308, MCP wrangler 8787). Without this,
+    `SANDBOX_*_URL` (e.g. local ai-gateway 8080, MCP wrangler 8787). Without this,
     locally-hosted services on custom ports are denied at the agentsh
     syscall layer even when their hostname is allowed.
     """
     ports: list[int] = [8000, 8010]
-    for setting_name in _SANDBOX_URL_SETTINGS + _DEBUG_ONLY_URL_SETTINGS:
-        port = _port_from_url(getattr(settings, setting_name, None))
+    for _setting_name, value in _sandbox_url_values(include_debug_only=True):
+        port = _port_from_url(value)
         if port is not None and port not in ports:
             ports.append(port)
     return ports
@@ -247,12 +264,14 @@ def generate_env_wrapper(
     return f"""\
 #!/bin/bash
 unset {excluded_names}
-while IFS= read -r -d $'\\0' line; do
+mapfile -d '' -t _agent_env < {quoted_env_file} 2>/dev/null
+for line in "${{_agent_env[@]}}"; do
   case "$line" in
     {excluded_entries}) ;;
     *) export "$line" ;;
   esac
-done < {quoted_env_file} 2>/dev/null
+done
+unset _agent_env
 
 while IFS= read -r -d $'\\0' line; do
   case "$line" in
@@ -334,7 +353,7 @@ if [[ "${{BASH_SOURCE[0]}}" == "$0" ]]; then
   exit 0
 fi
 
-unset GH_TOKEN GITHUB_TOKEN
+unset GH_TOKEN GITHUB_TOKEN CLAUDE_CODE_OAUTH_TOKEN CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR
 while IFS= read -r -d $'\\0' kv 2>/dev/null; do
   case "$kv" in
     GH_TOKEN=*|GITHUB_TOKEN=*) export "$kv" ;;
@@ -418,13 +437,14 @@ def generate_config_yaml(*, enable_ptrace: bool = True, full_trace: bool = True)
 def generate_policy_yaml(allowed_domains: list[str] | None = None) -> str:
     """Generate agentsh policy YAML.
 
-    When allowed_domains is set, only those domains (plus infrastructure and
-    settings-derived sandbox hosts) are reachable and everything else is
-    denied.  When None, all network traffic is allowed (audit-only mode).
+    When allowed_domains is set, only those domains (plus the run's own
+    sandbox hosts) are reachable and everything else is denied.  When None,
+    all network traffic is allowed (audit-only mode). Callers pass the compiled
+    allowlist, which already carries the run's chosen infrastructure set.
     """
     if allowed_domains is not None:
         prod_domains = list(allowed_domains)
-        for domain in enforced_egress_domains():
+        for domain in enforced_egress_domains(shared_infrastructure=False):
             if domain not in prod_domains:
                 prod_domains.append(domain)
 
@@ -526,10 +546,10 @@ def generate_policy_yaml(allowed_domains: list[str] | None = None) -> str:
                 "POSTHOG_*",
                 "JWT_PUBLIC_KEY",
                 "GITHUB_TOKEN",
-                "LLM_GATEWAY_URL",
                 "AI_GATEWAY_URL",
                 "AI_GATEWAY_PRODUCTS",
                 "AI_GATEWAY_TOKEN",
+                "AI_GATEWAY_TOKEN_CAP_USD",
                 "AI_GATEWAY_PRODUCT",
                 "AI_GATEWAY_AI_STAGE",
                 "IS_SANDBOX",

@@ -1,7 +1,8 @@
 import { useActions, useMountedLogic, useValues } from 'kea'
 
-import { LemonBanner, LemonButton, LemonSelect, LemonTextArea } from '@posthog/lemon-ui'
+import { LemonBanner, LemonButton, LemonCheckbox, LemonSelect, LemonTextArea } from '@posthog/lemon-ui'
 
+import { useComponentPanelState } from 'lib/components/MarkdownNotebook/componentPanelContext'
 import { wasNotebookNodeJustInserted } from 'lib/components/MarkdownNotebook/freshlyInserted'
 import { LemonLabel } from 'lib/lemon-ui/LemonLabel'
 import { LemonSkeleton } from 'lib/lemon-ui/LemonSkeleton'
@@ -11,6 +12,12 @@ import { notebookNodeLogic } from 'scenes/notebooks/Nodes/notebookNodeLogic'
 import type { NotebookNodeAttributeProperties } from 'scenes/notebooks/types'
 import { teamLogic } from 'scenes/teamLogic'
 
+import { prepareNotebookInsightDataframes } from '../prepareNotebookInsightDataframes'
+import {
+    ReusableWidgetPickerLogicProps,
+    reusableWidgetPickerLogic,
+} from '../ReusableWidgetPicker/reusableWidgetPickerLogic'
+import { ReusableWidgetPickerModal } from '../ReusableWidgetPicker/ReusableWidgetPickerModal'
 import type { NotebookNodeGeneratedWidgetAttributes } from './NotebookNodeGeneratedWidget'
 import {
     formatWidgetElapsed,
@@ -18,24 +25,34 @@ import {
     notebookNodeGeneratedWidgetLogic,
     notebookNodeGeneratedWidgetSettingsLogic,
 } from './notebookNodeGeneratedWidgetLogic'
+import { NotebookWidgetBetaNotice } from './NotebookWidgetBetaNotice'
+import { NotebookWidgetGenerationCost } from './NotebookWidgetGenerationCost'
 import { NotebookWidgetGenerationModal } from './NotebookWidgetGenerationModal'
 import { NotebookWidgetSourceModal } from './NotebookWidgetSourceModal'
 import { DEFAULT_WIDGET_MODEL, DEFAULT_WIDGET_PROMPT, WIDGET_MODEL_OPTIONS } from './widgetModels'
+import { useWidgetControlVariables, widgetControlNames } from './widgetNotebookControls'
 
 export function NotebookNodeGeneratedWidgetSettings({
     attributes,
     updateAttributes,
 }: NotebookNodeAttributeProperties<NotebookNodeGeneratedWidgetAttributes>): JSX.Element {
     const nodeLogic = useMountedLogic(notebookNodeLogic)
+    const componentPanelState = useComponentPanelState()
     const { isEditable, notebookLogic } = useValues(nodeLogic)
     const { currentTeamId } = useValues(teamLogic)
+    const variables = useWidgetControlVariables(notebookLogic, isEditable)
+    const controlNames = widgetControlNames(attributes.variableControls)
     const logicProps: NotebookNodeGeneratedWidgetLogicProps = {
         projectId: currentTeamId,
         notebookShortId: notebookLogic.props.shortId,
         nodeId: attributes.nodeId,
+        reusableWidgetId: typeof attributes.id === 'string' ? attributes.id : undefined,
+        reusableVersionId: typeof attributes.version === 'string' ? attributes.version : undefined,
+        inputBindings: attributes.inputs,
         prompt: attributes.prompt ?? '',
         model: attributes.model ?? DEFAULT_WIDGET_MODEL,
         isEditable,
+        prepareInsightDataframes: (names) => prepareNotebookInsightDataframes(notebookLogic, names),
         persistNotebook: async (): Promise<void> => {
             await notebookLogic.asyncActions.saveNotebook({
                 content: notebookLogic.values.content,
@@ -51,7 +68,11 @@ export function NotebookNodeGeneratedWidgetSettings({
         elapsedSeconds,
         generationError,
         generationRequestLoading,
+        forkError,
+        forkInFlight,
         isWorking,
+        pinError,
+        pinInFlight,
         dataRefreshInFlight,
         restoreInFlight,
         selectedVersion,
@@ -74,11 +95,38 @@ export function NotebookNodeGeneratedWidgetSettings({
         loadStatus,
         loadVersions,
         openGenerationModal,
+        openPublishModal,
         openSourceModal,
+        followLatestVersion,
+        forkReusableWidget,
+        pinSelectedVersion,
         refreshData,
         restoreSelectedVersion,
         selectVersion,
+        statusReceived,
     } = useActions(logic)
+    const pickerProps: ReusableWidgetPickerLogicProps = {
+        projectId: currentTeamId,
+        notebookShortId: notebookLogic.props.shortId,
+        nodeId: attributes.nodeId,
+        getContent: () => notebookLogic.values.content ?? null,
+        persistNotebook: logicProps.persistNotebook,
+        onAttached: (widget, attachedStatus, bindings) => {
+            updateAttributes({
+                id: widget.id,
+                version: attachedStatus.pinned_version_id ?? undefined,
+                inputs: Object.fromEntries(
+                    Object.entries(bindings).map(([slot, binding]) => [
+                        slot,
+                        { source: binding.source, hog: binding.hog || undefined },
+                    ])
+                ),
+            })
+            statusReceived(attachedStatus)
+        },
+    }
+    const pickerLogic = useMountedLogic(reusableWidgetPickerLogic(pickerProps))
+    const { openPicker } = useActions(pickerLogic)
     const promptId = `widget-prompt-${attributes.nodeId}`
     const modelId = `widget-model-${attributes.nodeId}`
     const versionId = `widget-version-${attributes.nodeId}`
@@ -113,6 +161,45 @@ export function NotebookNodeGeneratedWidgetSettings({
 
     return (
         <div className="flex flex-col gap-3 p-3">
+            {!!variables?.length && (
+                <fieldset className="flex flex-col gap-1">
+                    <legend>Variables this widget can change</legend>
+                    <p className="text-xs text-muted mb-1">
+                        Changing a value saves it in this notebook and reruns the cells that depend on it.
+                    </p>
+                    {variables
+                        .filter((v) => v.name)
+                        .map(({ name }) => (
+                            <LemonCheckbox
+                                key={name}
+                                data-attr="notebook-widget-variable-control"
+                                label={name}
+                                checked={controlNames.includes(name)}
+                                onChange={(checked) =>
+                                    updateAttributes({
+                                        variableControls: checked
+                                            ? [...controlNames, name]
+                                            : controlNames.filter((n) => n !== name),
+                                    })
+                                }
+                            />
+                        ))}
+                </fieldset>
+            )}
+            {status.is_reusable && status.widget_id ? (
+                <LemonBanner type="info">
+                    <div className="flex flex-wrap items-center gap-2">
+                        <span>
+                            This widget is shared. Changes from its catalog page update every unpinned instance.
+                        </span>
+                        {isEditable ? (
+                            <LemonButton size="xsmall" onClick={forkReusableWidget} loading={forkInFlight}>
+                                Fork and edit here
+                            </LemonButton>
+                        ) : null}
+                    </div>
+                </LemonBanner>
+            ) : null}
             {!hasVersions ? (
                 <>
                     <div>
@@ -129,8 +216,8 @@ export function NotebookNodeGeneratedWidgetSettings({
                         />
                     </div>
                     <div className="text-xs text-muted">
-                        Run every SQL and Python cell before generating. The widget can use their latest completed
-                        results automatically.
+                        Run the SQL and Python cells the widget should use. The widget uses their latest completed
+                        results and skips cells that haven't run.
                     </div>
                     <div>
                         <LemonLabel htmlFor={modelId}>Model</LemonLabel>
@@ -149,7 +236,12 @@ export function NotebookNodeGeneratedWidgetSettings({
             ) : (
                 <>
                     <div>
-                        <LemonLabel htmlFor={versionId}>Version history</LemonLabel>
+                        <div className="flex items-center justify-between gap-2">
+                            <LemonLabel htmlFor={versionId}>Version history</LemonLabel>
+                            {selectedVersion ? (
+                                <NotebookWidgetGenerationCost cost={selectedVersion.generation_cost_usd} />
+                            ) : null}
+                        </div>
                         <LemonSelect
                             id={versionId}
                             value={selectedVersionId ?? undefined}
@@ -165,7 +257,7 @@ export function NotebookNodeGeneratedWidgetSettings({
                             className="mt-1"
                             data-attr="widget-version-select"
                         />
-                        <div className="mt-1 flex items-center justify-between text-xs text-muted">
+                        <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted">
                             <span>
                                 {versions.length} of {versionsCount} versions loaded
                             </span>
@@ -173,6 +265,26 @@ export function NotebookNodeGeneratedWidgetSettings({
                                 <LemonButton size="xsmall" onClick={loadMoreVersions} loading={versionsLoading}>
                                     Load older versions
                                 </LemonButton>
+                            ) : null}
+                            <span>{status.pinned_version_id ? 'Pinned to a version' : 'Following latest version'}</span>
+                            {isEditable && !isWorking ? (
+                                <div className="ml-auto flex flex-wrap items-center gap-2">
+                                    {status.pinned_version_id ? (
+                                        <LemonButton size="xsmall" onClick={followLatestVersion} loading={pinInFlight}>
+                                            Follow latest version
+                                        </LemonButton>
+                                    ) : null}
+                                    {selectedVersionId && status.pinned_version_id !== selectedVersionId ? (
+                                        <LemonButton size="xsmall" onClick={pinSelectedVersion} loading={pinInFlight}>
+                                            Pin this version
+                                        </LemonButton>
+                                    ) : null}
+                                    {!status.is_reusable && status.lifecycle_status === 'ready' ? (
+                                        <LemonButton size="xsmall" onClick={openPublishModal}>
+                                            Make reusable…
+                                        </LemonButton>
+                                    ) : null}
+                                </div>
                             ) : null}
                         </div>
                         {versionsError && !versionsLoading ? (
@@ -200,6 +312,7 @@ export function NotebookNodeGeneratedWidgetSettings({
                 </>
             )}
 
+            {!hasVersions && !isWorking ? <NotebookWidgetBetaNotice /> : null}
             <div className="flex flex-wrap items-start gap-2">
                 {isWorking && workingStatus ? (
                     <>
@@ -232,12 +345,12 @@ export function NotebookNodeGeneratedWidgetSettings({
                     </>
                 ) : hasVersions ? (
                     <>
-                        {!isCurrentVersion && isEditable ? (
+                        {!isCurrentVersion && isEditable && !status.is_reusable ? (
                             <LemonButton onClick={restoreSelectedVersion} loading={restoreInFlight}>
                                 Restore as new version
                             </LemonButton>
                         ) : null}
-                        {isCurrentVersion && isEditable ? (
+                        {isCurrentVersion && isEditable && !status.is_reusable ? (
                             <>
                                 <LemonButton
                                     type="primary"
@@ -264,7 +377,7 @@ export function NotebookNodeGeneratedWidgetSettings({
                                 </LemonButton>
                             </>
                         ) : null}
-                        {!isCurrentVersion && isEditable ? (
+                        {!isCurrentVersion && isEditable && !status.is_reusable ? (
                             <LemonButton
                                 onClick={() => openGenerationModal('regenerate')}
                                 disabledReason={!selectedVersion ? 'Loading the widget version.' : undefined}
@@ -274,16 +387,24 @@ export function NotebookNodeGeneratedWidgetSettings({
                         ) : null}
                     </>
                 ) : (
-                    <LemonButton
-                        type="primary"
-                        onClick={() =>
-                            generateWidget(initialPrompt, attributes.model ?? DEFAULT_WIDGET_MODEL, 'initial')
-                        }
-                        loading={generationRequestLoading}
-                        disabledReason={!isEditable ? 'You need edit access to generate a widget.' : undefined}
-                    >
-                        Generate widget
-                    </LemonButton>
+                    <>
+                        <LemonButton
+                            type="primary"
+                            onClick={() =>
+                                generateWidget(initialPrompt, attributes.model ?? DEFAULT_WIDGET_MODEL, 'initial')
+                            }
+                            loading={generationRequestLoading}
+                            disabledReason={!isEditable ? 'You need edit access to generate a widget.' : undefined}
+                        >
+                            Generate widget
+                        </LemonButton>
+                        <LemonButton
+                            onClick={openPicker}
+                            disabledReason={!isEditable ? 'You need edit access to add a reusable widget.' : undefined}
+                        >
+                            Use reusable widget…
+                        </LemonButton>
+                    </>
                 )}
             </div>
             {visibleGenerationError ? (
@@ -291,9 +412,12 @@ export function NotebookNodeGeneratedWidgetSettings({
                     {visibleGenerationError}
                 </LemonBanner>
             ) : null}
+            {pinError ? <LemonBanner type="error">{pinError}</LemonBanner> : null}
+            {forkError ? <LemonBanner type="error">{forkError}</LemonBanner> : null}
 
             <NotebookWidgetGenerationModal logicProps={logicProps} />
-            <NotebookWidgetSourceModal {...logicProps} />
+            {!componentPanelState ? <NotebookWidgetSourceModal {...logicProps} /> : null}
+            <ReusableWidgetPickerModal {...pickerProps} />
         </div>
     )
 }

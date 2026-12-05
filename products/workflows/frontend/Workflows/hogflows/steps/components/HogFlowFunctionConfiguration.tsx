@@ -1,9 +1,9 @@
-import { useActions, useValues } from 'kea'
+import { useValues } from 'kea'
 import posthog from 'posthog-js'
 import { useEffect } from 'react'
 
 import { IconCheck } from '@posthog/icons'
-import { LemonBanner, LemonButton, LemonCollapse, Link, Spinner } from '@posthog/lemon-ui'
+import { LemonCollapse, Link, Spinner } from '@posthog/lemon-ui'
 
 import { CyclotronJobInputs } from 'lib/components/CyclotronJob/CyclotronJobInputs'
 import { templateToConfiguration } from 'scenes/hog-functions/configuration/hogFunctionConfigurationLogic'
@@ -11,11 +11,14 @@ import { EmailFieldErrors } from 'scenes/hog-functions/email-templater/types'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 
-import { CyclotronJobInputType, HogFunctionMappingType } from '~/types'
+import { CyclotronJobInputType, CyclotronJobInvocationGlobals, HogFunctionMappingType } from '~/types'
 
 import { workflowLogic } from '../../../workflowLogic'
+import { hogFlowEditorTestLogic } from '../../panel/testing/hogFlowEditorTestLogic'
 import { isGithubEventTriggerConfig } from '../../registry/triggers/githubTriggerFilters'
 import { isSlackMessageTriggerConfig } from '../../registry/triggers/slackTriggerFilters'
+import { CustomerTaskWorkflowReferenceInput } from './CustomerTaskWorkflowReferenceInput'
+import { EnableEngagementEventsBanner } from './EnableEngagementEventsBanner'
 import { HogFlowFunctionMappings } from './HogFlowFunctionMappings'
 import { WorkflowAutoSaveIndicator } from './WorkflowAutoSaveIndicator'
 
@@ -23,9 +26,19 @@ import { WorkflowAutoSaveIndicator } from './WorkflowAutoSaveIndicator'
 // The available globals depend on the trigger type: batch runs have no external triggering event,
 // but the worker backfills a real event.distinct_id at dequeue, so batch must expose `event` too or
 // the editor wrongly flags {event.distinct_id} as unknown.
+//
+// The trigger type decides which globals exist, while `realSampleGlobals` (a recent matching event,
+// loaded by the test panel) decides what is inside them, so autocomplete offers the property names
+// the run will actually carry rather than invented ones. Only an event trigger gets a real sample:
+// hogFlowEditorTestLogic synthesizes an example $pageview for every other trigger, whose property
+// names a batch or webhook run never carries, so the sample is ignored outside an event trigger.
+// Placeholders stand in for the rest: globals the sample has not loaded yet, globals it leaves
+// undefined such as `person` on an anonymous event, and globals such as `request` that no event
+// carries at all.
 export function buildSampleGlobals(
     trigger: { type?: string; filters?: unknown } | undefined | null,
-    variables: Array<Record<string, any>> | undefined | null
+    variables: Array<Record<string, any>> | undefined | null,
+    realSampleGlobals?: CyclotronJobInvocationGlobals | null
 ): Record<string, any> {
     const triggerType = trigger?.type
     const workflowVariables: Record<string, any> = {}
@@ -44,8 +57,19 @@ export function buildSampleGlobals(
         }
     })
 
+    // The worker attaches project and source to every step invocation whatever the trigger
+    // (buildHogFunctionInvocation), so they are never unknown globals.
     const sampleGlobals: Record<string, any> = {
-        variables: workflowVariables,
+        project: {
+            id: 1,
+            name: 'Example project',
+            url: 'https://example.com/project/1',
+        },
+        source: {
+            id: '00000000-0000-0000-0000-000000000000',
+            name: 'Example workflow',
+            url: 'https://example.com/project/1/workflows/1',
+        },
     }
 
     if (triggerType === 'webhook') {
@@ -144,7 +168,15 @@ export function buildSampleGlobals(
         }
     }
 
-    return sampleGlobals
+    const realGlobalsByKey: Record<string, unknown> = (triggerType === 'event' ? realSampleGlobals : null) ?? {}
+
+    return {
+        ...Object.fromEntries(
+            Object.entries(sampleGlobals).map(([key, placeholder]) => [key, realGlobalsByKey[key] ?? placeholder])
+        ),
+        // Variables are author-declared, so no run samples them and the typed placeholders always stand.
+        variables: workflowVariables,
+    }
 }
 
 // The AI task step's Slack thread toggle only means something when a Slack message can start
@@ -179,9 +211,11 @@ export function HogFlowFunctionConfiguration({
     warnings?: Record<string, string>
     emailFieldErrors?: EmailFieldErrors
 }): JSX.Element {
-    const { workflow, hogFunctionTemplatesById, hogFunctionTemplatesByIdLoading } = useValues(workflowLogic)
-    const { currentTeam, currentTeamLoading } = useValues(teamLogic)
-    const { updateCurrentTeam } = useActions(teamLogic)
+    const { workflow, logicProps, hogFunctionTemplatesById, hogFunctionTemplateLoading } = useValues(workflowLogic)
+    // The test panel loads a recent matching event; reuse it so autocomplete offers the property
+    // names this workflow really carries. Already mounted by the surrounding step detail panel.
+    const { sampleGlobals: realSampleGlobals } = useValues(hogFlowEditorTestLogic(logicProps))
+    const { currentTeam } = useValues(teamLogic)
 
     const template = hogFunctionTemplatesById[templateId]
     const isEmailStep = templateId === 'template-email'
@@ -201,7 +235,7 @@ export function HogFlowFunctionConfiguration({
         // undefined and the defaults would otherwise never be applied.
     }, [templateId, !!template])
 
-    if (hogFunctionTemplatesByIdLoading) {
+    if (!template && hogFunctionTemplateLoading(templateId)) {
         return (
             <div className="flex justify-center items-center">
                 <Spinner />
@@ -213,18 +247,33 @@ export function HogFlowFunctionConfiguration({
         return <TemplateNotFoundFallback templateId={templateId} />
     }
 
-    const sampleGlobals = buildSampleGlobals(workflow?.trigger, workflow?.variables)
+    const sampleGlobals = buildSampleGlobals(workflow?.trigger, workflow?.variables, realSampleGlobals)
 
     // Native push carries a long tail of optional Android/iOS override fields. Keep the core message
     // fields inline and tuck the platform-specific ones into collapsed sections so the form stays flat.
     const inputsSchema = filterInputsSchemaForTrigger(templateId, workflow?.trigger, template.inputs_schema ?? [])
     const isPlatformInput = (key: string): boolean => key.startsWith('android_') || key.startsWith('ios_')
-    const coreInputsSchema = isPushStep ? inputsSchema.filter((s) => !isPlatformInput(s.key)) : inputsSchema
-    const androidInputsSchema = isPushStep ? inputsSchema.filter((s) => s.key.startsWith('android_')) : []
-    const iosInputsSchema = isPushStep ? inputsSchema.filter((s) => s.key.startsWith('ios_')) : []
+    const isSilentPush = isPushStep && inputs?.delivery?.value === 'silent'
+    const isHiddenForSilentPush = (key: string): boolean => isSilentPush && ['title', 'body', 'image'].includes(key)
+    // The template leaves the title optional so a silent push can skip it. Every other push needs one.
+    const coreInputsSchema = isPushStep
+        ? inputsSchema
+              .filter((s) => !isPlatformInput(s.key) && !isHiddenForSilentPush(s.key))
+              .map((s) => (s.key === 'title' ? { ...s, required: true } : s))
+        : inputsSchema
+    const isAndroidDataOnly = isPushStep && ['android_data_only', 'silent'].includes(inputs?.delivery?.value)
+    const androidInputsSchema = isPushStep
+        ? inputsSchema.filter(
+              (s) => s.key.startsWith('android_') && (!isAndroidDataOnly || s.key === 'android_priority')
+          )
+        : []
+    const iosInputsSchema = isPushStep && !isSilentPush ? inputsSchema.filter((s) => s.key.startsWith('ios_')) : []
 
     const renderInputs = (schema: typeof inputsSchema): JSX.Element => (
         <CyclotronJobInputs
+            // The email step is just its message, so the preview takes whatever height the panel
+            // has left rather than sitting above a blank gap
+            className={isEmailStep ? 'flex-1' : undefined}
             errors={errors}
             warnings={warnings}
             emailFieldErrors={emailFieldErrors}
@@ -232,16 +281,41 @@ export function HogFlowFunctionConfiguration({
             // (into the staged draft on active workflows), so the editor needs no save step.
             emailLiveChanges
             emailSaveIndicator={<WorkflowAutoSaveIndicator />}
-            configuration={{ inputs: inputs as Record<string, CyclotronJobInputType>, inputs_schema: schema }}
+            configuration={{
+                inputs: inputs as Record<string, CyclotronJobInputType>,
+                inputs_schema: schema,
+                template_id: templateId,
+            }}
             showSource={false}
             sampleGlobalsWithInputs={sampleGlobals}
             onInputChange={(key, value) => setInputs({ ...inputs, [key]: value })}
+            onInputsChange={(changes) => setInputs({ ...inputs, ...changes })}
         />
     )
 
     return (
         <>
-            {renderInputs(coreInputsSchema)}
+            {templateId === 'template-posthog-create-customer-task' ? (
+                <div className="flex flex-col gap-3">
+                    {coreInputsSchema.map((schema) =>
+                        schema.key === 'account_id' || schema.key === 'assigned_to_id' ? (
+                            <CustomerTaskWorkflowReferenceInput
+                                key={schema.key}
+                                schema={schema}
+                                input={inputs[schema.key] ?? { value: null }}
+                                onChange={(value) => setInputs({ ...inputs, [schema.key]: value })}
+                                projectId={currentTeam?.id ?? null}
+                                sampleGlobals={sampleGlobals}
+                                error={errors?.[schema.key]}
+                            />
+                        ) : (
+                            <div key={schema.key}>{renderInputs([schema])}</div>
+                        )
+                    )}
+                </div>
+            ) : (
+                renderInputs(coreInputsSchema)
+            )}
             {isPushStep && (androidInputsSchema.length > 0 || iosInputsSchema.length > 0) && (
                 <LemonCollapse
                     className="mt-2"
@@ -275,48 +349,7 @@ export function HogFlowFunctionConfiguration({
                         </Link>
                     </div>
                 ) : (
-                    <LemonBanner type="info" hideIcon className="mt-2">
-                        <div className="flex flex-col gap-2">
-                            <span className="text-xs">
-                                Email engagement (sends, opens, clicks, bounces) is recorded as workflow metrics. You
-                                can also capture these as standard PostHog events for use in insights and funnels. They
-                                count toward your event usage and are billed like any other event.
-                            </span>
-                            <div className="flex items-center gap-2">
-                                <LemonButton
-                                    type="primary"
-                                    size="xsmall"
-                                    loading={currentTeamLoading}
-                                    onClick={() =>
-                                        updateCurrentTeam({
-                                            workflows_config: {
-                                                ...currentTeam?.workflows_config,
-                                                capture_workflows_engagement_events: true,
-                                            },
-                                        })
-                                    }
-                                >
-                                    Enable engagement events
-                                </LemonButton>
-                                <LemonButton
-                                    type="tertiary"
-                                    size="xsmall"
-                                    to={urls.settings('environment-workflows', 'workflows-engagement-events')}
-                                    targetBlank
-                                >
-                                    Manage in settings
-                                </LemonButton>
-                                <LemonButton
-                                    type="tertiary"
-                                    size="xsmall"
-                                    to="https://posthog.com/docs/workflows/engagement-events"
-                                    targetBlank
-                                >
-                                    Learn more
-                                </LemonButton>
-                            </div>
-                        </div>
-                    </LemonBanner>
+                    <EnableEngagementEventsBanner />
                 )
             ) : null}
             <HogFlowFunctionMappings

@@ -2,8 +2,10 @@ import { CaretDownIcon, CaretRightIcon } from "@phosphor-icons/react";
 import { inboxReportKeys } from "@posthog/core/inbox/inboxQuery";
 import type { CommitContent } from "@posthog/shared/types";
 import { DiffBlock } from "@posthog/ui/features/inbox/components/detail/DiffBlock";
+import { AgentTextMarkdown } from "@posthog/ui/features/inbox/components/utils/AgentTextMarkdown";
 import { useAuthenticatedQuery } from "@posthog/ui/hooks/useAuthenticatedQuery";
-import { Box, Flex, Spinner, Text } from "@radix-ui/themes";
+import { Spinner } from "@posthog/ui/primitives/Spinner";
+import { Box, Flex, Text } from "@radix-ui/themes";
 import { useState } from "react";
 
 /**
@@ -42,9 +44,10 @@ export function ArtefactCommit({
         {content.branch}
       </Text>
       {content.note?.trim() ? (
-        <Text className="block text-(--gray-11) text-[12px]">
-          {content.note}
-        </Text>
+        <AgentTextMarkdown
+          content={content.note}
+          className="text-(--gray-11) text-[12px]"
+        />
       ) : null}
 
       {!hideDiff && (
@@ -71,7 +74,7 @@ export function ArtefactCommit({
               gap="2"
               className="text-(--gray-10) text-[12px]"
             >
-              <Spinner size="1" />
+              <Spinner size="sm" />
               Fetching diff…
             </Flex>
           ) : diffQuery.isError ? (

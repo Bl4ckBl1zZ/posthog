@@ -44,24 +44,25 @@ test.describe("Main Process", () => {
     window,
   }) => {
     const targetUrl = "custom-scheme://sandbox-navigation-test/payload";
-    const navigationResult = electronApp.evaluate(
-      async ({ BrowserWindow }, expectedUrl) => {
-        const mainWindow = BrowserWindow.getAllWindows()[0];
-        if (!mainWindow) throw new Error("Main window not found");
 
-        return await new Promise<{
-          defaultPrevented: boolean;
-          isMainFrame: boolean;
-        }>((resolve, reject) => {
-          const timeout = setTimeout(() => {
-            mainWindow.webContents.off("will-frame-navigate", listener);
-            reject(new Error("Timed out waiting for subframe navigation"));
-          }, 5000);
-          const listener = (
-            event: Electron.Event<Electron.WebContentsWillFrameNavigateEventParams>,
-          ): void => {
+    type NavigationRecord = { defaultPrevented: boolean; isMainFrame: boolean };
+    type NavigationProbe = typeof globalThis & {
+      __e2eSubframeNavigation?: Promise<NavigationRecord>;
+    };
+
+    // Awaiting the install guarantees the listener exists before the click.
+    // The promise lives on globalThis so it stays reachable until it is read.
+    await electronApp.evaluate(({ BrowserWindow }, expectedUrl) => {
+      const mainWindow = BrowserWindow.getAllWindows()[0];
+      if (!mainWindow) throw new Error("Main window not found");
+
+      type WillFrameNavigate =
+        Electron.Event<Electron.WebContentsWillFrameNavigateEventParams>;
+
+      (globalThis as NavigationProbe).__e2eSubframeNavigation =
+        new Promise<NavigationRecord>((resolve) => {
+          const listener = (event: WillFrameNavigate): void => {
             if (event.url !== expectedUrl) return;
-            clearTimeout(timeout);
             mainWindow.webContents.off("will-frame-navigate", listener);
             resolve({
               defaultPrevented: event.defaultPrevented,
@@ -70,9 +71,18 @@ test.describe("Main Process", () => {
           };
           mainWindow.webContents.on("will-frame-navigate", listener);
         });
-      },
-      targetUrl,
+    }, targetUrl);
+
+    // Reading the result with an evaluate started after the click races a
+    // main process busy handling the blocked navigation, and Playwright can
+    // report "Resulting promise was garbage collected". Starting the read
+    // before the click keeps every evaluate out of that window.
+    const navigation = electronApp.evaluate(
+      () => (globalThis as NavigationProbe).__e2eSubframeNavigation,
     );
+    // A failure before the await below must not surface as an unhandled
+    // rejection when the app closes under the pending evaluate.
+    navigation.catch(() => undefined);
 
     const frameHandle = await window.evaluateHandle(() => {
       const iframe = document.createElement("iframe");
@@ -93,7 +103,7 @@ test.describe("Main Process", () => {
 
     await frame.getByText("Navigate externally").click();
 
-    await expect(navigationResult).resolves.toEqual({
+    expect(await navigation).toEqual({
       defaultPrevented: true,
       isMainFrame: false,
     });

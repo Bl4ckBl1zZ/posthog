@@ -6,20 +6,15 @@ import { LemonBadge, LemonTableColumns, LemonTag, Spinner, Tooltip } from '@post
 import { ObjectTags } from 'lib/components/ObjectTags/ObjectTags'
 import { TZLabel } from 'lib/components/TZLabel'
 import { stripMarkdown } from 'lib/utils/markdown'
-import { PersonDisplay } from 'scenes/persons/PersonDisplay'
+
+import { PersonDisplay } from 'products/persons/frontend/components/PersonDisplay'
 
 import { AssigneeDisplay, AssigneeResolver } from '../../components/Assignee'
 import { ChannelsTag, getChannelThreadUrl } from '../../components/Channels/ChannelsTag'
 import { IdentityBadge } from '../../components/IdentityBadge/IdentityBadge'
 import { SlaDisplay } from '../../components/SlaDisplay/SlaDisplay'
 import { TicketPreviewPopover } from '../../components/TicketPreview/TicketPreviewPopover'
-import {
-    type Ticket,
-    aiTriageProcessingLabel,
-    aiTriageResultLabel,
-    aiTriageResultTagType,
-    aiTriageTicketTypeLabel,
-} from '../../types'
+import { type Ticket, aiTriageProcessingLabel, aiTriageTicketTypeLabel, ticketListAiTriage } from '../../types'
 
 export type TicketColumnKey =
     | 'ticket_number'
@@ -151,11 +146,11 @@ const TICKET_COLUMNS: Record<TicketColumnKey, TicketColumnDefinition> = {
             title: 'AI status',
             key: 'ai_triage',
             render: (_, ticket) => {
-                const triage = ticket.ai_triage
-                if (!triage || !triage.status) {
+                const display = ticketListAiTriage(ticket.ai_triage)
+                if (display.kind === 'empty') {
                     return <span className="text-muted-alt text-xs">—</span>
                 }
-                if (triage.status === 'in_progress') {
+                if (display.kind === 'processing') {
                     return (
                         <span className="flex items-center gap-1 text-xs">
                             <Spinner className="text-sm" />
@@ -163,24 +158,19 @@ const TICKET_COLUMNS: Record<TicketColumnKey, TicketColumnDefinition> = {
                         </span>
                     )
                 }
-                if (triage.result) {
-                    const tooltipContent = [
-                        triage.ticket_type &&
-                            `Type: ${aiTriageTicketTypeLabel[triage.ticket_type] ?? triage.ticket_type}`,
-                        triage.confidence != null && `Confidence: ${(triage.confidence * 100).toFixed(0)}%`,
-                        triage.attempts != null && `Attempts: ${triage.attempts}`,
-                    ]
-                        .filter(Boolean)
-                        .join(' · ')
-                    return (
-                        <Tooltip title={tooltipContent || undefined}>
-                            <LemonTag type={aiTriageResultTagType(triage.result)}>
-                                {aiTriageResultLabel[triage.result]}
-                            </LemonTag>
-                        </Tooltip>
-                    )
-                }
-                return <span className="text-muted-alt text-xs">—</span>
+                const triage = ticket.ai_triage
+                const tooltipContent = [
+                    triage?.ticket_type && `Type: ${aiTriageTicketTypeLabel[triage.ticket_type] ?? triage.ticket_type}`,
+                    triage?.confidence != null && `Confidence: ${(triage.confidence * 100).toFixed(0)}%`,
+                    triage?.attempts != null && `Attempts: ${triage.attempts}`,
+                ]
+                    .filter(Boolean)
+                    .join(' · ')
+                return (
+                    <Tooltip title={tooltipContent || undefined}>
+                        <LemonTag type={display.tagType}>{display.label}</LemonTag>
+                    </Tooltip>
+                )
             },
         },
     },
@@ -332,6 +322,21 @@ interface TicketColumnContext {
 }
 
 /** The columns a user can actually choose between, given the current context. */
+export interface TicketColumnsMenuProps {
+    aiEnabled: boolean
+    embedded?: boolean
+}
+
+/** What the columns menu lists: the columns this list can offer, and how many of them show. */
+export function ticketColumnsMenuState(
+    visibleColumns: TicketColumnKey[],
+    context: TicketColumnContext
+): { offerable: TicketColumnKey[]; shownCount: number; allShown: boolean } {
+    const offerable = offerableTicketColumns(context)
+    const shownCount = offerable.filter((key) => visibleColumns.includes(key) || isTicketColumnMandatory(key)).length
+    return { offerable, shownCount, allShown: shownCount === offerable.length }
+}
+
 export function offerableTicketColumns({ aiEnabled, embedded }: TicketColumnContext): TicketColumnKey[] {
     return TICKET_COLUMN_ORDER.filter((key) => {
         const definition = TICKET_COLUMNS[key]
@@ -345,12 +350,15 @@ export function offerableTicketColumns({ aiEnabled, embedded }: TicketColumnCont
     })
 }
 
+/** The columns to render, in canonical order: the visible ones the context offers, plus the mandatory ones. */
+export function shownTicketColumns(visibleColumns: TicketColumnKey[], context: TicketColumnContext): TicketColumnKey[] {
+    const visible = new Set(visibleColumns)
+    return offerableTicketColumns(context).filter((key) => visible.has(key) || isTicketColumnMandatory(key))
+}
+
 export function buildTicketColumns(
     visibleColumns: TicketColumnKey[],
     context: TicketColumnContext
 ): LemonTableColumns<Ticket> {
-    const visible = new Set(visibleColumns)
-    return offerableTicketColumns(context)
-        .filter((key) => visible.has(key) || isTicketColumnMandatory(key))
-        .map((key) => TICKET_COLUMNS[key].column)
+    return shownTicketColumns(visibleColumns, context).map((key) => TICKET_COLUMNS[key].column)
 }

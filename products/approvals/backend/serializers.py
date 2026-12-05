@@ -1,10 +1,16 @@
+from django.db import transaction
+
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
 from posthog.api.shared import UserBasicSerializer
 
 from products.access_control.backend.models.role import Role
+from products.approvals.backend.experiment_policy_sync import SYNCED_ACTION_KEYS
+from products.approvals.backend.flag_payloads import redact_secret_payloads
 from products.approvals.backend.models import Approval, ApprovalPolicy, ChangeRequest, ChangeRequestState
+from products.approvals.backend.ownership import scope_by_owner_enabled
+from products.approvals.backend.policies import lock_approval_policies
 
 
 class ChangeRequestSummarySerializer(serializers.ModelSerializer):
@@ -91,6 +97,9 @@ class ChangeRequestSerializer(serializers.ModelSerializer):
             "apply_error",
             "result_data",
         ]
+
+    def to_representation(self, instance: ChangeRequest) -> dict:
+        return redact_secret_payloads(instance, super().to_representation(instance))
 
     @extend_schema_field(serializers.ListField(child=serializers.DictField()))
     def get_approvals(self, obj):
@@ -241,6 +250,14 @@ class ApprovalPolicySerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "created_by", "created_at", "updated_at"]
 
+    # TODO(experiment-approval-policies): temporary. Until an organization evaluates policies by
+    # flag owner, its experiment policies are hidden mirrors that only the sync may write.
+    # See experiment_policy_sync.py.
+    def validate_action_key(self, value: str) -> str:
+        if value in SYNCED_ACTION_KEYS and not scope_by_owner_enabled(self.context["view"].organization):
+            raise serializers.ValidationError("This approval action isn't available yet.")
+        return value
+
     def validate_approver_config(self, value):
         quorum = value.get("quorum", 0)
         if quorum < 1:
@@ -284,14 +301,18 @@ class ApprovalPolicySerializer(serializers.ModelSerializer):
 
         return value
 
+    @transaction.atomic
     def create(self, validated_data):
+        lock_approval_policies(validated_data["organization"].id)
         bypass_role_ids = validated_data.pop("bypass_roles", [])
         instance = super().create(validated_data)
         if bypass_role_ids:
             instance.set_bypass_roles([str(rid) for rid in bypass_role_ids])
         return instance
 
+    @transaction.atomic
     def update(self, instance, validated_data):
+        lock_approval_policies(instance.organization_id)
         bypass_role_ids = validated_data.pop("bypass_roles", None)
         instance = super().update(instance, validated_data)
         if bypass_role_ids is not None:

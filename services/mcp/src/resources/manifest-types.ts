@@ -14,14 +14,6 @@ export interface WorkflowResource {
     nextStepUri?: string
 }
 
-export interface ExampleResource {
-    id: string
-    name: string
-    description: string
-    file: string
-    uri: string
-}
-
 export interface DocResource {
     id: string
     name: string
@@ -82,6 +74,8 @@ export interface ContextMillResource {
     uri: string
     /** Filename in the archive (for validation). Absent for inline resources. */
     file?: string
+    /** Set on a skill's former id: the id of the skill it now resolves to. `filterValidEntries` checks it. */
+    aliasOf?: string
     /** Complete MCP resource representation, served directly to clients */
     resource: {
         mimeType: string

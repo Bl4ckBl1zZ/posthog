@@ -1,29 +1,32 @@
 import { useActions, useValues } from 'kea'
 import { type ComponentType, isValidElement } from 'react'
 
+import * as errorPng from '@posthog/brand/hoggies/png/error'
 import { LemonButton, Link, Spinner } from '@posthog/lemon-ui'
 
-import { WarningHog } from 'lib/components/hedgehogs'
+import { pngHoggie } from 'lib/brand/hoggies'
 import {
     ProductIntroduction,
     type ProductIntroductionProps,
 } from 'lib/components/ProductIntroduction/ProductIntroduction'
 import { RestrictionScope, useRestrictedArea } from 'lib/components/RestrictedArea'
 import { TeamMembershipLevel } from 'lib/constants'
+import androidImage from 'lib/onboarding/logos/android.svg'
+import flutterImage from 'lib/onboarding/logos/flutter.svg'
+import { IOSLogo } from 'lib/onboarding/logos/IOSLogo'
+import javascriptImage from 'lib/onboarding/logos/javascript_web.svg'
+import nextjsImage from 'lib/onboarding/logos/nextjs.svg'
+import nodejsImage from 'lib/onboarding/logos/nodejs.svg'
+import pythonImage from 'lib/onboarding/logos/python.svg'
+import reactImage from 'lib/onboarding/logos/react.svg'
 import { cn } from 'lib/utils/css-classes'
-import androidImage from 'scenes/onboarding/shared/logos/android.svg'
-import flutterImage from 'scenes/onboarding/shared/logos/flutter.svg'
-import { IOSLogo } from 'scenes/onboarding/shared/logos/IOSLogo'
-import javascriptImage from 'scenes/onboarding/shared/logos/javascript_web.svg'
-import nextjsImage from 'scenes/onboarding/shared/logos/nextjs.svg'
-import nodejsImage from 'scenes/onboarding/shared/logos/nodejs.svg'
-import pythonImage from 'scenes/onboarding/shared/logos/python.svg'
-import reactImage from 'scenes/onboarding/shared/logos/react.svg'
 import { teamLogic } from 'scenes/teamLogic'
 
 import { ProductIntentContext, ProductKey } from '~/queries/schema/schema-general'
 
 import { exceptionIngestionLogic } from './exceptionIngestionLogic'
+
+const HedgehogError = pngHoggie(errorPng)
 
 export const ERROR_TRACKING_FRAMEWORK_LINKS: {
     name: string
@@ -104,16 +107,13 @@ export function ErrorTrackingIngestionPrompt({
 
     return (
         <IntroductionComponent
-            productName="Error tracking"
             thingName="issue"
             titleOverride="You haven't captured any exceptions"
             description="PostHog captures exceptions from any of our SDKs. JavaScript apps can flip on exception autocapture; other platforms wire it up in code – the docs have per-SDK instructions."
             isEmpty={true}
-            productKey={ProductKey.ERROR_TRACKING}
             className={cn(introductionClassName, className)}
             {...(introductionStacked !== undefined ? { stacked: introductionStacked } : {})}
-            mcpSurfaceKey="error_tracking.assign"
-            customHog={WarningHog}
+            customHog={HedgehogError}
             actionElementOverride={
                 <div className={actionElementClassName}>
                     <p className="text-sm text-secondary m-0">

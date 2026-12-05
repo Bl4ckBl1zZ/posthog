@@ -20,12 +20,15 @@ from products.tasks.backend.logic.services.sandbox import (
     SandboxBase,
     SandboxClass,
     SandboxConfig,
+    SandboxOutputTooLarge,
     SandboxResources,
     SandboxStatus,
     SandboxTemplate,
     get_sandbox_class,
     get_sandbox_class_for_backend,
+    get_sandbox_class_for_sandbox_id,
     is_public_sandbox_repo,
+    sandbox_repo_path,
 )
 
 __all__ = [
@@ -34,6 +37,7 @@ __all__ = [
     "SandboxCleanupError",
     "SandboxClass",
     "SandboxConfig",
+    "SandboxOutputTooLarge",
     "SandboxExecutionError",
     "SandboxNotFoundError",
     "SandboxNotRunningError",
@@ -44,5 +48,7 @@ __all__ = [
     "SandboxTimeoutError",
     "get_sandbox_class",
     "get_sandbox_class_for_backend",
+    "get_sandbox_class_for_sandbox_id",
     "is_public_sandbox_repo",
+    "sandbox_repo_path",
 ]

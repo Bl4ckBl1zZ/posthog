@@ -1,4 +1,6 @@
+import html
 from typing import Any, cast
+from urllib.parse import urlsplit
 
 from django.db import transaction
 from django.db.models import Q
@@ -10,6 +12,12 @@ from rest_framework.request import Request
 from rest_framework.viewsets import ModelViewSet
 
 from posthog.api.routing import TeamAndOrgViewSetMixin
+from posthog.api.scim.utils import (
+    disable_scim_for_config,
+    enable_scim_for_config,
+    get_scim_base_url,
+    regenerate_scim_token_for_config,
+)
 from posthog.api.scim_request_log import (
     PaginatedSCIMRequestLogSerializer,
     SCIMRequestLogQuerySerializer,
@@ -19,21 +27,24 @@ from posthog.api.scoped_related_fields import OrgScopedPrimaryKeyRelatedField
 from posthog.api.utils import action
 from posthog.constants import AvailableFeature
 from posthog.event_usage import groups
-from posthog.models.identity_provider_config import ConfigScope, DomainScope, IdentityProviderConfig, saml_configured_q
+from posthog.models.identity_provider_config import (
+    ConfigScope,
+    DomainScope,
+    IdentityProviderConfig,
+    lock_id_jag_issuer,
+    oidc_configured_q,
+    saml_configured_q,
+)
 from posthog.models.linked_identity_provider_config import LinkedIdentityProviderConfig
-from posthog.models.organization import Organization, OrganizationMembership
+from posthog.models.organization import Organization
 from posthog.models.organization_domain import OrganizationDomain
-from posthog.models.user import User
-from posthog.permissions import OrganizationAdminWritePermissions, TimeSensitiveActionPermission
+from posthog.models.scim_request_log import SCIMRequestLog
+from posthog.permissions import OrganizationAdminWritePermissions, TimeSensitiveActionPermission, request_subject
 from posthog.security.url_validation import is_url_allowed
 
-from ee.api.scim.utils import (
-    disable_scim_for_config,
-    enable_scim_for_config,
-    get_scim_base_url,
-    regenerate_scim_token_for_config,
-)
-from ee.models.scim_request_log import SCIMRequestLog
+from products.authorization.backend.facade import api as authorization
+from products.authorization.backend.facade.contracts import Resource
+from products.authorization.backend.facade.enums import Action
 
 
 def _capture_idp_config_event(
@@ -67,6 +78,20 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
         help_text="Allowed ID-JAG client IDs. Empty list allows any client_id.",
     )
     has_saml = serializers.BooleanField(read_only=True, help_text="Whether SAML is fully configured on this config.")
+    has_oidc = serializers.BooleanField(
+        read_only=True, help_text="Whether OIDC has an issuer, client ID, and client secret."
+    )
+    has_oidc_client_secret = serializers.BooleanField(
+        read_only=True, help_text="Whether an encrypted OIDC client secret is saved."
+    )
+    oidc_client_secret = serializers.CharField(
+        required=False,
+        write_only=True,
+        allow_blank=True,
+        max_length=4096,
+        trim_whitespace=False,
+        help_text="OIDC client secret. Omit to keep the saved secret. Set to an empty string to remove it. Never returned in responses.",
+    )
     has_scim = serializers.BooleanField(
         read_only=True, help_text="Whether SCIM is enabled and a bearer token is set on this config."
     )
@@ -75,6 +100,9 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
     )
     has_id_jag = serializers.BooleanField(
         read_only=True, help_text="Whether ID-JAG (XAA) is configured on this config."
+    )
+    id_jag_registered_by_application_name = serializers.SerializerMethodField(
+        help_text="Name of the OAuth application that registered this ID-JAG issuer through enterprise-managed auth setup, or null when the issuer was entered by hand."
     )
     organization_domain_ids = _OrgScopedOrganizationDomainField(
         source="organization_domains",
@@ -95,6 +123,11 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
             "has_saml",
+            "has_oidc",
+            "has_oidc_client_secret",
+            "oidc_issuer_url",
+            "oidc_client_id",
+            "oidc_client_secret",
             "saml_relay_state",
             "saml_entity_id",
             "saml_acs_url",
@@ -107,8 +140,13 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
             "id_jag_issuer_url",
             "id_jag_jwks_url",
             "id_jag_allowed_clients",
+            "id_jag_registered_by_application_name",
         )
         extra_kwargs = {
+            "oidc_issuer_url": {
+                "help_text": "HTTPS issuer URL. Must exactly match the issuer in the OIDC discovery document."
+            },
+            "oidc_client_id": {"help_text": "Client ID of the organization's OIDC application."},
             "name": {"help_text": "Display name for this IdP configuration (e.g. 'Okta production')."},
             "domain_scope": {
                 "required": False,
@@ -182,11 +220,62 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
     def validate_id_jag_issuer_url(self, value: str | None) -> str | None:
         return self._validate_id_jag_url(value)
 
+    def _effective_id_jag_issuer(self, data: dict[str, Any]) -> str | None:
+        if "id_jag_issuer_url" in data:
+            return data["id_jag_issuer_url"]
+        return getattr(self.instance, "id_jag_issuer_url", None)
+
+    def _check_issuer_not_client_managed(self, issuer: str | None) -> None:
+        """A hand-entered configuration can't trust an issuer that a client registered for the same organization."""
+        if not issuer:
+            return
+        managed = IdentityProviderConfig.objects.with_id_jag_issuer(issuer).filter(
+            organization=self.context["view"].organization, id_jag_registered_by_application__isnull=False
+        )
+        if self.instance is not None:
+            managed = managed.exclude(pk=self.instance.pk)
+        if managed.exists():
+            raise serializers.ValidationError(
+                {
+                    "id_jag_issuer_url": "An application already manages this issuer for this organization through enterprise-managed auth."
+                },
+                code="issuer_in_use",
+            )
+
+    def _lock_and_check_issuer(self, validated_data: dict[str, Any]) -> None:
+        # EMA registration takes the same lock, so the two can't both pass the in-use check.
+        issuer = self._effective_id_jag_issuer(validated_data)
+        if issuer:
+            lock_id_jag_issuer(issuer)
+            self._check_issuer_not_client_managed(issuer)
+
+    def validate_oidc_issuer_url(self, value: str) -> str:
+        normalized = value.strip()
+        if normalized:
+            parsed = urlsplit(normalized)
+            if parsed.scheme != "https" or parsed.query or parsed.fragment or parsed.username or parsed.password:
+                raise serializers.ValidationError(
+                    "Use an HTTPS issuer URL without credentials, a query, or a fragment."
+                )
+            allowed, reason = is_url_allowed(normalized)
+            if not allowed:
+                raise serializers.ValidationError(f"URL is not allowed: {reason}")
+        return normalized
+
     def validate_id_jag_jwks_url(self, value: str | None) -> str | None:
         return self._validate_id_jag_url(value)
 
     def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
         organization: Organization = self.context["view"].organization
+        self._check_issuer_not_client_managed(self._effective_id_jag_issuer(attrs))
+
+        if any(attrs.get(field) for field in ("oidc_issuer_url", "oidc_client_id", "oidc_client_secret")):
+            if not organization.is_feature_available(AvailableFeature.OIDC):
+                raise serializers.ValidationError(
+                    {"oidc_issuer_url": "OIDC is not available for this organization."}, code="feature_not_available"
+                )
+            if attrs.get("config_scope", getattr(self.instance, "config_scope", None)) != ConfigScope.OIDC:
+                raise serializers.ValidationError({"config_scope": "Use an OIDC configuration for OIDC settings."})
 
         if attrs.get("scim_enabled") is not None and not organization.is_feature_available(AvailableFeature.SCIM):
             raise serializers.ValidationError(
@@ -203,11 +292,15 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
             )
 
         instance = cast(IdentityProviderConfig | None, self.instance)
-        saml_values = {
-            field: attrs.get(field, getattr(instance, field, None))
-            for field in ("saml_entity_id", "saml_acs_url", "saml_x509_cert")
-        }
-        if not all(saml_values.values()):
+        is_oidc = attrs.get("config_scope", getattr(instance, "config_scope", None)) == ConfigScope.OIDC
+        config_fields = (
+            ("oidc_issuer_url", "oidc_client_id") if is_oidc else ("saml_entity_id", "saml_acs_url", "saml_x509_cert")
+        )
+        if not all(attrs.get(field, getattr(instance, field, None)) for field in config_fields):
+            return attrs
+        if is_oidc and not attrs.get(
+            "oidc_client_secret", ((instance.oidc_credentials or {}) if instance else {}).get("client_secret")
+        ):
             return attrs
 
         organization_domains = attrs.get("organization_domains")
@@ -221,19 +314,24 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
             proposed_domain_ids = {domain.id for domain in organization_domains if domain.verified_at is not None}
 
         domain_scope = attrs.get("domain_scope", getattr(instance, "domain_scope", None))
-        other_saml_configs = IdentityProviderConfig.objects.filter(
-            saml_configured_q(), organization=organization
-        ).filter(Q(config_scope=ConfigScope.SAML) | Q(config_scope__isnull=True))
+        if is_oidc:
+            other_auth_configs = IdentityProviderConfig.objects.filter(
+                oidc_configured_q(), organization=organization, config_scope=ConfigScope.OIDC
+            )
+        else:
+            other_auth_configs = IdentityProviderConfig.objects.filter(
+                saml_configured_q(), organization=organization
+            ).filter(Q(config_scope=ConfigScope.SAML) | Q(config_scope__isnull=True))
         if instance:
-            other_saml_configs = other_saml_configs.exclude(pk=instance.pk)
+            other_auth_configs = other_auth_configs.exclude(pk=instance.pk)
 
         if domain_scope == DomainScope.ALL:
-            has_overlap = other_saml_configs.filter(
-                Q(organization__domains__verified_at__isnull=False)
+            has_overlap = other_auth_configs.filter(
+                Q(domain_scope=DomainScope.ALL, organization__domains__verified_at__isnull=False)
                 | Q(linked_identity_provider_configs__organization_domain__verified_at__isnull=False)
             ).exists()
         elif proposed_domain_ids:
-            has_overlap = other_saml_configs.filter(
+            has_overlap = other_auth_configs.filter(
                 Q(
                     domain_scope=DomainScope.ALL,
                     organization__domains__id__in=proposed_domain_ids,
@@ -248,9 +346,10 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
             has_overlap = False
 
         if has_overlap:
+            protocol = "OIDC" if is_oidc else "SAML"
             raise serializers.ValidationError(
                 {
-                    "domain_scope": "This SAML configuration overlaps with another SAML configuration on one or more verified domains. Choose different domains before saving."
+                    "domain_scope": f"This {protocol} configuration overlaps with another {protocol} configuration on one or more verified domains. Choose different domains before saving."
                 }
             )
 
@@ -271,9 +370,18 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
             ]
         )
 
+    @staticmethod
+    def _merge_oidc_client_secret(validated_data: dict[str, Any]) -> None:
+        if "oidc_client_secret" not in validated_data:
+            return
+        client_secret = validated_data.pop("oidc_client_secret")
+        validated_data["oidc_credentials"] = {"client_secret": client_secret} if client_secret else {}
+
     @transaction.atomic
     def create(self, validated_data: dict[str, Any]) -> IdentityProviderConfig:
+        self._lock_and_check_issuer(validated_data)
         validated_data["organization"] = self.context["view"].organization
+        self._merge_oidc_client_secret(validated_data)
         scim_enabled = validated_data.pop("scim_enabled", None)
         organization_domains = validated_data.pop("organization_domains", [])
         validated_data.pop("scim_bearer_token", None)
@@ -288,6 +396,8 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
 
     @transaction.atomic
     def update(self, instance: IdentityProviderConfig, validated_data: dict[str, Any]) -> IdentityProviderConfig:
+        self._lock_and_check_issuer(validated_data)
+        self._merge_oidc_client_secret(validated_data)
         scim_enabled = validated_data.pop("scim_enabled", None)
         organization_domains = validated_data.pop("organization_domains", None)
         validated_data.pop("scim_bearer_token", None)
@@ -317,6 +427,14 @@ class IdentityProviderConfigSerializer(serializers.ModelSerializer):
     def get_scim_bearer_token(self, obj: IdentityProviderConfig) -> str | None:
         return self._scim_plain_token
 
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_id_jag_registered_by_application_name(self, obj: IdentityProviderConfig) -> str | None:
+        application = obj.id_jag_registered_by_application
+        if application is None:
+            return None
+        # Application names are HTML-escaped at ingestion.
+        return html.unescape(application.name) or application.client_id
+
 
 class SCIMTokenResponseSerializer(serializers.Serializer):
     scim_enabled = serializers.BooleanField(help_text="Whether SCIM is enabled for this config.")
@@ -330,7 +448,7 @@ class IdentityProviderConfigViewSet(TeamAndOrgViewSetMixin, ModelViewSet):
     scope_object = "organization"
     serializer_class = IdentityProviderConfigSerializer
     permission_classes = [OrganizationAdminWritePermissions, TimeSensitiveActionPermission]
-    queryset = IdentityProviderConfig.objects.order_by("created_at")
+    queryset = IdentityProviderConfig.objects.select_related("id_jag_registered_by_application").order_by("created_at")
 
     def create(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
         serializer = self.get_serializer(data=request.data)
@@ -340,6 +458,13 @@ class IdentityProviderConfigViewSet(TeamAndOrgViewSetMixin, ModelViewSet):
         return response.Response(serializer.data, status=status.HTTP_201_CREATED)
 
     def update(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
+        if cast(IdentityProviderConfig, self.get_object()).id_jag_registered_by_application_id is not None:
+            # The client keeps this configuration in step with its own issuer, so a hand edit would
+            # break the connection or trust an issuer the client no longer controls.
+            raise exceptions.ValidationError(
+                "This configuration is managed through enterprise-managed auth. To change it, set it up again from the application that manages it. To stop trusting that application, delete the configuration.",
+                code="managed_configuration",
+            )
         res = super().update(request, *args, **kwargs)
         _capture_idp_config_event(request, self.get_object(), "updated", {"fields": sorted(request.data.keys())})
         return res
@@ -352,16 +477,17 @@ class IdentityProviderConfigViewSet(TeamAndOrgViewSetMixin, ModelViewSet):
                 code="unscoped_config",
             )
 
-        return super().destroy(request, *args, **kwargs)
+        with transaction.atomic():
+            self.perform_destroy(config)
+        return response.Response(status=status.HTTP_204_NO_CONTENT)
 
     @extend_schema(parameters=[SCIMRequestLogQuerySerializer], responses=PaginatedSCIMRequestLogSerializer)
     @action(methods=["GET"], detail=True, url_path="scim/logs")
     def scim_logs(self, request: Request, **kwargs: Any) -> response.Response:
         config = cast(IdentityProviderConfig, self.get_object())
-        membership = OrganizationMembership.objects.filter(
-            user=cast(User, request.user), organization=config.organization
-        ).first()
-        if not membership or membership.level < OrganizationMembership.Level.ADMIN:
+        if not authorization.check(
+            resource=Resource.organization(config.organization_id), action=Action.EDIT, subject=request_subject(request)
+        ):
             raise exceptions.PermissionDenied("Only organization admins can view SCIM logs.")
 
         queryset = SCIMRequestLog.objects.filter(identity_provider_config=config)

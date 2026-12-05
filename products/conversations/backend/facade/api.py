@@ -7,12 +7,15 @@ team's Slack credentials directly.
 """
 
 import asyncio
+from collections import defaultdict
 from datetime import datetime
 from typing import Any, Protocol, cast
+from uuid import UUID
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import F, OuterRef, Prefetch, Q, QuerySet, Subquery
+from django.db.models import CharField, Exists, F, OuterRef, Prefetch, Q, QuerySet, Subquery
+from django.db.models.functions import Cast, Lower
 
 import structlog
 from slack_sdk.errors import SlackApiError
@@ -20,11 +23,15 @@ from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError
 
+from posthog.dataclasses import frozen
+from posthog.ingress.contracts import DeliveryOwnership, WebhookDelivery
+from posthog.integrations import IntegrationManager
 from posthog.models.comment import Comment
-from posthog.models.integration import Integration
 from posthog.models.team import Team
+from posthog.slack.identity import resolve_slack_profile_by_email
 from posthog.temporal.common.client import sync_connect
 
+from products.authorization.backend.facade.contracts import Subject
 from products.conversations.backend.channel_summary_ids import build_channel_summary_workflow_id
 from products.conversations.backend.facade.types import (
     AccountEmailThreadMessage as AccountEmailThreadMessage,
@@ -35,7 +42,10 @@ from products.conversations.backend.facade.types import (
     EmailThreadAddress as EmailThreadAddress,
     EmailThreadForAccountMatching as EmailThreadForAccountMatching,
     EmailThreadParticipantSummary as EmailThreadParticipantSummary,
+    PublicHumanReplies as PublicHumanReplies,
+    ResolvedTicketRevision as ResolvedTicketRevision,
     SupportChannel as SupportChannel,
+    SupportSlackSender as SupportSlackSender,
     SupportTicketMessage as SupportTicketMessage,
     TicketSummary as TicketSummary,
 )
@@ -46,10 +56,19 @@ from products.conversations.backend.models import (
     EmailThreadMessage,
     EmailThreadParticipant,
     EmailThreadParticipantKind,
+    Status,
+    TeamConversationsSlackConfig,
     Ticket,
 )
-from products.conversations.backend.slack import get_slack_client
-from products.conversations.backend.support_slack import get_support_slack_bot_token
+from products.conversations.backend.models.constants import WORKFLOW_AUTHOR_TYPE, Channel
+from products.conversations.backend.services.account_tickets import account_tickets
+from products.conversations.backend.services.messages import public_human_ticket_replies
+from products.conversations.backend.slack import _is_internal_channel, get_slack_client
+from products.conversations.backend.support_slack import (
+    automated_update_channel_allowed,
+    get_support_slack_bot_token,
+    supporthog_lacks_custom_identity_scope,
+)
 from products.conversations.backend.support_slack_channels import (
     SupportSlackChannelsUnavailable as SupportSlackChannelsUnavailable,
     SupportSlackNotConfigured as SupportSlackNotConfigured,
@@ -57,10 +76,6 @@ from products.conversations.backend.support_slack_channels import (
 )
 
 logger = structlog.get_logger(__name__)
-
-
-class _TicketAccessControl(Protocol):
-    def filter_queryset_by_access_level(self, queryset: QuerySet[Ticket]) -> QuerySet[Ticket]: ...
 
 
 class _EmailThreadWithFacadePrefetch(Protocol):
@@ -79,6 +94,12 @@ class GoogleAccountEmailSyncError(Exception):
     pass
 
 
+@frozen
+class GoogleAccountEmailBackfillBatch:
+    next_page_token: str | None
+    fetched: int
+
+
 class SupportMessageSendError(Exception):
     """Slack rejected a SupportHog bot message.
 
@@ -92,6 +113,145 @@ class SupportMessageSendError(Exception):
         self.retry_after = retry_after
 
 
+class SupportSenderIdentityUnavailable(Exception):
+    """This SupportHog install can't post under a name and avatar other than the bot's own.
+
+    Slack only grants scopes at install time, so an install authorized before
+    ``chat:write.customize`` was requested needs an admin to reconnect.
+    """
+
+
+def accept_github_event(delivery: WebhookDelivery) -> None:
+    """The inbound GitHub App webhook enters conversations here, so its consumer needs no internal import."""
+    # Deferred to keep the Celery task module off the facade import path.
+    from products.conversations.backend.services import github_events  # noqa: PLC0415
+
+    github_events.accept_github_event(delivery)
+
+
+def accept_slack_event(delivery: WebhookDelivery) -> None:
+    """The inbound SupportHog Slack webhook enters conversations here, so its consumer needs no internal import."""
+    # Deferred to keep the Celery task module off the facade import path.
+    from products.conversations.backend.services import slack_events  # noqa: PLC0415
+
+    slack_events.accept_slack_event(delivery)
+
+
+def accept_slack_interactivity(delivery: WebhookDelivery) -> None:
+    """The inbound SupportHog Slack click enters conversations here, so its consumer needs no internal import."""
+    # Deferred to keep the Celery task module off the facade import path.
+    from products.conversations.backend.services import slack_events  # noqa: PLC0415
+
+    slack_events.accept_slack_interactivity(delivery)
+
+
+def slack_delivery_ownership(delivery: WebhookDelivery) -> DeliveryOwnership:
+    """Whether this region holds the team the delivery's Slack workspace is connected to.
+
+    Both Slack endpoints ask through here. Ingress asks before it dispatches, and forwards the
+    signed request to the other region when the answer is elsewhere.
+    """
+    # Deferred to keep the Celery task module off the facade import path.
+    from products.conversations.backend.services import slack_events  # noqa: PLC0415
+
+    return slack_events.slack_delivery_ownership(delivery)
+
+
+def accept_teams_event(delivery: WebhookDelivery) -> None:
+    """The inbound SupportHog Teams webhook enters conversations here, so its consumer needs no internal import."""
+    # Deferred to keep the Celery task module off the facade import path.
+    from products.conversations.backend.services import teams_events  # noqa: PLC0415
+
+    teams_events.accept_teams_event(delivery)
+
+
+def teams_delivery_ownership(delivery: WebhookDelivery) -> DeliveryOwnership:
+    """Whether this region holds the team the delivery's Teams tenant is connected to.
+
+    Ingress asks before it dispatches, and forwards the signed request to the other region when
+    the answer is elsewhere.
+    """
+    # Deferred to keep the Celery task module off the facade import path.
+    from products.conversations.backend.services import teams_events  # noqa: PLC0415
+
+    return teams_events.teams_delivery_ownership(delivery)
+
+
+def accept_mailgun_inbound_message(delivery: WebhookDelivery) -> None:
+    """The Mailgun inbox route enters conversations here, so its consumer needs no internal import."""
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    mailgun_events.accept_mailgun_inbound_message(delivery)
+
+
+def accept_mailgun_outbound_message(delivery: WebhookDelivery) -> None:
+    """The Mailgun outbound capture route enters conversations here."""
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    mailgun_events.accept_mailgun_outbound_message(delivery)
+
+
+def accept_mailgun_captured_message(delivery: WebhookDelivery) -> None:
+    """The Mailgun catch-all route enters conversations here, for either direction."""
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    mailgun_events.accept_mailgun_captured_message(delivery)
+
+
+def mailgun_inbound_delivery_ownership(delivery: WebhookDelivery) -> DeliveryOwnership:
+    """Whether this region holds the email channel the delivery's inbox address belongs to.
+
+    Ingress asks before it dispatches, and forwards the signed request to the other region when
+    the answer is elsewhere.
+    """
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    return mailgun_events.mailgun_inbound_delivery_ownership(delivery)
+
+
+def mailgun_outbound_delivery_ownership(delivery: WebhookDelivery) -> DeliveryOwnership:
+    """Whether this region holds the email channel the captured message was sent from."""
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    return mailgun_events.mailgun_outbound_delivery_ownership(delivery)
+
+
+def mailgun_capture_delivery_ownership(delivery: WebhookDelivery) -> DeliveryOwnership:
+    """Whether this region holds the email channel the catch-all delivery belongs to."""
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    return mailgun_events.mailgun_capture_delivery_ownership(delivery)
+
+
+def mailgun_sender_is_active_here(sender_email: str) -> bool:
+    """Whether this region holds an active customer-communication channel sending as this address.
+
+    The other region asks before it ingests a captured outbound message, because a sender active
+    in both regions would otherwise land on the wrong team's thread.
+    """
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    return mailgun_events.mailgun_sender_is_active_here(sender_email)
+
+
+def mailgun_legacy_sender_lookup_status(delivery: WebhookDelivery) -> int:
+    """The answer the outbound route owes a region that still probes it with `sender_lookup=1`.
+
+    Delete this with the provider that reaches it, once both regions run the ingress version.
+    """
+    # Deferred to keep the email ingestion modules off the facade import path.
+    from products.conversations.backend.services import mailgun_events  # noqa: PLC0415
+
+    return mailgun_events.mailgun_legacy_sender_lookup_status(delivery)
+
+
 def sync_google_account_email(integration_id: int, team_id: int) -> None:
     from products.conversations.backend.services.gmail_sync import (  # noqa: PLC0415 -- avoids the Conversations and Customer Analytics facade cycle
         GmailSyncError,
@@ -102,6 +262,60 @@ def sync_google_account_email(integration_id: int, team_id: int) -> None:
         sync_gmail_integration(integration_id, team_id)
     except GmailSyncError as error:
         raise GoogleAccountEmailSyncError(str(error)) from error
+
+
+def can_sync_google_account_email(integration_id: int, team_id: int) -> bool:
+    from products.conversations.backend.services.gmail_sync import (  # noqa: PLC0415 -- avoids the Conversations and Customer Analytics facade cycle
+        can_sync_gmail_integration,
+    )
+
+    return can_sync_gmail_integration(integration_id, team_id)
+
+
+def sync_google_account_email_backfill_batch(
+    integration_id: int,
+    team_id: int,
+    *,
+    start_at: datetime,
+    end_at: datetime,
+    page_token: str | None,
+) -> GoogleAccountEmailBackfillBatch:
+    from products.conversations.backend.services.gmail_sync import (  # noqa: PLC0415 -- avoids the Conversations and Customer Analytics facade cycle
+        GmailSyncError,
+        sync_gmail_backfill_batch,
+    )
+
+    try:
+        next_page_token, fetched = sync_gmail_backfill_batch(
+            integration_id,
+            team_id,
+            start_at=start_at,
+            end_at=end_at,
+            page_token=page_token,
+        )
+    except GmailSyncError as error:
+        raise GoogleAccountEmailSyncError(str(error)) from error
+    return GoogleAccountEmailBackfillBatch(next_page_token=next_page_token, fetched=fetched)
+
+
+def slack_thread_is_ticket_thread(
+    *, organization_id: str, slack_workspace_id: str, slack_channel_id: str, slack_thread_ts: str
+) -> bool:
+    """Whether a support ticket owns this Slack thread, a deleted one included.
+
+    Looks in the organization's projects and in the project whose support bot is on the Slack workspace,
+    since two organizations can share one workspace. Callers that post internal content into a thread use
+    this to keep it away from the customer the ticket talks to.
+    """
+    team_ids = {
+        *Team.objects.filter(organization_id=organization_id).values_list("id", flat=True),
+        *TeamConversationsSlackConfig.objects.filter(slack_team_id=slack_workspace_id).values_list(
+            "team_id", flat=True
+        ),
+    }
+    return Ticket.all_objects.filter(
+        team_id__in=team_ids, slack_channel_id=slack_channel_id, slack_thread_ts=slack_thread_ts
+    ).exists()
 
 
 def list_support_bot_channels(team_id: int, *, members_only: bool = False) -> list[SupportChannel]:
@@ -125,9 +339,61 @@ def list_support_bot_channels(team_id: int, *, members_only: bool = False) -> li
     return [SupportChannel(id=c["id"], name=c["name"], is_member=c["is_member"]) for c in channels]
 
 
-def post_support_message(team_id: int, channel_id: str, text: str) -> str:
+def _message_identity_kwargs(team: Team, sender: SupportSlackSender | None) -> dict[str, Any]:
+    """``chat.postMessage`` overrides for the name and avatar a message appears under."""
+    if sender is not None:
+        # The bot icon next to a person's name would contradict it, so it is not a fallback.
+        return {"username": sender.name, **({"icon_url": sender.icon_url} if sender.icon_url else {})}
+
+    kwargs: dict[str, Any] = {}
+    support_settings = team.conversations_settings or {}
+    if bot_display_name := support_settings.get("slack_bot_display_name"):
+        kwargs["username"] = bot_display_name
+    if bot_icon_url := support_settings.get("slack_bot_icon_url"):
+        kwargs["icon_url"] = bot_icon_url
+    return kwargs
+
+
+def resolve_support_slack_sender(team_id: int, email: str) -> SupportSlackSender | None:
+    """The Slack name and avatar of the workspace member with this email, or ``None`` when
+    the email matches no Slack user.
+
+    Lets a caller post as a teammate's profile rather than the bot's; the message is still
+    a bot message, Slack only renders it under that name and avatar.
+
+    Raises :class:`SupportSlackNotConfigured` when the bot isn't connected, and
+    :class:`SupportSenderIdentityUnavailable` when the install can't post under a custom
+    identity at all — resolving a profile it could never post under only produces messages
+    Slack rejects one channel at a time.
+    """
+    try:
+        team = Team.objects.get(id=team_id)
+        client = get_slack_client(team)
+    except (Team.DoesNotExist, ValueError):
+        raise SupportSlackNotConfigured()
+
+    if supporthog_lacks_custom_identity_scope(team):
+        raise SupportSenderIdentityUnavailable()
+
+    profile = resolve_slack_profile_by_email(client, email, workspace=client.workspace_id)
+    if not profile or not profile.get("name"):
+        return None
+    return SupportSlackSender(name=str(profile["name"]), icon_url=str(profile.get("avatar") or ""))
+
+
+def post_support_message(
+    team_id: int,
+    channel_id: str,
+    text: str,
+    *,
+    sender: SupportSlackSender | None = None,
+) -> str:
     """Post ``text`` to a Slack channel as the SupportHog bot, applying the team's
     configured bot display name and icon. Returns the posted message's Slack ts.
+
+    ``sender`` overrides that identity for this message only — Slack renders it under the
+    given name and avatar (needs the ``chat:write.customize`` scope), which is how a
+    message can look like it comes from a teammate instead of the bot.
 
     Raises :class:`SupportSlackNotConfigured` when the bot isn't connected and
     :class:`SupportMessageSendError` when the post fails.
@@ -138,12 +404,7 @@ def post_support_message(team_id: int, channel_id: str, text: str) -> str:
     except (Team.DoesNotExist, ValueError):
         raise SupportSlackNotConfigured()
 
-    message_kwargs: dict[str, Any] = {}
-    support_settings = team.conversations_settings or {}
-    if bot_display_name := support_settings.get("slack_bot_display_name"):
-        message_kwargs["username"] = bot_display_name
-    if bot_icon_url := support_settings.get("slack_bot_icon_url"):
-        message_kwargs["icon_url"] = bot_icon_url
+    message_kwargs = _message_identity_kwargs(team, sender)
 
     try:
         response = client.chat_postMessage(channel=channel_id, text=text, **message_kwargs)
@@ -196,6 +457,59 @@ def post_ticket_internal_note(team_id: int, ticket_id: str, content: str, *, ded
         content=content,
         item_context={"author_type": "AI", "is_private": True, "internal_note_key": dedupe_key},
     )
+    return str(comment.id)
+
+
+def post_ticket_automated_update(
+    team_id: int, ticket_id: str, *, public_content: str, private_content: str, dedupe_key: str
+) -> str | None:
+    source_ticket = Ticket.objects.filter(team_id=team_id, id=ticket_id).select_related("team").first()
+    if source_ticket is None:
+        return None
+    checked_channel = source_ticket.slack_channel_id
+    send_to_slack = False
+    if (
+        source_ticket.channel_source == Channel.SLACK
+        and checked_channel
+        and source_ticket.slack_thread_ts
+        and automated_update_channel_allowed(source_ticket.team, checked_channel)
+    ):
+        try:
+            send_to_slack = _is_internal_channel(get_slack_client(source_ticket.team), checked_channel)
+        except Exception:
+            logger.exception("Failed to check support Slack channel before automated update", ticket_id=ticket_id)
+
+    with transaction.atomic():
+        ticket = Ticket.objects.select_for_update().filter(team_id=team_id, id=ticket_id).first()
+        if ticket is None:
+            return None
+        if Comment.objects.filter(
+            team_id=team_id,
+            scope="conversations_ticket",
+            item_id=ticket_id,
+            item_context__automated_update_key=dedupe_key,
+            deleted=False,
+        ).exists():
+            return None
+        send_to_slack = bool(
+            send_to_slack
+            and ticket.channel_source == Channel.SLACK
+            and ticket.slack_channel_id == checked_channel
+            and ticket.slack_thread_ts == source_ticket.slack_thread_ts
+        )
+        comment = Comment.objects.create(
+            team_id=team_id,
+            scope="conversations_ticket",
+            item_id=ticket_id,
+            content=public_content if send_to_slack else private_content,
+            item_context={
+                "author_type": "AI",
+                "is_private": not send_to_slack,
+                "automated_update_key": dedupe_key,
+                "internal_channel_only": send_to_slack,
+                **({"internal_note_key": dedupe_key} if not send_to_slack else {}),
+            },
+        )
     return str(comment.id)
 
 
@@ -282,6 +596,7 @@ def _support_ticket_last_message(ticket: Ticket, comment: Comment | None) -> Con
         "AI",
         "human",
         "support",
+        WORKFLOW_AUTHOR_TYPE,
     }
     context_name = _get_first_string(
         context,
@@ -291,6 +606,7 @@ def _support_ticket_last_message(ticket: Ticket, comment: Comment | None) -> Con
             "slack_author_name",
             "teams_author_name",
             "teams_author_email",
+            "github_login",
             "email_from_name",
             "slack_author_email",
             "email_from",
@@ -339,7 +655,7 @@ def _support_ticket_last_message(ticket: Ticket, comment: Comment | None) -> Con
 def list_account_tickets(
     team_id: int,
     organization_id: str,
-    user_access_control: _TicketAccessControl,
+    subject: Subject,
     *,
     limit: int = 50,
 ) -> list[TicketSummary]:
@@ -351,9 +667,7 @@ def list_account_tickets(
     if not organization_id:
         return []
     tickets = list(
-        user_access_control.filter_queryset_by_access_level(
-            Ticket.objects.filter(team_id=team_id, organization_id=organization_id)
-        ).order_by(F("last_message_at").desc(nulls_last=True))[:limit]
+        account_tickets(team_id, organization_id, subject).order_by(F("last_message_at").desc(nulls_last=True))[:limit]
     )
     latest_comments = {
         comment.item_id: comment
@@ -391,14 +705,12 @@ def list_account_ticket_messages(
     team_id: int,
     organization_id: str,
     ticket_id: str,
-    user_access_control: _TicketAccessControl,
+    subject: Subject,
     *,
     offset: int = 0,
     limit: int = 50,
 ) -> tuple[list[SupportTicketMessage], int] | None:
-    ticket = user_access_control.filter_queryset_by_access_level(
-        Ticket.objects.filter(team_id=team_id, organization_id=organization_id, id=ticket_id)
-    ).first()
+    ticket = account_tickets(team_id, organization_id, subject).filter(id=ticket_id).first()
     if ticket is None:
         return None
 
@@ -432,6 +744,112 @@ def list_account_ticket_messages(
     return messages, count
 
 
+def _comment_team_ids(team: Team) -> set[int]:
+    # Comments are RootTeamMixin, so save() stores them on the parent. Tickets stay on the environment.
+    team_ids = {team.id}
+    if team.parent_team_id:
+        team_ids.add(team.parent_team_id)
+    return team_ids
+
+
+def _support_learning_team(team_id: int) -> Team | None:
+    team = Team.objects.filter(id=team_id).only("id", "conversations_enabled", "parent_team_id").first()
+    if team is None or team.conversations_enabled is not True:
+        return None
+    return team
+
+
+def list_resolved_ticket_revisions(
+    team_id: int,
+    *,
+    since: datetime,
+    limit: int,
+    offset: int = 0,
+    ticket_id: UUID | None = None,
+) -> list[ResolvedTicketRevision]:
+    if limit <= 0 or offset < 0:
+        return []
+    team = _support_learning_team(team_id)
+    if team is None:
+        return []
+
+    comment_team_ids = _comment_team_ids(team)
+    has_public_human_reply = public_human_ticket_replies(comment_team_ids).filter(
+        item_id=Cast(OuterRef("id"), output_field=CharField()),
+    )
+    ticket_query = Ticket.objects.filter(
+        team_id=team.id,
+        status=Status.RESOLVED,
+    )
+    if ticket_id is None:
+        ticket_query = ticket_query.filter(Q(updated_at__gte=since) | Q(last_message_at__gte=since))
+    else:
+        ticket_query = ticket_query.filter(id=ticket_id)
+    tickets = list(
+        ticket_query.filter(Exists(has_public_human_reply)).order_by("-updated_at", "-id")[offset : offset + limit]
+    )
+    if not tickets:
+        return []
+
+    latest_by_item = {
+        comment.item_id: comment
+        for comment in public_human_ticket_replies(comment_team_ids, [str(ticket.id) for ticket in tickets])
+        .order_by("item_id", "-created_at", "-id")
+        .distinct("item_id")
+        .only("id", "item_id", "created_at")
+    }
+    revisions: list[ResolvedTicketRevision] = []
+    for ticket in tickets:
+        resolution_comment = latest_by_item.get(str(ticket.id))
+        if resolution_comment is None:
+            continue
+        revisions.append(
+            ResolvedTicketRevision(
+                ticket_id=ticket.id,
+                ticket_number=ticket.ticket_number,
+                resolution_comment_id=resolution_comment.id,
+                revision_at=max(ticket.updated_at, resolution_comment.created_at),
+                source_team_id=ticket.team_id,
+                display_label=f"ticket #{ticket.ticket_number}",
+                deep_link=f"{settings.SITE_URL}/project/{ticket.team_id}/support/tickets/{ticket.ticket_number}",
+            )
+        )
+    return revisions
+
+
+def get_public_human_replies(
+    team_id: int,
+    ticket_id: UUID,
+    *,
+    resolution_comment_id: UUID | None = None,
+) -> PublicHumanReplies | None:
+    team = _support_learning_team(team_id)
+    if team is None:
+        return None
+    if not Ticket.objects.filter(team_id=team.id, id=ticket_id).exists():
+        return None
+
+    replies: list[str] = []
+    found_resolution = resolution_comment_id is None
+    comments = (
+        public_human_ticket_replies(_comment_team_ids(team), [str(ticket_id)])
+        .order_by("created_at", "id")
+        .only("id", "content")
+    )
+    for comment in comments:
+        content = comment.content or ""
+        if not content.strip():
+            continue
+        replies.append(content)
+        if resolution_comment_id is not None and comment.id == resolution_comment_id:
+            # A later public human reply is a new revision under a new evidence key.
+            found_resolution = True
+            break
+    if not found_resolution or not replies:
+        return None
+    return PublicHumanReplies(replies=tuple(replies))
+
+
 def resolve_group_keys_by_email(
     team_id: int,
     emails: list[str],
@@ -453,6 +871,8 @@ def list_email_threads_for_account_matching(
     team_id: int,
     *,
     thread_ids: list[str] | None = None,
+    participant_emails: list[str] | None = None,
+    participant_domains: list[str] | None = None,
     after_id: str | None = None,
     limit: int = 100,
 ) -> list[EmailThreadForAccountMatching]:
@@ -462,6 +882,11 @@ def list_email_threads_for_account_matching(
     )
     if thread_ids is not None:
         threads = threads.filter(id__in=thread_ids)
+    if participant_emails is not None or participant_domains is not None:
+        matching_participants = Q(email__in=participant_emails or [])
+        for domain in participant_domains or []:
+            matching_participants |= Q(email__endswith=f"@{domain}")
+        threads = threads.filter(Exists(participants.filter(matching_participants, thread_id=OuterRef("id"))))
     if after_id is not None:
         threads = threads.filter(id__gt=after_id)
 
@@ -482,13 +907,12 @@ def list_email_threads_for_account_matching(
             continue
         integration_ids.add(int(integration_id))
 
-    integration_owner_ids = dict(
-        Integration.objects.filter(
-            team_id=team_id,
-            id__in=integration_ids,
-            kind=Integration.IntegrationKind.GOOGLE_CALENDAR,
-        ).values_list("id", "created_by_id")
-    )
+    integration_owner_ids = {
+        integration_id: integration.created_by_id
+        for integration_id, integration in IntegrationManager.google_calendar.oauth.get_many(
+            team_id, integration_ids
+        ).items()
+    }
     matching_threads: list[EmailThreadForAccountMatching] = []
     for thread in thread_page:
         normalized_thread_id = str(thread.id)
@@ -511,22 +935,62 @@ def list_email_threads_for_account_matching(
     return matching_threads
 
 
+def _validate_match_source(link: EmailThreadAccountLinkInput) -> None:
+    if link.match_source not in EmailThreadAccountMatchSource.values:
+        raise ValueError(f"Unknown email account match source: {link.match_source}")
+
+
 @transaction.atomic
-def replace_email_thread_account_links(
+def create_email_thread_account_links(
     team_id: int,
     thread_id: str,
     links: list[EmailThreadAccountLinkInput],
 ) -> None:
     thread = EmailThread.objects.for_team(team_id).select_for_update().get(id=thread_id)
+    linked_account_ids = set(
+        EmailThreadAccountLink.objects.for_team(team_id).filter(thread=thread).values_list("account_id", flat=True)
+    )
     links_by_account_id = {link.account_id: link for link in links}
-    EmailThreadAccountLink.objects.for_team(team_id).filter(thread=thread).exclude(
-        account_id__in=links_by_account_id
-    ).delete()
+    for link in links_by_account_id.values():
+        _validate_match_source(link)
+    EmailThreadAccountLink.objects.for_team(team_id).bulk_create(
+        [
+            EmailThreadAccountLink(
+                team_id=team_id,
+                thread=thread,
+                account_id=account_id,
+                account_external_id=link.account_external_id,
+                match_source=link.match_source,
+            )
+            for account_id, link in links_by_account_id.items()
+            if account_id not in linked_account_ids
+        ]
+    )
 
-    valid_sources = set(EmailThreadAccountMatchSource.values)
+
+@transaction.atomic
+def replace_email_thread_account_links(
+    team_id: int,
+    thread_id: str,
+    links: list[EmailThreadAccountLinkInput],
+    *,
+    match_sources: list[str] | None = None,
+) -> None:
+    thread = EmailThread.objects.for_team(team_id).select_for_update().get(id=thread_id)
+    links_by_account_id = {link.account_id: link for link in links}
+    existing_links = EmailThreadAccountLink.objects.for_team(team_id).filter(thread=thread)
+    preserved_account_ids: set[str] = set()
+    if match_sources is not None:
+        preserved_account_ids = set(
+            existing_links.exclude(match_source__in=match_sources).values_list("account_id", flat=True)
+        )
+        existing_links = existing_links.filter(match_source__in=match_sources)
+    existing_links.exclude(account_id__in=links_by_account_id).delete()
+
     for account_id, link in links_by_account_id.items():
-        if link.match_source not in valid_sources:
-            raise ValueError(f"Unknown email account match source: {link.match_source}")
+        _validate_match_source(link)
+        if account_id in preserved_account_ids:
+            continue
         EmailThreadAccountLink.objects.for_team(team_id).update_or_create(
             team_id=team_id,
             thread=thread,
@@ -571,7 +1035,9 @@ def _email_message_summary(
     )
 
 
-def _account_email_thread_summary(thread: EmailThread) -> AccountEmailThreadSummary:
+def _account_email_thread_summary(
+    thread: EmailThread, sender_names_by_email: dict[str, str]
+) -> AccountEmailThreadSummary:
     prefetched_thread = cast(_EmailThreadWithFacadePrefetch, thread)
     participants = [
         _email_thread_participant_summary(participant) for participant in prefetched_thread.facade_participants
@@ -601,6 +1067,14 @@ def _account_email_thread_summary(thread: EmailThread) -> AccountEmailThreadSumm
         last_message=last_message,
         message_count=thread.message_count,
         participants=participants,
+        senders=[
+            participant_by_email.get(email)
+            # Gmail ingestion never stores the mailbox owner as a participant.
+            or EmailThreadParticipantSummary(
+                email=email, display_name=name, kind=EmailThreadParticipantKind.INTERNAL, person_id=None
+            )
+            for email, name in sorted(sender_names_by_email.items())
+        ],
     )
 
 
@@ -635,7 +1109,26 @@ def list_account_email_threads(
         .order_by(F("last_message_at").desc(nulls_last=True), "-id")
     )
     count = threads.count()
-    return [_account_email_thread_summary(thread) for thread in threads[offset : offset + limit]], count
+    page = list(threads[offset : offset + limit])
+    sender_names_by_thread = _list_email_thread_sender_names(team_id, [thread.id for thread in page])
+    return [_account_email_thread_summary(thread, sender_names_by_thread[thread.id]) for thread in page], count
+
+
+def _list_email_thread_sender_names(team_id: int, thread_ids: list[UUID]) -> defaultdict[UUID, dict[str, str]]:
+    sender_names_by_thread: defaultdict[UUID, dict[str, str]] = defaultdict(dict)
+    senders = (
+        EmailThreadMessage.objects.for_team(team_id)
+        .filter(thread_id__in=thread_ids)
+        .annotate(normalized_sender_email=Lower("sender_email"))
+        .order_by()
+        .values_list("thread_id", "normalized_sender_email", "sender_name")
+        .distinct()
+    )
+    for thread_id, sender_email, sender_name in senders:
+        sender_names = sender_names_by_thread[thread_id]
+        if sender_name or sender_email not in sender_names:
+            sender_names[sender_email] = sender_name or sender_email
+    return sender_names_by_thread
 
 
 def _email_thread_addresses(value: object) -> list[EmailThreadAddress]:

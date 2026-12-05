@@ -2,10 +2,24 @@
 
 import pytest
 
+from django.conf import settings
+from django.db.models import F
+
 from parameterized import parameterized
 
-from products.visual_review.backend.facade.enums import ReviewDecision, ReviewState, SnapshotResult
+from posthog.models import User
+
+from products.visual_review.backend.db import WRITER_DB
+from products.visual_review.backend.facade.enums import (
+    BaselineMode,
+    ReviewDecision,
+    ReviewState,
+    RunStatus,
+    RunType,
+    SnapshotResult,
+)
 from products.visual_review.backend.logic import comment_markdown, comments, github_api
+from products.visual_review.backend.logic.review_decisions import RunProgress
 from products.visual_review.backend.models import Repo, Run, RunSnapshot
 from products.visual_review.backend.tests.conftest import PRODUCT_DATABASES
 
@@ -70,7 +84,7 @@ class TestApprovalComment:
 
         assert "✅ **Visual changes approved** by @alice" in body
         assert "abc1234" in body  # baseline SHA prefix
-        assert f"/visual_review/runs/{run_with_snapshots.id}" in body
+        assert f"/visual-review/runs/{run_with_snapshots.id}" in body
         assert "1 changed, 1 new, 1 removed." in body
         assert "<img" not in body
         assert "<table" not in body
@@ -205,13 +219,28 @@ class TestApprovalComment:
         comments._post_approval_comment(run_with_snapshots, repo)
         spy.assert_not_called()
 
-    def test_post_approval_comment_skips_when_no_existing_comment_id(self, repo, run_with_snapshots, mocker):
+    def test_post_approval_comment_posts_when_no_existing_comment_id(self, repo, run_with_snapshots, mocker):
+        # No review prompt was posted for this run, but the approval still belongs on the PR
         run_with_snapshots.metadata = {}
         run_with_snapshots.save(update_fields=["metadata"])
 
-        spy = mocker.patch.object(github_api, "_github_api_request")
+        class PostResp:
+            status_code = 201
+            text = ""
+
+            @staticmethod
+            def json():
+                return {"id": 7777}
+
+        spy = mocker.patch.object(github_api, "_github_api_request", return_value=PostResp())
         comments._post_approval_comment(run_with_snapshots, repo)
-        spy.assert_not_called()
+
+        spy.assert_called_once()
+        kwargs = spy.call_args.kwargs
+        assert kwargs["method"] == "POST"
+        assert kwargs["path"] == "issues/42/comments"
+        run_with_snapshots.refresh_from_db()
+        assert run_with_snapshots.metadata["github_comment_id"] == 7777
 
     def test_post_approval_comment_patches_existing_comment(self, repo, run_with_snapshots, mocker):
         class FakeResp:
@@ -385,9 +414,9 @@ class TestApprovalComment:
 
         body = comment_markdown._build_approval_comment_body(run_with_artifacts, repo, None, add_images=True)
 
-        # Each snapshot name links straight to its deep link on the run page
         changed = run_with_artifacts.snapshots.get(identifier="Login/Form")
-        assert f"[`Login/Form`]({comment_markdown._run_url(run_with_artifacts, repo)}?snapshot={changed.id})" in body
+        deep_link = f"{settings.SITE_URL}/project/{repo.team_id}/visual-review/runs/{run_with_artifacts.id}#snapshot={changed.id}"
+        assert f"[`Login/Form`]({deep_link})" in body
 
     def test_build_approval_comment_body_caps_at_eight_and_links_out(self, repo, mocker):
         mocker.patch.object(comment_markdown, "ArtifactStorage", self._fake_storage())
@@ -415,7 +444,7 @@ class TestApprovalComment:
         # 8 of 11 rows rendered, the rest linked out
         assert body.count("<img") == 8 * 2  # before + after per shown row
         assert "…and 3 more" in body
-        assert f"/visual_review/runs/{run.id})" in body
+        assert f"/visual-review/runs/{run.id})" in body
 
     def test_build_approval_comment_body_falls_back_to_text_without_storage(self, repo, run_with_artifacts, mocker):
         # Images requested, but storage yields no URL — fall back to the text summary.
@@ -438,7 +467,7 @@ class TestApprovalComment:
         assert "**Changed**" not in body
         # The comment still summarizes what changed and links to the run
         assert "1 changed, 1 new, 1 removed." in body
-        assert f"/visual_review/runs/{run_with_artifacts.id}" in body
+        assert f"/visual-review/runs/{run_with_artifacts.id}" in body
 
     def test_image_cell_escapes_alt_and_src(self):
         # Both attributes are escaped so a quote in either can't break out of the tag
@@ -510,3 +539,381 @@ class TestApprovalComment:
         assert url is not None
         assert "full_h" in url
         assert "thumb_h" not in url
+
+
+@pytest.mark.django_db(databases=PRODUCT_DATABASES)
+class TestReviewPromptComment:
+    """Tests for the PR comment that asks for a visual review."""
+
+    @pytest.fixture
+    def repo(self, team):
+        return Repo.objects.create(
+            team_id=team.id,
+            repo_external_id=77777,
+            repo_full_name="test-org/prompt-repo",
+            enable_pr_comments=True,
+        )
+
+    @staticmethod
+    def _mk_run(repo, commit_sha, **kwargs):
+        """A run with one changed snapshot, self-superseded so the next run can be created.
+
+        Only the latest run per (repo, branch, run type) may be un-superseded, and
+        `create_run` supersedes the previous one before inserting the new one.
+        """
+        run_type = kwargs.get("run_type", RunType.OTHER)
+        Run.objects.filter(repo=repo, run_type=run_type, superseded_by__isnull=True).update(superseded_by=F("id"))
+        run = Run.objects.create(
+            team_id=repo.team_id,
+            repo=repo,
+            commit_sha=commit_sha,
+            branch="feature",
+            pr_number=42,
+            **kwargs,
+        )
+        RunSnapshot.objects.create(
+            team_id=repo.team_id,
+            run=run,
+            identifier="Login/Form",
+            current_hash="curr",
+            baseline_hash="base",
+            result=SnapshotResult.CHANGED,
+        )
+        return run
+
+    @staticmethod
+    def _post_response(comment_id):
+        class PostResp:
+            status_code = 201
+            text = ""
+
+            @staticmethod
+            def json():
+                return {"id": comment_id}
+
+        return PostResp()
+
+    def test_posts_a_new_comment_when_the_pr_has_none(self, repo, mocker):
+        run = self._mk_run(repo, "aaa111")
+        spy = mocker.patch.object(github_api, "_github_api_request", return_value=self._post_response(5001))
+
+        comments._post_review_prompt_comment(run, repo)
+
+        spy.assert_called_once()
+        kwargs = spy.call_args.kwargs
+        assert kwargs["method"] == "POST"
+        assert kwargs["path"] == "issues/42/comments"
+        assert "Visual changes detected" in kwargs["json"]["body"]
+        run.refresh_from_db()
+        assert run.metadata["github_comment_id"] == 5001
+
+    def test_rewrites_an_approval_comment_and_posts_a_new_one(self, repo, mocker):
+        # The reviewer already approved: rewriting that comment into a review prompt
+        # sends no notification, so the approval is kept and a new prompt is posted.
+        approved = self._mk_run(
+            repo,
+            "aaa111",
+            review_decision=ReviewDecision.HUMAN_APPROVED,
+            metadata={"github_comment_id": 5001},
+        )
+        run = self._mk_run(repo, "bbb222")
+
+        class PatchResp:
+            status_code = 200
+            text = ""
+
+        spy = mocker.patch.object(
+            github_api, "_github_api_request", side_effect=[self._post_response(5002), PatchResp()]
+        )
+
+        comments._post_review_prompt_comment(run, repo)
+
+        post_call, patch_call = (call.kwargs for call in spy.call_args_list)
+        assert patch_call["method"] == "PATCH"
+        assert patch_call["path"] == "issues/comments/5001"
+        assert "✅ **Visual changes approved**" in patch_call["json"]["body"]
+        assert "covered an earlier revision" in patch_call["json"]["body"]
+        assert f"/visual-review/runs/{approved.id}" in patch_call["json"]["body"]
+        assert post_call["method"] == "POST"
+        assert f"/visual-review/runs/{run.id}" in post_call["json"]["body"]
+        run.refresh_from_db()
+        assert run.metadata["github_comment_id"] == 5002
+
+    def test_deletes_an_unanswered_prompt_and_posts_a_new_one(self, repo, mocker):
+        self._mk_run(repo, "aaa111", metadata={"github_comment_id": 5001})
+        run = self._mk_run(repo, "bbb222")
+
+        class DeleteResp:
+            status_code = 204
+            text = ""
+
+        spy = mocker.patch.object(
+            github_api, "_github_api_request", side_effect=[self._post_response(5002), DeleteResp()]
+        )
+
+        comments._post_review_prompt_comment(run, repo)
+
+        post_call, delete_call = (call.kwargs for call in spy.call_args_list)
+        assert delete_call["method"] == "DELETE"
+        assert delete_call["path"] == "issues/comments/5001"
+        assert post_call["method"] == "POST"
+        run.refresh_from_db()
+        assert run.metadata["github_comment_id"] == 5002
+
+    @pytest.mark.parametrize("status", [403, 404], ids=["delete_failed", "comment_gone"])
+    def test_posts_a_new_comment_even_when_the_old_one_cannot_be_retired(self, status, repo, mocker):
+        self._mk_run(repo, "aaa111", metadata={"github_comment_id": 5001})
+        run = self._mk_run(repo, "bbb222")
+
+        class DeleteResp:
+            status_code = status
+            text = "nope"
+
+        mocker.patch.object(github_api, "_github_api_request", side_effect=[self._post_response(5002), DeleteResp()])
+
+        comments._post_review_prompt_comment(run, repo)
+
+        run.refresh_from_db()
+        assert run.metadata["github_comment_id"] == 5002
+
+    def test_keeps_the_prompt_of_another_run_type(self, repo, mocker):
+        # Each run type has its own gate and its own approval, so the other type's
+        # run is still waiting for a reviewer.
+        other_type = self._mk_run(repo, "aaa111", run_type=RunType.STORYBOOK, metadata={"github_comment_id": 5001})
+        run = self._mk_run(repo, "bbb222", run_type=RunType.PLAYWRIGHT)
+
+        spy = mocker.patch.object(github_api, "_github_api_request", return_value=self._post_response(5002))
+
+        comments._post_review_prompt_comment(run, repo)
+
+        spy.assert_called_once()
+        assert spy.call_args.kwargs["method"] == "POST"
+        other_type.refresh_from_db()
+        assert other_type.metadata["github_comment_id"] == 5001
+        assert other_type.superseded_by_id is None
+
+    def test_keeps_the_previous_comment_when_the_new_prompt_cannot_be_posted(self, repo, mocker):
+        # Retiring first would take the PR down to no prompt at all.
+        previous = self._mk_run(repo, "aaa111", metadata={"github_comment_id": 5001})
+        run = self._mk_run(repo, "bbb222")
+
+        class PostResp:
+            status_code = 500
+            text = "boom"
+
+        spy = mocker.patch.object(github_api, "_github_api_request", return_value=PostResp())
+
+        comments._post_review_prompt_comment(run, repo)
+
+        spy.assert_called_once()
+        assert spy.call_args.kwargs["method"] == "POST"
+        previous.refresh_from_db()
+        assert previous.metadata["github_comment_id"] == 5001
+        run.refresh_from_db()
+        assert "github_comment_id" not in run.metadata
+
+    def test_keeps_the_new_prompt_when_retirement_raises(self, repo, mocker):
+        self._mk_run(repo, "aaa111", metadata={"github_comment_id": 5001})
+        run = self._mk_run(repo, "bbb222")
+
+        mocker.patch.object(
+            github_api, "_github_api_request", side_effect=[self._post_response(5002), RuntimeError("boom")]
+        )
+
+        comments._post_review_prompt_comment(run, repo)
+
+        run.refresh_from_db()
+        assert run.metadata["github_comment_id"] == 5002
+
+    def test_reads_the_previous_run_from_the_writer(self, repo, mocker):
+        # Both aliases share one database under test, so only the call records
+        # that a replica read cannot decide between rewriting and deleting.
+        self._mk_run(repo, "aaa111", metadata={"github_comment_id": 5001})
+        run = self._mk_run(repo, "bbb222")
+        using = mocker.spy(Run.objects, "using")
+
+        previous = comments._previous_comment(repo, 42, run.run_type, exclude_run_id=run.id)
+
+        using.assert_called_once_with(WRITER_DB)
+        assert previous is not None and previous[1] == 5001
+
+    def test_skips_a_run_that_already_commented(self, repo, mocker):
+        run = self._mk_run(repo, "aaa111", metadata={"github_comment_id": 5001})
+        spy = mocker.patch.object(github_api, "_github_api_request")
+
+        comments._post_review_prompt_comment(run, repo)
+
+        spy.assert_not_called()
+
+    def test_swallows_exceptions(self, repo, mocker):
+        run = self._mk_run(repo, "aaa111")
+        mocker.patch.object(github_api, "_github_api_request", side_effect=RuntimeError("boom"))
+
+        comments._post_review_prompt_comment(run, repo)
+
+
+def _decision(action: str, *, by: int, seq: int, via: str = "web", reason: str = "") -> dict:
+    return {
+        "action": action,
+        "old_hash": "b0",
+        "new_hash": "b1",
+        "by": by,
+        "via": via,
+        "reason": reason,
+        "at": f"2026-01-0{seq}T00:00:00+00:00",
+        "seq": seq,
+    }
+
+
+class _GitHubResponse:
+    text = ""
+
+    def __init__(self, status_code: int, comment_id: int | None = None) -> None:
+        self.status_code = status_code
+        self.comment_id = comment_id
+
+    def json(self) -> dict:
+        return {"id": self.comment_id}
+
+
+@pytest.mark.django_db(databases=PRODUCT_DATABASES)
+class TestReviewDecisionComments:
+    @pytest.fixture
+    def repo(self, team):
+        return Repo.objects.create(
+            team_id=team.id,
+            repo_external_id=67676,
+            repo_full_name="test-org/decisions",
+            enable_pr_comments=True,
+            baseline_mode=BaselineMode.LEDGER,
+        )
+
+    def _run(self, repo, commit_sha: str, decisions: dict[str, list[dict]], **fields) -> Run:
+        run = Run.objects.create(
+            team_id=repo.team_id,
+            repo=repo,
+            commit_sha=commit_sha,
+            branch="feature",
+            pr_number=42,
+            status=RunStatus.COMPLETED,
+            **fields,
+        )
+        for identifier, entries in decisions.items():
+            RunSnapshot.objects.create(
+                team_id=repo.team_id,
+                run=run,
+                identifier=identifier,
+                baseline_hash="b0",
+                current_hash="b1",
+                result=SnapshotResult.CHANGED,
+                review_state=ReviewState.PENDING,
+                metadata={"review_decisions": entries} if entries else {},
+            )
+        return run
+
+    def test_the_approval_comment_names_who_accepted_what(self, repo, team, user, mocker):
+        alice = User.objects.create_and_join(team.organization, "alice@example.com", None, first_name="Alice")
+        bob = User.objects.create_and_join(team.organization, "bob@example.com", None, first_name="Bob")
+        head = self._run(
+            repo,
+            "h" * 40,
+            {
+                "Avatar": [],
+                "Button": [_decision("accept", by=alice.id, seq=2)],
+                "Card": [_decision("accept", by=bob.id, seq=3, via="mcp")],
+            },
+            review_decision=ReviewDecision.HUMAN_APPROVED,
+            approved_by_id=user.id,
+            metadata={"github_comment_id": 9001},
+        )
+        self._run(repo, "s" * 40, {"Avatar": [_decision("accept", by=alice.id, seq=1)]}, superseded_by=head)
+        request = mocker.patch.object(github_api, "_github_api_request", return_value=_GitHubResponse(200))
+
+        comments._post_approval_comment(head, repo)
+
+        assert (
+            "Accepted by alice (2, on `hhhhhhh` and `sssssss`), bob (1, via MCP)."
+            in (request.call_args.kwargs["json"]["body"])
+        )
+
+    @pytest.mark.parametrize(
+        ("accepted_by", "line"),
+        [
+            pytest.param(
+                [
+                    comment_markdown.AcceptedBy(
+                        approver=comment_markdown._Approver(label="alice", is_github_login=True),
+                        via_agent=False,
+                        count=12,
+                        earlier_commit_shas=("abc1234567", "def5678901"),
+                    ),
+                    comment_markdown.AcceptedBy(
+                        approver=comment_markdown._Approver(label="bob", is_github_login=True), via_agent=True, count=6
+                    ),
+                ],
+                "Accepted by @alice (12, on `abc1234` and `def5678`), @bob (6, via MCP).",
+                id="earlier_commits_and_an_agent",
+            ),
+            pytest.param(
+                [
+                    comment_markdown.AcceptedBy(
+                        approver=comment_markdown._Approver(label="a_b*c", is_github_login=False),
+                        via_agent=False,
+                        count=1,
+                    )
+                ],
+                "Accepted by a\\_b\\*c (1).",
+                id="a_name_that_is_not_a_login_is_escaped",
+            ),
+        ],
+    )
+    def test_the_approval_comment_lists_approver_groups(self, repo, accepted_by, line):
+        run = self._run(repo, "h" * 40, {"Button": []})
+
+        body = comment_markdown._build_approval_comment_body(run, repo, None, accepted_by=accepted_by)
+
+        assert line in body
+
+    def test_the_review_prompt_counts_the_accepts_that_still_count(self, repo, user, mocker):
+        head = self._run(repo, "h" * 40, {"Button": [], "Card": []})
+        self._run(repo, "s" * 40, {"Button": [_decision("accept", by=user.id, seq=1)]}, superseded_by=head)
+        request = mocker.patch.object(github_api, "_github_api_request", return_value=_GitHubResponse(201, 9001))
+
+        comments._post_review_prompt_comment(head, repo)
+
+        assert request.call_args.kwargs["json"]["body"].startswith(
+            "👋 **1 visual change needs review** for this PR. 1 change accepted on earlier commits still counts.\n"
+        )
+
+
+def _progress(earlier: int, needs_review: int) -> RunProgress:
+    return RunProgress(
+        total=earlier + needs_review,
+        approved=earlier,
+        approved_on_earlier_commits=earlier,
+        approved_via_mcp=0,
+        rejected=0,
+        needs_review=needs_review,
+        tolerated=0,
+    )
+
+
+@pytest.mark.parametrize(
+    ("progress", "heading"),
+    [
+        pytest.param(None, "👋 **Visual changes detected** for this PR.", id="yaml_mode"),
+        pytest.param(_progress(0, 3), "👋 **Visual changes detected** for this PR.", id="nothing_earlier"),
+        pytest.param(
+            _progress(18, 2),
+            "👋 **2 visual changes need review** for this PR. 18 changes accepted on earlier commits still count.",
+            id="partial_review_then_push",
+        ),
+        pytest.param(
+            _progress(4, 0),
+            "👋 **Visual changes detected** for this PR. 4 changes accepted on earlier commits still count.",
+            id="nothing_needs_review",
+        ),
+    ],
+)
+def test_review_prompt_heading(progress, heading):
+    assert comment_markdown._review_prompt_heading(progress) == heading

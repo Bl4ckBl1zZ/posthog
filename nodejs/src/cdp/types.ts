@@ -13,6 +13,10 @@ import {
     PersonPropertyFilter,
     Team,
 } from '../types'
+import type { PendingWake } from './services/cyclotron-v2/types'
+import type { QueuedSend } from './services/hogflows/transactional-email'
+import type { HogErrorClass } from './utils/hog-error-classification'
+import type { RebuildableInputsSource } from './utils/rebuildable-inputs'
 
 export type HogBytecode = any[]
 
@@ -57,7 +61,16 @@ export interface HogFunctionFilters {
     data_warehouse?: HogFunctionFilterDataWarehouse[]
     properties?: Record<string, any>[] // Global property filters that apply to all events
     filter_test_accounts?: boolean
+    /** Log transformations only: matched against each log record in place of bytecode. */
+    filter_group?: Record<string, any>
     bytecode?: HogBytecode
+    /** Set by Django when compilation failed. The bytecode is null beside it, unless the save kept the last working one. */
+    bytecode_error?: string
+    /**
+     * The runtime contract hash the bytecode was compiled against, from filter_globals.json. Absent on
+     * bytecode saved before the compiler checked globals and functions.
+     */
+    bytecode_contract?: string
 }
 
 export type GroupType = {
@@ -86,6 +99,7 @@ export type HogFunctionInvocationGlobals = {
         url: string
     }
     source?: {
+        id?: string
         name: string
         url: string
     }
@@ -232,8 +246,10 @@ export type MinimalAppMetric = {
         | 'disabled_permanently'
         | 'rate_limited'
         | 'masked'
+        | 'audience_truncated'
         | 'filtering_failed'
         | 'inputs_failed'
+        | 'missing_credential'
         | 'missing_addon'
         | 'fetch'
         | 'billable_invocation'
@@ -246,25 +262,43 @@ export type MinimalAppMetric = {
         | 'email_opened'
         | 'email_link_clicked'
         | 'email_link_clicked_by_link'
+        | 'email_opened_by_person'
+        | 'email_clicked_by_person'
         | 'email_bounced'
         | 'email_bounced_hard'
         | 'email_bounced_transient'
         | 'email_bounced_undetermined'
         | 'email_bounce_prevented'
+        | 'message_frequency_capped'
+        | 'message_frequency_cap_held'
+        | 'message_frequency_cap_hold_ended'
         | 'email_suppressed'
+        | 'email_opted_out'
+        | 'email_missing_recipient'
         | 'email_suspended'
+        | 'email_paused'
         | 'email_blocked'
         | 'email_unsubscribed'
         | 'email_untracked'
+        | 'email_sending_limit_delayed'
+        | 'email_sending_limit_delayed_over_1h'
+        | 'email_sandbox_sent'
+        | 'email_sandbox_failed'
+        | 'email_sandbox_blocked'
+        | 'email_sandbox_delivered'
+        | 'email_sandbox_bounced'
+        | 'email_sandbox_complained'
         | 'push_sent'
         | 'push_failed'
         | 'push_skipped'
         | 'push_opened'
         | 'quota_limited'
         | 'conversion'
+        | 'conversion_by_start'
         | 'exited_workflow_changed'
         | 'redirected_workflow_changed'
     count: number
+    timestamp?: DateTime
     // Key parts for the mirrored version-scoped row: the flow and the `version` of the HogFlow row that
     // actually executed the step. Not columns on `app_metrics2` — the monitoring service consumes these
     // to key a row under the `hog_flow_version` app source, and never forwards them to Kafka. Absent
@@ -274,11 +308,32 @@ export type MinimalAppMetric = {
     // `parentRunId` for batch-triggered runs, so per-run views group by the run. A per-version rollup
     // has to key on the flow itself, or a broadcast's metrics never aggregate across its runs.
     app_source_version?: { id: string; version: number }
+    prometheus_metric_name?: 'email_sender_unverified'
 }
 
 export type AppMetricType = MinimalAppMetric & {
     timestamp: ClickHouseTimestamp
     app_source: MetricLogSource
+}
+
+/**
+ * Where an event stopped, for a record on a dead-letter topic.
+ *
+ * `filter` and `inputs` are the two failures the pipeline expects and handles per function.
+ * `parse`, `lookup` and `process` are the ones it does not: a message it cannot read, a team, hog
+ * function or hog flow lookup that failed with an error that is not retriable, and anything else
+ * that throws while the pipeline turns an event into invocations. Those three park a lone
+ * unanticipated failure rather than stalling the partition it arrived on.
+ */
+export type DeadLetterStep = 'parse' | 'lookup' | 'filter' | 'inputs' | 'process'
+
+export type InvocationBuildFailure = {
+    sourceId: string
+    sourceKind: 'hog_function' | 'hog_flow'
+    step: DeadLetterStep
+    error: string
+    /** Who has to act on it. Only our own classes are worth parking, see HogErrorClass. */
+    errorClass?: HogErrorClass
 }
 
 export interface HogFunctionTiming {
@@ -287,8 +342,55 @@ export interface HogFunctionTiming {
 }
 
 // IMPORTANT: All queue names should be lowercase and only [A-Z0-9] characters are allowed.
-export const CYCLOTRON_INVOCATION_JOB_QUEUES = ['hog', 'hogoverflow', 'hogflow', 'email'] as const
+export const CYCLOTRON_INVOCATION_JOB_QUEUES = [
+    'hog',
+    'hogoverflow',
+    'hogdlq',
+    'hogflow',
+    'email',
+    'emailsandbox',
+] as const
 export type CyclotronJobQueueKind = (typeof CYCLOTRON_INVOCATION_JOB_QUEUES)[number]
+
+type QueueTraits =
+    | { drainedByEmailWorker: true; fairDequeue: true }
+    | { drainedByEmailWorker: false; fairDequeue: boolean }
+
+export const QUEUE_TRAITS = {
+    hog: { drainedByEmailWorker: false, fairDequeue: false },
+    hogoverflow: { drainedByEmailWorker: false, fairDequeue: false },
+    hogdlq: { drainedByEmailWorker: false, fairDequeue: false },
+    hogflow: { drainedByEmailWorker: false, fairDequeue: false },
+    email: { drainedByEmailWorker: true, fairDequeue: true },
+    emailsandbox: { drainedByEmailWorker: false, fairDequeue: false },
+} as const satisfies Record<CyclotronJobQueueKind, QueueTraits>
+
+export type EmailQueueKind = {
+    [Q in CyclotronJobQueueKind]: (typeof QUEUE_TRAITS)[Q]['drainedByEmailWorker'] extends true ? Q : never
+}[CyclotronJobQueueKind]
+
+export const EMAIL_QUEUES = CYCLOTRON_INVOCATION_JOB_QUEUES.filter(
+    (queue): queue is EmailQueueKind => QUEUE_TRAITS[queue].drainedByEmailWorker
+)
+export const FAIR_DEQUEUE_QUEUES = CYCLOTRON_INVOCATION_JOB_QUEUES.filter((queue) => QUEUE_TRAITS[queue].fairDequeue)
+
+export const CYCLOTRON_QUEUE_ROLES = { emailQueues: EMAIL_QUEUES, fairDequeueQueues: FAIR_DEQUEUE_QUEUES }
+
+export function isEmailQueue(queue: string): queue is EmailQueueKind {
+    return (EMAIL_QUEUES as readonly string[]).includes(queue)
+}
+
+type FieldsLeftAfterSealing = Pick<CyclotronJobInvocation, 'teamId' | 'functionId' | 'queue' | 'queueMetadata'>
+
+export function emailQueueFor(_invocation: FieldsLeftAfterSealing): EmailQueueKind {
+    return 'email'
+}
+
+export function queueToStore(invocation: CyclotronJobInvocation): CyclotronJobQueueKind {
+    return isEmailQueue(invocation.queue) ? emailQueueFor(invocation) : invocation.queue
+}
+
+export const DEAD_LETTER_QUEUE = 'hogdlq' satisfies CyclotronJobQueueKind
 
 export const CYCLOTRON_JOB_QUEUE_SOURCES = ['postgres', 'postgres-v2', 'kafka'] as const
 export type CyclotronJobQueueSource = (typeof CYCLOTRON_JOB_QUEUE_SOURCES)[number]
@@ -309,13 +411,23 @@ export type CyclotronJobInvocation = {
     queuePriority: number
     // When the invocation is scheduled to run
     queueScheduledAt?: DateTime
+    // When the queue first stored the job. A reschedule moves queueScheduledAt but not this, and a clone keeps it.
+    queueCreatedAt?: DateTime
+    // The scheduled time this job had when it was dequeued. A clone resets queueScheduledAt but keeps this.
+    queueDueAt?: DateTime
     // Metadata for the invocation - TODO: check when this gets cleared
     queueMetadata?: Record<string, any> | null
     // Where the invocation came from (kafka or postgres)
     queueSource?: CyclotronJobQueueSource
+    queueLockId?: string
     // Cancellation was requested (CyclotronV2Manager.cancelJobs) while this invocation
     // was in flight. The consumer must terminate it as canceled instead of executing.
     cancelRequestedAt?: DateTime
+    // A Fernet token that holds the content fields of a transactional send while it is stored. See sealInvocation.
+    sealed?: string
+    // The stored token could not be opened, so the state holds only its plaintext fields and must not run.
+    stateUnreadable?: true
+    pendingWake?: PendingWake
 }
 
 // The result of an execution
@@ -324,6 +436,14 @@ export type CyclotronJobInvocationResult<T extends CyclotronJobInvocation = Cycl
     finished: boolean
     /** The invocation deliberately finished without running because its trigger did not match. */
     skipped?: boolean
+    /**
+     * Whether a send reached a recipient. Distinct from `skipped` above, which is set only for a
+     * trigger or recipient-preference skip: a push that found no device token sets neither that
+     * flag nor an error, so nothing else on the result tells the two apart.
+     */
+    deliveredToRecipient?: boolean
+    emailSendResult?: { status: 'accepted' | 'skipped' | 'failed'; reason?: string }
+    parked?: boolean
     // The run was canceled rather than succeeding or failing. Only meaningful with
     // finished=true and no error: the job row and the lifecycle row both flip to
     // 'canceled'.
@@ -361,6 +481,7 @@ export type ConversionWatcherRow = {
     person_id: string | null
     flow_version: number | null
     goal: PinnedConversionGoal
+    created_at: Date
     expires_at: Date
 }
 
@@ -382,7 +503,31 @@ export type CyclotronJobInvocationHogFunctionContext = {
     // version (a retry's scheduled time) and lose the original.
     firstScheduledAt?: string
     actionId?: string // The hogflow action node ID, used for metrics instance_id when executing within a workflow
+    // Set when a protected workflow step pauses mid-send, so its retries stay protected.
+    sensitive?: boolean
+    trackingEnabled?: boolean
+    clickTrackingEnabled?: boolean
+    actionStepCount?: number
+    customerTaskIdempotencyVersion?: 1
+    send?: QueuedSend
+    scheduledAt?: string
+    // Copied from the workflow state, like `send`, so the email step can measure the send's wait from its acceptance.
+    acceptedAt?: string
+    renderedWorkflowVersion?: number
+    // Set when the inputs come from the stored function config, so the job queue can drop them and the
+    // executor can build them again. The job queue sets `inputsOmitted` when it drops them.
+    inputsSource?: RebuildableInputsSource
+    inputsOmitted?: true
 }
+
+export type SandboxEmailOutcome = {
+    outcome: 'accepted' | 'skipped' | 'failed'
+    reason?: string
+    messageId?: string
+    retries?: number
+}
+
+export type WorkflowStepResumeStatus = 'completed' | 'failed' | 'cancelled'
 
 export type CyclotronJobInvocationHogFunction = CyclotronJobInvocation & {
     state: CyclotronJobInvocationHogFunctionContext
@@ -399,6 +544,15 @@ export type CyclotronJobInvocationHogFlow = CyclotronJobInvocation & {
     // wait step calls it before its first evaluation, where a stale person parks the run for good.
     // It returns the values rather than mutating, so it stays correct on a cloned invocation.
     refreshPerson?: () => Promise<{ person?: CyclotronPerson; filterGlobals: HogFunctionFilterGlobals }>
+    loadPersonProperties?: (
+        keys: string[]
+    ) => Promise<{ person?: CyclotronPerson; filterGlobals: HogFunctionFilterGlobals }>
+}
+
+export type MessageOptOutRecord = {
+    identifier: string
+    // A message category id, or '$all' for all marketing messages.
+    categoryId: string
 }
 
 export type HogFlowInvocationContext = {
@@ -426,7 +580,21 @@ export type HogFlowInvocationContext = {
     // Absent on runs parked before this was introduced — those attribute to no version at all
     // rather than to a wrong one.
     flowVersion?: number
+    // Opt-outs this run's "Opt out of messages" steps made. Message steps check them before the recipient cache,
+    // because a worker that resumes the run can hold the recipient's preferences from before the opt-out.
+    messageOptOuts?: MessageOptOutRecord[]
+    // Stamped on every execution of a protected workflow and persisted with the state, so a recovery path that holds only the
+    // workflow id still keeps a sensitive run's message data out of its snapshot.
+    sensitive?: boolean
+    // Set by the transactional email API, which skips the trigger pipeline. The email worker counts the run as
+    // `triggered` and clears this flag, so a rescheduled run does not count again.
+    triggerMetricPending?: boolean
+    // ISO time the API accepted a transactional email send. It lives in the state so that it travels with the job
+    // through Kafka, the queue and every reschedule, and the send's wait counts from it.
+    acceptedAt?: string
     actionStepCount: number
+    // Missing on legacy runs, which must keep run:action keys even when no function state was persisted.
+    customerTaskIdempotencyVersion?: 1
     currentAction?: {
         id: string
         startedAtTimestamp: number
@@ -434,10 +602,18 @@ export type HogFlowInvocationContext = {
         // invocation rebuilds its filter globals from stored state, which can arrive without the event
         // properties the expression reads, so re-evaluating on wake is allowed to fail back to this.
         delayUntilAt?: string
-        // Set when a delay_until step could not work out when to continue. The run aborts on it whatever
+        // Set when a delay_until or time window step could not work out when to continue. The run aborts on it whatever
         // on_error says, because "no date" is not an ambiguous failure to carry on from: continuing would
         // run the next step immediately, which for a "N days before X" message is worse than not sending.
         delayUntilUnresolved?: boolean
+        // Failed cohort membership lookups so far on this step. The step retries on a backoff while
+        // this stays under the limit, because a lookup timeout is usually a short stall.
+        cohortLookupAttempts?: number
+        renderTimeoutAttempts?: number
+        // Set when a cohort membership lookup failed on every attempt. The run aborts on it whatever
+        // on_error says, because the default 'continue' takes the continue edge, and on a branch that
+        // edge sends a member down the path for people outside the cohort.
+        cohortLookupFailed?: boolean
         hogFunctionState?: CyclotronJobInvocationHogFunctionContext
         // Set by the subscription matcher consumer when it wakes a wait_until_condition
         // job because a matching event arrived (as opposed to a scheduled timeout firing).
@@ -454,6 +630,19 @@ export type HogFlowInvocationContext = {
         // it (scheduled=now). The wait handler consumes it to attribute the re-check outcome
         // (advanced vs re-parked) to the re-key, so the wasted-re-park churn is observable.
         rekeyWake?: boolean
+        // Set when a distinct_id's first mapping fills a parked wait's missing person anchor and wakes
+        // it. A matcher wake carrying no eventMatched, so the handler consumes it like rekeyWake.
+        anchorWake?: boolean
+        // Set when the matcher wakes a wait it cannot decide itself, because the condition reads data
+        // only the worker holds. Carries no eventMatched, so the worker evaluates and may re-park.
+        recheckWake?: boolean
+        // The max_wait_duration this wait parked against. The timing sweep moves `scheduled` with a
+        // bulk UPDATE and cannot stamp a marker the way the matcher does, so a wake that follows a
+        // shortened ceiling is otherwise indistinguishable from the deadline arriving. Comparing the
+        // parked ceiling with the action's current one tells the two apart.
+        parkedMaxWaitDuration?: string
+        // Compared for the same reason: an edited condition can match at the deadline, before the sweep.
+        parkedConditionHash?: string
         // Set by hog-function action handler when it returns `finished: false` without an
         // explicit `queueScheduledAt` — i.e. the reschedule is purely to move the job onto a
         // dedicated queue (e.g. 'email' for SES rate-limit gating) and the next dequeue will
@@ -469,21 +658,39 @@ export type HogFlowInvocationContext = {
         //     debug line *and clears the flag* so any subsequent actions on the same dequeue
         //     (the email handler's `nextAction: exit`, etc.) log normally.
         routingOnlyReschedule?: boolean
-        // Set when a wait_until_condition re-parks on its polling interval. Lets the handler
-        // attribute a later condition match to the periodic poll (vs evaluate-on-entry) and emit
-        // the cdp_hogflow_wait_poll_only_advance metric — the signal that proves whether the poll
-        // ever catches a wake the subscription streams missed, gating its eventual removal.
-        pollReparked?: boolean
+        // A step parked on an external run: cleared when the matcher writes a matching `resumeResult`.
+        awaitingResume?: {
+            key: string
+            deadlineAt: string
+            dispatch: Record<string, unknown>
+            label?: string
+            parkedAt?: string
+        }
+        resumeResult?: { key: string; status: WorkflowStepResumeStatus; result?: Record<string, unknown> }
+        // Set when a message step first finds the person at the frequency cap and the team holds capped
+        // messages. The step re-checks the cap on each wake and skips the send once this ISO time passes.
+        frequencyCapHoldDeadlineAt?: string
+        sandboxEmail?: SandboxEmailOutcome
+        sandboxEmailRetries?: number
+        sandboxEmailUncertainSends?: number
+        frequencyCapHoldLine?: { key: string; member: string }
     }
     // Set by the subscription matcher consumer when an incoming event matched the
     // workflow's event-based conversion goals. shouldExitEarly reads and clears it.
     conversionMatched?: boolean
+    // Set once the membership table has caught up with the change that started a cohort-triggered run.
+    // The writer that fills the table lags the trigger, so a mismatch read before this means a pending write.
+    cohortTriggerConfirmed?: boolean
     // Once-per-run guard for the property-based conversion metric. Executor-owned:
     // shouldExitEarly runs on every resume, so without this a persistently-true
     // conversion filter would emit a `conversion` metric on every step. Event-based
     // conversions are counted by the matcher and never touch this flag.
     conversionCounted?: boolean
     variables?: Record<string, any>
+    send?: QueuedSend
+    senderKind?: 'email_sandbox'
+    scheduledAt?: string
+    statusAt?: string
     // Sticky counter incremented by the rerun paginator on rehydration. Lets
     // the lifecycle row producer derive `attempts` / `is_retry` for hog flows
     // the same way it does for hog functions, so the `max_attempts` guard on
@@ -519,7 +726,10 @@ export type HogFunctionInputSchemaType = {
         | 'task_model'
         | 'task_repository'
         | 'task_mcp_installations'
+        | 'task_sandbox_environment'
         | 'signals_scout'
+        | 'posthog_survey'
+        | 'replay_vision_scan'
         | 'task_skills'
     key: string
     label?: string
@@ -536,6 +746,12 @@ export type HogFunctionInputSchemaType = {
     requires_field?: string
     integration_field?: string
     platform?: 'android' | 'ios'
+    /**
+     * Space-separated OAuth scopes. On an `integration` input these are the scopes the connection
+     * must grant, and a connection missing one gets an error banner. On any other input, paired
+     * with `integration_key`, they are the scopes only that field needs — a connection without them
+     * still works, so the field just says what it is missing. Neither is enforced at runtime.
+     */
     requiredScopes?: string
     /**
      * templating: true indicates the field supports templating. Alternatively
@@ -552,6 +768,7 @@ export type HogFunctionTypeType =
     | 'source_webhook'
     | 'warehouse_source_webhook'
     | 'site_destination'
+    | 'legacy_destination'
 
 // Function types a cyclotron worker actually executes, so a rerun can safely re-enqueue
 // the stored invocation onto the cyclotron hog queue and have it run. Every other type
@@ -562,6 +779,7 @@ export type HogFunctionTypeType =
 export const RERUNNABLE_HOG_FUNCTION_TYPES = new Set<HogFunctionTypeType>(['destination', 'internal_destination'])
 
 export interface HogFunctionMappingType {
+    name?: string | null
     inputs_schema?: HogFunctionInputSchemaType[]
     inputs?: Record<string, CyclotronInputType> | null
     filters?: HogFunctionFilters | null
@@ -633,7 +851,7 @@ export type DBHogFunctionTemplate = {
 export type IntegrationType = {
     id: number
     team_id: number
-    kind: 'slack' | 'email' | 'oauth' | 'firebase' | 'apns'
+    kind: 'slack' | 'email' | 'email_sandbox' | 'oauth' | 'firebase' | 'apns' | 'posthog'
     config: Record<string, any>
     sensitive_config: Record<string, any>
 }

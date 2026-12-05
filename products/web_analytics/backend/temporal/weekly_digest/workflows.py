@@ -9,7 +9,8 @@ from temporalio.exceptions import ApplicationError
 from posthog.temporal.common.base import PostHogWorkflow
 
 with workflow.unsafe.imports_passed_through():
-    from products.web_analytics.backend.temporal.digest_common import ACTIVITY_RETRY_POLICY
+    from posthog.temporal.common.digest import ACTIVITY_RETRY_POLICY
+
     from products.web_analytics.backend.temporal.weekly_digest.activities import (
         get_org_batch_page,
         push_wa_digest_metrics_activity,
@@ -17,6 +18,7 @@ with workflow.unsafe.imports_passed_through():
         send_test_wa_digest,
     )
     from products.web_analytics.backend.temporal.weekly_digest.types import (
+        WA_DIGEST_INVALID_INPUT_TYPE,
         WA_DIGEST_THRESHOLD_EXCEEDED_TYPE,
         DigestBatchInput,
         DigestBatchResult,
@@ -41,7 +43,10 @@ class WAWeeklyDigestWorkflow(PostHogWorkflow):
     async def run(self, input: WAWeeklyDigestInput | None = None) -> dict:
         if input is None:
             input = WAWeeklyDigestInput()
+        if error := input.validation_error():
+            raise ApplicationError(error, type=WA_DIGEST_INVALID_INPUT_TYPE, non_retryable=True)
 
+        started = workflow.now()
         totals = DigestBatchResult()
         failed_batches = 0
         batch_count = 0
@@ -52,8 +57,14 @@ class WAWeeklyDigestWorkflow(PostHogWorkflow):
             async with semaphore:
                 return await workflow.execute_activity(
                     run_wa_digest_batch,
-                    DigestBatchInput(org_ids=batch, dry_run=input.dry_run),
-                    start_to_close_timeout=timedelta(minutes=30),
+                    DigestBatchInput(
+                        org_ids=batch,
+                        dry_run=input.dry_run,
+                        use_batch_path=input.use_batch_path,
+                        parity_sample_rate=input.parity_sample_rate,
+                        emails_per_hour=input.emails_per_hour,
+                    ),
+                    start_to_close_timeout=timedelta(minutes=60 if input.use_batch_path else 30),
                     heartbeat_timeout=timedelta(minutes=5),
                     retry_policy=ACTIVITY_RETRY_POLICY,
                 )
@@ -98,6 +109,7 @@ class WAWeeklyDigestWorkflow(PostHogWorkflow):
         if batch_count == 0:
             workflow.logger.info("No org batches for WA weekly digest")
 
+        totals.wall_clock_duration = (workflow.now() - started).total_seconds()
         threshold_exceeded = totals.batch_size > 0 and totals.failure_rate > input.failure_threshold
 
         await workflow.execute_activity(
@@ -122,7 +134,15 @@ class WAWeeklyDigestWorkflow(PostHogWorkflow):
             "failed_batches": failed_batches,
             "emails_sent": totals.emails_sent,
             "emails_failed": totals.emails_failed,
+            "teams_failed": totals.teams_failed,
+            "teams_fast_path": totals.teams_fast_path,
+            "teams_runner": totals.teams_runner,
+            "teams_zero_traffic": totals.teams_zero_traffic,
+            "teams_fallback": totals.teams_fallback,
+            "parity_checked": totals.parity_checked,
+            "parity_mismatched": totals.parity_mismatched,
             "cumulative_duration_seconds": totals.total_duration,
+            "wall_clock_seconds": totals.wall_clock_duration,
         }
 
 

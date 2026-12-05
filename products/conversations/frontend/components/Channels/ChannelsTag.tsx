@@ -34,6 +34,21 @@ export function getReplyPlaceholder(channel?: TicketChannel): string {
     return label ? `Reply in ${label}...` : 'Type your message...'
 }
 
+// Where a reply goes, as the composer header names it.
+export function getReplyDestination(channel?: TicketChannel): string {
+    const label = channel ? replyChannelLabel[channel] : undefined
+    if (label) {
+        return `Reply in ${label}`
+    }
+    if (channel === 'email') {
+        return 'Reply by email'
+    }
+    if (channel === 'widget') {
+        return 'Reply in the chat widget'
+    }
+    return 'Reply'
+}
+
 export function hasReplyChannelBranding(channel?: TicketChannel): channel is TicketChannel {
     return !!channel && channel in replyChannelLabel
 }
@@ -47,6 +62,24 @@ const channelDetailLabel: Record<TicketChannelDetail, string> = {
     widget_embedded: 'Widget',
     widget_api: 'API',
     github_issue: 'GitHub issue',
+}
+
+const channelName: Record<TicketChannel, string> = {
+    widget: 'Widget',
+    slack: 'Slack',
+    teams: 'Microsoft Teams',
+    email: 'Email',
+    github: 'GitHub',
+}
+
+/** A ticket's channel and its detail as one line of text, such as "Slack · Bot mention". */
+export function channelLabel(
+    channel: TicketChannel,
+    detail?: TicketChannelDetail | null,
+    emailTo?: string | null
+): string {
+    const detailText = detail ? channelDetailLabel[detail] : emailTo
+    return detailText ? `${channelName[channel]} · ${detailText}` : channelName[channel]
 }
 
 const channelOpenLabel: Partial<Record<TicketChannel, string>> = {

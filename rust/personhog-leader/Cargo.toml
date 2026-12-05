@@ -28,6 +28,8 @@ common-database = { path = "../common/database" }
 dashmap = { workspace = true }
 envconfig = { workspace = true }
 foyer = "0.22.3"
+lru = "0.19"
+futures = { workspace = true }
 metrics = { workspace = true }
 prost = { workspace = true }
 rdkafka = { workspace = true }
@@ -40,6 +42,7 @@ tonic = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
+zstd = { workspace = true }
 
 [features]
 # Adversarial states the integration tests need to construct but that no

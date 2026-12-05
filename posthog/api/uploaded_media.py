@@ -6,10 +6,12 @@ from django.conf import settings
 from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.http import content_disposition_header
 from django.views.decorators.csrf import csrf_exempt
 
 import structlog
+import posthoganalytics
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import OpenApiParameter, OpenApiResponse, extend_schema, extend_schema_field
 from PIL import Image, ImageOps
@@ -22,40 +24,23 @@ from statshog.defaults.django import statsd
 
 from posthog.api.documentation import _FallbackSerializer
 from posthog.api.routing import TeamAndOrgViewSetMixin
-from posthog.models import UploadedMedia
-from posthog.models.uploaded_media import MEDIA_PURPOSES, ObjectStorageUnavailable
+from posthog.models import Team, UploadedMedia
+from posthog.models.uploaded_media import (
+    CONVERSATIONS_REPLY_IMAGES_FLAG,
+    MEDIA_PURPOSES,
+    PRIVATE_MEDIA_PURPOSES,
+    UPLOAD_MEDIA_PURPOSES,
+    UPLOAD_ONLY_MEDIA_PURPOSES,
+    ObjectStorageUnavailable,
+    is_inline_safe_content_type,
+    sniff_image,
+)
 from posthog.storage import object_storage
 from posthog.storage.object_storage import ObjectStorageError
 
 FOUR_MEGABYTES = 4 * 1024 * 1024
 
-# Content types safe to render inline in a browser when served from the
-# unauthenticated /uploaded_media endpoint. Anything outside this set is
-# served as a download with a generic content type so stored HTML/SVG/etc.
-# cannot execute script in the application origin.
-_INLINE_SAFE_CONTENT_TYPES = frozenset(
-    {
-        "image/png",
-        "image/jpeg",
-        "image/jpg",
-        "image/gif",
-        "image/webp",
-        "image/avif",
-        "image/bmp",
-    }
-)
-
 logger = structlog.getLogger(__name__)
-
-
-def _normalize_content_type(value: str | None) -> str:
-    if not value:
-        return ""
-    return value.split(";", 1)[0].strip().lower()
-
-
-def _is_inline_safe_content_type(content_type: str | None) -> bool:
-    return _normalize_content_type(content_type) in _INLINE_SAFE_CONTENT_TYPES
 
 
 def _attachment_disposition(file_name: str | None) -> str:
@@ -85,7 +70,7 @@ def _attachment_disposition(file_name: str | None) -> str:
         return f"attachment; filename=\"{escaped}\"; filename*=UTF-8''{quote(cleaned, safe='')}"
 
 
-def validate_image_file(file: Optional[bytes], user: int) -> bool:
+def validate_image_file(file: Optional[bytes], user: int, *, formats: tuple[str, ...]) -> bool:
     """
     Django validates file content type by reading "magic bytes" from the start of the file.
     It doesn't then check that file really is the type it claims to be.
@@ -94,12 +79,13 @@ def validate_image_file(file: Optional[bytes], user: int) -> bool:
     We would store that and then serve it back to a dashboard. ☠️
 
     Here we check that the file is actually a valid image file by opening and transposing it.
+    `formats` names the Pillow formats the caller accepts; bytes in any other format fail the check.
     """
     if file is None:
         return False
 
     try:
-        im = Image.open(BytesIO(file))
+        im = Image.open(BytesIO(file), formats=formats)
         ImageOps.mirror(im)
         im.close()
         return True
@@ -111,33 +97,6 @@ def validate_image_file(file: Optional[bytes], user: int) -> bool:
             exc_info=True,
         )
         return False
-
-
-# Guards against a decompression bomb: a small, highly-compressed file that decodes to an
-# enormous bitmap. Checked from the header, before Pillow decodes the full image into memory.
-_MAX_IMAGE_PIXELS = 50_000_000
-
-
-def sniff_image_content_type(data: Optional[bytes]) -> Optional[str]:
-    """Determine an image's real content type from its bytes — never trust a caller's claim.
-
-    Accepts only what `download` will serve inline: storing a format that always comes back
-    as an attachment gives the caller a URL no image tag can render. Returns None for
-    anything else, so the caller rejects rather than stores a type that misdescribes the
-    bytes.
-    """
-    if not data:
-        return None
-    try:
-        with Image.open(BytesIO(data)) as image:
-            width, height = image.size
-            if width * height > _MAX_IMAGE_PIXELS:
-                return None
-            image.load()
-            content_type = Image.MIME.get(image.format or "")
-    except Exception:
-        return None
-    return content_type if content_type in _INLINE_SAFE_CONTENT_TYPES else None
 
 
 def _try_delete_object(location: Optional[str]) -> bool:
@@ -188,6 +147,14 @@ def download(request, *args, **kwargs) -> HttpResponse:
         # Awaiting complete_upload — the bytes at media_location, if any, are unvetted.
         return HttpResponse(status=404)
 
+    if instance.purpose in PRIVATE_MEDIA_PURPOSES:
+        return HttpResponse(status=404)
+
+    if instance.serving_disabled_at is not None:
+        statsd.incr("uploaded_media.serving_disabled_blocked", tags={"team_id": instance.team_id})
+        # The success response is cached for years, so tell caches not to keep this one.
+        return HttpResponse(status=404, headers={"Cache-Control": "no-store"})
+
     if instance.media_location is None:
         return HttpResponse(status=404)
     file_bytes = object_storage.read_bytes(instance.media_location, missing_ok=True)
@@ -211,7 +178,7 @@ def download(request, *args, **kwargs) -> HttpResponse:
         "Cache-Control": "public, max-age=315360000, immutable",
     }
 
-    if _is_inline_safe_content_type(instance.content_type):
+    if is_inline_safe_content_type(instance.content_type):
         response_content_type = instance.content_type
     else:
         response_content_type = "application/octet-stream"
@@ -229,10 +196,16 @@ class UploadedMediaSerializer(serializers.ModelSerializer):
     url = serializers.SerializerMethodField(
         help_text="Permanent, public URL of the image. For emails, put this in an image block's values.src.url."
     )
+    width = serializers.IntegerField(
+        read_only=True, allow_null=True, help_text="Width in pixels. Null for images uploaded before it was recorded."
+    )
+    height = serializers.IntegerField(
+        read_only=True, allow_null=True, help_text="Height in pixels. Null for images uploaded before it was recorded."
+    )
 
     class Meta:
         model = UploadedMedia
-        fields = ["id", "name", "purpose", "content_type", "size_bytes", "url", "created_at"]
+        fields = ["id", "name", "purpose", "content_type", "size_bytes", "width", "height", "url", "created_at"]
         read_only_fields = fields
 
     @extend_schema_field(OpenApiTypes.URI)
@@ -245,13 +218,38 @@ class UploadedMediaSerializer(serializers.ModelSerializer):
 UPLOAD_URL_EXPIRATION_SECONDS = 900
 
 
+def conversations_reply_images_enabled(user: object, team: Team) -> bool:
+    distinct_id = getattr(user, "distinct_id", None)
+    if not distinct_id:
+        return False
+    try:
+        return bool(
+            posthoganalytics.feature_enabled(
+                CONVERSATIONS_REPLY_IMAGES_FLAG,
+                str(distinct_id),
+                groups={"organization": str(team.organization_id), "project": str(team.id)},
+                only_evaluate_locally=False,
+                send_feature_flag_events=False,
+            )
+        )
+    except Exception:
+        return False
+
+
+def _check_purpose_enabled(purpose: str | None, user: object, team: Team) -> None:
+    if purpose in UPLOAD_ONLY_MEDIA_PURPOSES and not conversations_reply_images_enabled(user, team):
+        raise ValidationError(
+            {"purpose": [f"Unknown purpose. Valid values: {', '.join(MEDIA_PURPOSES)}."]}, code="unknown_purpose"
+        )
+
+
 def _validate_purpose(value: str) -> None:
-    if value not in MEDIA_PURPOSES:
-        raise serializers.ValidationError(f"Unknown purpose. Valid values: {', '.join(MEDIA_PURPOSES)}.")
+    if value not in UPLOAD_MEDIA_PURPOSES:
+        raise serializers.ValidationError(f"Unknown purpose. Valid values: {', '.join(UPLOAD_MEDIA_PURPOSES)}.")
 
 
 def _purpose_field(**kwargs) -> serializers.CharField:
-    """A library tag, checked against MEDIA_PURPOSES.
+    """A purpose tag for an upload, checked against UPLOAD_MEDIA_PURPOSES.
 
     Not a ChoiceField: a single-value choice set hashes by its values, so `["email"]` here
     would share one generated enum name with every unrelated `["email"]` field in the schema
@@ -263,7 +261,10 @@ def _purpose_field(**kwargs) -> serializers.CharField:
 
 class UploadedMediaStartUploadSerializer(serializers.Serializer):
     name = serializers.CharField(max_length=1000, help_text="The file's display name, e.g. 'logo.png'.")
-    purpose = _purpose_field(help_text="Library to add this image to once uploaded, e.g. 'email'.")
+    purpose = _purpose_field(
+        help_text="Library to add this image to once uploaded, e.g. 'email'. Use 'conversations' for a support "
+        "ticket reply image. No library lists those."
+    )
 
 
 class UploadedMediaUploadStartedSerializer(serializers.Serializer):
@@ -275,6 +276,17 @@ class UploadedMediaUploadStartedSerializer(serializers.Serializer):
         help_text="Extra form fields to send alongside the file in the same POST.",
     )
     expires_in = serializers.IntegerField(read_only=True, help_text="Seconds before upload_url expires.")
+
+
+class UploadedMediaCreatedSerializer(serializers.Serializer):
+    id = serializers.UUIDField(read_only=True, help_text="Id of the uploaded image.")
+    image_location = serializers.URLField(
+        read_only=True,
+        help_text="Permanent, public URL of the image. For emails, put this in an image block's values.src.url.",
+    )
+    name = serializers.CharField(read_only=True, help_text="The file's original name.")
+    width = serializers.IntegerField(read_only=True, help_text="Width in pixels.")
+    height = serializers.IntegerField(read_only=True, help_text="Height in pixels.")
 
 
 class UploadedMediaCreateSerializer(serializers.Serializer):
@@ -290,7 +302,7 @@ class UploadedMediaCreateSerializer(serializers.Serializer):
 @extend_schema(extensions={"x-product": "core"})
 class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
     scope_object = "uploaded_media"
-    scope_object_write_actions = ["create", "start_upload", "complete_upload"]
+    scope_object_write_actions = ["create", "start_upload", "complete_upload", "destroy"]
     queryset = UploadedMedia.objects.all()
     serializer_class = _FallbackSerializer
     parser_classes = (MultiPartParser, FormParser)
@@ -298,7 +310,13 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
     def safely_get_queryset(self, queryset):
         if self.action == "complete_upload":
             return queryset.filter(pending=True)
-        return queryset.filter(pending=False).order_by("-created_at")
+        if self.action == "destroy":
+            # Only library images can be removed. An upload with no purpose (a dashboard text card
+            # image, say) was never listed, so there is nothing for this to take it out of.
+            return queryset.filter(pending=False, purpose__in=MEDIA_PURPOSES, archived_at__isnull=True)
+        return queryset.filter(pending=False, archived_at__isnull=True, serving_disabled_at__isnull=True).order_by(
+            "-created_at", "-id"
+        )
 
     @extend_schema(
         description="List images in the media library. Requires a `purpose` filter — the library is scoped per "
@@ -312,7 +330,14 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                 required=True,
                 enum=MEDIA_PURPOSES,
                 description="The library to list.",
-            )
+            ),
+            OpenApiParameter(
+                name="search",
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description="Only list images whose name contains this text, ignoring case.",
+            ),
         ],
         responses={
             200: UploadedMediaSerializer(many=True),
@@ -330,6 +355,9 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                 code="unknown_purpose", detail=f"Unknown purpose. Valid values: {', '.join(MEDIA_PURPOSES)}."
             )
         queryset = self.get_queryset().filter(purpose=purpose)
+        search = request.query_params.get("search", "").strip()
+        if search:
+            queryset = queryset.filter(file_name__icontains=search)
         page = self.paginate_queryset(queryset)
         serializer = UploadedMediaSerializer(page, many=True)
         return self.get_paginated_response(serializer.data)
@@ -348,6 +376,7 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
     def start_upload(self, request, *args, **kwargs) -> Response:
         serializer = UploadedMediaStartUploadSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        _check_purpose_enabled(serializer.validated_data["purpose"], request.user, self.team)
 
         if not settings.OBJECT_STORAGE_ENABLED:
             raise ValidationError(
@@ -387,8 +416,8 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
 
     @extend_schema(
         description="Step 2 of the presigned upload flow: verifies the object POSTed to the upload_url, sniffs its "
-        "real content type, and activates it — after this it appears in the library and is publicly "
-        "servable.",
+        "real content type, and activates it — after this it is publicly servable, and it appears in its "
+        "library unless its purpose is upload-only (`conversations`).",
         request=None,
         responses={
             200: UploadedMediaSerializer,
@@ -417,8 +446,8 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                 uploaded_media, code="file_too_large", detail="Uploaded media must be less than 4MB"
             )
 
-        sniffed_content_type = sniff_image_content_type(content)
-        if sniffed_content_type is None:
+        sniffed = sniff_image(content)
+        if sniffed is None:
             _discard_pending_upload(uploaded_media, code="invalid_image", detail="Uploaded media must be a valid image")
 
         # Move the verified bytes off the key the presigned form signed (see
@@ -435,10 +464,14 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
             object_storage.copy(staging_location, permanent_location)
 
             uploaded_media.media_location = permanent_location
-            uploaded_media.content_type = sniffed_content_type
+            uploaded_media.content_type = sniffed.content_type
             uploaded_media.size_bytes = len(content)
+            uploaded_media.width = sniffed.width
+            uploaded_media.height = sniffed.height
             uploaded_media.pending = False
-            uploaded_media.save(update_fields=["media_location", "content_type", "size_bytes", "pending"])
+            uploaded_media.save(
+                update_fields=["media_location", "content_type", "size_bytes", "width", "height", "pending"]
+            )
 
         # The image is live either way, so a failed cleanup must not fail the request — it
         # leaves a logged staging object that no longer costs the caller anything.
@@ -446,7 +479,7 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
 
         statsd.incr(
             "uploaded_media.uploaded",
-            tags={"team_id": self.team.pk, "content_type": sniffed_content_type},
+            tags={"team_id": self.team.pk, "content_type": sniffed.content_type},
         )
         return Response(UploadedMediaSerializer(uploaded_media).data)
 
@@ -473,21 +506,23 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
                     },
                     "purpose": {
                         "type": "string",
-                        "enum": MEDIA_PURPOSES,
+                        "enum": UPLOAD_MEDIA_PURPOSES,
                         "description": "Library to add this image to. Omit to upload without "
-                        "joining a library (as dashboard text cards and notebooks do).",
+                        "joining a library (as dashboard text cards and notebooks do). "
+                        "`conversations` marks a support reply image, which no library lists.",
                     },
                 },
                 "required": ["image"],
             }
         },
-        responses={201: OpenApiTypes.OBJECT},
+        responses={201: UploadedMediaCreatedSerializer},
     )
     def create(self, request, *args, **kwargs) -> Response:
         serializer = UploadedMediaCreateSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         file = serializer.validated_data["image"]
         purpose = serializer.validated_data.get("purpose") or None
+        _check_purpose_enabled(purpose, request.user, self.team)
 
         if file.size > FOUR_MEGABYTES:
             raise ValidationError(code="file_too_large", detail="Uploaded media must be less than 4MB")
@@ -518,8 +553,8 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
         if uploaded_media.media_location is None:
             raise APIException("Could not read uploaded media")
         bytes_to_verify = object_storage.read_bytes(uploaded_media.media_location)
-        sniffed_content_type = sniff_image_content_type(bytes_to_verify)
-        if sniffed_content_type is None:
+        sniffed = sniff_image(bytes_to_verify)
+        if sniffed is None:
             statsd.incr(
                 "uploaded_media.image_failed_validation",
                 tags={"file_name": file.name, "team": self.team_id},
@@ -528,24 +563,42 @@ class MediaViewSet(TeamAndOrgViewSetMixin, viewsets.GenericViewSet):
             uploaded_media.delete()
             raise ValidationError(code="invalid_image", detail="Uploaded media must be a valid image")
 
-        uploaded_media.content_type = sniffed_content_type
+        uploaded_media.content_type = sniffed.content_type
         uploaded_media.size_bytes = len(bytes_to_verify) if bytes_to_verify else None
+        uploaded_media.width = sniffed.width
+        uploaded_media.height = sniffed.height
         uploaded_media.purpose = purpose
-        uploaded_media.save(update_fields=["content_type", "size_bytes", "purpose"])
+        uploaded_media.save(update_fields=["content_type", "size_bytes", "width", "height", "purpose"])
 
         statsd.incr(
             "uploaded_media.uploaded",
-            tags={"team_id": self.team.pk, "content_type": sniffed_content_type},
+            tags={"team_id": self.team.pk, "content_type": sniffed.content_type},
         )
         return Response(
             {
                 "id": uploaded_media.id,
                 "image_location": uploaded_media.get_absolute_url(),
                 "name": uploaded_media.file_name,
+                "width": uploaded_media.width,
+                "height": uploaded_media.height,
             },
             status=status.HTTP_201_CREATED,
             headers=self.get_success_headers(uploaded_media.get_absolute_url()),
         )
+
+    @extend_schema(
+        description="Remove an image from its media library. It stops appearing in the library list, but its URL "
+        "keeps working, so content that already uses it (a sent email, a live template) is not broken.",
+        responses={
+            204: OpenApiResponse(description="The image was removed from its library."),
+            404: OpenApiResponse(description="No library image with this id for this team."),
+        },
+    )
+    def destroy(self, request, *args, **kwargs) -> Response:
+        uploaded_media = self.get_object()
+        uploaded_media.archived_at = timezone.now()
+        uploaded_media.save(update_fields=["archived_at"])
+        return Response(status=status.HTTP_204_NO_CONTENT)
 
     def get_success_headers(self, location: str) -> dict:
         try:

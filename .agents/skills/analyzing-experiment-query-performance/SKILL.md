@@ -13,14 +13,14 @@ description: >
 
 # Analyzing experiment query performance
 
-The `/experiments/staff` scene (staff-only UI, "Experiments staff tools") is backed by three GET endpoints
+The `/experiments/staff` scene (staff-only UI, "Experiments staff tools") is backed by a set of GET endpoints
 that are also callable directly with a personal API key.
 They return the exact data the UI renders, sourced from ClickHouse `query_log_archive`
 (experiment queries only, `lc_product = 'experiments'`), `system.parts`,
 and the Postgres `PreaggregationJob` table.
 
 Backend: `posthog/api/debug_ch_queries.py` (`DebugCHQueries` viewset).
-Frontend types (authoritative response shapes): `frontend/src/scenes/instance/QueryPerformance/queryPerformanceLogic.ts`.
+Frontend types (authoritative response shapes): `products/experiments/frontend/scenes/queryPerformanceLogic.ts`.
 
 ## Environment
 
@@ -131,6 +131,24 @@ Aggregate precompute health for the window. One param: `hours` (1–168, default
 
 Duration/bytes percentiles cover **successful** reads only (failed reads have truncated durations).
 
+### GET `/api/debug_ch_queries/precompute_timeseries/`
+
+Bucketed history behind the Trends tab. One param: `hours` (1–504, default 168).
+Returns zero-filled arrays aligned to `buckets` (hourly up to 48h, daily beyond):
+read counts (`total`, `precomputed`, `fallback`),
+latency of the precomputed exposures path
+(`precomputed_p50_duration_ms`, `precomputed_p90_duration_ms`; successful reads only),
+and `fully_precomputed_avg_read_bytes` — average `read_bytes` of reads where **both** the
+exposures and metric-events sides came from the cache.
+The bytes series is restricted to fully precomputed reads because `read_bytes` covers the
+whole metric query: a direct events scan on the metric-events side swamps the cache read
+by orders of magnitude.
+The latency and bytes series should stay flat as the preaggregation tables grow —
+a sustained rise in the bytes series means cache reads are scanning more than their own
+jobs' rows, which breaks the core assumption that read cost tracks experiment size, not
+cache size.
+Also `builds.failed_by_code` and `builds.failed_read_bytes`.
+
 ### GET `/api/debug_ch_queries/cache_health/`
 
 No params.
@@ -141,6 +159,8 @@ Both tables are partitioned by `toYYYYMMDD(expires_at)` with TTL-driven part dro
 so each partition id is the **day that data expires** —
 the partition list doubles as a TTL/growth timeline
 (a bulge N days out means a large recent build; a missing near-term partition means little recent activity).
+Frozen-band chunks get a per-chunk expiry jitter (`PRECOMPUTE_TTL_JITTER_SECONDS`, 14 days),
+so a big build shows up as data spread over up to 14 expiry partitions, not as one large partition.
 
 ### Not available via PAT
 
@@ -168,7 +188,9 @@ Check enablement in the UI, or in code via `TeamExperimentsConfig.experiment_pre
 - `experiment_exposures_path` / `experiment_metric_events_path` — how the read sourced each side:
   `precomputed` (fast path), `direct_scan` (full events scan), `not_applicable`.
 - `experiment_precompute_skip_reason` — set on reads that **never attempted** precompute:
-  `team_disabled`, `min_runtime`, `override_direct`, `data_warehouse`, `group_aggregation`.
+  `override_direct`, `team_disabled`, `min_runtime`, `activation_config`, `cohort_not_calculated`,
+  `data_warehouse`, `group_aggregation`
+  (the `PrecomputeSkipReason` enum in `products/experiments/backend/facade/enums.py`).
   **An empty skip reason on a `direct_scan` read means precompute was attempted but the data wasn't ready**
   (build failed or too slow) — that read paid for the build _and_ the full scan.
   This is the bucket to watch; it should stay near zero.
@@ -229,18 +251,24 @@ re-check the key's scopes before anything else.
    to identify which team, experiment, and metric type is responsible.
 3. **Drill to ground truth**: for a specific `query_id`, the full `query_log` row
    (settings, replica, ProfileEvents) needs ClickHouse —
-   use the `query-clickhouse-via-metabase` skill.
+   use the `querying-production-databases` skill.
 4. **Result-consistency questions** (precomputed vs direct results diverging) are out of scope here —
    these endpoints see performance and failures, not result values.
    That's the precompute result-consistency canary's territory:
-   its Prometheus health gauges and structured divergence logs in Loki (via the Grafana MCP).
+   Use `analyzing-experiment-precompute-canary` for its health gauges and structured divergence logs through the PostHog MCP.
+   Discover names with `posthog:metric-names-list`, then send existing PromQL as written in `posthog:query-metrics`'s `query.promql`.
+   Use `query.instant: true` for current values, or a range with `query.output: "summary"`. Share the returned `_posthogUrl`.
+   Query logs with `posthog:query-logs`, filtered by discovered `service.name`, severity, and an explicit time window.
+   US and EU have separate internal PostHog projects and instances. Use each region's connection and check `environment` where present.
+   **Fallback:** People on managed devices with an existing Grafana MCP connection can use it.
+   See `tools/infra-scripts/mcp/README.md` for its setup.
 5. In any writeup, cite `query_id`, `team_id`, and `experiment_id` so others can reproduce.
 
 ## Known limitations
 
 - `slowest_queries` is a top-100 **duration ranking**, not a cost census —
   cheap-but-chatty query patterns are invisible in it; use the overview totals for volume questions.
-- `hours` is clamped to 1–168 server-side; longer lookbacks need `query_log_archive` directly (Metabase skill).
+- `hours` is clamped to 1–168 server-side; longer lookbacks need `query_log_archive` directly (`querying-production-databases` skill).
 - `organization_arr` is best-effort (billing lookup can return null).
 - These endpoints exist for the scene and have no OpenAPI schema or generated types;
   response shapes are defined by `queryPerformanceLogic.ts`.
@@ -249,5 +277,5 @@ re-check the key's scopes before anything else.
 
 This skill documents the `/experiments/staff` API surface.
 When adding a tab, endpoint, filter, or response field to the scene
-(`posthog/api/debug_ch_queries.py` + `frontend/src/scenes/experiments/staff/`),
+(`posthog/api/debug_ch_queries.py` + `products/experiments/frontend/scenes/ExperimentsStaffToolsScene.tsx`),
 update this file in the same PR.

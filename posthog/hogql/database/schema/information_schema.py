@@ -17,6 +17,7 @@ import json
 import uuid
 import hashlib
 from collections import defaultdict
+from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional
 
 import structlog
@@ -55,9 +56,15 @@ from posthog.hogql.errors import BaseHogQLError
 
 from posthog.dataclasses import frozen
 
+from products.warehouse_sources.backend.facade.types import WarehouseColumnSensitivity
+
 if TYPE_CHECKING:
     from posthog.hogql.context import HogQLContext
     from posthog.hogql.database.database import Database
+
+    from posthog.models import Team
+
+    from products.authorization.backend.facade.contracts import Subject
 
 logger = structlog.get_logger(__name__)
 
@@ -73,6 +80,7 @@ _INTEGER = "integer"
 _NULLABLE_INTEGER = "nullable_integer"
 _NULLABLE_FLOAT = "nullable_float"
 _BOOLEAN = "boolean"
+_NULLABLE_DATETIME = "nullable_datetime"
 
 
 def _cell(value: Any) -> ast.Constant:
@@ -99,6 +107,10 @@ def _column_expr(kind: str, index: int) -> ast.Expr:
         return ast.Call(name="accurateCastOrNull", args=[source, ast.Constant(value="Float64")])
     if kind == _BOOLEAN:
         return ast.Call(name="equals", args=[source, ast.Constant(value="true")])
+    if kind == _NULLABLE_DATETIME:
+        return ast.Call(
+            name="parseDateTimeBestEffort", args=[ast.Call(name="nullIf", args=[source, ast.Constant(value="")])]
+        )
     raise ValueError(f"Unknown information_schema column kind: {kind}")
 
 
@@ -359,6 +371,51 @@ def _pushdown_table_filter(node: Any, column: str) -> Optional[frozenset[str]]:
     return frozenset(bound) if bound is not None else None
 
 
+def _schema_split_aliases(
+    node: Any, allowed: Optional[frozenset[str]], database: Optional["Database"]
+) -> dict[str, str]:
+    """Map a qualified table name to its bare name for a SQL-standard `table_schema = … AND table_name = …` query.
+
+    The catalog names each table by its fully-qualified name (`system.insights`), so the split form
+    matches no row and silently returns nothing. When a bare name is not itself a visible table, the
+    caller reports the visible table with that last name segment in the filtered schema under the
+    bare name. The schema is the classified bucket (`posthog.ai_events` is in `public`), not the name
+    prefix. A bare name that matches more than one table in a schema stays unmatched.
+    """
+    if allowed is None or database is None:
+        return {}
+    schemas = _pushdown_table_filter(node, "table_schema")
+    if not schemas:
+        return {}
+    visible = _visible_table_names(database)
+    bare_names = allowed.difference(visible)
+    candidates = [name for name in visible if "." in name and name.rsplit(".", 1)[1] in bare_names]
+    if not candidates:
+        return {}
+    warehouse = set(database.get_warehouse_table_names())
+    views = set(database.get_view_names())
+    matches: defaultdict[tuple[str, str], list[str]] = defaultdict(list)
+    for name in candidates:
+        try:
+            table = database.get_table(name)
+        except Exception:
+            continue
+        _, table_schema = _classify_table(name, table, warehouse, views)
+        if table_schema in schemas:
+            matches[(table_schema, name.rsplit(".", 1)[1])].append(name)
+    return {names[0]: bare for (_, bare), names in matches.items() if len(names) == 1}
+
+
+def _relabel_table_names(rows: list[list[Any]], aliases: dict[str, str], indexes: tuple[int, ...]) -> list[list[Any]]:
+    relabeled = []
+    for row in rows:
+        row = list(row)
+        for index in indexes:
+            row[index] = aliases.get(row[index], row[index])
+        relabeled.append(row)
+    return relabeled
+
+
 # ClickHouse column types for the external data table, keyed by the same kinds as `_constant_rows_select`.
 _KIND_TO_CLICKHOUSE: dict[str, str] = {
     _STRING: "String",
@@ -475,6 +532,7 @@ class _Introspection:
         self.saved_query_ids_by_name = warehouse_metadata.saved_query_ids_by_name
         self.column_stats = warehouse_metadata.column_stats
         self.table_descriptions = TableDescriptions.load(context.team_id)
+        self._sensitivity_enabled: Optional[bool] = None
         self._collected: Optional[_CollectedCatalog] = None
         self._data_catalog_enriched_table_rows: Optional[list[list[Any]]] = None
         self._data_catalog_enriched_relationship_rows: Optional[list[list[Any]]] = None
@@ -529,6 +587,33 @@ class _Introspection:
             _capture_unexpected("information_schema: failed to resolve expression column type", e)
             return "Expression"
 
+    def _traverser_target(self, table_name: str, column_name: str) -> Optional[DatabaseField]:
+        """The plain field a traverser column resolves to, or None when it lands on a table, an
+        expression, or nothing resolvable."""
+        scope = self._table_scope(table_name)
+        if scope is None:
+            return None
+        # Deferred: see `_table_scope`.
+        from posthog.hogql.resolver import resolve_types  # noqa: PLC0415
+
+        chain: list[str | int] = [*column_name.split(".")]
+        try:
+            resolved_type = resolve_types(ast.Field(chain=chain), self.context, "hogql", [scope]).type
+            # The table scope is a `SELECT *`, so a column comes back wrapped in its select alias.
+            while isinstance(resolved_type, ast.FieldAliasType):
+                resolved_type = resolved_type.type
+            if not isinstance(resolved_type, ast.FieldType):
+                return None
+            target = resolved_type.resolve_database_field(self.context)
+        except BaseHogQLError:
+            return None  # genuinely unresolvable chain — expected
+        except Exception as e:
+            _capture_unexpected("information_schema: failed to resolve field traverser target", e)
+            return None
+        if not isinstance(target, DatabaseField) or isinstance(target, ExpressionField):
+            return None
+        return target
+
     def _row_count(self, name: str, table: Table, table_type: str) -> Optional[int]:
         if table_type == "data_warehouse" and table.name:
             return self.row_counts.get(table.name)
@@ -542,6 +627,18 @@ class _Introspection:
 
     def _column_description(self, table: Table, column_name: str, field: FieldOrTable) -> Optional[str]:
         return self.table_descriptions.for_column(table, column_name, field)
+
+    def _column_sensitivity(self, table_type: str, column_name: str, data_type: str) -> Optional[str]:
+        if table_type != "data_warehouse" or self.context.team_id is None:
+            return None
+        from products.warehouse_sources.backend.facade.api import (  # noqa: PLC0415
+            column_sensitivity,
+            column_sensitivity_enabled,
+        )
+
+        if self._sensitivity_enabled is None:
+            self._sensitivity_enabled = column_sensitivity_enabled(self.context.team_id)
+        return column_sensitivity(column_name, data_type) if self._sensitivity_enabled else None
 
     def _column_stats(self, table: Table, table_type: str, column_name: str) -> _ColumnStats:
         """`(null_fraction, min_value, max_value)` for a warehouse column, or all-None otherwise."""
@@ -623,12 +720,12 @@ class _Introspection:
         accepted_relationships = _catalog_accepted_relationships(self.context, self.allowed_tables)
         enriched_rows: list[list[Any]] = []
         for relationship in self.collect().relationships:
-            confidence, reasoning = (
-                accepted_relationships.get(relationship.provenance_key, (None, None))
+            reasoning = (
+                accepted_relationships.get(relationship.provenance_key)
                 if relationship.provenance_key is not None
-                else (None, None)
+                else None
             )
-            enriched_rows.append([*relationship.values, confidence, reasoning])
+            enriched_rows.append([*relationship.values, reasoning])
         self._data_catalog_enriched_relationship_rows = enriched_rows
         return self._data_catalog_enriched_relationship_rows
 
@@ -655,13 +752,14 @@ class _Introspection:
             if isinstance(field, DatabaseField):
                 kind = "expression" if isinstance(field, ExpressionField) else "column"
                 null_fraction, min_value, max_value = self._column_stats(table, table_type, qualified)
+                data_type = self._data_type(table_name, field)
                 column_rows.append(
                     [
                         table_schema,
                         table_name,
                         qualified,
                         ordinal,
-                        self._data_type(table_name, field),
+                        data_type,
                         bool(field.is_nullable()),
                         bool(field.array),
                         kind,
@@ -669,6 +767,7 @@ class _Introspection:
                         null_fraction,
                         min_value,
                         max_value,
+                        self._column_sensitivity(table_type, qualified, data_type),
                     ]
                 )
                 ordinal += 1
@@ -701,6 +800,26 @@ class _Introspection:
                         provenance_key=None,
                     )
                 )
+                target_field = self._traverser_target(table_name, qualified)
+                if target_field is not None:
+                    column_rows.append(
+                        [
+                            table_schema,
+                            table_name,
+                            qualified,
+                            ordinal,
+                            _field_type_name(target_field),
+                            bool(target_field.is_nullable()),
+                            bool(target_field.array),
+                            "field_traverser",
+                            self._column_description(table, qualified, field),
+                            None,
+                            None,
+                            None,
+                            None,
+                        ]
+                    )
+                    ordinal += 1
             elif isinstance(field, VirtualTable):
                 # Surface nested virtual-table columns as `parent.child` columns.
                 column_rows.append(
@@ -713,6 +832,7 @@ class _Introspection:
                         False,
                         False,
                         "virtual_table",
+                        None,
                         None,
                         None,
                         None,
@@ -799,6 +919,7 @@ _COLUMNS_COLUMNS: list[tuple[str, str]] = [
     ("null_fraction", _NULLABLE_FLOAT),
     ("min_value", _NULLABLE_STRING),
     ("max_value", _NULLABLE_STRING),
+    ("sensitivity", _NULLABLE_STRING),
 ]
 
 _RELATIONSHIPS_COLUMNS: list[tuple[str, str]] = [
@@ -811,10 +932,9 @@ _RELATIONSHIPS_COLUMNS: list[tuple[str, str]] = [
 ]
 _DATA_CATALOG_ENRICHED_RELATIONSHIPS_COLUMNS: list[tuple[str, str]] = [
     *_RELATIONSHIPS_COLUMNS,
-    ("confidence", _NULLABLE_FLOAT),
     ("reasoning", _NULLABLE_STRING),
 ]
-_DATA_CATALOG_RELATIONSHIP_FIELDS = frozenset({"confidence", "reasoning"})
+_DATA_CATALOG_RELATIONSHIP_FIELDS = frozenset({"reasoning"})
 
 _RELATIONSHIPS_DESCRIPTION = (
     "Joinable relationships between tables (lazy joins and field traversers); one row per relationship. "
@@ -854,7 +974,6 @@ _METRICS_COLUMNS: list[tuple[str, str]] = [
     ("definition", _NULLABLE_STRING),
     ("definition_kind", _NULLABLE_STRING),
     ("owner", _NULLABLE_STRING),
-    ("confidence", _NULLABLE_FLOAT),
     ("reasoning", _NULLABLE_STRING),
     ("source_insight_short_id", _NULLABLE_STRING),
     ("last_run_at", _NULLABLE_STRING),
@@ -938,7 +1057,6 @@ _RELATIONSHIP_PROPOSALS_COLUMNS: list[tuple[str, str]] = [
     ("field_name", _STRING),
     ("configuration", _NULLABLE_STRING),
     ("evidence", _NULLABLE_STRING),
-    ("confidence", _NULLABLE_FLOAT),
     ("reasoning", _NULLABLE_STRING),
     ("created_at", _STRING),
 ]
@@ -948,6 +1066,21 @@ _RELATIONSHIP_PROPOSALS_DESCRIPTION = (
     "into a real join that then appears in information_schema.relationships. Only pending proposals show "
     "here: accepted ones become relationships, rejected ones are suppressed."
 )
+
+
+class DeniedTableMatcher:
+    def __init__(self, denied: Iterable[str]) -> None:
+        normalized_names = {name.lower() for name in denied}
+        self._denied_names = frozenset(normalized_names | {name.rsplit(".", 1)[-1] for name in normalized_names})
+
+    def matches(self, referenced_table_names: Iterable[str] | None) -> bool:
+        if not self._denied_names or referenced_table_names is None:
+            return False
+        for name in referenced_table_names:
+            normalized = name.lower()
+            if normalized in self._denied_names or normalized.rsplit(".", 1)[-1] in self._denied_names:
+                return True
+        return False
 
 
 def _references_denied_table(referenced_table_names: Optional[list[str]], denied: set[str]) -> bool:
@@ -961,13 +1094,7 @@ def _references_denied_table(referenced_table_names: Optional[list[str]], denied
     """
     if not denied or not referenced_table_names:
         return False
-    denied_norm = {name.lower() for name in denied}
-    denied_norm |= {name.rsplit(".", 1)[-1] for name in denied_norm}
-    for name in referenced_table_names:
-        normalized = name.lower()
-        if normalized in denied_norm or normalized.rsplit(".", 1)[-1] in denied_norm:
-            return True
-    return False
+    return DeniedTableMatcher(denied).matches(referenced_table_names)
 
 
 def references_denied_table(referenced_table_names: Optional[list[str]], denied: set[str]) -> bool:
@@ -1007,7 +1134,7 @@ def _catalog_metrics(context: "HogQLContext", allowed: Optional[frozenset[str]])
 
     record_catalog_read("metrics")
     try:
-        denied = context.database._denied_tables if context.database is not None else set()
+        denied_matcher = DeniedTableMatcher(context.database._denied_tables if context.database is not None else ())
         queryset = (
             Metric.objects.for_team(team_id).filter(deleted=False).select_related("owner").order_by("-created_at")
         )
@@ -1017,7 +1144,7 @@ def _catalog_metrics(context: "HogQLContext", allowed: Optional[frozenset[str]])
         drift = compute_drift(metrics)
         rows: list[list[Any]] = []
         for metric in metrics:
-            if _references_denied_table(metric.referenced_table_names, denied):
+            if denied_matcher.matches(metric.referenced_table_names):
                 continue
             rows.append(
                 [
@@ -1031,7 +1158,6 @@ def _catalog_metrics(context: "HogQLContext", allowed: Optional[frozenset[str]])
                     json.dumps(metric.definition) if metric.definition else None,
                     metric.definition_kind,
                     metric.owner.email if metric.owner else None,
-                    metric.confidence,
                     metric.reasoning,
                     metric.source_insight_short_id,
                     metric.last_run_at.isoformat() if metric.last_run_at else None,
@@ -1045,6 +1171,9 @@ def _catalog_metrics(context: "HogQLContext", allowed: Optional[frozenset[str]])
         return []
 
 
+_DATA_QUALITY_READ_ATTR = "_data_quality_read_verdict"
+
+
 def _can_read_data_quality(context: "HogQLContext") -> bool:
     """Whether the caller can read warehouse metadata, mirroring the REST viewsets' resource gate.
 
@@ -1052,12 +1181,32 @@ def _can_read_data_quality(context: "HogQLContext") -> bool:
     reading them is warehouse read access (either resource resolves through warehouse_objects).
     Fails closed with no access-control context (service tokens, shared links).
     """
+    from products.data_quality.backend.facade import api as data_quality  # noqa: PLC0415
+
     access_control = _access_control(context)
-    if access_control is None:
+    caller = _data_quality_caller(context)
+    if access_control is None or caller is None:
         return False
-    return access_control.check_access_level_for_resource(
-        "warehouse_view", "viewer"
-    ) or access_control.check_access_level_for_resource("warehouse_table", "viewer")
+    # Resolved once per caller: for a member without resource-level warehouse access this falls
+    # through to a scan of every warehouse object, and all three loaders below ask the same question.
+    cached = getattr(access_control, _DATA_QUALITY_READ_ATTR, None)
+    if cached is None:
+        cached = bool(data_quality.authorized_subject_types(*caller, None))
+        setattr(access_control, _DATA_QUALITY_READ_ATTR, cached)
+    return cached
+
+
+def _data_quality_caller(context: "HogQLContext") -> tuple["Team", Optional["Subject"]] | None:
+    """The team and subject that data quality checks access for, or None without an access-control context."""
+    from posthog.models import User  # noqa: PLC0415
+
+    from products.authorization.backend.facade.contracts import Subject  # noqa: PLC0415
+
+    access_control = _access_control(context)
+    if access_control is None or access_control.team is None:
+        return None
+    user = access_control.user
+    return access_control.team, Subject(user_id=user.pk) if isinstance(user, User) else None
 
 
 def _access_control(context: "HogQLContext") -> Any:
@@ -1069,13 +1218,16 @@ def _access_control(context: "HogQLContext") -> Any:
 def _denial_applies(context: "HogQLContext", denied: set[str]) -> bool:
     """Whether the data quality gates have anything to decide for this caller.
 
-    A non-empty denial set settles it. So does an empty one held by a member of an organization with
-    access controls, because deleting the subject they were denied is what empties it -- which is the
-    case the gates withhold for. Only a caller who could never be denied a single object skips them.
+    A denied warehouse table settles it. Denied system tables share the same database set, but their
+    resource permissions do not imply that a warehouse subject can be denied. An empty warehouse
+    denial set still applies for a member with access controls because deleting a denied subject empties
+    that set. Only a caller who could never be denied a warehouse object skips these gates.
     """
     from products.data_quality.backend.facade import api as data_quality  # noqa: PLC0415
 
-    return bool(denied) or data_quality.can_be_object_denied(_access_control(context))
+    has_warehouse_denial = any(not table_name.startswith("system.") for table_name in denied)
+    caller = _data_quality_caller(context)
+    return has_warehouse_denial or (caller is not None and data_quality.can_be_object_denied(*caller))
 
 
 def _data_quality_checks(context: "HogQLContext", allowed: Optional[frozenset[str]]) -> list[list[Any]]:
@@ -1094,15 +1246,18 @@ def _data_quality_checks(context: "HogQLContext", allowed: Optional[frozenset[st
         from products.data_quality.backend.facade import api as data_quality  # noqa: PLC0415
 
         denied = context.database._denied_tables if context.database is not None else set()
-        queryset = DataQualityCheck.objects.for_team(team_id).filter(deleted=False).order_by("-created_at")
+        queryset = data_quality.live_subject_checks(
+            DataQualityCheck.objects.for_team(team_id).filter(deleted=False)
+        ).order_by("-created_at")
         if allowed is not None:
             queryset = queryset.filter(name__in=allowed)
         checks = list(queryset)
         if _denial_applies(context, denied):
-            if context.database is None:
+            caller = _data_quality_caller(context)
+            if context.database is None or caller is None:
                 return []
             checks = data_quality.visible_checks(
-                team_id, checks, data_quality.denial_context(team_id, context.database)
+                team_id, checks, data_quality.sql_denial_context(*caller, context.database)
             )
         return [
             [
@@ -1154,9 +1309,10 @@ def _data_quality_check_runs(context: "HogQLContext", allowed: Optional[frozense
         # Never on the denied set alone: deleting the subject a caller was denied is what empties it,
         # which is the case this withholds runs for.
         if _denial_applies(context, denied):
-            if context.database is None:
+            caller = _data_quality_caller(context)
+            if context.database is None or caller is None:
                 return []
-            base = data_quality.without_denied_runs(base, data_quality.denial_context(team_id, context.database))
+            base = data_quality.without_denied_runs(base, data_quality.sql_denial_context(*caller, context.database))
         return [
             [
                 str(run.id),
@@ -1197,15 +1353,18 @@ def _data_quality_health(context: "HogQLContext", allowed: Optional[frozenset[st
         from products.data_quality.backend.facade import api as data_quality  # noqa: PLC0415
 
         denied = context.database._denied_tables if context.database is not None else set()
-        checks_qs = DataQualityCheck.objects.for_team(team_id).filter(deleted=False, enabled=True)
+        checks_qs = data_quality.live_subject_checks(
+            DataQualityCheck.objects.for_team(team_id).filter(deleted=False, enabled=True)
+        )
         if allowed is not None:
             checks_qs = checks_qs.filter(subject_name__in=allowed)
         checks = list(checks_qs)
         if _denial_applies(context, denied):
-            if context.database is None:
+            caller = _data_quality_caller(context)
+            if context.database is None or caller is None:
                 return []
             checks = data_quality.visible_checks(
-                team_id, checks, data_quality.denial_context(team_id, context.database)
+                team_id, checks, data_quality.sql_denial_context(*caller, context.database)
             )
         by_subject: dict[tuple[str, str], list[Any]] = defaultdict(list)
         for check in checks:
@@ -1337,14 +1496,14 @@ def _catalog_table_visible(context: "HogQLContext", table_name: str) -> bool:
 
 def _catalog_accepted_relationships(
     context: "HogQLContext", allowed: Optional[frozenset[str]]
-) -> dict[_RelationshipProvenanceKey, tuple[Optional[float], Optional[str]]]:
+) -> dict[_RelationshipProvenanceKey, Optional[str]]:
     """Accepted proposals keyed by their created join's identity, only while that join still matches
     what was reviewed (fail-soft).
 
     The join is a mutable ``DataWarehouseJoin``: editing its tables, keys, field name, or
     configuration needs only ``warehouse_view:write``, not ``data_catalog_approval:write``. Keying
     provenance off the join's current fields alone would let such an edit inherit the old proposal's
-    confidence/reasoning, making an unreviewed join look reviewed. So we compare every reviewed
+    reasoning, making an unreviewed join look reviewed. So we compare every reviewed
     snapshot field (identity + configuration) against the live join and drop provenance the moment
     they diverge.
     """
@@ -1363,7 +1522,7 @@ def _catalog_accepted_relationships(
         )
         if allowed is not None:
             accepted = accepted.filter(created_join__source_table_name__in=allowed)
-        result: dict[_RelationshipProvenanceKey, tuple[Optional[float], Optional[str]]] = {}
+        result: dict[_RelationshipProvenanceKey, Optional[str]] = {}
         for (
             p_source_table,
             p_source_key,
@@ -1377,7 +1536,6 @@ def _catalog_accepted_relationships(
             target_key,
             field_name,
             configuration,
-            confidence,
             reasoning,
         ) in accepted.values_list(
             "source_table_name",
@@ -1392,7 +1550,6 @@ def _catalog_accepted_relationships(
             "created_join__joining_table_key",
             "created_join__field_name",
             "created_join__configuration",
-            "confidence",
             "reasoning",
         ):
             # Trust provenance only if the live join is still identical to the reviewed snapshot.
@@ -1408,10 +1565,7 @@ def _catalog_accepted_relationships(
                 continue
             if not _catalog_table_visible(context, source_table) or not _catalog_table_visible(context, target_table):
                 continue
-            result[(source_table, field_name, source_key, target_table, target_key)] = (
-                confidence,
-                reasoning or None,
-            )
+            result[(source_table, field_name, source_key, target_table, target_key)] = reasoning or None
         return result
     except Exception:
         record_catalog_read_failure("relationships")
@@ -1454,7 +1608,6 @@ def _catalog_relationship_proposals(context: "HogQLContext", allowed: Optional[f
                     proposal.field_name,
                     json.dumps(proposal.configuration) if proposal.configuration else None,
                     json.dumps(proposal.evidence) if proposal.evidence else None,
-                    proposal.confidence,
                     proposal.reasoning or None,
                     proposal.created_at.isoformat(),
                 ]
@@ -1586,6 +1739,9 @@ class InformationSchemaTablesTable(InformationSchemaTable):
 
     def lazy_select(self, table_to_add: LazyTableToAdd, context: "HogQLContext", node: Any) -> ast.SelectQuery:
         allowed = _pushdown_table_filter(node, "table_name")
+        aliases = _schema_split_aliases(node, allowed, context.database)
+        if aliases and allowed is not None:
+            allowed = allowed.union(aliases)
         introspection = _introspection(context, allowed)
         data_catalog_enrichment_requested = "certification" in self.fields and _accesses_any_field(
             table_to_add, _DATA_CATALOG_TABLE_FIELDS
@@ -1598,6 +1754,10 @@ class InformationSchemaTablesTable(InformationSchemaTable):
             table_rows = introspection.table_rows()
         columns = _DATA_CATALOG_ENRICHED_TABLES_COLUMNS if data_catalog_enrichment_requested else _TABLES_COLUMNS
         table_label = "data_catalog_enriched_tables" if data_catalog_enrichment_requested else "tables"
+        if aliases:
+            # table_catalog and table_name both carry the table's name.
+            table_rows = _relabel_table_names(table_rows, aliases, (0, 2))
+            table_label = f"{table_label}_schema_split"
         return _rows_select(context, table_label, columns, table_rows, allowed)
 
     def to_printed_clickhouse(self, context: "HogQLContext") -> str:
@@ -1611,7 +1771,8 @@ class InformationSchemaColumnsTable(InformationSchemaTable):
     description: str = (
         "SQL-standard catalog of every column on every visible table; one row per column. Filter by "
         "table_name to inspect a table's columns, their types, descriptions, and (for data warehouse "
-        "tables) profiling statistics: null_fraction, min_value, max_value."
+        "tables) profiling statistics (null_fraction, min_value, max_value) and a sensitivity flag for "
+        "columns that likely hold personal or secret data."
     )
     fields: dict[str, FieldOrTable] = {
         "table_schema": _string_field(
@@ -1642,7 +1803,10 @@ class InformationSchemaColumnsTable(InformationSchemaTable):
         "field_kind": _string_field(
             "field_kind",
             nullable=False,
-            description="How the column is backed: 'column', 'expression' (computed), or 'virtual_table'.",
+            description=(
+                "How the column is backed: 'column', 'expression' (computed), 'field_traverser' (read "
+                "through a join, typed by the field it reaches), or 'virtual_table'."
+            ),
         ),
         "description": _string_field(
             "description", nullable=True, description="Human/agent-facing description of what the column holds."
@@ -1672,12 +1836,33 @@ class InformationSchemaColumnsTable(InformationSchemaTable):
                 "Use it to bound range and time-window filters. NULL when unprofiled or not applicable."
             ),
         ),
+        "sensitivity": _string_field(
+            "sensitivity",
+            nullable=True,
+            description=(
+                "Kind of personal or secret data a data warehouse column likely holds, from its name and type: "
+                + ", ".join(f"'{kind.value}'" for kind in WarehouseColumnSensitivity)
+                + ". Avoid selecting or exposing these columns unless the task needs them. "
+                "NULL when the column is not flagged or is not a synced warehouse column."
+            ),
+        ),
     }
 
     def lazy_select(self, table_to_add: LazyTableToAdd, context: "HogQLContext", node: Any) -> ast.SelectQuery:
         allowed = _pushdown_table_filter(node, "table_name")
+        aliases = _schema_split_aliases(node, allowed, context.database)
+        if aliases and allowed is not None:
+            allowed = allowed.union(aliases)
         introspection = _introspection(context, allowed)
         column_rows = introspection.column_rows() if introspection is not None else []
+        if aliases:
+            return _rows_select(
+                context,
+                "columns_schema_split",
+                _COLUMNS_COLUMNS,
+                _relabel_table_names(column_rows, aliases, (1,)),
+                allowed,
+            )
         return _rows_select(context, "columns", _COLUMNS_COLUMNS, column_rows, allowed)
 
     def to_printed_clickhouse(self, context: "HogQLContext") -> str:
@@ -1706,11 +1891,6 @@ class InformationSchemaRelationshipsTable(InformationSchemaTable):
         "via": _string_field(
             "via", nullable=True, description="Internal resolver backing a lazy join, NULL for field traversers."
         ),
-        "confidence": FloatDatabaseField(
-            name="confidence",
-            nullable=True,
-            description="Discovery confidence retained from the accepted proposal behind this active join, 0-1.",
-        ),
         "reasoning": _string_field(
             "reasoning",
             nullable=True,
@@ -1721,7 +1901,7 @@ class InformationSchemaRelationshipsTable(InformationSchemaTable):
     def lazy_select(self, table_to_add: LazyTableToAdd, context: "HogQLContext", node: Any) -> ast.SelectQuery:
         allowed = _pushdown_table_filter(node, "source_table")
         introspection = _introspection(context, allowed)
-        data_catalog_enrichment_requested = "confidence" in self.fields and _accesses_any_field(
+        data_catalog_enrichment_requested = "reasoning" in self.fields and _accesses_any_field(
             table_to_add, _DATA_CATALOG_RELATIONSHIP_FIELDS
         )
         if introspection is None:
@@ -1809,10 +1989,11 @@ class InformationSchemaMetricsTable(InformationSchemaTable):
             description="Query kind: HogQLQuery, TrendsQuery, FunnelsQuery, or an event node.",
         ),
         "owner": _string_field("owner", nullable=True, description="Email of the human accountable for this metric."),
-        "confidence": FloatDatabaseField(
-            name="confidence", nullable=True, description="AI author's confidence for a proposed metric, 0-1."
+        "reasoning": _string_field(
+            "reasoning",
+            nullable=True,
+            description="AI author's design decisions and trade-offs behind the definition, as review context.",
         ),
-        "reasoning": _string_field("reasoning", nullable=True, description="AI author's reasoning, review context."),
         "source_insight_short_id": _string_field(
             "source_insight_short_id",
             nullable=True,
@@ -1916,9 +2097,6 @@ class InformationSchemaRelationshipProposalsTable(InformationSchemaTable):
             nullable=True,
             description="Sampling evidence as JSON (match rates, sample values) backing the proposal — summarize this for the human reviewer. NULL when empty.",
         ),
-        "confidence": FloatDatabaseField(
-            name="confidence", nullable=True, description="Discovery confidence in the proposed join, 0-1."
-        ),
         "reasoning": _string_field(
             "reasoning", nullable=True, description="Why the join was proposed; review context."
         ),
@@ -1944,7 +2122,7 @@ class InformationSchemaRelationshipProposalsTable(InformationSchemaTable):
 
 class InformationSchemaDataQualityChecksTable(LazyTable):
     description: str = (
-        "Data quality checks defined on the project's warehouse tables and views (dbt-test style); one row "
+        "Data quality checks defined on the project's warehouse tables, views, and HogQL metrics; one row "
         "per check. Query this before authoring a check so you extend the existing coverage instead of "
         "duplicating it. A check passes when its assertion finds zero failing rows; see "
         "information_schema.data_quality_check_runs for outcomes and data_quality_health for the per-subject "
@@ -1953,11 +2131,17 @@ class InformationSchemaDataQualityChecksTable(LazyTable):
     fields: dict[str, FieldOrTable] = {
         "id": _string_field("id", description="Stable UUID of the check (pass to the run/update/delete tools)."),
         "name": _string_field("name", nullable=True, description="Optional handle; NULL when addressed by id."),
-        "subject_type": _string_field("subject_type", description="'table' (synced source) or 'view' (saved query)."),
-        "subject_uuid": _string_field(
-            "subject_uuid", nullable=True, description="UUID of the checked table or view; NULL once hard-deleted."
+        "subject_type": _string_field(
+            "subject_type",
+            description="'table' (synced source), 'view' (saved query), 'metric' (catalog metric), "
+            "or 'posthog_table' (events, persons, groups).",
         ),
-        "subject_name": _string_field("subject_name", description="Queryable name of the checked table or view."),
+        "subject_uuid": _string_field(
+            "subject_uuid",
+            nullable=True,
+            description="UUID of the checked table, view, or metric; NULL once hard-deleted.",
+        ),
+        "subject_name": _string_field("subject_name", description="Name of the checked table, view, or metric."),
         "subject_status": _string_field(
             "subject_status", description="'active', or 'orphaned' once the subject stops resolving."
         ),
@@ -2013,8 +2197,12 @@ class InformationSchemaDataQualityCheckRunsTable(LazyTable):
             "check_id", nullable=True, description="UUID of the check definition; NULL once it is deleted."
         ),
         "suite_run_id": _string_field("suite_run_id", description="UUID of the batch this execution belonged to."),
-        "subject_type": _string_field("subject_type", description="'table' or 'view'."),
-        "subject_uuid": _string_field("subject_uuid", description="UUID of the checked table or view."),
+        "subject_type": _string_field(
+            "subject_type",
+            description="'table' (synced source), 'view' (saved query), 'metric' (catalog metric), "
+            "or 'posthog_table' (events, persons, groups).",
+        ),
+        "subject_uuid": _string_field("subject_uuid", description="UUID of the checked table, view, or metric."),
         "subject_name": _string_field("subject_name", description="Name of the subject at the time of the run."),
         "check_type": _string_field("check_type", description="Which assertion ran."),
         "column_name": _string_field("column_name", nullable=True, description="Checked column, when applicable."),
@@ -2056,15 +2244,23 @@ class InformationSchemaDataQualityCheckRunsTable(LazyTable):
 
 class InformationSchemaDataQualityHealthTable(LazyTable):
     description: str = (
-        "One row per warehouse table or view that has data quality checks, rolled up to a single verdict. "
-        "Check this before trusting a source in an analysis: 'failing' means an error-severity check found bad "
-        "data, 'erroring' means a check could not run at all, 'warn' means only warn-severity checks failed, "
+        "One row per warehouse table, view, or catalog metric that has data quality checks, rolled up to a single "
+        "verdict. Check this before trusting a source in an analysis: 'failing' means an error-severity check found "
+        "bad data, 'erroring' means a check could not run at all, 'warn' means only warn-severity checks failed, "
         "'unknown' means nothing has run yet. Subjects with no checks do not appear."
     )
     fields: dict[str, FieldOrTable] = {
-        "subject_type": _string_field("subject_type", description="'table' or 'view'."),
-        "subject_uuid": _string_field("subject_uuid", description="UUID of the table or view."),
-        "subject_name": _string_field("subject_name", description="Queryable name of the table or view."),
+        "subject_type": _string_field(
+            "subject_type",
+            description="'table' (synced source), 'view' (saved query), 'metric' (catalog metric), "
+            "or 'posthog_table' (events, persons, groups).",
+        ),
+        "subject_uuid": _string_field("subject_uuid", description="UUID of the table, view, or metric."),
+        "subject_name": _string_field(
+            "subject_name",
+            description="Name of the table, view, metric, or PostHog table. "
+            "Table, view and PostHog table names are queryable in HogQL; a metric name is not.",
+        ),
         "health": _string_field(
             "health", description="'failing', 'erroring', 'warn', 'healthy', or 'unknown'. Worst outcome wins."
         ),
@@ -2156,7 +2352,7 @@ def static_column_rows() -> list[list[Any]]:
 
     Row layout matches `_Introspection.column_rows()`:
     `[table_schema, table_name, column_name, ordinal, data_type, is_nullable, is_array, field_kind,
-    description, null_fraction, min_value, max_value]`.
+    description, null_fraction, min_value, max_value, sensitivity]`.
     """
     # Deferred: `Database` imports the schema package, so a module-level import would cycle.
     from posthog.hogql.context import HogQLContext  # noqa: PLC0415
@@ -2180,12 +2376,5 @@ def disable_data_catalog(info_schema: TableNode) -> None:
 
     relationships = info_schema.children.get("relationships")
     if relationships is not None and isinstance(relationships.table, InformationSchemaRelationshipsTable):
-        relationships.table.fields.pop("confidence", None)
         relationships.table.fields.pop("reasoning", None)
         relationships.table.description = _RELATIONSHIPS_DESCRIPTION
-
-
-def disable_data_quality(info_schema: TableNode) -> None:
-    info_schema.children.pop("data_quality_checks", None)
-    info_schema.children.pop("data_quality_check_runs", None)
-    info_schema.children.pop("data_quality_health", None)

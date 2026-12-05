@@ -11,9 +11,9 @@ Exits 1 when conflicts remain, so the sync can open a draft PR instead of mergin
 
 from __future__ import annotations
 
+import sys
 import fnmatch
 import subprocess
-import sys
 from pathlib import Path
 
 import yaml
@@ -72,17 +72,17 @@ def main() -> int:
     for code, path in conflicted_paths():
         if matches(path, ours):
             take("ours", code, path)
-            print(f"kept fork version: {path}")
+            sys.stdout.write(f"kept fork version: {path}\n")
         elif matches(path, theirs):
             take("theirs", code, path)
-            print(f"took upstream, will renormalize: {path}")
+            sys.stdout.write(f"took upstream, will renormalize: {path}\n")
         else:
             unresolved.append(path)
 
     if unresolved:
-        print("\nNeeds manual resolution:", file=sys.stderr)
+        sys.stderr.write("\nNeeds manual resolution:\n")
         for path in unresolved:
-            print(f"  {path}", file=sys.stderr)
+            sys.stderr.write(f"  {path}\n")
         return 1
     return 0
 

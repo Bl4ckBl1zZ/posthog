@@ -235,6 +235,24 @@ describe('URL Routing', () => {
         })
     })
 
+    describe('requestHeaderNames parsing', () => {
+        it('lists header names in order, without their values', () => {
+            const request = new Request('https://example.com/mcp', {
+                headers: {
+                    Authorization: 'Bearer phx_test',
+                    'User-Agent': 'openai-mcp/1.0.0 (Codex)',
+                    'X-Example-Session': 'session-value',
+                    'X-Session-a1b2c3d4e5f6': '1',
+                },
+            })
+            expect(parseRequestProperties(request, {}).requestHeaderNames).toEqual([
+                'authorization',
+                'user-agent',
+                'x-example-session',
+            ])
+        })
+    })
+
     describe('mcpVendorClient parsing', () => {
         it('captures x-anthropic-client into mcpVendorClient', () => {
             const request = new Request('https://example.com/mcp', {
@@ -345,6 +363,61 @@ describe('URL Routing', () => {
             // trims whitespace, and collapses empty results to `undefined`).
             const consumer = sanitizeHeaderValue(headerValue || queryValue || undefined)
             expect(consumer).toBe(expected)
+        })
+    })
+
+    describe('excludeTools parsing', () => {
+        it.each(['linear__CreateIssue', `linear__${'a'.repeat(80)}`, 'linear__issues.create'])(
+            'preserves connected tool name %s',
+            (name) => {
+                const request = new Request(`https://example.com/mcp?exclude_tools=${encodeURIComponent(name)}`)
+                expect(parseRequestProperties(request, {}).excludeTools).toEqual([name])
+            }
+        )
+
+        it('parses x-posthog-exclude-tools and drops duplicates and invalid names', () => {
+            const request = new Request('https://example.com/mcp', {
+                headers: {
+                    Authorization: 'Bearer phx_test',
+                    'x-posthog-exclude-tools': 'docs-search, docs-search, nope!, DOCS-SEARCH',
+                },
+            })
+            expect(parseRequestProperties(request, {}).excludeTools).toEqual(['docs-search'])
+        })
+
+        it('parses exclude_tools query param', () => {
+            const request = new Request('https://example.com/mcp?exclude_tools=docs-search', {
+                headers: { Authorization: 'Bearer phx_test' },
+            })
+            expect(parseRequestProperties(request, {}).excludeTools).toEqual(['docs-search'])
+        })
+
+        it('caps excludeTools at 32 names', () => {
+            const names = Array.from({ length: 40 }, (_, i) => `tool-${i}`).join(',')
+            const request = new Request('https://example.com/mcp', {
+                headers: {
+                    Authorization: 'Bearer phx_test',
+                    'x-posthog-exclude-tools': names,
+                },
+            })
+            expect(parseRequestProperties(request, {}).excludeTools).toHaveLength(32)
+        })
+    })
+
+    describe('resources parsing', () => {
+        it.each([
+            ['?resources=none', {}, ['none']],
+            ['?resources=Feature_Flags, docs,,docs', {}, ['feature-flags', 'docs']],
+            ['?resources=docs', { 'x-posthog-mcp-resources': 'apps' }, ['apps']],
+            ['?resources=nope!,docs', {}, ['docs']],
+            ['?resources=posthog://skills/logs', {}, []],
+            ['?resources=%20', {}, []],
+            ['?resources=,,', {}, undefined],
+            ['?resources=', {}, undefined],
+            ['', {}, undefined],
+        ])('parses %s with headers %j as %j', (search, headers, expected) => {
+            const request = new Request(`https://example.com/mcp${search}`, { headers })
+            expect(parseRequestProperties(request, {}).resources).toEqual(expected)
         })
     })
 })

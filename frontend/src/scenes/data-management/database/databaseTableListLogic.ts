@@ -4,6 +4,7 @@ import { loaders } from 'kea-loaders'
 import { objectsEqual } from 'lib/utils/objects'
 
 import { performQuery } from '~/queries/query'
+import { setLatestVersionsOnQuery } from '~/queries/schema/query-versions'
 import {
     DatabaseSchemaDataWarehouseTable,
     DatabaseSchemaEndpointTable,
@@ -14,7 +15,15 @@ import {
     DatabaseSchemaViewTable,
     NodeKind,
 } from '~/queries/schema/schema-general'
-import { setLatestVersionsOnQuery } from '~/queries/utils'
+
+import { parseEndpointModelName } from 'products/data_modeling/frontend/endpointModelName'
+
+export const MANAGED_TRINO_SCHEMA_SCOPE = 'managed_trino'
+
+export const getDatabaseSchemaQueryScope = (
+    scope: string | undefined
+): Pick<DatabaseSchemaQuery, 'connectionId' | 'executionTarget'> =>
+    scope === MANAGED_TRINO_SCHEMA_SCOPE ? { executionTarget: 'managed_trino' } : { connectionId: scope }
 
 const toMapByName = <T extends { name: string }>(items: T[]): Record<string, T> =>
     items.reduce(
@@ -58,6 +67,7 @@ export interface databaseTableListLogicValues {
     dataWarehouseTablesMap: Record<string, DatabaseSchemaDataWarehouseTable | DatabaseSchemaViewTable>
     dataWarehouseTablesMapById: Record<string, DatabaseSchemaDataWarehouseTable | DatabaseSchemaViewTable>
     database: Required<DatabaseSchemaQueryResponse> | null
+    databaseConnectionId: string | null
     databaseFieldsComplete: boolean
     databaseLoadError: string | null
     databaseLoading: boolean
@@ -131,6 +141,9 @@ export interface databaseTableListLogicActions {
     setConnection: (connectionId: string | null) => {
         connectionId: string | null
     }
+    setDatabaseConnectionId: (connectionId: string | null) => {
+        connectionId: string | null
+    }
     setDatabaseFieldsComplete: (complete: boolean) => {
         complete: boolean
     }
@@ -146,7 +159,8 @@ export interface databaseTableListLogicMeta {
         filteredTables: (allTables: DatabaseSchemaTable[], searchTerm: string) => DatabaseSchemaTable[]
         allTables: (
             database: Required<DatabaseSchemaQueryResponse> | null,
-            databaseLoading: boolean
+            connectionId: string | null,
+            databaseConnectionId: string | null
         ) => DatabaseSchemaTable[]
         allTablesMap: (allTables: DatabaseSchemaTable[]) => Record<string, DatabaseSchemaTable>
         posthogTables: (allPosthogTables: DatabaseSchemaTable[], connectionId: string | null) => DatabaseSchemaTable[]
@@ -207,6 +221,7 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
         }),
         hydrateTableFieldsFailure: (tableNames: string[]) => ({ tableNames }),
         setDatabaseFieldsComplete: (complete: boolean) => ({ complete }),
+        setDatabaseConnectionId: (connectionId: string | null) => ({ connectionId }),
         // Upgrade a shallow (table names only) schema to a full one. Consumers that read
         // `fields` across many tables at once (search, join modal, expressions) call this.
         ensureAllTableFields: true,
@@ -252,7 +267,7 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
                     const request = performQuery(
                         setLatestVersionsOnQuery({
                             kind: NodeKind.DatabaseSchemaQuery,
-                            connectionId: requestConnectionId,
+                            ...getDatabaseSchemaQueryScope(requestConnectionId),
                             includeFields: shallow ? false : undefined,
                         }) as DatabaseSchemaQuery
                     )
@@ -291,6 +306,7 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
                     }
 
                     actions.setDatabaseFieldsComplete(!shallow)
+                    actions.setDatabaseConnectionId(requestConnectionId ?? null)
                     return database
                 },
             },
@@ -365,6 +381,10 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
             null as string | null,
             { setConnection: (_, { connectionId }) => connectionId, resetConnectionScope: () => null },
         ],
+        databaseConnectionId: [
+            null as string | null,
+            { setDatabaseConnectionId: (_, { connectionId }) => connectionId },
+        ],
     }),
     selectors({
         allPosthogTables: [
@@ -384,12 +404,13 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
             { resultEqualityCheck: objectsEqual },
         ],
         allTables: [
-            (s) => [s.database, s.databaseLoading],
+            (s) => [s.database, s.connectionId, s.databaseConnectionId],
             (
                 database: Required<DatabaseSchemaQueryResponse> | null,
-                databaseLoading: boolean
+                connectionId: string | null,
+                databaseConnectionId: string | null
             ): DatabaseSchemaTable[] => {
-                if (databaseLoading || !database || !database.tables) {
+                if (databaseConnectionId !== connectionId || !database || !database.tables) {
                     return []
                 }
 
@@ -492,26 +513,18 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
         latestEndpointTables: [
             (s) => [s.endpointTables],
             (endpointTables: DatabaseSchemaEndpointTable[]): DatabaseSchemaEndpointTable[] => {
-                const grouped: Record<string, DatabaseSchemaEndpointTable> = {}
+                const grouped: Record<string, { table: DatabaseSchemaEndpointTable; version: number }> = {}
                 for (const table of endpointTables) {
-                    const match = table.name.match(/^(.+)_v(\d+)$/)
-                    if (!match) {
+                    const parsed = parseEndpointModelName(table.name)
+                    if (!parsed) {
                         continue
                     }
-                    const [, baseName, versionStr] = match
-                    const version = parseInt(versionStr, 10)
-                    const existing = grouped[baseName]
-                    if (!existing) {
-                        grouped[baseName] = table
-                    } else {
-                        const existingMatch = existing.name.match(/_v(\d+)$/)
-                        const existingVersion = existingMatch ? parseInt(existingMatch[1], 10) : 0
-                        if (version > existingVersion) {
-                            grouped[baseName] = table
-                        }
+                    const existing = grouped[parsed.endpointName]
+                    if (!existing || parsed.version > existing.version) {
+                        grouped[parsed.endpointName] = { table, version: parsed.version }
                     }
                 }
-                return Object.values(grouped)
+                return Object.values(grouped).map(({ table }) => table)
             },
             { resultEqualityCheck: objectsEqual },
         ],
@@ -536,9 +549,22 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
             { resultEqualityCheck: objectsEqual },
         ],
     }),
-    listeners(({ actions, values }) => ({
-        refreshDatabaseSchema: () => {
-            actions.loadDatabase({ force: true })
+    listeners(({ actions, asyncActions, values, cache }) => ({
+        refreshDatabaseSchema: async (_, breakpoint) => {
+            const connectionId = values.connectionId
+            const tableNames = Object.keys(values.database?.tables ?? {}).filter(
+                (name) => values.tableFieldsStatus[name] === 'loaded' || values.tableFieldsStatus[name] === 'loading'
+            )
+            await asyncActions.loadDatabase({ force: true, shallow: !values.databaseFieldsComplete })
+            breakpoint()
+            if (values.connectionId === connectionId) {
+                actions.hydrateTableFields(tableNames)
+            }
+        },
+        loadDatabaseSuccess: () => {
+            if (cache.allTableFieldsRequested && values.database) {
+                actions.ensureAllTableFields()
+            }
         },
         hydrateTableFields: async ({ tableNames }) => {
             const requestConnectionId = values.connectionId ?? undefined
@@ -562,7 +588,7 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
                 const response = await performQuery(
                     setLatestVersionsOnQuery({
                         kind: NodeKind.DatabaseSchemaQuery,
-                        connectionId: requestConnectionId,
+                        ...getDatabaseSchemaQueryScope(requestConnectionId),
                         tables: toLoad,
                     }) as DatabaseSchemaQuery
                 )
@@ -599,19 +625,8 @@ export const databaseTableListLogic = kea<databaseTableListLogicType>([
                 actions.hydrateTableFieldsFailure(toLoad)
             }
         },
-        loadDatabaseSuccess: async ({ payload }, breakpoint) => {
-            if (!payload?.shallow || values.databaseFieldsComplete) {
-                return
-            }
-            // A shallow load renders the table tree immediately; upgrade to the full schema in the
-            // background so every other consumer of this shared store (taxonomic filters, join
-            // modal, insights) still converges on complete field data. The delay lets tables the
-            // user expands right away hydrate through their own small requests first; tables
-            // already loaded or loading are skipped by the upgrade.
-            await breakpoint(3000)
-            actions.ensureAllTableFields()
-        },
         ensureAllTableFields: () => {
+            cache.allTableFieldsRequested = true
             if (values.databaseFieldsComplete && values.database) {
                 return
             }

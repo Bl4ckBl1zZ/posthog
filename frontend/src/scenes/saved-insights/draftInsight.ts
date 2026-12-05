@@ -38,6 +38,7 @@ export function draftInsightListItem(draft: DraftInsightQuery, currentUser: User
     // UserType is not assignable to UserBasicType (hedgehog_config shapes differ), so pick the basic fields
     const user: UserBasicType | null = currentUser
         ? {
+              type: currentUser.type,
               id: currentUser.id,
               uuid: currentUser.uuid,
               distinct_id: currentUser.distinct_id,
@@ -57,7 +58,6 @@ export function draftInsightListItem(draft: DraftInsightQuery, currentUser: User
         deleted: false,
         saved: false,
         is_sample: false,
-        dashboards: null,
         dashboard_tiles: null,
         last_refresh: null,
         created_at: timestamp,

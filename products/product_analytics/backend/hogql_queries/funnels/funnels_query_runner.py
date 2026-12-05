@@ -1,7 +1,7 @@
 import json
-import threading
 from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
+from functools import cached_property, partial
 from math import ceil
 from typing import Any, Optional, TypeVar, cast
 
@@ -31,8 +31,6 @@ from posthog.hogql.query import execute_hogql_query
 from posthog.hogql.timings import HogQLTimings
 
 from posthog.caching.insights_api import BASE_MINIMUM_INSIGHT_REFRESH_INTERVAL, REDUCED_MINIMUM_INSIGHT_REFRESH_INTERVAL
-from posthog.clickhouse import query_tagging
-from posthog.clickhouse.query_tagging import QueryTags
 from posthog.hogql_queries.query_runner import AnalyticsQueryRunner, ExecutionMode
 from posthog.hogql_queries.utils.breakdowns import (
     ALL_USERS_COHORT_ID,
@@ -42,13 +40,13 @@ from posthog.hogql_queries.utils.breakdowns import (
     has_breakdown_filter,
     humanize_breakdown_label,
 )
+from posthog.hogql_queries.utils.parallel import run_in_parallel_threads
 from posthog.hogql_queries.utils.query_compare_to_date_range import QueryCompareToDateRange
 from posthog.hogql_queries.utils.query_date_range import QueryDateRange
 from posthog.hogql_queries.utils.query_previous_period_date_range import QueryPreviousPeriodDateRange
 from posthog.hogql_queries.validation.rules import DisallowUnsupportedDataWarehouseSettings
 from posthog.hogql_queries.validation.validation import QueryValidationRule
 from posthog.models import Team
-from posthog.models.filters.mixins.utils import cached_property
 from posthog.models.user import User
 
 from products.cohorts.backend.models.cohort import Cohort
@@ -99,6 +97,10 @@ class FunnelsQueryRunner(AnalyticsQueryRunner[FunnelsQueryResponse]):
             limit_context=limit_context,
             user=user,
         )
+
+    def _on_user_changed(self) -> None:
+        super()._on_user_changed()
+        self.context.set_user(self.user)
 
     def validators(self) -> Sequence[QueryValidationRule[FunnelsQuery]]:
         return (
@@ -263,6 +265,8 @@ class FunnelsQueryRunner(AnalyticsQueryRunner[FunnelsQueryResponse]):
         return ", ".join(labels)
 
     def _calculate(self):
+        # Set here, not in query_date_range, so serving a cached result never runs the per-step lookup.
+        self.query_date_range._earliest_timestamp_fallback = self.context.earliest_timestamp_fallback
         if self._is_compare_active():
             return self._calculate_compare()
         return self._calculate_single_period(self.funnel_class)
@@ -330,12 +334,8 @@ class FunnelsQueryRunner(AnalyticsQueryRunner[FunnelsQueryResponse]):
         results: list[Optional[_T]] = [None] * len(tasks)
         errors: list[Exception] = []
 
-        def run(index: int, timings: HogQLTimings, query_tags: Optional[QueryTags] = None) -> None:
+        def run(index: int, timings: HogQLTimings) -> None:
             try:
-                # Worker threads start with an empty QueryTags ContextVar — restore the parent's
-                # snapshot so execute_hogql_query has the required feature/product tags.
-                if query_tags is not None:
-                    query_tagging.update_tags(query_tags)
                 results[index] = tasks[index](timings)
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
@@ -350,18 +350,12 @@ class FunnelsQueryRunner(AnalyticsQueryRunner[FunnelsQueryResponse]):
             for index in range(len(tasks)):
                 run(index, self.timings.clone_for_subquery(index_offset + index))
         else:
-            parent_tags = query_tagging.get_query_tags().model_copy(deep=True)
-            jobs = [
-                threading.Thread(
-                    target=run,
-                    args=(index, self.timings.clone_for_subquery(index_offset + index), parent_tags),
-                )
-                for index in range(len(tasks))
-            ]
-            for job in jobs:
-                job.start()
-            for job in jobs:
-                job.join()
+            run_in_parallel_threads(
+                [
+                    partial(run, index, self.timings.clone_for_subquery(index_offset + index))
+                    for index in range(len(tasks))
+                ]
+            )
 
         if errors:
             # Surface every secondary error with its traceback before re-raising the first,
@@ -679,10 +673,12 @@ class FunnelsQueryRunner(AnalyticsQueryRunner[FunnelsQueryResponse]):
                 interval=self.query.interval,
                 now=datetime.now(),
                 compare_to=compare_filter.compare_to,
+                earliest_timestamp_fallback=self.context.earliest_timestamp_fallback,
             )
         return QueryPreviousPeriodDateRange(
             date_range=self.query.dateRange,
             team=self.team,
             interval=self.query.interval,
             now=datetime.now(),
+            earliest_timestamp_fallback=self.context.earliest_timestamp_fallback,
         )

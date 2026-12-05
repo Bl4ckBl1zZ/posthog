@@ -9,6 +9,7 @@ import {
 import { StartPipeline } from '~/ingestion/framework/start-pipeline'
 import { StepPipeline } from '~/ingestion/framework/step-pipeline'
 import { ProcessingStep } from '~/ingestion/framework/steps'
+import { TimeoutBarrierPipeline } from '~/ingestion/framework/timeout-barrier-pipeline'
 
 export class StartPipelineBuilder<T, C> {
     pipe<U, R extends string = never>(
@@ -17,6 +18,10 @@ export class StartPipelineBuilder<T, C> {
     ): PipelineBuilder<T, U, C, R> {
         const wrappedStep = options?.retry ? withStepRetry(step, options.retry) : step
         return new PipelineBuilder(new StepPipeline(wrappedStep, new StartPipeline<T, C>()))
+    }
+
+    timeoutBarrier(): PipelineBuilder<T, T, C> {
+        return new PipelineBuilder(new TimeoutBarrierPipeline(new StartPipeline<T, C>()))
     }
 
     branching<TBranch extends string, U, RBranch extends string = never>(
@@ -59,6 +64,11 @@ export class PipelineBuilder<TInput, TOutput, C, R extends string = never> {
         return new PipelineBuilder(finalBuilder.build())
     }
 
+    /** Past this point the budget no longer stops an element. See {@link TimeoutBarrierPipeline}. */
+    timeoutBarrier(): PipelineBuilder<TInput, TOutput, C, R> {
+        return new PipelineBuilder(new TimeoutBarrierPipeline(this.pipeline))
+    }
+
     /**
      * Schedule (or await) the side effects carried by this pipeline's results
      * and clear them, so downstream consumers never have to drain them.
@@ -92,11 +102,18 @@ export class BranchingPipelineBuilder<
     RPrev extends string = never,
     RBranch extends string = never,
 > {
+    // Method syntax makes this field bivariant in TIntermediate. A function type field is
+    // contravariant, which makes every builder invariant in its value type, and tsgo then accepts
+    // a builder whose value type is wider than declared only in some checker orders.
+    private decisionFn: { bivarianceHack(value: TIntermediate): TBranch }['bivarianceHack']
+
     constructor(
-        private decisionFn: BranchDecisionFn<TIntermediate, TBranch>,
+        decisionFn: BranchDecisionFn<TIntermediate, TBranch>,
         private previousPipeline: Pipeline<TInput, TIntermediate, C, RPrev>,
         private branches: Partial<Record<TBranch, Pipeline<TIntermediate, TOutput, C, RBranch>>> = {}
-    ) {}
+    ) {
+        this.decisionFn = decisionFn
+    }
 
     branch<B extends TRemaining, R2 extends string = never>(
         branchName: B,

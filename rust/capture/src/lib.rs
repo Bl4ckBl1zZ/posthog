@@ -1,4 +1,6 @@
 pub mod ai_endpoint;
+pub mod ai_event_limits;
+pub mod ai_event_size_caps;
 pub mod ai_rejection;
 pub mod api;
 pub mod config;
@@ -18,6 +20,7 @@ pub mod outputs;
 mod overflow_parity;
 pub mod payload;
 pub mod pipeline;
+pub mod producers;
 pub mod prometheus;
 pub mod quota_limiters;
 pub mod router;

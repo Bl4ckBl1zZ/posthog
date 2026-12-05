@@ -1,12 +1,13 @@
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import APIBaseTest, ClickhouseTestMixin, snapshot_clickhouse_queries
 from unittest.mock import patch
 
 from posthog.schema import EventType, SessionsTimelineQuery, TimelineEntry
 
 from posthog.hogql_queries.sessions_timeline_query_runner import SessionsTimelineQueryRunner
-from posthog.session_recordings.queries.test.session_replay_sql import produce_replay_summary
 from posthog.test.test_journeys import journeys_for
+
+from products.session_replay.backend.facade.testing import produce_replay_summary
 
 
 class TestSessionsTimelineQueryRunner(ClickhouseTestMixin, APIBaseTest):
@@ -633,7 +634,7 @@ class TestSessionsTimelineQueryRunner(ClickhouseTestMixin, APIBaseTest):
             },
         )
 
-        with freeze_time("2023-10-01T16:00:00Z"):
+        with time_machine.travel("2023-10-01T16:00:00Z", tick=False):
             runner = self._create_runner(SessionsTimelineQuery())
             response = runner.calculate()
 

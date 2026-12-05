@@ -1,11 +1,17 @@
-import math
+from collections.abc import Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from functools import partial
 
 import pytest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
+
+from django.db import InterfaceError, OperationalError
 
 from parameterized import parameterized
 
+from posthog.dataclasses import frozen
+from posthog.sync import database_sync_to_async
 from posthog.temporal.ai_observability.team_discovery import (
     DEFAULT_DISCOVERY_LOOKBACK_DAYS,
     DEFAULT_GUARANTEED_TEAM_IDS,
@@ -15,6 +21,14 @@ from posthog.temporal.ai_observability.team_discovery import (
     get_min_traces_override,
     get_team_ids_for_ai_observability,
 )
+from posthog.temporal.ai_observability.trace_clustering.coordinator import (
+    TraceClusteringCoordinatorInputs,
+    TraceClusteringCoordinatorWorkflow,
+)
+from posthog.temporal.ai_observability.trace_summarization.coordinator import (
+    BatchTraceSummarizationCoordinatorInputs,
+    BatchTraceSummarizationCoordinatorWorkflow,
+)
 
 
 @asynccontextmanager
@@ -23,6 +37,7 @@ async def _noop_heartbeater(*args, **kwargs):
 
 
 FF_PAYLOAD_PATH = "posthog.temporal.ai_observability.team_discovery.posthoganalytics.get_feature_flag_payload"
+CONSENT_QUERY_PATH = "posthog.temporal.ai_observability.team_discovery.consented_team_ids"
 
 
 class TestGetLlmaWorkflowConfig:
@@ -153,189 +168,123 @@ class TestGetMinTracesOverride:
         assert get_min_traces_override(370629) is None
 
 
-@patch(FF_PAYLOAD_PATH, return_value=None)
 @patch("posthog.temporal.ai_observability.team_discovery.Heartbeater", _noop_heartbeater)
 @pytest.mark.asyncio
 class TestGetTeamIdsForAIObservability:
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_guaranteed_teams_always_included(self, mock_get_teams, _mock_ff):
-        mock_get_teams.return_value = [9999, 8888]
-        inputs = TeamDiscoveryInput()
+    @pytest.mark.django_db(transaction=True)
+    @patch(FF_PAYLOAD_PATH)
+    async def test_only_opted_in_consented_projects_are_discovered(self, mock_ff: MagicMock) -> None:
+        @frozen
+        class Projects:
+            off: int
+            on: int
+            no_consent: int
 
-        result = await get_team_ids_for_ai_observability(inputs)
+        def create_projects() -> Projects:
+            from posthog.models import Organization, Team
 
-        for team_id in DEFAULT_GUARANTEED_TEAM_IDS:
-            assert team_id in result
+            from products.ai_observability.backend.models.clustering_config import ClusteringConfig
 
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_no_duplicates_when_guaranteed_in_ai_events(self, mock_get_teams, _mock_ff):
-        mock_get_teams.return_value = [DEFAULT_GUARANTEED_TEAM_IDS[0], 9999]
-        inputs = TeamDiscoveryInput()
+            approved = Organization.objects.create(name="Approved", is_ai_data_processing_approved=True)
+            unapproved = Organization.objects.create(name="Unapproved", is_ai_data_processing_approved=False)
+            off = Team.objects.create(organization=approved)
+            on = Team.objects.create(organization=approved)
+            no_consent = Team.objects.create(organization=unapproved)
+            ClusteringConfig.objects.create(team=on, enabled=True)
+            ClusteringConfig.objects.create(team=no_consent, enabled=True)
+            return Projects(off=off.id, on=on.id, no_consent=no_consent.id)
 
-        result = await get_team_ids_for_ai_observability(inputs)
+        projects = await database_sync_to_async(create_projects)()
+        mock_ff.return_value = {"guaranteed_team_ids": [projects.off, projects.no_consent], "sample_percentage": 0}
+        with patch(
+            "posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events",
+            return_value=[projects.on, projects.off],
+        ):
+            assert await get_team_ids_for_ai_observability(TeamDiscoveryInput()) == [projects.on]
+        with patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events", return_value=[]):
+            assert await get_team_ids_for_ai_observability(TeamDiscoveryInput()) == []
 
-        assert len(result) == len(set(result))
+        mock_ff.return_value = {"skip_team_ids": [projects.on]}
+        assert await get_team_ids_for_ai_observability(TeamDiscoveryInput()) == []
 
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_guaranteed_teams_ordered_before_sampled(self, mock_get_teams, mock_ff):
-        # High guaranteed id placed ahead of a lower sampled id proves ordering is by
-        # guaranteed-first, not global sort — the coordinator must reach allowlisted
-        # teams before it exhausts its run budget on the sampled tail.
-        mock_ff.return_value = {"guaranteed_team_ids": [9000], "sample_percentage": 1.0}
-        mock_get_teams.return_value = [5555, 3333, 7777]
-        inputs = TeamDiscoveryInput()
+    @patch(FF_PAYLOAD_PATH, return_value=None)
+    @patch("posthog.temporal.ai_observability.team_discovery.enabled_clustering_team_ids")
+    async def test_no_opt_in_means_no_teams_even_with_default_allowlist(
+        self, enabled: MagicMock, _ff: MagicMock
+    ) -> None:
+        enabled.return_value = set()
+        with patch(CONSENT_QUERY_PATH, return_value=set()):
+            assert await get_team_ids_for_ai_observability(TeamDiscoveryInput()) == []
 
-        result = await get_team_ids_for_ai_observability(inputs)
+    @pytest.mark.parametrize(
+        "query_results,expected,attempts",
+        [
+            ([OperationalError("Postgres unavailable"), {1}], [1], 2),
+            ([InterfaceError("Connection closed"), {1}], [1], 2),
+            ([OperationalError("Postgres unavailable")] * 3, [], 3),
+            ([RuntimeError("Unexpected query failure")], [], 1),
+            ([set()], [], 1),
+        ],
+    )
+    @patch(FF_PAYLOAD_PATH, return_value=None)
+    @patch("posthog.temporal.ai_observability.team_discovery.enabled_clustering_team_ids", return_value={1})
+    @patch(CONSENT_QUERY_PATH)
+    async def test_consent_query_retries_fail_closed(
+        self,
+        query: MagicMock,
+        _enabled: MagicMock,
+        _ff: MagicMock,
+        query_results: list[Exception | set[int]],
+        expected: list[int],
+        attempts: int,
+    ) -> None:
+        query.side_effect = query_results
+        with (
+            patch("asyncio.sleep", new_callable=AsyncMock) as sleep,
+            patch("posthog.temporal.ai_observability.coordinator_metrics.get_metric_meter"),
+            patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events", return_value=[1]),
+        ):
+            assert await get_team_ids_for_ai_observability(TeamDiscoveryInput()) == expected
+        assert query.call_args_list == [call([1])] * attempts
+        assert sleep.await_count == attempts - 1
 
-        assert result == [9000, 3333, 5555, 7777]
+    @patch(FF_PAYLOAD_PATH, return_value=None)
+    @patch(
+        "posthog.temporal.ai_observability.team_discovery.enabled_clustering_team_ids",
+        side_effect=OperationalError("Unavailable"),
+    )
+    async def test_opt_in_query_failure_does_not_fall_back_to_allowlist(
+        self, _enabled: MagicMock, _ff: MagicMock
+    ) -> None:
+        with patch("posthog.temporal.ai_observability.coordinator_metrics.get_metric_meter"):
+            assert await get_team_ids_for_ai_observability(TeamDiscoveryInput()) == []
 
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_zero_sample_returns_only_guaranteed(self, mock_get_teams, mock_ff):
-        mock_ff.return_value = {"sample_percentage": 0.0}
-        extra_teams = [9999, 8888, 7777]
-        mock_get_teams.return_value = extra_teams
-        inputs = TeamDiscoveryInput()
 
-        result = await get_team_ids_for_ai_observability(inputs)
+class TestCoordinatorConsentGate:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "run",
+        [
+            pytest.param(
+                partial(BatchTraceSummarizationCoordinatorWorkflow().run, BatchTraceSummarizationCoordinatorInputs()),
+                id="summarization",
+            ),
+            pytest.param(
+                partial(TraceClusteringCoordinatorWorkflow().run, TraceClusteringCoordinatorInputs()),
+                id="trace_clustering",
+            ),
+        ],
+    )
+    async def test_discovery_failure_does_not_start_team_workflows(self, run: Callable[[], Awaitable[object]]) -> None:
+        with (
+            patch("temporalio.workflow.patched", return_value=True),
+            patch(
+                "temporalio.workflow.info", return_value=MagicMock(workflow_start_time=datetime(2026, 1, 1, tzinfo=UTC))
+            ),
+            patch("temporalio.workflow.execute_activity", side_effect=RuntimeError("Discovery unavailable")),
+            patch("temporalio.workflow.start_child_workflow") as start_child,
+        ):
+            with pytest.raises(RuntimeError, match="Discovery unavailable"):
+                await run()
 
-        assert set(result) == set(DEFAULT_GUARANTEED_TEAM_IDS)
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_full_sample_returns_all(self, mock_get_teams, mock_ff):
-        mock_ff.return_value = {"sample_percentage": 1.0}
-        extra_teams = [9999, 8888, 7777]
-        mock_get_teams.return_value = extra_teams
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        assert set(result) == set(DEFAULT_GUARANTEED_TEAM_IDS) | set(extra_teams)
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_sampling_math(self, mock_get_teams, _mock_ff):
-        extra_teams = list(range(10000, 10100))  # 100 non-guaranteed teams
-        mock_get_teams.return_value = extra_teams
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        sampled_non_guaranteed = [t for t in result if t not in DEFAULT_GUARANTEED_TEAM_IDS]
-        expected_sample_size = math.ceil(len(extra_teams) * DEFAULT_SAMPLE_PERCENTAGE)
-        assert len(sampled_non_guaranteed) == expected_sample_size
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_empty_ai_events_returns_guaranteed(self, mock_get_teams, _mock_ff):
-        mock_get_teams.return_value = []
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        assert set(result) == set(DEFAULT_GUARANTEED_TEAM_IDS)
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_fallback_on_exception(self, mock_get_teams, _mock_ff):
-        mock_get_teams.side_effect = Exception("ClickHouse down")
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        assert set(result) == set(DEFAULT_GUARANTEED_TEAM_IDS)
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_feature_flag_overrides_config(self, mock_get_teams, mock_ff):
-        mock_ff.return_value = {
-            "guaranteed_team_ids": [42],
-            "sample_percentage": 0.0,
-        }
-        mock_get_teams.return_value = [9999, 8888]
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        assert result == [42]
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_skip_team_ids_excludes_from_sampled(self, mock_get_teams, mock_ff):
-        mock_ff.return_value = {
-            "guaranteed_team_ids": [1],
-            "skip_team_ids": [9999],
-            "sample_percentage": 1.0,
-        }
-        mock_get_teams.return_value = [9999, 8888, 7777]
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        assert 9999 not in result
-        assert 8888 in result
-        assert 7777 in result
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_skip_team_ids_excludes_from_guaranteed(self, mock_get_teams, mock_ff):
-        mock_ff.return_value = {
-            "guaranteed_team_ids": [1, 2, 3],
-            "skip_team_ids": [2],
-            "sample_percentage": 0.0,
-        }
-        mock_get_teams.return_value = []
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        assert result == [1, 3]
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_skip_team_ids_applied_in_fallback(self, mock_get_teams, mock_ff):
-        mock_ff.return_value = {
-            "guaranteed_team_ids": [1, 2, 3],
-            "skip_team_ids": [2],
-        }
-        mock_get_teams.side_effect = Exception("ClickHouse down")
-        inputs = TeamDiscoveryInput()
-
-        result = await get_team_ids_for_ai_observability(inputs)
-
-        assert result == [1, 3]
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_uses_discovery_trigger_events_not_report_list(self, mock_get_teams, _mock_ff):
-        """Discovery must pass the narrow trigger list — excluding server-emitted
-        $ai_*_clusters / $ai_*_summary events — to avoid the self-perpetuating
-        eligibility loop. The broader AI_OBSERVABILITY_REPORT_TRIGGER_EVENTS list is
-        reserved for the usage-report caller.
-        """
-        from posthog.tasks.ai_observability_usage_report import (
-            AI_OBSERVABILITY_REPORT_TRIGGER_EVENTS,
-            LLM_ANALYTICS_DISCOVERY_TRIGGER_EVENTS,
-        )
-
-        mock_get_teams.return_value = []
-        inputs = TeamDiscoveryInput()
-
-        await get_team_ids_for_ai_observability(inputs)
-
-        assert mock_get_teams.called
-        passed_trigger_events = mock_get_teams.call_args.args[2]
-        assert passed_trigger_events == LLM_ANALYTICS_DISCOVERY_TRIGGER_EVENTS
-        assert "$ai_trace_clusters" not in passed_trigger_events
-        assert "$ai_generation_clusters" not in passed_trigger_events
-        assert "$ai_trace_summary" not in passed_trigger_events
-        assert "$ai_generation_summary" not in passed_trigger_events
-        assert "$ai_tag" not in passed_trigger_events
-        assert "$llm_prompt_fetched" not in passed_trigger_events
-        assert "$ai_generation" in passed_trigger_events
-        assert set(passed_trigger_events) < set(AI_OBSERVABILITY_REPORT_TRIGGER_EVENTS)
-
-    @patch("posthog.tasks.ai_observability_usage_report.get_teams_with_ai_events")
-    async def test_lookback_uses_ff_payload_value(self, mock_get_teams, mock_ff):
-        """The discovery activity scopes its eligibility query to the
-        discovery_lookback_days from the feature flag payload.
-        """
-        mock_ff.return_value = {"discovery_lookback_days": 3}
-        mock_get_teams.return_value = []
-
-        await get_team_ids_for_ai_observability(TeamDiscoveryInput())
-
-        begin, end = mock_get_teams.call_args.args[0], mock_get_teams.call_args.args[1]
-        delta_days = (end - begin).total_seconds() / 86400
-        assert 2.99 < delta_days < 3.01
+        start_child.assert_not_called()

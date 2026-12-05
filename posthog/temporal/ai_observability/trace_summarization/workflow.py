@@ -18,8 +18,15 @@ from typing import Any
 import structlog
 import temporalio
 
+from posthog.temporal.ai_observability.shared_activities import (
+    TeamAIConsentInput,
+    check_ai_data_processing_consent_activity,
+)
 from posthog.temporal.ai_observability.trace_summarization import constants
 from posthog.temporal.ai_observability.trace_summarization.constants import (
+    CONSENT_CHECK_PATCH_ID,
+    CONSENT_CHECK_RETRY_POLICY,
+    CONSENT_CHECK_START_TO_CLOSE_TIMEOUT,
     DEFAULT_BATCH_SIZE,
     DEFAULT_MAX_ITEMS_PER_WINDOW,
     DEFAULT_MODE,
@@ -61,6 +68,7 @@ from posthog.temporal.ai_observability.trace_summarization.sampling import sampl
 from posthog.temporal.ai_observability.trace_summarization.summarize_and_save import summarize_and_save_activity
 from posthog.temporal.common.base import PostHogWorkflow
 
+from products.ai_observability.backend.facade.clustering_runtime import scope_key
 from products.ai_observability.backend.summarization.budget import batch_text_repr_budget
 from products.ai_observability.backend.summarization.models import OpenAIModel, SummarizationMode
 
@@ -108,6 +116,7 @@ class BatchTraceSummarizationWorkflow(PostHogWorkflow):
         max_length: int,
         job_id: str,
         job_name: str,
+        job_scope: str,
     ) -> SummarizationActivityResult:
         """Process a single trace or generation with semaphore-controlled concurrency."""
         async with semaphore:
@@ -157,6 +166,7 @@ class BatchTraceSummarizationWorkflow(PostHogWorkflow):
                     text_repr_length=fetch_result.text_repr_length,
                     job_id=job_id,
                     job_name=job_name,
+                    job_scope=job_scope,
                 ),
                 activity_id=f"llma-summarize-{item_suffix}-{idx}",
                 start_to_close_timeout=SUMMARIZE_AND_SAVE_START_TO_CLOSE_TIMEOUT,
@@ -183,6 +193,19 @@ class BatchTraceSummarizationWorkflow(PostHogWorkflow):
         metrics = BatchSummarizationMetrics()
 
         increment_workflow_started(inputs.analysis_level)
+
+        # Defence in depth: team discovery already drops teams without consent, but a stale
+        # allowlist entry must not send trace content to a third-party model either.
+        if temporalio.workflow.patched(CONSENT_CHECK_PATCH_ID):
+            consented = await temporalio.workflow.execute_activity(
+                check_ai_data_processing_consent_activity,
+                TeamAIConsentInput(team_id=inputs.team_id),
+                start_to_close_timeout=CONSENT_CHECK_START_TO_CLOSE_TIMEOUT,
+                retry_policy=CONSENT_CHECK_RETRY_POLICY,
+            )
+            if not consented:
+                increment_workflow_finished("skipped_no_ai_consent", inputs.analysis_level)
+                return BatchSummarizationResult(batch_run_id=batch_run_id, metrics=metrics)
 
         # Compute window dates for queries using workflow time for determinism
         if inputs.window_start and inputs.window_end:
@@ -239,6 +262,7 @@ class BatchTraceSummarizationWorkflow(PostHogWorkflow):
                 max_length=batch_text_repr_budget(inputs.model),
                 job_id=inputs.job_id,
                 job_name=inputs.job_name,
+                job_scope=scope_key(inputs.analysis_level, inputs.event_filters) if inputs.job_id else "",
             )
             for idx, item in enumerate(items)
         ]

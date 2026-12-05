@@ -4,7 +4,7 @@ Hourly Temporal workflow that generates summaries and embeddings of LLM traces f
 
 ## How It Works
 
-1. Coordinator workflow runs hourly, discovering teams dynamically (guaranteed teams + sampled teams with AI events)
+1. Coordinator workflow runs hourly, discovering opted-in projects with AI data processing consent and AI events in its window
 2. Per-team workflow queries recent traces (default: last 60 min, max 15 items)
 3. For each item (trace or generation), a two-step activity pipeline runs:
    - **fetch_and_format**: fetch data from ClickHouse → format text repr → store in Redis (gzip-compressed)
@@ -57,7 +57,16 @@ Both activities are unified — they handle trace-level and generation-level sum
 
 ### Coordinator: `llma-trace-summarization-coordinator`
 
-Discovers teams dynamically via `get_team_ids_for_ai_observability` (guaranteed teams + a random sample of teams with AI events, configured in `team_discovery.py`).
+Discovers opted-in projects with AI data processing consent and AI events in the processing window via `get_team_ids_for_ai_observability`, excluding the operational skip list.
+
+The coordinator keeps up to `max_concurrent_teams` per-team workflows running at once.
+It starts the next team when any running team finishes, so one slow team holds one slot and does not delay the others.
+The coordinator fixes one window from the time Temporal started the run, and passes it to every per-team workflow as `window_start` and `window_end`.
+So each team covers the same hour however late in the run it starts, and consecutive runs cover consecutive hours.
+Continue-as-new carries the remaining teams and the window into the next run, so it loses nothing.
+Before it continues as new, the coordinator waits for the running teams to finish, and the free slots stay idle during that wait.
+So it continues as new only at its own history limits (the `continue_as_new_history_length` and `continue_as_new_history_size_bytes` inputs), not at the lower Temporal suggestion.
+A run that is skipped, or that reaches its timeout before it reaches a team, still loses that hour for the teams it did not reach.
 
 **Inputs** (`BatchTraceSummarizationCoordinatorInputs`): `max_traces`, `batch_size`, `mode`, `window_minutes`, `model` - all optional with sensible defaults.
 
@@ -124,13 +133,50 @@ temporal workflow start \
 
 > Local dev uses `development-task-queue`, production uses `general-purpose-task-queue`.
 
+A per-team run returns an empty result if the team's organization did not approve third-party AI data processing.
+See [AI data processing consent](#ai-data-processing-consent).
+
 ### Scheduled Execution
 
 The coordinator runs hourly via Temporal schedule (configured in `schedule.py`). Verify at http://localhost:8233 → schedule: `llma-trace-summarization-coordinator-schedule`.
 
+### Opt-in and scheduled processing
+
+Clustering is opt-in. Enabling it saves the project setting and adds missing default jobs within the project's 10-job limit. Preparation and clustering use the existing schedules; enabling or editing a job does not start an immediate run or backfill historical traces.
+
+Scheduled preparation samples recent windows. Clustering requires at least 10 prepared items within its lookback: 7 days for traces and generations, or 3 days for evaluations. Generation sampling takes the last generation from each trace. Evaluation sampling excludes numeric and categorical results. Ten items permit clustering but do not guarantee groups; HDBSCAN can classify all items as outliers.
+
+Workers check project opt-in, AI data processing consent, and the job's current enabled state and scope before paid work and result emission. Disabling a job or changing its scope prevents subsequent processing; an already-issued provider request cannot be undone. Embedding metadata and document IDs include a hash of the job's analysis level and filters so jobs do not consume data prepared for an obsolete scope. Existing unversioned embeddings are excluded from scoped runs.
+
 ### Team Discovery
 
-Teams are discovered dynamically via `team_discovery.py`. Guaranteed teams (in `GUARANTEED_TEAM_IDS`) are always included, plus a configurable random sample of teams with AI events. Manual triggers can target any team.
+Teams are discovered via `team_discovery.py`: projects with clustering enabled, organization AI data processing consent, and AI events in the discovery window.
+The coordinator passes its summarization window to discovery, so only projects with AI events in that window are included.
+A team with no AI events in the window has nothing to summarize, and it would still cost a child workflow and a sampling query.
+The clustering coordinators pass no window, so their discovery uses `discovery_lookback_days` from the flag payload.
+The feature flag's `skip_team_ids` excludes projects from discovery and worker execution. Legacy guaranteed-team and sampling fields no longer opt projects in.
+
+### AI data processing consent
+
+A team is summarized only if its organization approved third-party AI data processing (`Organization.is_ai_data_processing_approved`).
+An unset flag counts as not approved.
+
+The rule is applied in two places:
+
+- Team discovery drops every project without consent.
+- Worker checks also apply to manual triggers and work queued before consent or opt-in changed.
+
+Discovery retries transient consent database connection errors up to three attempts, with a 100 ms wait between attempts.
+These retries reuse the candidate teams without repeating the ClickHouse discovery query.
+Discovery fails closed if consent remains unreadable: it returns no teams and increments `llma_coordinator_consent_query_failed` once.
+Look for this counter and the `AI data processing consent filter failed` log line when discovery returns no teams unexpectedly.
+If discovery exhausts its activity retries or times out, new summarization and clustering coordinator runs fail before they dispatch any team workflows.
+The old hardcoded fallback is retained only for replaying existing workflow histories.
+
+Each consent query reads all candidate teams at once and returns only team IDs.
+Each per-team summarization run checks consent once more before sampling, including manual runs and queued work.
+These queries run in the database thread pool with connection cleanup; they do not block the workflow event loop or run once per trace.
+Once a team run passes its entry check, it finishes without further consent checks between processing steps.
 
 ## Configuration
 
@@ -142,15 +188,15 @@ Key constants in `constants.py`:
 | `DEFAULT_BATCH_SIZE`                        | 5            | Concurrent item processing                      |
 | `DEFAULT_MAX_CONCURRENT_TEAMS`              | 20           | Max teams to process in parallel                |
 | `DEFAULT_MODE`                              | "detailed"   | Summary detail level                            |
-| `DEFAULT_MODEL`                             | "gpt-5-nano" | LLM model for summarization (flex service tier) |
+| `DEFAULT_MODEL`                             | "gpt-6-luna" | LLM model for summarization                     |
 | `DEFAULT_WINDOW_MINUTES`                    | 60           | Time window to query                            |
 | `WORKFLOW_EXECUTION_TIMEOUT_MINUTES`        | 30           | Max per-team workflow duration                  |
 | `COORDINATOR_EXECUTION_TIMEOUT_MINUTES`     | 55           | Max coordinator workflow duration               |
 | `SAMPLE_TIMEOUT_SECONDS`                    | 900          | Sampling activity timeout (per attempt)         |
 | `FETCH_AND_FORMAT_START_TO_CLOSE_TIMEOUT`   | 120s         | Fetch + format activity timeout (per attempt)   |
-| `FETCH_AND_FORMAT_HEARTBEAT_TIMEOUT`        | 60s          | Heartbeat window for fetch activity             |
+| `FETCH_AND_FORMAT_HEARTBEAT_TIMEOUT`        | 90s          | Heartbeat window for fetch activity             |
 | `SUMMARIZE_AND_SAVE_START_TO_CLOSE_TIMEOUT` | 900s         | Summarize + save activity timeout (per attempt) |
-| `SUMMARIZE_AND_SAVE_HEARTBEAT_TIMEOUT`      | 60s          | Heartbeat window for summarize activity         |
+| `SUMMARIZE_AND_SAVE_HEARTBEAT_TIMEOUT`      | 90s          | Heartbeat window for summarize activity         |
 
 Retry policies: `SAMPLE_RETRY_POLICY` (5 attempts with backoff), `FETCH_AND_FORMAT_RETRY_POLICY` (2 attempts), `SUMMARIZE_AND_SAVE_RETRY_POLICY` (2 attempts with backoff, `TextReprExpiredError` non-retryable), `COORDINATOR_CHILD_WORKFLOW_RETRY_POLICY` (1 attempt). All retry policies exclude `ValueError` and `TypeError` from retries.
 
@@ -173,6 +219,7 @@ Text representations (up to 2 MB) are stored in Redis between the two activities
 - `TextReprExpiredError` is non-retryable (Redis key missing means fetch must re-run, but this is handled by workflow-level retry)
 - Embedding failures tracked separately, don't fail summary generation
 - Activity retries use exponential backoff via centralized retry policies
+- A failed LLM call is captured as an exception only on the last attempt of `summarize_and_save_activity`. An earlier attempt logs `OpenAI API call failed, retry pending` at warning level, because the retry can still save the summary.
 
 ## Testing
 

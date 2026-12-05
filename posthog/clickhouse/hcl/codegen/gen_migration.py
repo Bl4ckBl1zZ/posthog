@@ -53,15 +53,22 @@ HCLEXP = os.path.join(HCL_DIR, "bin", "hclexp")
 # Canonical role order for emitted node_roles (mirrors ALL_ROLES in migration 0273).
 # Only roles present in the manifest appear; the rest are listed for stable ordering
 # if/when they are uncommented there.
-ROLE_ORDER = ["data", "endpoints", "aux", "ai_events", "sessions", "logs", "ops", "events", "small", "medium"]
-
-# Manifest roles are named after the hostClusterRole macro, which is the NodeRole *value*.
-# For most roles the member name is that value uppercased; the ingestion members are not.
-NODE_ROLE_MEMBERS = {
-    "events": "INGESTION_EVENTS",
-    "small": "INGESTION_SMALL",
-    "medium": "INGESTION_MEDIUM",
-}
+ROLE_ORDER = [
+    "data",
+    "endpoints",
+    "aux",
+    "ai_events",
+    "sessions",
+    "logs",
+    "metrics",
+    "flags",
+    "ops",
+    "ingestion_events",
+    "events",
+    "ingestion_small",
+    "ingestion_medium",
+    "ingestion_metrics",
+]
 
 # Manifest roles that are modeled for drift detection but are NOT migration targets:
 # they have no NodeRole member, so run_sql_with_exceptions cannot address them. A
@@ -70,6 +77,7 @@ NODE_ROLE_MEMBERS = {
 NON_TARGET_ROLES = {
     "batch_exports": "dump-baselined; no NodeRole member",
     "all": "the local-single dev node; mirrors what migrations produce",
+    "apm": "modeled for drift detection; no NodeRole member, so migrations cannot address it",
 }
 
 # Envs that mirror what the migrations produce rather than declaring intent, so they
@@ -109,16 +117,19 @@ def golden_name(role: str) -> str:
     """On-disk basename for a role's golden/sql files (mirrors lib.sh).
 
     `aux` is a reserved DOS device name that can't be a path component on Windows, so
-    its files are stored as `auxiliary`. The ingestion roles are named after their
-    hostClusterRole macro, which is too terse to read as a filename. The role identity
-    itself is unchanged in both cases.
+    its files are stored as `auxiliary`. The role identity itself is unchanged.
     """
     return {
         "aux": "auxiliary",
-        "events": "ingestion_events",
-        "small": "ingestion_small",
-        "medium": "ingestion_medium",
     }.get(role, role)
+
+
+def ensure_ref(ref: str) -> None:
+    """Fail on a ref git cannot resolve, before any golden lookup treats it as new."""
+    try:
+        run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    except subprocess.CalledProcessError:
+        raise SystemExit(f"--ref {ref} does not resolve to a commit")
 
 
 def golden_at_ref(ref: str, env: str, role: str) -> str:
@@ -141,7 +152,13 @@ def golden_at_ref(ref: str, env: str, role: str) -> str:
             return run(["git", "show", f"{ref}:{path}"])
         except subprocess.CalledProcessError:
             continue
-    raise SystemExit(f"no golden for {env}/{role} at {ref} (tried current, pre-rename, and legacy layouts)")
+    # main() verified the ref, so reaching here means the ref resolves and the path
+    # does not: a role this PR introduces, whose baseline is an empty schema.
+    sys.stderr.write(
+        f"warning: no golden for {env}/{role} at {ref}; treating the role as new "
+        f"(empty baseline, so every object plans as a CREATE)\n"
+    )
+    return ""
 
 
 def write_dump(env: str, roles: list[str], ref: str, dump_dir: str) -> None:
@@ -168,6 +185,7 @@ def main() -> None:
         help="write the next numbered migration into posthog/clickhouse/migrations/ and bump max_migration.txt",
     )
     args = ap.parse_args()
+    ensure_ref(args.ref)
 
     envs_for_role: dict[str, set[str]] = {}
     env_roles: OrderedDict[str, list[str]] = OrderedDict()  # env -> roles, in manifest order
@@ -235,19 +253,21 @@ def main() -> None:
             untargetable_notes.setdefault(op["object"], ", ".join(f"{r} ({NON_TARGET_ROLES[r]})" for r in untargetable))
         replicated = op["replicated"]
         is_alter_repl = op["kind"] == "ALTER" and replicated
-        sharded = replicated and "data" in roles
         # Env-specific if the statement is absent from some env that hosts these roles.
         full_envs = set().union(*(envs_for_role.get(r, set()) for r in roles))
         gate = "" if envs >= full_envs else f"  # NOTE: only {sorted(envs)} — gate with settings.CLOUD_DEPLOYMENT"
-        roles_src = "[" + ", ".join(f"NodeRole.{NODE_ROLE_MEMBERS.get(r, r.upper())}" for r in node_roles) + "]"
-        operations.append(
-            "    run_sql_with_exceptions(\n"
-            f"        {sql!r},\n"
-            f"        node_roles={roles_src},{gate}\n"
-            f"        sharded={sharded},\n"
-            f"        is_alter_on_replicated_table={is_alter_repl},\n"
-            "    ),"
-        )
+        # A replicated ALTER runs on one host, so a table on several clusters needs one operation per cluster.
+        for target_roles in [[r] for r in node_roles] if is_alter_repl else [node_roles]:
+            sharded = replicated and "data" in target_roles
+            roles_src = "[" + ", ".join(f"NodeRole.{r.upper()}" for r in target_roles) + "]"
+            operations.append(
+                "    run_sql_with_exceptions(\n"
+                f"        {sql!r},\n"
+                f"        node_roles={roles_src},{gate}\n"
+                f"        sharded={sharded},\n"
+                f"        is_alter_on_replicated_table={is_alter_repl},\n"
+                "    ),"
+            )
 
     body = (
         '"""AUTO-GENERATED from the declarative HCL by '

@@ -18,6 +18,13 @@ from urllib.parse import urlsplit
 import jsonschema
 
 from products.canvas.backend.actions import CANVAS_ACTIONS
+from products.canvas.backend.connectors import (
+    MCP_PROVIDER_PREFIX,
+    NATIVE_CONNECTORS,
+    is_known_provider,
+    mcp_provider_host,
+    unregistered_native_tools,
+)
 from products.canvas.backend.contract import (
     MAX_COMPONENT_HEIGHT,
     MAX_COMPONENT_WIDTH,
@@ -26,7 +33,9 @@ from products.canvas.backend.contract import (
     canvas_sdk_version,
     contract_limits,
     platform_dependencies,
+    uploaded_media_source,
 )
+from products.canvas.backend.mcp_tools import CANVAS_MCP_TOOL_ALLOWLIST, canvas_mcp_tool
 
 CANVAS_SOURCE_SCHEMA_VERSION = 1
 CANVAS_ENTRY_HTML = "index.html"
@@ -135,12 +144,12 @@ _NETWORK_PATTERNS: list[tuple[re.Pattern[str], str, str]] = [
     (
         re.compile(r"\bfetch\s*\("),
         "network_fetch",
-        "fetch() requires every destination in capabilities.network.origins — prefer the `ph` data bridge for PostHog data",
+        "fetch() cannot reach other sites from a canvas. Use the `ph` data bridge for PostHog data.",
     ),
     (
         re.compile(r"\bXMLHttpRequest\b"),
         "network_xhr",
-        "XMLHttpRequest requires every destination in capabilities.network.origins — prefer the `ph` data bridge for PostHog data",
+        "XMLHttpRequest cannot reach other sites from a canvas. Use the `ph` data bridge for PostHog data.",
     ),
 ]
 
@@ -172,7 +181,11 @@ _PH_STATE_RE = re.compile(r"\bph\s*\.\s*state\s*\.")
 _PH_STATE_CALL_RE = re.compile(r"\bph\s*\.\s*state\s*\.\s*(get|set|list)\s*\(")
 _STATE_SCOPE_LITERAL_RE = re.compile(r"\bscope\s*:\s*[\"']([^\"']+)[\"']")
 _PH_ACTIONS_RE = re.compile(r"\bph\s*\.\s*actions\s*\.\s*invoke\s*\(\s*(?:[\"']([^\"']+)[\"'])?")
+_PH_TOOLS_RE = re.compile(r"\bph\s*\.\s*tools\s*\.\s*(read|call)\s*\(\s*(?:[\"']([^\"']+)[\"'])?")
 _PH_AGENT_REQUEST_RE = re.compile(r"\bph\s*\.\s*agent\s*\.\s*request\s*\(")
+_PH_CONNECTORS_CALL_RE = re.compile(
+    r"\bph\s*\.\s*connectors\s*\.\s*call\s*\(\s*(?:[\"']([^\"']+)[\"']\s*(?:,\s*[\"']([^\"']+)[\"'])?)?"
+)
 
 _PATH_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._@-]+$")
 
@@ -209,36 +222,6 @@ def synthetic_source_project(legacy_code: str | None) -> dict[str, Any]:
         "dependencies": platform_dependencies(),
         "canvasSdkVersion": canvas_sdk_version(),
     }
-
-
-def apply_source_edits(
-    project: dict[str, Any], operations: list[dict[str, Any]]
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """Apply per-file set/delete operations to a source project.
-
-    Returns the edited project (input untouched) and diagnostics; any
-    diagnostic means the edit set could not be applied atomically.
-    """
-    project = {**project, "files": dict(project["files"])}
-    diagnostics: list[dict[str, Any]] = []
-    for operation in operations:
-        path = operation["path"]
-        content = operation.get("content")
-        if content is None:
-            if path not in project["files"]:
-                diagnostics.append(
-                    diagnostic(
-                        "error",
-                        "edit_target_missing",
-                        f"cannot delete {path} — the project has no file at that path",
-                        path=path,
-                    )
-                )
-                continue
-            del project["files"][path]
-        else:
-            project["files"][path] = content
-    return project, diagnostics
 
 
 def validate_relative_path(path: str, *, restrict_charset: bool = True) -> str | None:
@@ -306,25 +289,27 @@ def _literal_external_urls(content: str) -> list[tuple[str, int]]:
     return urls
 
 
-def _validate_network_capabilities(path: str, content: str, declared_origins: set[str]) -> list[dict[str, Any]]:
+def _validate_external_resources(path: str, content: str) -> list[dict[str, Any]]:
     diagnostics: list[dict[str, Any]] = []
     seen: set[str] = set()
+    media_source = uploaded_media_source()
     for url, position in _literal_external_urls(content):
+        if url.startswith(media_source):
+            continue
         origin = _network_origin_from_url(url)
         if origin is None or origin in seen:
             continue
         seen.add(origin)
-        if origin not in declared_origins:
-            diagnostics.append(
-                diagnostic(
-                    "error",
-                    "capability_missing_network_origin",
-                    f'External resource requires "{origin}" in capabilities.network.origins — '
-                    "the canvas sandbox blocks undeclared origins at runtime",
-                    path=path,
-                    line=_line_of(content, position),
-                )
+        diagnostics.append(
+            diagnostic(
+                "error",
+                "external_resource_blocked",
+                f"The resource from \"{origin}\" can't load, because canvases can't reach other sites. "
+                "Add the file to the project's assets, or use the `ph` data bridge for PostHog data.",
+                path=path,
+                line=_line_of(content, position),
             )
+        )
     return diagnostics
 
 
@@ -374,6 +359,97 @@ def _validate_code_file(path: str, code: str) -> list[dict[str, Any]]:
                 )
             )
 
+    return diagnostics
+
+
+def _validate_connector_declarations(declared: Any) -> list[dict[str, Any]]:
+    """Check capabilities.connectors: known providers, registered native tools, public MCP hosts."""
+    diagnostics: list[dict[str, Any]] = []
+    if not isinstance(declared, list):
+        return [diagnostic("error", "invalid_connector_declaration", "capabilities.connectors must be a list")]
+    for entry in declared:
+        provider = entry.get("provider") if isinstance(entry, dict) else None
+        tools = entry.get("tools") if isinstance(entry, dict) else None
+        if not isinstance(provider, str) or not isinstance(tools, list) or not tools:
+            diagnostics.append(
+                diagnostic(
+                    "error",
+                    "invalid_connector_declaration",
+                    "each capabilities.connectors entry needs a provider and a non-empty list of tool names",
+                )
+            )
+            continue
+        if not is_known_provider(provider):
+            diagnostics.append(
+                diagnostic(
+                    "error",
+                    "connector_provider_unknown",
+                    f'capabilities.connectors names unknown provider "{provider}" — use one of '
+                    + ", ".join(sorted(NATIVE_CONNECTORS))
+                    + f', or "{MCP_PROVIDER_PREFIX}<server host>" for an MCP store server',
+                )
+            )
+            continue
+        host = mcp_provider_host(provider)
+        if host is not None and canonical_network_origin(f"https://{host}") is None:
+            diagnostics.append(
+                diagnostic(
+                    "error",
+                    "connector_provider_unknown",
+                    f'connector provider "{provider}" must name a public server host, e.g. "mcp:mcp.example.com"',
+                )
+            )
+            continue
+        unregistered = unregistered_native_tools(provider, [tool for tool in tools if isinstance(tool, str)])
+        if unregistered:
+            diagnostics.append(
+                diagnostic(
+                    "error",
+                    "connector_tool_not_registered",
+                    f"capabilities.connectors declares unknown {provider} tools: {', '.join(unregistered)} — "
+                    f"registered tools: {', '.join(sorted(NATIVE_CONNECTORS[provider].tools))}",
+                )
+            )
+    return diagnostics
+
+
+def _validate_connector_calls(path: str, code: str, capabilities: dict[str, Any]) -> list[dict[str, Any]]:
+    """Check ph.connectors.call sites against capabilities.connectors."""
+    diagnostics: list[dict[str, Any]] = []
+    declared: dict[str, set[str]] = {}
+    for entry in capabilities.get("connectors") or []:
+        if isinstance(entry, dict) and isinstance(entry.get("provider"), str):
+            declared.setdefault(entry["provider"], set()).update(
+                tool for tool in entry.get("tools") or [] if isinstance(tool, str)
+            )
+    for match in _PH_CONNECTORS_CALL_RE.finditer(code):
+        provider, tool = match.group(1), match.group(2)
+        line = _line_of(code, match.start())
+        if provider is None:
+            if not declared:
+                diagnostics.append(
+                    diagnostic(
+                        "warning",
+                        "capability_missing_connector",
+                        "ph.connectors.call() is called with a dynamic provider but capabilities.connectors is "
+                        "empty — declare every provider and tool the canvas calls",
+                        path=path,
+                        line=line,
+                    )
+                )
+            continue
+        if provider not in declared or (tool is not None and tool not in declared[provider]):
+            called = f'"{provider}", "{tool}"' if tool is not None else f'"{provider}"'
+            diagnostics.append(
+                diagnostic(
+                    "error",
+                    "capability_missing_connector",
+                    f"ph.connectors.call({called}) requires that provider and tool in capabilities.connectors — "
+                    "the host rejects undeclared connector calls at runtime",
+                    path=path,
+                    line=line,
+                )
+            )
     return diagnostics
 
 
@@ -453,6 +529,33 @@ def _validate_capabilities(path: str, code: str, capabilities: dict[str, Any]) -
                     "capability_missing_action",
                     "ph.actions.invoke() is called with a dynamic verb but capabilities.posthog.actions is empty — "
                     "declare every verb the canvas invokes",
+                    path=path,
+                    line=line,
+                )
+            )
+
+    declared_tool_names = set(posthog_capabilities.get("tools") or [])
+    for match in _PH_TOOLS_RE.finditer(code):
+        method, tool = match.group(1), match.group(2)
+        line = _line_of(code, match.start())
+        if tool is not None and tool not in declared_tool_names:
+            diagnostics.append(
+                diagnostic(
+                    "error",
+                    "capability_missing_tool",
+                    f'ph.tools.{method}("{tool}") requires "{tool}" in capabilities.posthog.tools. '
+                    "The host rejects undeclared tools at runtime.",
+                    path=path,
+                    line=line,
+                )
+            )
+        elif tool is None and not declared_tool_names:
+            diagnostics.append(
+                diagnostic(
+                    "warning",
+                    "capability_missing_tool",
+                    f"ph.tools.{method}() is called with a dynamic tool name but capabilities.posthog.tools is "
+                    "empty. Declare every tool the canvas runs.",
                     path=path,
                     line=line,
                 )
@@ -696,6 +799,15 @@ def validate_source_project(project: dict[str, Any], *, kind: str = "freeform") 
         problem = _validate_network_origin(origin)
         if problem is not None:
             diagnostics.append(diagnostic("error", "invalid_network_origin", problem))
+        else:
+            diagnostics.append(
+                diagnostic(
+                    "warning",
+                    "network_origin_not_granted",
+                    f'"{origin}" in capabilities.network.origins is not granted, because canvases can\'t reach '
+                    "other sites. Remove it, and use the `ph` data bridge for PostHog data.",
+                )
+            )
     declared_verbs = ((project.get("capabilities") or {}).get("posthog") or {}).get("actions") or []
     unregistered = sorted(set(declared_verbs) - set(CANVAS_ACTIONS))
     if unregistered:
@@ -707,6 +819,30 @@ def validate_source_project(project: dict[str, Any], *, kind: str = "freeform") 
                 + ", ".join(unregistered)
                 + " — registered verbs: "
                 + ", ".join(sorted(CANVAS_ACTIONS)),
+            )
+        )
+    declared_tools = (capabilities.get("posthog") or {}).get("tools") or []
+    disallowed_tools = sorted(
+        {str(tool) for tool in declared_tools if not isinstance(tool, str) or canvas_mcp_tool(tool) is None}
+    )
+    if disallowed_tools:
+        diagnostics.append(
+            diagnostic(
+                "error",
+                "tool_not_allowed",
+                "capabilities.posthog.tools declares tools canvases cannot run: "
+                + ", ".join(disallowed_tools)
+                + ". Allowed tools: "
+                + ", ".join(sorted(CANVAS_MCP_TOOL_ALLOWLIST)),
+            )
+        )
+    diagnostics.extend(_validate_connector_declarations(capabilities.get("connectors") or []))
+    if capabilities.get("connectors") and "shared" in (capabilities.get("posthog") or {}).get("state", []):
+        diagnostics.append(
+            diagnostic(
+                "error",
+                "connector_results_in_shared_state",
+                "Canvases with connectors cannot declare shared state. Use user-scoped state for connector data.",
             )
         )
     if len(files) + len(assets) > limits["maxSourceFiles"]:
@@ -782,17 +918,15 @@ def validate_source_project(project: dict[str, Any], *, kind: str = "freeform") 
                 )
             )
 
-    declared_network_origins = {
-        canonical for origin in network_origins if (canonical := canonical_network_origin(origin)) is not None
-    }
     for path, content in files.items():
         if not isinstance(content, str):
             continue
-        diagnostics.extend(_validate_network_capabilities(path, content, declared_network_origins))
+        diagnostics.extend(_validate_external_resources(path, content))
         if path.endswith(_STYLE_EXTENSIONS):
             diagnostics.extend(_validate_platform_tokens(path, content))
         if path.endswith(_CODE_EXTENSIONS):
             diagnostics.extend(_validate_code_file(path, content))
             diagnostics.extend(_validate_capabilities(path, content, capabilities))
+            diagnostics.extend(_validate_connector_calls(path, content, capabilities))
 
     return diagnostics

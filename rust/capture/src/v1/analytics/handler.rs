@@ -6,9 +6,12 @@ use axum_client_ip::InsecureClientIp;
 
 use super::constants::{CAPTURE_V1_PATH, CAPTURE_V1_PATHS};
 use super::context::Context;
+use super::lenient::parse_batch;
 use super::types::Batch;
 use tracing::Level;
 
+use crate::token::LoggableToken;
+use crate::utils::forwarded_for_for_logs;
 use crate::v1::constants::*;
 use crate::{ctx_log, log_stat_error, router, v1};
 
@@ -29,12 +32,9 @@ pub async fn handle_request(
         method.clone(),
         static_path,
     )
-    .map_err(|err| {
-        log_and_return_header_error(err, &headers, &ip, raw_query.as_deref(), &method, &path)
-    })?;
+    .map_err(|err| log_and_return_header_error(err, &headers, &ip, &method, &path))?;
 
-    // TODO: purposely chatty, for now
-    ctx_log!(Level::INFO, context, "handle_request called");
+    ctx_log!(Level::DEBUG, context, "handle_request called");
 
     let skew_seconds = context.clock_skew().num_milliseconds().saturating_abs() as f64 / 1000.0;
     metrics::histogram!(CAPTURE_V1_CLOCK_SKEW_SECONDS).record(skew_seconds);
@@ -86,8 +86,8 @@ pub async fn handle_request(
     metrics::histogram!(CAPTURE_V1_PAYLOAD_SIZE, "stage" => "decompressed", "encoding" => v1::util::encoding_tag(context.content_encoding.as_deref()))
         .record(payload.len() as f64);
 
-    let batch: Batch = serde_json::from_slice(&payload).map_err(|e| {
-        let err = v1::Error::RequestParsingError(e.to_string());
+    let batch: Batch = parse_batch(&payload).map_err(|failure| {
+        let err = v1::Error::RequestParsingError(failure);
         log_stat_error!(err, &context);
         err
     })?;
@@ -129,11 +129,11 @@ fn log_and_return_header_error(
     err: v1::Error,
     headers: &HeaderMap,
     ip: &InsecureClientIp,
-    raw_query: Option<&str>,
     method: &Method,
     path: &MatchedPath,
 ) -> v1::Error {
-    let token = raw_header_str(headers, header::AUTHORIZATION.as_str());
+    let token = LoggableToken(bearer_token(headers));
+    let forwarded_for = forwarded_for_for_logs(headers);
     let request_id = raw_header_str(headers, POSTHOG_REQUEST_ID);
     let sdk_info = raw_header_str(headers, POSTHOG_SDK_INFO);
     let attempt = raw_header_str(headers, POSTHOG_ATTEMPT);
@@ -154,8 +154,8 @@ fn log_and_return_header_error(
             content_type = %content_type,
             content_encoding = %content_encoding,
             client_ip = %ip.0,
+            forwarded_for = %forwarded_for,
             method = %method,
-            query = ?raw_query,
             path = %path.as_str(),
             "{}", msg
         ),
@@ -169,14 +169,25 @@ fn log_and_return_header_error(
             content_type = %content_type,
             content_encoding = %content_encoding,
             client_ip = %ip.0,
+            forwarded_for = %forwarded_for,
             method = %method,
-            query = ?raw_query,
             path = %path.as_str(),
             "{}", msg
         ),
     }
     err.stat_error(None::<&crate::v1::context::RequestContext>);
     err
+}
+
+fn bearer_token(headers: &HeaderMap) -> &str {
+    let auth = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    match auth.get(..7) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("Bearer ") => auth[7..].trim(),
+        _ => auth,
+    }
 }
 
 fn raw_header_str<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
@@ -191,6 +202,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
     use axum::Router;
+    use rstest::rstest;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -328,18 +340,60 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    #[rstest]
+    #[case::invalid_json(
+        "not json at all {{{",
+        "Failed to parse request body: invalid JSON at line 1, column 2."
+    )]
+    #[case::wrong_type_distinct_id(
+        r#"{"created_at":"2026-03-19T14:30:00Z","batch":[{"event":"e","uuid":"019a0000-0000-7000-8000-000000000001","distinct_id":12345678901234567890123,"timestamp":"2026-03-19T14:30:00Z"}]}"#,
+        "Failed to parse request body: batch[0].distinct_id must be a string, got number."
+    )]
+    #[case::missing_event_name_in_later_event(
+        r#"{"created_at":"2026-03-19T14:30:00Z","batch":[{"event":"e","uuid":"019a0000-0000-7000-8000-000000000001","distinct_id":"d","timestamp":"2026-03-19T14:30:00Z"},{"uuid":"019a0000-0000-7000-8000-000000000002","distinct_id":"alice@example.com","timestamp":"2026-03-19T14:30:00Z"}]}"#,
+        "Failed to parse request body: batch[1].event is missing."
+    )]
+    #[case::wrong_type_created_at(
+        r#"{"created_at":{"secret":"alice@example.com"},"batch":[]}"#,
+        "Failed to parse request body: created_at must be a string, got object."
+    )]
+    #[case::wrong_type_batch(
+        r#"{"created_at":"2026-03-19T14:30:00Z","batch":"alice@example.com"}"#,
+        "Failed to parse request body: wrong JSON type or value at line 1, column 64."
+    )]
+    #[case::truncated(
+        r#"{"created_at":"2026-03-19T14:30:00Z","batch":[{"event":"e""#,
+        "Failed to parse request body: unexpected end of JSON at line 1, column 58."
+    )]
     #[tokio::test]
-    async fn malformed_json() {
+    async fn unparseable_body_describes_the_problem_without_content(
+        #[case] body: &str,
+        #[case] expected_description: &str,
+    ) {
         let ts = TestStateBuilder::new().build();
         let app = test_app(ts.state);
 
-        let garbage = b"not json at all {{{".to_vec();
         let resp = app
-            .oneshot(valid_request().body(Body::from(garbage)).unwrap())
+            .oneshot(valid_request().body(Body::from(body.to_owned())).unwrap())
             .await
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let json = response_json(resp).await;
+        let raw = json.to_string();
+        for value in [
+            "alice@example.com",
+            "12345678901234567890123",
+            "1.2345678901234568e22",
+            "secret",
+        ] {
+            assert!(
+                !raw.contains(value),
+                "response echoes request content: {raw}"
+            );
+        }
+        assert_eq!(json["error"], "request_parsing_error");
+        assert_eq!(json["error_description"], expected_description);
     }
 
     #[tokio::test]
@@ -441,21 +495,6 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
-
-    #[tokio::test]
-    async fn service_unavailable_no_sink() {
-        let mut ts = TestStateBuilder::new().build();
-        ts.state.v1_sink_router = None;
-        let app = test_app(ts.state);
-
-        let payload = batch_payload(&[valid_event()]);
-        let resp = app
-            .oneshot(valid_request().body(Body::from(payload)).unwrap())
-            .await
-            .unwrap();
-
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     /// Every registered route must map to its own `&'static` label. The

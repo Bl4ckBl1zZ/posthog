@@ -1,8 +1,13 @@
 ARG POSTHOG_BASE_IMAGE=posthog/posthog:latest
 
-FROM --platform=$BUILDPLATFORM node:24.13.0-bookworm-slim AS frontend-build
+FROM --platform=$BUILDPLATFORM node:26.13.1-bookworm-slim AS frontend-build
 WORKDIR /code
 SHELL ["/bin/bash", "-e", "-o", "pipefail", "-c"]
+
+# Node 26 images no longer bundle corepack, so install the version upstream pins.
+COPY package.json ./
+RUN npm install -g corepack@0.36.0 && corepack enable && corepack install
+ENV TURBO_TELEMETRY_DISABLED=1
 
 COPY turbo.json package.json pnpm-lock.yaml pnpm-workspace.yaml tsconfig.json ./
 COPY frontend/package.json frontend/
@@ -15,10 +20,10 @@ COPY common/replay-shared/ common/replay-shared/
 COPY common/tailwind/ common/tailwind/
 COPY packages/quill/ packages/quill/
 COPY packages/llm-normalizer/ packages/llm-normalizer/
+COPY packages/agent/packages/agent-contracts/src/ packages/agent/packages/agent-contracts/src/
 COPY products/ products/
 COPY docs/onboarding/ docs/onboarding/
 RUN --mount=type=cache,id=pnpm-multi-org,target=/tmp/pnpm-store-v24 \
-    corepack enable && \
     CI=1 pnpm --filter=@posthog/frontend... install --frozen-lockfile --store-dir /tmp/pnpm-store-v24
 
 COPY frontend/ frontend/
@@ -38,8 +43,11 @@ COPY ee/settings.py /code/ee/settings.py
 COPY posthog/models/organization.py /code/posthog/models/organization.py
 COPY posthog/api/organization.py /code/posthog/api/organization.py
 COPY posthog/api/project.py /code/posthog/api/project.py
-COPY posthog/api/team.py /code/posthog/api/team.py
+COPY posthog/api/team/team_serializer.py /code/posthog/api/team/team_serializer.py
 COPY posthog/utils.py /code/posthog/utils.py
+COPY posthog/cloud_utils.py /code/posthog/cloud_utils.py
+COPY posthog/views.py /code/posthog/views.py
+COPY products/replay_vision/backend/api/cloud_only.py /code/products/replay_vision/backend/api/cloud_only.py
 COPY products/replay_vision/backend/temporal/ /code/products/replay_vision/backend/temporal/
 COPY --from=frontend-build /code/frontend/dist /code/frontend/dist
 RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 \

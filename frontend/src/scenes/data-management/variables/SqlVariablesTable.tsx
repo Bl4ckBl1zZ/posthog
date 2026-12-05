@@ -2,27 +2,31 @@ import { useActions, useValues } from 'kea'
 
 import { IconPencil, IconTrash } from '@posthog/icons'
 import { LemonDialog, LemonInput, LemonTag, Link } from '@posthog/lemon-ui'
+import { Button } from '@posthog/quill'
 
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { LemonButton } from 'lib/lemon-ui/LemonButton'
 import { LemonTable, LemonTableColumn, LemonTableColumns } from 'lib/lemon-ui/LemonTable'
+import { LinkPrimitive } from 'lib/lemon-ui/Link'
 import { urls } from 'scenes/urls'
 
 import { SceneContent } from '~/layout/scenes/components/SceneContent'
 import { SceneTitleSection } from '~/layout/scenes/components/SceneTitleSection'
 import { Variable } from '~/queries/nodes/DataVisualization/types'
 
-import { VARIABLE_TYPE_LABELS, formatVariableReference } from './constants'
+import { DELETE_VARIABLE_DESCRIPTION, VARIABLE_TYPE_LABELS, formatVariableReference } from './constants'
+import { QuillSqlVariablesTable } from './QuillSqlVariablesTable'
 import { sqlVariablesLogic } from './sqlVariablesLogic'
 
 export function SqlVariablesTable(): JSX.Element {
     const { filteredVariables, variablesLoading, searchTerm } = useValues(sqlVariablesLogic)
     const { deleteVariable, setSearchTerm } = useActions(sqlVariablesLogic)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     const handleDelete = (variable: Variable): void => {
         LemonDialog.open({
             title: `Delete variable "${variable.name}"?`,
-            description:
-                'Are you sure you want to delete this variable? This cannot be undone. Queries that use this variable will no longer work.',
+            description: DELETE_VARIABLE_DESCRIPTION,
             primaryButton: {
                 status: 'danger',
                 children: 'Delete variable',
@@ -108,33 +112,45 @@ export function SqlVariablesTable(): JSX.Element {
                 description="Create reusable variables for your SQL queries. Use variables to parameterize your queries and make them dynamic."
                 resourceType={{ type: 'variable' }}
                 actions={
-                    <LemonButton type="primary" size="small" to={urls.variableEdit('new')}>
-                        New variable
-                    </LemonButton>
+                    todayRailNav ? (
+                        <Button variant="primary" render={<LinkPrimitive to={urls.variableEdit('new')} />}>
+                            New variable
+                        </Button>
+                    ) : (
+                        <LemonButton type="primary" size="small" to={urls.variableEdit('new')}>
+                            New variable
+                        </LemonButton>
+                    )
                 }
             />
-            <div className="flex flex-row items-center gap-2 justify-start mb-4">
-                <LemonInput
-                    type="search"
-                    placeholder="Search variables..."
-                    value={searchTerm}
-                    onChange={setSearchTerm}
-                    className="w-60"
-                />
-            </div>
-            <LemonTable<Variable>
-                data-attr="sql-variables-table"
-                rowKey="id"
-                dataSource={filteredVariables}
-                columns={columns as LemonTableColumn<Variable, keyof Variable | undefined>[]}
-                loading={variablesLoading}
-                emptyState="No variables yet. Create your first variable to get started."
-                defaultSorting={{
-                    columnKey: 'name',
-                    order: 1,
-                }}
-                pagination={{ pageSize: 25 }}
-            />
+            {todayRailNav ? (
+                <QuillSqlVariablesTable />
+            ) : (
+                <>
+                    <div className="flex flex-row items-center gap-2 justify-start mb-4">
+                        <LemonInput
+                            type="search"
+                            placeholder="Search variables..."
+                            value={searchTerm}
+                            onChange={setSearchTerm}
+                            className="w-60"
+                        />
+                    </div>
+                    <LemonTable<Variable>
+                        data-attr="sql-variables-table"
+                        rowKey="id"
+                        dataSource={filteredVariables}
+                        columns={columns as LemonTableColumn<Variable, keyof Variable | undefined>[]}
+                        loading={variablesLoading}
+                        emptyState="No variables yet. Create your first variable to get started."
+                        defaultSorting={{
+                            columnKey: 'name',
+                            order: 1,
+                        }}
+                        pagination={{ pageSize: 25 }}
+                    />
+                </>
+            )}
         </SceneContent>
     )
 }

@@ -2,20 +2,23 @@ import { useActions, useValues } from 'kea'
 import { router } from 'kea-router'
 import { type MouseEvent, useState } from 'react'
 
-import { IconCheckCircle, IconHide, IconReceipt, IconUndo } from '@posthog/icons'
+import { canResolveReport } from '@posthog/agent-contracts/signal-report-state'
+import { IconCheckCircle, IconHide, IconReceipt, IconUndo, IconPerson } from '@posthog/icons'
 import { lemonToast } from '@posthog/lemon-ui'
 
-import api from 'lib/api'
 import { urls } from 'scenes/urls'
 
 import { captureInboxReportAction } from '../../inboxAnalytics'
 import { inboxSceneLogic } from '../../inboxSceneLogic'
 import { inboxBulkActionsLogic } from '../../logics/inboxBulkActionsLogic'
+import { inboxReportDetailLogic } from '../../logics/inboxReportDetailLogic'
 import { INBOX_REPORT_SECTION_LIST_PARAMS, reportListLogic } from '../../logics/reportListLogic'
 import { SignalReport, SignalReportStatus } from '../../types'
-import { canResolveReport } from '../../utils/reportActions'
+import { hasMergedReportPullRequest } from '../../utils/reportPullRequests'
+import { setReportState } from '../../utils/writeTimeout'
 import { useReportDismiss } from '../cards/useReportDismiss'
 import { useReportRefund } from '../cards/useReportRefund'
+import { openTakeOverReportDialog } from '../shell/TakeOverReportDialog'
 import { useReportResolve } from './useReportResolve'
 
 /**
@@ -36,15 +39,11 @@ export interface ReportDetailAction {
     primary?: boolean
 }
 
-/**
- * Detail-pane actions as data: Resolve, Dismiss/Restore, and Refund. Create PR and Discuss are each
- * rendered separately as a standalone dropdown button (`CreatePrButton`, `DiscussReportButton`)
- * since they open a note popover rather than firing on click; rating a report lives at the end of
- * the body (`ReportFeedbackFooter`). Dismissing and resolving reuse the shared `useReportDismiss` /
- * `useReportResolve` dialog flows. Callers render these inline or inside a menu.
- */
 export function useReportDetailActions(report: SignalReport): ReportDetailAction[] {
-    const { reportStateChanged } = useActions(inboxBulkActionsLogic)
+    const detailLogic = inboxReportDetailLogic({ reportId: report.id, report })
+    const { changeReportState, setReportClaimed } = useActions(detailLogic)
+    const { reportStateSaving, teammateClaimHolder, claimSaving } = useValues(detailLogic)
+    const { reportStateChanged, reportWriteFailed } = useActions(inboxBulkActionsLogic)
     const { activeTab } = useValues(inboxSceneLogic)
     const { loadSelectedReport } = useActions(inboxSceneLogic)
     const [isRestoring, setIsRestoring] = useState(false)
@@ -55,7 +54,7 @@ export function useReportDetailActions(report: SignalReport): ReportDetailAction
     // Refund leaves a report in place only when a merged PR resolved it; anything else it dismisses
     // (so the open PR gets closed), which means the view has to navigate away. Mirrors the
     // `resolved_via_merged_pr` branch in the refund endpoint.
-    const staysPutOnRefund = isResolved && report.implementation_pr_merged === true
+    const staysPutOnRefund = isResolved && hasMergedReportPullRequest(report)
 
     // Once a verdict persists, broadcast so every mounted list reconciles against the server (the
     // report leaves Needs decision / Review and merge and joins Resolved or Dismissed), then return to
@@ -107,11 +106,13 @@ export function useReportDetailActions(report: SignalReport): ReportDetailAction
     }
 
     const onRestoreClick = async (): Promise<void> => {
-        // Prefer the mounted Dismissed list logic so it optimistically drops the row and fixes its
-        // count + view badge synchronously (it also fires the API call + toast). Navigate straight back.
+        // Prefer the mounted list logic of the state the report sits in, Dismissed or Held back, so it
+        // optimistically drops the row and fixes its count + view badge synchronously (it also fires
+        // the API call + toast). Navigate straight back.
+        const sectionKey = report.suppression_source === 'dismissed' ? 'dismissed' : 'held-back'
         const dismissedList = reportListLogic.findMounted({
-            sectionKey: 'dismissed',
-            listParams: INBOX_REPORT_SECTION_LIST_PARAMS.dismissed,
+            sectionKey,
+            listParams: INBOX_REPORT_SECTION_LIST_PARAMS[sectionKey],
         })
         if (dismissedList) {
             // The list logic fires the `restore` analytics; just drive navigation here.
@@ -119,19 +120,22 @@ export function useReportDetailActions(report: SignalReport): ReportDetailAction
             router.actions.push(urls.inbox(activeTab))
             return
         }
-        // Fallback for a deep-linked detail with no mounted Dismissed list (e.g. cold load), and for
+        // Fallback for a deep-linked detail with no mounted list for its state (e.g. cold load), and for
         // the flag-off Archive list, which mounts under the `resolved` key and so isn't found above.
+        // Navigate before the write settles, like the path above: the write can take up to the write
+        // timeout, and the narrow-layout "…" menu shows no progress while it runs.
         setIsRestoring(true)
+        router.actions.push(urls.inbox(activeTab))
         try {
-            await api.signalReports.setState(report.id, { state: 'potential' })
+            await setReportState(report.id, { state: 'potential' })
             captureInboxReportAction({ report, actionType: 'restore', surface: 'detail_pane' })
             lemonToast.success('Report restored to inbox')
             // Broadcast so any mounted list (including that Archive instance) reconciles against the
-            // server before we navigate back; nothing else in this path repairs its stale row + count.
+            // server; nothing else in this path repairs its stale row + count.
             reportStateChanged()
-            router.actions.push(urls.inbox(activeTab))
         } catch (error: any) {
             lemonToast.error(error?.detail || error?.message || 'Failed to restore report')
+            reportWriteFailed([report.id])
         } finally {
             setIsRestoring(false)
         }
@@ -171,7 +175,10 @@ export function useReportDetailActions(report: SignalReport): ReportDetailAction
         label: 'Resolve',
         icon: <IconCheckCircle />,
         loading: isResolving,
-        tooltip: 'Mark this report as done',
+        tooltip:
+            report.status === SignalReportStatus.MONITORING
+                ? 'Resolve manually without automatic verification or an evidence amendment'
+                : 'Mark this report as done',
         // The judge found the fix already in flight, so Create PR is withheld and closing the
         // report is the step it waits on.
         primary: report.already_addressed === true,
@@ -179,6 +186,39 @@ export function useReportDetailActions(report: SignalReport): ReportDetailAction
     }
 
     const actions: ReportDetailAction[] = [
+        ...(teammateClaimHolder
+            ? [
+                  {
+                      key: 'takeover',
+                      label: 'Take over claim',
+                      icon: <IconPerson />,
+                      loading: claimSaving,
+                      tooltip: 'Take over the claim to work on this report',
+                      onClick: () =>
+                          openTakeOverReportDialog({
+                              report,
+                              surface: 'detail_pane',
+                              holder: teammateClaimHolder,
+                              onConfirm: () => setReportClaimed(true, true, report.assignee),
+                          }),
+                  },
+              ]
+            : []),
+        ...([SignalReportStatus.MONITORING, SignalReportStatus.CLOSED].includes(report.status)
+            ? [
+                  {
+                      key: 'reopen',
+                      label: 'Reopen',
+                      icon: <IconUndo />,
+                      loading: reportStateSaving,
+                      tooltip: 'Move this report back to ready',
+                      onClick: () => {
+                          captureInboxReportAction({ report, actionType: 'reopen', surface: 'detail_pane' })
+                          changeReportState('ready')
+                      },
+                  },
+              ]
+            : []),
         ...(canResolve ? [resolve] : []),
         {
             key: 'dismiss',
@@ -191,5 +231,9 @@ export function useReportDetailActions(report: SignalReport): ReportDetailAction
         ...(canRefund ? [refund] : []),
     ]
 
-    return actions
+    const updating = reportStateSaving || isResolving || isDismissing || isRefunding
+    return actions.map((action) => ({
+        ...action,
+        disabledReason: action.disabledReason ?? (updating ? 'Updating report…' : undefined),
+    }))
 }

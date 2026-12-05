@@ -14,7 +14,7 @@ import { AccessControlLevel, AccessControlResourceType } from '~/types'
 
 import { type SavedTicketView, type TicketViewFilters, normalizeAssigneeFilter } from '../../types'
 import { AssigneeLabelDisplay, AssigneeResolver } from '../Assignee'
-import { toTicketAssignee } from '../Assignee/types'
+import { encodeAssigneeEntry, toTicketAssignee } from '../Assignee/types'
 import { type TicketViewsLogicProps, ticketViewsLogic } from './ticketViewsLogic'
 
 function FiltersSummary({ filters }: { filters: TicketViewFilters }): JSX.Element {
@@ -46,7 +46,7 @@ function FiltersSummary({ filters }: { filters: TicketViewFilters }): JSX.Elemen
         lines.push({
             label: 'Assignee',
             value: assigneeEntries.map((entry, index) => (
-                <span key={typeof entry === 'string' ? entry : `${entry.type}:${entry.id}`}>
+                <span key={encodeAssigneeEntry(entry)}>
                     {index > 0 ? ', ' : ''}
                     {entry === 'unassigned' ? (
                         'Unassigned'
@@ -55,7 +55,7 @@ function FiltersSummary({ filters }: { filters: TicketViewFilters }): JSX.Elemen
                     ) : (
                         <AssigneeResolver assignee={toTicketAssignee(entry)}>
                             {({ assignee }) => (
-                                <AssigneeLabelDisplay assignee={assignee} placeholder={`${entry.type}:${entry.id}`} />
+                                <AssigneeLabelDisplay assignee={assignee} placeholder={encodeAssigneeEntry(entry)} />
                             )}
                         </AssigneeResolver>
                     )}
@@ -82,7 +82,7 @@ function FiltersSummary({ filters }: { filters: TicketViewFilters }): JSX.Elemen
 }
 
 function SaveViewModal({ id }: TicketViewsLogicProps): JSX.Element {
-    const { isSaveModalOpen, viewName, currentFilters } = useValues(ticketViewsLogic({ id }))
+    const { isSaveModalOpen, viewName, currentFilters, isSavingView } = useValues(ticketViewsLogic({ id }))
     const { closeSaveModal, setViewName, saveView } = useActions(ticketViewsLogic({ id }))
     const editDisabledReason =
         getAccessControlDisabledReason(AccessControlResourceType.Ticket, AccessControlLevel.Editor) ?? undefined
@@ -100,6 +100,7 @@ function SaveViewModal({ id }: TicketViewsLogicProps): JSX.Element {
                     <LemonButton
                         type="primary"
                         onClick={saveView}
+                        loading={isSavingView}
                         disabledReason={editDisabledReason ?? (!viewName.trim() ? 'Enter a name' : undefined)}
                     >
                         Save view
@@ -114,7 +115,7 @@ function SaveViewModal({ id }: TicketViewsLogicProps): JSX.Element {
                     onChange={setViewName}
                     autoFocus
                     disabledReason={editDisabledReason}
-                    onPressEnter={editDisabledReason ? undefined : saveView}
+                    onPressEnter={editDisabledReason || isSavingView ? undefined : saveView}
                 />
                 <FiltersSummary filters={currentFilters} />
             </div>

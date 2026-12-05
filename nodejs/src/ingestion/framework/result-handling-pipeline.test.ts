@@ -14,7 +14,7 @@ import { createMockPipeline } from '~/tests/helpers/mock-pipeline'
 
 import { createContext } from './helpers'
 import { PipelineConfig, ResultHandlingPipeline } from './result-handling-pipeline'
-import { dlq, drop, ok, redirect } from './results'
+import { dlq, drop, ok, redirect, timeout } from './results'
 
 // Mock the pipeline helpers
 jest.mock('~/ingestion/framework/result-handling-helpers', () => ({
@@ -131,7 +131,18 @@ describe('ResultHandlingPipeline', () => {
             // Create chunk results directly
             const chunkResults = [
                 createContext(ok({ processed: 'test1' }), { message: messages[0] }),
-                createContext(redirect('test redirect', OVERFLOW_OUTPUT, true, false), { message: messages[1] }),
+                createContext(
+                    redirect('test redirect', OVERFLOW_OUTPUT, {
+                        preserveKey: true,
+                        awaitAck: false,
+                        sideEffects: [],
+                        warnings: [],
+                        headers: { attempts: '1' },
+                    }),
+                    {
+                        message: messages[1],
+                    }
+                ),
                 createContext(ok({ processed: 'test3' }), { message: messages[2] }),
             ]
 
@@ -143,7 +154,15 @@ describe('ResultHandlingPipeline', () => {
             expect(results).not.toBeNull()
             expect(results).toHaveLength(3)
             expect(results![0]).toEqual(createContext(ok({ processed: 'test1' }), { message: messages[0] }))
-            expect(results![1].result).toEqual(redirect('test redirect', OVERFLOW_OUTPUT, true, false))
+            expect(results![1].result).toEqual(
+                redirect('test redirect', OVERFLOW_OUTPUT, {
+                    preserveKey: true,
+                    awaitAck: false,
+                    sideEffects: [],
+                    warnings: [],
+                    headers: { attempts: '1' },
+                })
+            )
             expect(results![1].context.sideEffects).toHaveLength(1)
             expect(results![2]).toEqual(createContext(ok({ processed: 'test3' }), { message: messages[2] }))
 
@@ -159,7 +178,8 @@ describe('ResultHandlingPipeline', () => {
                 messages[1],
                 'unknown',
                 true,
-                false
+                false,
+                { attempts: '1' }
             )
         })
 
@@ -184,7 +204,7 @@ describe('ResultHandlingPipeline', () => {
             ]
 
             const chunkResults = [
-                createContext(redirect('test redirect', OVERFLOW_OUTPUT, false, true), {
+                createContext(redirect('test redirect', OVERFLOW_OUTPUT, { preserveKey: false, awaitAck: true }), {
                     message: messagesWithHeaders[0],
                 }),
             ]
@@ -196,7 +216,9 @@ describe('ResultHandlingPipeline', () => {
             // Should return the redirect result with side effects
             expect(results).not.toBeNull()
             expect(results).toHaveLength(1)
-            expect(results![0].result).toEqual(redirect('test redirect', OVERFLOW_OUTPUT, false, true))
+            expect(results![0].result).toEqual(
+                redirect('test redirect', OVERFLOW_OUTPUT, { preserveKey: false, awaitAck: true })
+            )
             expect(results![0].context.sideEffects).toHaveLength(1)
 
             // Extract and await side effects
@@ -211,7 +233,8 @@ describe('ResultHandlingPipeline', () => {
                 messagesWithHeaders[0],
                 'unknown',
                 false,
-                true
+                true,
+                undefined
             )
 
             // Verify the message passed to redirect has the correct headers
@@ -259,6 +282,24 @@ describe('ResultHandlingPipeline', () => {
 
             // Now verify the mock was called
             expect(mockProduceMessageToDLQ).toHaveBeenCalledWith(config.outputs, messages[1], testError, 'unknown')
+        })
+
+        it('passes rethrowOnFailure to the DLQ produce when rejectOnDlqFailure is set', async () => {
+            const dlqError = new Error('broker down')
+            mockProduceMessageToDLQ.mockRejectedValueOnce(dlqError)
+            const message = { value: Buffer.from('dlq'), topic: 'test', partition: 0, offset: 1 } as Message
+            const testError = new Error('test error')
+
+            const resultPipeline = new ResultHandlingPipeline(
+                createMockPipeline([createContext(dlq('test dlq reason', testError), { message })]),
+                { ...config, rejectOnDlqFailure: true }
+            )
+            const results = await resultPipeline.next()
+
+            await expect(Promise.all(results![0].context.sideEffects)).rejects.toBe(dlqError)
+            expect(mockProduceMessageToDLQ).toHaveBeenCalledWith(config.outputs, message, testError, 'unknown', {
+                rethrowOnFailure: true,
+            })
         })
 
         it('should send DLQ messages with event and uuid headers', async () => {
@@ -402,7 +443,8 @@ describe('ResultHandlingPipeline', () => {
                 messages[3],
                 'unknown',
                 true,
-                true
+                true,
+                undefined
             )
             expect(mockProduceMessageToDLQ).toHaveBeenCalledWith(
                 config.outputs,
@@ -410,6 +452,31 @@ describe('ResultHandlingPipeline', () => {
                 expect.any(Error),
                 'unknown'
             )
+        })
+
+        it('counts a timeout result without producing anything', async () => {
+            const result = timeout('budget exceeded before slowStep')
+            const messages: Message[] = [
+                { value: Buffer.from('timed out'), topic: 'test', partition: 0, offset: 1 } as Message,
+            ]
+
+            const chunkResults = [createContext(result, { message: messages[0], lastStep: 'slowStep' })]
+
+            const mockPipeline = createMockPipeline(chunkResults)
+            const resultPipeline = new ResultHandlingPipeline(mockPipeline, config)
+            const results = await resultPipeline.next()
+
+            expect(results).toHaveLength(1)
+            expect(results![0].result).toEqual(result)
+            expect(results![0].context.sideEffects).toHaveLength(0)
+            expect(mockProduceMessageToDLQ).not.toHaveBeenCalled()
+            expect(mockRedirectMessageToOutput).not.toHaveBeenCalled()
+            expect(mockLogDroppedMessage).not.toHaveBeenCalled()
+            expect(mockIngestionPipelineResultCounter.labels).toHaveBeenCalledWith({
+                result: 'timeout',
+                last_step_name: 'slowStep',
+                details: 'budget exceeded before slowStep',
+            })
         })
     })
 
@@ -552,7 +619,8 @@ describe('ResultHandlingPipeline', () => {
                 messages[0],
                 'unknown',
                 true, // default preserveKey
-                true // default awaitAck
+                true, // default awaitAck
+                undefined
             )
         })
     })

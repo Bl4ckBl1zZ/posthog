@@ -12,11 +12,13 @@ result types live in ``facade.contracts``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING
+from uuid import UUID
 
 from products.managed_warehouse.backend import client
+from products.managed_warehouse.backend.duckgres_availability import classify_duckgres_refusal
 from products.managed_warehouse.backend.facade.contracts import (
     ManagedWarehouseTrinoConnectionUnavailable,
     TrinoExpansionMode,
@@ -44,21 +46,30 @@ if TYPE_CHECKING:
         DuckLakeS3Secret,
         DuckLakeTableResult,
         ManagedWarehouseTrinoConnection,
+        StoredColumnType,
         TrinoCompiledQuery,
+        TrinoIncrementalWrite,
     )
     from products.managed_warehouse.backend.service_credentials import ServiceCredential
+    from products.managed_warehouse.backend.trino_compiler import PreparedTrinoCompiler
 
 __all__ = [
+    "request_model_alias_reconciliation",
     "ServiceCredential",
     "ServiceCredentialUnavailable",
     "ManagedWarehouseTrinoConnectionUnavailable",
+    "classify_duckgres_refusal",
     "compile_hogql_to_ducklake_sql",
     "compile_hogql_to_trino_sql",
     "connect_managed_warehouse_trino",
     "execute_ducklake_create_table",
     "execute_ducklake_query",
+    "execute_trino_shadow_materialization",
+    "execute_trino_model",
+    "get_trino_missing_object_error_name",
     "make_duckgres_conninfo",
     "mint_service_credential",
+    "prepare_hogql_to_trino_compiler",
     "refresh_service_credential",
     "resolve_managed_warehouse_trino_connection",
 ]
@@ -78,6 +89,29 @@ def connect_managed_warehouse_trino(organization_id: str) -> AbstractContextMana
     )
 
     return _connect_managed_warehouse_trino(organization_id)
+
+
+def execute_trino_shadow_materialization(
+    *,
+    organization_id: str,
+    team_id: int,
+    saved_query_id: str | UUID,
+    source_query: object,
+    incremental: TrinoIncrementalWrite | None = None,
+    stored_column_types: tuple[StoredColumnType, ...] = (),
+) -> DuckLakeTableResult:
+    from products.managed_warehouse.backend.trino_materialization import (  # noqa: PLC0415 -- keeps the optional Trino driver off startup paths
+        execute_trino_shadow_materialization as execute_shadow,
+    )
+
+    return execute_shadow(
+        organization_id=organization_id,
+        team_id=team_id,
+        saved_query_id=saved_query_id,
+        source_query=source_query,
+        incremental=incremental,
+        stored_column_types=stored_column_types,
+    )
 
 
 def compile_hogql_to_trino_sql(
@@ -103,6 +137,23 @@ def compile_hogql_to_trino_sql(
         bypass_warehouse_access_control=bypass_warehouse_access_control,
         include_hogql=include_hogql,
         expansion_mode=expansion_mode,
+        catalog_manifest=catalog_manifest,
+    )
+
+
+def prepare_hogql_to_trino_compiler(
+    team_id: int,
+    *,
+    team: Team | None = None,
+    catalog_manifest: TrinoCatalogManifest | None = None,
+) -> PreparedTrinoCompiler:
+    from products.managed_warehouse.backend.trino_compiler import (  # noqa: PLC0415 -- keep the optional compiler off startup paths
+        prepare_hogql_to_trino_compiler as _prepare_hogql_to_trino_compiler,
+    )
+
+    return _prepare_hogql_to_trino_compiler(
+        team_id,
+        team=team,
         catalog_manifest=catalog_manifest,
     )
 
@@ -178,4 +229,55 @@ def execute_ducklake_create_table(
         values,
         organization_id=organization_id,
         s3_secrets=s3_secrets,
+    )
+
+
+async def request_model_alias_reconciliation(team_id: int, saved_query_id: str | None = None) -> None:
+    from products.managed_warehouse.backend.model_alias_dispatch import request_model_alias_reconciliation as request
+
+    await request(team_id, saved_query_id)
+
+
+TRINO_MISSING_OBJECT_ERROR_NAMES = frozenset(
+    {"CATALOG_NOT_FOUND", "SCHEMA_NOT_FOUND", "TABLE_NOT_FOUND", "COLUMN_NOT_FOUND"}
+)
+
+
+def get_trino_missing_object_error_name(error: BaseException) -> str | None:
+    """The Trino error name when Trino could not resolve a catalog, schema, table or column, else None."""
+    error_name = getattr(error, "error_name", None)
+    return error_name if error_name in TRINO_MISSING_OBJECT_ERROR_NAMES else None
+
+
+async def execute_trino_model(
+    *,
+    organization_id: str,
+    team_id: int,
+    saved_query_id: str | UUID,
+    source_query: object,
+    incremental: TrinoIncrementalWrite | None = None,
+    stored_column_types: tuple[StoredColumnType, ...] = (),
+    on_processed_bytes: Callable[[int], None] | None = None,
+    on_cpu_milliseconds: Callable[[int], None] | None = None,
+) -> DuckLakeTableResult:
+    """Build the model on Trino and report the final statement usage, including failed attempts."""
+    from products.managed_warehouse.backend.trino_execution import (  # noqa: PLC0415 -- keeps executor creation off startup paths
+        run_trino_model_with_retries,
+    )
+    from products.managed_warehouse.backend.trino_materialization import (  # noqa: PLC0415 -- keeps the optional Trino driver off startup paths
+        execute_trino_shadow_materialization,
+    )
+
+    return await run_trino_model_with_retries(
+        lambda control: execute_trino_shadow_materialization(
+            organization_id=organization_id,
+            team_id=team_id,
+            saved_query_id=saved_query_id,
+            source_query=source_query,
+            incremental=incremental,
+            stored_column_types=stored_column_types,
+            control=control,
+        ),
+        on_processed_bytes=on_processed_bytes,
+        on_cpu_milliseconds=on_cpu_milliseconds,
     )

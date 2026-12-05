@@ -1,6 +1,6 @@
 from datetime import datetime, timedelta
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import APIBaseTest, ClickhouseTestMixin, snapshot_clickhouse_queries
 
 from posthog.schema import (
@@ -13,10 +13,10 @@ from posthog.schema import (
     IntervalType,
 )
 
-from posthog.session_recordings.queries.test.session_replay_sql import produce_replay_summary
 from posthog.test.test_journeys import journeys_for
 
 from products.product_analytics.backend.hogql_queries.funnels.test.test_funnel_persons import get_actors
+from products.session_replay.backend.facade.testing import produce_replay_summary
 
 funnels_query = FunnelsQuery(
     series=[
@@ -33,7 +33,7 @@ funnels_query = FunnelsQuery(
 )
 
 
-@freeze_time("2021-05-01")
+@time_machine.travel("2021-05-01", tick=False)
 class TestFunnelTrendsActors(ClickhouseTestMixin, APIBaseTest):
     @snapshot_clickhouse_queries
     def test_funnel_trend_persons_returns_recordings(self):

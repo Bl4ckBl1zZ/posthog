@@ -39,6 +39,35 @@ describe('alertFormSchema', () => {
         expect(getAlertFormValidationErrors(baseAlert)).toEqual({})
     })
 
+    test.each([-1, 101, 1.5])('rejects evaluation delay %s', (delay) => {
+        expect(
+            getAlertFormValidationErrors({ ...baseAlert, evaluation_delay_intervals: delay }).evaluation_delay_intervals
+        ).toBeTruthy()
+    })
+
+    test.each([
+        ['rejects', AlertConditionType.ABSOLUTE_VALUE, { upper: 100 }, false, true],
+        ['allows a stale flag on', AlertConditionType.RELATIVE_DECREASE, { upper: 100 }, false, false],
+        ['allows a stale flag on', AlertConditionType.ABSOLUTE_VALUE, { lower: 5 }, false, false],
+        ['allows a stale flag on', AlertConditionType.ABSOLUTE_VALUE, { upper: 100 }, true, false],
+    ])(
+        '%s the ongoing interval with a delay on %s %o (insight excludes incomplete periods: %s)',
+        (_, conditionType, bounds, excludesIncompletePeriods, rejected) => {
+            expect(
+                !!getAlertFormValidationErrors(
+                    {
+                        ...baseAlert,
+                        evaluation_delay_intervals: 2,
+                        condition: { type: conditionType },
+                        threshold: { configuration: { type: InsightThresholdType.ABSOLUTE, bounds } },
+                        config: { type: 'TrendsAlertConfig', series_index: 0, check_ongoing_interval: true },
+                    },
+                    { excludesIncompletePeriods }
+                ).evaluation_delay_intervals
+            ).toBe(rejected)
+        }
+    )
+
     it('requires a name', () => {
         expect(getAlertFormValidationErrors({ ...baseAlert, name: '' }).name).toBe('You need to give your alert a name')
     })

@@ -30,21 +30,26 @@ const propertyDenyList = [
     '$web_vitals_data',
 ]
 
+// posthog-js sends one `$web_vitals_<METRIC>_event` object per metric. Before posthog-js 1.174.1,
+// the INP object also held the interaction target DOM element, which carries keys that change on
+// every page load, such as jQuery expando names. A flattened copy of it creates new property names
+// on each page load. The metric name is part of the key, so a pattern skips these objects instead
+// of an entry in the deny list above. The scalar `$web_vitals_<METRIC>_value` keys do not match.
+const isWebVitalsEventObject = (key: string): boolean => key.startsWith('$web_vitals_') && key.endsWith('_event')
+
 const flattenProperties = (props: Record<string, any>, sep: string, nestedChain: string[] = []) => {
-    let newProps: Record<string, any> = {}
+    // Accumulate with Object.assign: spreading the accumulator per key is O(N^2) in the
+    // number of properties, and this runs synchronously on the ingestion consumer.
+    const newProps: Record<string, any> = {}
     for (const [key, value] of Object.entries(props)) {
-        if (propertyDenyList.includes(key)) {
+        if (propertyDenyList.includes(key) || isWebVitalsEventObject(key)) {
             // Hide 'internal' properties used in event processing
-        } else if (key === '$set') {
-            newProps = { ...newProps, $set: { ...props[key], ...flattenProperties(props[key], sep) } }
-        } else if (key === '$set_once') {
-            newProps = { ...newProps, $set_once: { ...props[key], ...flattenProperties(props[key], sep) } }
-        } else if (key === '$group_set') {
-            newProps = { ...newProps, $group_set: { ...props[key], ...flattenProperties(props[key], sep) } }
+        } else if (key === '$set' || key === '$set_once' || key === '$group_set') {
+            newProps[key] = { ...props[key], ...flattenProperties(props[key], sep) }
         } else if (Array.isArray(value)) {
-            newProps = { ...newProps, ...flattenProperties(props[key], sep, [...nestedChain, key]) }
+            Object.assign(newProps, flattenProperties(props[key], sep, [...nestedChain, key]))
         } else if (value !== null && typeof value === 'object' && Object.keys(value).length > 0) {
-            newProps = { ...newProps, ...flattenProperties(props[key], sep, [...nestedChain, key]) }
+            Object.assign(newProps, flattenProperties(props[key], sep, [...nestedChain, key]))
         } else {
             if (nestedChain.length > 0) {
                 newProps[nestedChain.join(sep) + `${sep}${key}`] = value
@@ -52,7 +57,7 @@ const flattenProperties = (props: Record<string, any>, sep: string, nestedChain:
         }
     }
     if (nestedChain.length > 0) {
-        return { ...newProps }
+        return newProps
     }
     return { ...props, ...newProps }
 }

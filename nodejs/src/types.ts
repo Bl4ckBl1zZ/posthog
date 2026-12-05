@@ -5,7 +5,6 @@ import { Message } from 'node-rdkafka'
 
 import { GroupTypeManager } from '~/common/groups/group-type-manager'
 import { GroupRepository } from '~/common/groups/repositories/group-repository.interface'
-import { PersonRepository } from '~/common/persons/repositories/person-repository'
 import { QuotaLimiting } from '~/common/services/quota-limiting.service'
 import { PostgresRouter } from '~/common/utils/db/postgres'
 import { GeoIPService } from '~/common/utils/geoip'
@@ -17,7 +16,9 @@ import { Element, PluginEvent, Properties } from '~/plugin-scaffold'
 import type { AIObservabilityConfig } from './ai-observability/config'
 import type { CdpConfig } from './cdp/config'
 import type {
+    KafkaMskCdpIntakeProducerEnvConfig,
     KafkaWarehouseProducerEnvConfig,
+    KafkaWarpstreamCyclotronIntakeProducerEnvConfig,
     KafkaWarpstreamCyclotronProducerEnvConfig,
     KafkaWarpstreamIngestionProducerEnvConfig,
 } from './cdp/outputs/producers'
@@ -93,8 +94,10 @@ export class HealthCheckResultDegraded extends HealthCheckResult {
 
 export type PluginServerService = {
     id: string
+    onDrain?: () => Promise<any>
     onShutdown: () => Promise<any>
     healthcheck: () => HealthCheckResult | Promise<HealthCheckResult>
+    readinessCheck?: () => HealthCheckResult | Promise<HealthCheckResult>
 }
 
 export interface PluginsServerConfig
@@ -106,6 +109,8 @@ export interface PluginsServerConfig
         // Producer envs needed by the CDP producer registry the legacy big server builds.
         KafkaWarpstreamIngestionProducerEnvConfig,
         KafkaWarpstreamCyclotronProducerEnvConfig,
+        KafkaWarpstreamCyclotronIntakeProducerEnvConfig,
+        KafkaMskCdpIntakeProducerEnvConfig,
         KafkaWarehouseProducerEnvConfig {}
 
 export interface HubServices {
@@ -115,7 +120,6 @@ export interface HubServices {
     teamManager: TeamManager
     groupTypeManager: GroupTypeManager
     groupRepository: GroupRepository
-    personRepository: PersonRepository
     geoipService: GeoIPService
     encryptedFields: EncryptedFields
     pubSub: PubSub
@@ -139,17 +143,24 @@ export interface PluginServerCapabilities {
     cdpDataWarehouseEvents?: boolean
     cdpPersonUpdates?: boolean
     cdpInternalEvents?: boolean
+    cdpSesWebhooks?: boolean
+    cdpIntakeTransactionalEmail?: boolean
+    cdpIntakeWorkflowWebhook?: boolean
     cdpLegacyOnEvent?: boolean
     cdpCyclotronWorkerBatchResolve?: boolean
     cdpCyclotronWorker?: boolean
     cdpCyclotronWorkerHogFlow?: boolean
     cdpCyclotronWorkerEmail?: boolean
+    cdpCyclotronWorkerEmailSandbox?: boolean
     cdpCohortMembership?: boolean
+    cdpCohortMembershipTriggers?: boolean
     cdpApi?: boolean
+    cdpApiTransactional?: boolean
     appManagementSingleton?: boolean
     evaluationScheduler?: boolean
     cdpCyclotronV2Janitor?: boolean
     cdpRerunWorker?: boolean
+    cdpDlqReplay?: boolean
     cdpHogflowScheduler?: boolean
     cdpHogflowSubscriptionMatcher?: boolean
     recordingApi?: boolean
@@ -183,6 +194,13 @@ export interface JobPayloadFieldOptions {
 
 export interface JobSpec {
     payload?: Record<string, JobPayloadFieldOptions>
+}
+
+/** Mirrors FlagEvaluationsMode on OrganizationFeatureFlagsConfig in the Django feature_flags product. */
+export enum FlagEvaluationsMode {
+    Events = 0,
+    ReadFlagEvaluations = 1,
+    FlagEvaluationsOnly = 2,
 }
 
 export enum CookielessServerHashMode {
@@ -256,6 +274,7 @@ export interface EventSchemaEnforcement {
 export interface LogsSettings {
     capture_console_logs?: boolean
     json_parse_logs?: boolean
+    json_parse_logs_attribute_key?: string
     pii_scrub_logs?: boolean
     retention_days?: number
     retention_last_updated?: string
@@ -269,13 +288,15 @@ export interface Team {
     name: string
     anonymize_ips: boolean
     api_token: string
-    secret_api_token: string | null
     session_recording_opt_in: boolean
     person_processing_opt_out: boolean | null
     heatmaps_opt_in: boolean | null
     ingested_event: boolean
     person_display_name_properties: string[] | null
     minimal_flag_called_events: boolean
+    flag_evaluations_mode: FlagEvaluationsMode
+    /** Ingestion reads this only when flag_evaluations_mode is FlagEvaluationsOnly. When true, ingestion keeps writing flag calls to events. */
+    keep_writing_flag_calls_to_events: boolean
     test_account_filters:
         | (EventPropertyFilter | PersonPropertyFilter | ElementPropertyFilter | CohortPropertyFilter)[]
         | null
@@ -470,43 +491,17 @@ export interface DeadLetterQueueEvent {
 export type PropertiesLastUpdatedAt = Record<string, string>
 export type PropertiesLastOperation = Record<string, PropertyUpdateOperation>
 
-/** Properties shared by RawPerson and Person. */
-export interface BasePerson {
-    // NOTE: id is a bigint in the DB, which pg lib returns as a string
-    // We leave it as a string as dealing with the bigint type is tricky and we don't need any of its features
+export interface InternalPerson {
+    // A bigint, kept as a string because dealing with the bigint type is tricky and we don't need any of its features
     id: string
     team_id: number
     properties: Properties
     is_user_id: number | null
     is_identified: boolean
     uuid: string
-    properties_last_updated_at: PropertiesLastUpdatedAt
-    properties_last_operation: PropertiesLastOperation | null
-}
-
-/** Raw Person row from database. */
-export interface RawPerson extends BasePerson {
-    created_at: string
-    version: string | null
-    last_seen_at: string | null
-}
-
-/** Usable Person model. */
-export interface InternalPerson extends BasePerson {
     created_at: DateTime
     version: number
     last_seen_at: DateTime | null
-}
-
-/** Mutable fields that can be updated on a Person via updatePerson. */
-export interface PersonUpdateFields {
-    properties: Properties
-    properties_last_updated_at: PropertiesLastUpdatedAt
-    properties_last_operation: PropertiesLastOperation | null
-    is_identified: boolean
-    created_at: DateTime
-    version?: number // Optional: allows forcing a specific version
-    last_seen_at?: DateTime | null
 }
 
 /** Person model exposed outside of person-specific DB logic. */
@@ -624,7 +619,7 @@ export interface Hook {
     updated: string
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export enum PropertyOperator {
     Exact = 'exact',
     IsNot = 'is_not',
@@ -645,29 +640,29 @@ export enum PropertyOperator {
     IsCleanedPathExact = 'is_cleaned_path_exact',
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 interface PropertyFilterBase {
     key: string
     value?: string | number | Array<string | number> | null
     label?: string
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export interface PropertyFilterWithOperator extends PropertyFilterBase {
     operator?: PropertyOperator
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export interface EventPropertyFilter extends PropertyFilterWithOperator {
     type: 'event'
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export interface HogQLPropertyFilter extends PropertyFilterWithOperator {
     type: 'hogql'
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export interface PersonPropertyFilter extends PropertyFilterWithOperator {
     type: 'person'
 }
@@ -680,21 +675,21 @@ export interface DataWarehousePersonPropertyFilter extends PropertyFilterWithOpe
     type: 'data_warehouse_person_property'
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export interface ElementPropertyFilter extends PropertyFilterWithOperator {
     type: 'element'
     key: 'tag_name' | 'text' | 'href' | 'selector'
     value: string | string[]
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export interface CohortPropertyFilter extends PropertyFilterBase {
     type: 'cohort'
     key: 'id'
     value: number | string
 }
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export type PropertyFilter =
     | EventPropertyFilter
     | PersonPropertyFilter
@@ -704,7 +699,7 @@ export type PropertyFilter =
     | DataWarehousePersonPropertyFilter
     | HogQLPropertyFilter
 
-/** Sync with posthog/frontend/src/types.ts */
+/** Sync with frontend/src/types.ts */
 export enum StringMatching {
     Contains = 'contains',
     Regex = 'regex',
@@ -875,6 +870,8 @@ export interface EventHeaders {
     force_disable_person_processing: boolean
     historical_migration: boolean
     skip_heatmap_processing: boolean
+    /** The Kafka partition key a redirect dropped, so the overflow lane can refresh its overflow flag. */
+    redirect_original_key?: string
 }
 
 export interface IncomingEvent {

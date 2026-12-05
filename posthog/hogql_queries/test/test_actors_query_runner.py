@@ -1,8 +1,10 @@
+import json
 from datetime import UTC, datetime
 from typing import cast
+from uuid import uuid4
 
 import pytest
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import APIBaseTest, ClickhouseTestMixin, _create_event, _create_person, flush_persons_and_events
 from unittest.mock import patch
 
@@ -48,6 +50,8 @@ from posthog.models.utils import UUIDT
 from posthog.test.test_utils import create_group_type_mapping_without_created_at
 
 from products.event_definitions.backend.models.property_definition import PropertyDefinition, PropertyType
+from products.feature_flags.backend.facade.enums import FlagEvaluationsMode
+from products.feature_flags.backend.models.organization_feature_flags_config import OrganizationFeatureFlagsConfig
 
 
 class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
@@ -201,13 +205,22 @@ class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         runner = self._create_runner(ActorsQuery(filterTestAccounts=filter_test_accounts))
         self.assertEqual(len(runner.calculate().results), expected_count)
 
-    def test_persons_query_search_email(self):
+    @parameterized.expand([("email_defined", True, 1), ("email_not_defined", False, 0)])
+    def test_persons_query_search_email(self, _name: str, title_cased_email_defined: bool, capitalized_matches: int):
         self.random_uuid = self._create_random_persons()
         self._create_random_persons()
+        capitalized_email = f"capitalized-{self.random_uuid}@example.com"
+        _create_person(team=self.team, distinct_ids=["capitalized"], properties={"Email": capitalized_email})
+        flush_persons_and_events()
+        if title_cased_email_defined:
+            PropertyDefinition.objects.create(team=self.team, name="Email", type=PropertyDefinition.Type.PERSON)
+
         runner = self._create_runner(ActorsQuery(search=f"jacob4@{self.random_uuid}.posthog"))
         self.assertEqual(len(runner.calculate().results), 1)
         runner = self._create_runner(ActorsQuery(search=f"JACOB4@{self.random_uuid}.posthog"))
         self.assertEqual(len(runner.calculate().results), 1)
+        runner = self._create_runner(ActorsQuery(search=f"capitalized-{self.random_uuid}@example"))
+        self.assertEqual(len(runner.calculate().results), capitalized_matches)
 
     def test_persons_query_search_name(self):
         self.random_uuid = self._create_random_persons()
@@ -235,6 +248,11 @@ class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         runner = self._create_runner(ActorsQuery(search="SEARCHSTRING"))
         assert pretty_print_in_tests(runner.to_hogql(), self.team.pk) == self.snapshot
 
+    def test_persons_query_search_snapshot_with_title_cased_email(self):
+        PropertyDefinition.objects.create(team=self.team, name="Email", type=PropertyDefinition.Type.PERSON)
+        runner = self._create_runner(ActorsQuery(search="SEARCHSTRING"))
+        assert pretty_print_in_tests(runner.to_hogql(), self.team.pk) == self.snapshot
+
     def test_persons_query_aggregation_select_having(self):
         self.random_uuid = self._create_random_persons()
         runner = self._create_runner(ActorsQuery(select=["properties.name", "count()"]))
@@ -255,9 +273,9 @@ class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
 
         self.assertIsNotNone(results, "The query should execute without errors")
 
-    @freeze_time("2023-05-10T15:23:00Z")
+    @time_machine.travel("2023-05-10T15:23:00Z", tick=False)
     def test_persons_query_with_insight_actors_source_order_by_last_seen(self):
-        with freeze_time("2023-05-07T15:23:00Z"):
+        with time_machine.travel("2023-05-07T15:23:00Z", tick=False):
             _create_person(
                 properties={
                     "email": f"first@posthog.com",
@@ -268,7 +286,7 @@ class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
                 is_identified=True,
             )
             _create_event(distinct_id="jump-the-gun", event="clicky", team=self.team)
-        with freeze_time("2023-05-09T15:23:00Z"):
+        with time_machine.travel("2023-05-09T15:23:00Z", tick=False):
             _create_person(
                 properties={
                     "email": "last@posthog.com",
@@ -430,9 +448,9 @@ class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         self.assertEqual(response.results, [[f"jacob4@{self.random_uuid}.posthog.com"]])
 
     def test_source_lifecycle_query(self):
-        with freeze_time("2021-01-01T12:00:00Z"):
+        with time_machine.travel("2021-01-01T12:00:00Z", tick=False):
             self.random_uuid = self._create_random_persons()
-        with freeze_time("2021-01-03T12:00:00Z"):
+        with time_machine.travel("2021-01-03T12:00:00Z", tick=False):
             source_query = LifecycleQuery(
                 series=[EventsNode(event="clicky-4")],
                 properties=[
@@ -967,7 +985,7 @@ class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
         for uuid in person_uuids:
             self.assertIn(uuid, result)
 
-    @freeze_time("2023-05-07T15:23:00Z")
+    @time_machine.travel("2023-05-07T15:23:00Z", tick=False)
     def test_last_seen_for_persons(self):
         _create_person(
             properties={"email": "test@example.com"},
@@ -990,3 +1008,79 @@ class TestActorsQueryRunner(ClickhouseTestMixin, APIBaseTest):
             str(last_seen_value),
             "Should round to the bottom of the hour of the event (user creation)",
         )
+
+    def test_flag_calls_people_list_search_reads_flag_evaluations_for_flag_evaluations_only_organization(self):
+        OrganizationFeatureFlagsConfig.objects.update_or_create(
+            organization=self.organization,
+            defaults={"flag_evaluations_mode": FlagEvaluationsMode.FLAG_EVALUATIONS_ONLY},
+        )
+        caller = _create_person(
+            properties={"email": "flag-caller@example.com"},
+            team=self.team,
+            distinct_ids=["flag-caller"],
+            is_identified=True,
+        )
+        other_flag_caller = _create_person(
+            properties={"email": "flag-caller-other@example.com"},
+            team=self.team,
+            distinct_ids=["flag-caller-other"],
+            is_identified=True,
+        )
+        flush_persons_and_events()
+        called_at = datetime(2020, 1, 11, 12, 0, 1, tzinfo=UTC)
+        sync_execute(
+            """
+            INSERT INTO writable_flag_evaluations
+                (uuid, event, properties, timestamp, team_id, distinct_id, created_at, person_id)
+            VALUES
+            """,
+            [
+                (
+                    str(uuid4()),
+                    "$feature_flag_called",
+                    json.dumps({"$feature_flag": flag, "$feature_flag_response": "true"}),
+                    called_at,
+                    self.team.pk,
+                    distinct_id,
+                    called_at,
+                    str(person.uuid),
+                )
+                for distinct_id, person, flag in [
+                    ("flag-caller", caller, "checkout"),
+                    ("flag-caller-other", other_flag_caller, "other-flag"),
+                ]
+            ],
+        )
+
+        with time_machine.travel("2020-01-12", tick=False):
+            runner = self._create_runner(
+                ActorsQuery(
+                    select=["properties.email"],
+                    search="flag-caller",
+                    source=InsightActorsQuery(
+                        source=TrendsQuery(
+                            series=[
+                                EventsNode(
+                                    event="$feature_flag_called",
+                                    properties=[
+                                        EventPropertyFilter(
+                                            key="$feature_flag", value="checkout", operator=PropertyOperator.EXACT
+                                        )
+                                    ],
+                                )
+                            ],
+                            dateRange=DateRange(date_from="2020-01-10", date_to="2020-01-12"),
+                            interval=IntervalType.DAY,
+                            breakdownFilter=BreakdownFilter(
+                                breakdown="$feature_flag_response", breakdown_type=BreakdownType.EVENT
+                            ),
+                        ),
+                        day="2020-01-11",
+                        breakdown="true",
+                        series=0,
+                    ),
+                )
+            )
+            results = runner.calculate().results
+
+        assert [row[0] for row in results] == ["flag-caller@example.com"]

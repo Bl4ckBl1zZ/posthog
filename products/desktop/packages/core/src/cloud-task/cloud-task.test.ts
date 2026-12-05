@@ -1,4 +1,4 @@
-import { TRANSCRIPT_TAIL_WINDOW } from "@posthog/shared";
+import { ANALYTICS_EVENTS, TRANSCRIPT_TAIL_WINDOW } from "@posthog/shared";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CloudTaskEvent } from "./schemas";
 
@@ -48,6 +48,136 @@ function createJsonResponse(
   });
 }
 
+function createLogEntriesResponse(
+  entries: unknown[],
+  offset = 0,
+  count = offset + entries.length,
+): Response {
+  return new Response(
+    entries.map((entry) => JSON.stringify(entry)).join("\n"),
+    {
+      status: 200,
+      headers: {
+        "Content-Type": "application/jsonl",
+        "X-Log-Offset": String(offset),
+        "X-Log-Count": String(count),
+      },
+    },
+  );
+}
+
+function createRunResponse(
+  status: string,
+  branch: string | null,
+  updatedAt = "2026-01-01T00:00:00Z",
+): Response {
+  return createJsonResponse({
+    id: "run-1",
+    status,
+    stage: null,
+    output: null,
+    error_message: null,
+    branch,
+    updated_at: updatedAt,
+  });
+}
+
+function createChainPage(
+  chain: unknown[],
+  offset: number,
+  limit: number,
+): Response {
+  return createLogEntriesResponse(
+    chain.slice(offset, offset + limit),
+    offset,
+    chain.length,
+  );
+}
+
+function mockLogEntriesPages(
+  run: { status: string; branch: string | null },
+  logEntriesPage: (offset: number, limit: number) => Response,
+): void {
+  mockNetFetch.mockImplementation((input: string | URL | Request) => {
+    const url = new URL(
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.toString()
+          : input.url,
+    );
+    if (!url.pathname.includes("/log_entries/")) {
+      return Promise.resolve(createRunResponse(run.status, run.branch));
+    }
+    return Promise.resolve(
+      logEntriesPage(
+        Number(url.searchParams.get("start") ?? "0"),
+        Number(url.searchParams.get("limit")),
+      ),
+    );
+  });
+}
+
+function mockLogEntriesPersistedAfterFirstProbe(chain: unknown[]): void {
+  let persistedCount = 0;
+  let probes = 0;
+  mockLogEntriesPages(
+    { status: "in_progress", branch: "main" },
+    (offset, limit) => {
+      if (offset === 0 && limit === TRANSCRIPT_TAIL_WINDOW) {
+        probes += 1;
+        persistedCount = probes === 1 ? 0 : chain.length;
+      }
+      return createLogEntriesResponse(
+        chain.slice(offset, Math.min(offset + limit, persistedCount)),
+        offset,
+        persistedCount,
+      );
+    },
+  );
+}
+
+function mockRunTerminalFromFourthFetch(): void {
+  let runFetchCount = 0;
+  mockNetFetch.mockImplementation((input: string | Request) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.includes("/log_entries/")) {
+      return Promise.resolve(createLogEntriesResponse([]));
+    }
+    runFetchCount += 1;
+    // Calls 1-3 (bootstrap, post-bootstrap verify, first legacy poll) report an
+    // active run; the second legacy poll reports terminal.
+    const terminal = runFetchCount >= 4;
+    return Promise.resolve(
+      createRunResponse(
+        terminal ? "completed" : "in_progress",
+        "main",
+        terminal ? "2026-01-01T00:00:05Z" : "2026-01-01T00:00:00Z",
+      ),
+    );
+  });
+}
+
+function toolCallEntry(index: number) {
+  return {
+    type: "notification",
+    timestamp: "2026-01-01T00:00:00Z",
+    event_id: `boot-${index}`,
+    notification: {
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "run-1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: `tool-${index}`,
+          status: "completed",
+        },
+      },
+    },
+  };
+}
+
 function createSseResponse(payload: string, status = 200): Response {
   const encoder = new TextEncoder();
   const stream = new ReadableStream<Uint8Array>({
@@ -75,6 +205,29 @@ function createOpenSseResponse(payload: string, status = 200): Response {
     status,
     headers: { "Content-Type": "text/event-stream" },
   });
+}
+
+function createControlledSseResponse(): {
+  response: Response;
+  push: (payload: string) => void;
+  close: () => void;
+} {
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+  });
+
+  return {
+    response: new Response(stream, {
+      status: 200,
+      headers: { "Content-Type": "text/event-stream" },
+    }),
+    push: (payload: string) => controller.enqueue(encoder.encode(payload)),
+    close: () => controller.close(),
+  };
 }
 
 async function waitFor(
@@ -168,9 +321,7 @@ describe("CloudTaskEngine", () => {
           updated_at: "2026-01-01T00:00:00Z",
         }),
       )
-      .mockResolvedValue(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      );
+      .mockResolvedValue(createLogEntriesResponse([]));
 
     const frame =
       'id: 5\ndata: {"type":"permission_request","requestId":"req-1","toolCall":{"toolCallId":"tool-1"},"options":[]}\n\n';
@@ -225,7 +376,7 @@ describe("CloudTaskEngine", () => {
         }),
       )
       .mockResolvedValueOnce(
-        createJsonResponse(
+        createLogEntriesResponse(
           [
             {
               type: "notification",
@@ -241,12 +392,12 @@ describe("CloudTaskEngine", () => {
               },
             },
           ],
-          200,
-          { "X-Has-More": "true" },
+          0,
+          4,
         ),
       )
       .mockResolvedValueOnce(
-        createJsonResponse(
+        createLogEntriesResponse(
           [
             {
               type: "notification",
@@ -261,15 +412,51 @@ describe("CloudTaskEngine", () => {
                 },
               },
             },
+            {
+              type: "notification",
+              timestamp: "2026-01-01T00:00:02Z",
+              event_id: "boot-2",
+              first_event_id: "boot-1",
+              covered_event_ids: 5 as unknown as string[],
+              notification: {
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "run-1",
+                  update: {
+                    sessionUpdate: "agent_message",
+                    content: { type: "text", text: "hi there" },
+                  },
+                },
+              },
+            },
+            {
+              type: "notification",
+              timestamp: "2026-01-01T00:00:05Z",
+              event_id: "boot-6",
+              covered_event_ids: ["boot-4"],
+              notification: {
+                jsonrpc: "2.0",
+                method: "session/update",
+                params: {
+                  sessionId: "run-1",
+                  update: {
+                    sessionUpdate: "tool_call_update",
+                    toolCallId: "tool-7",
+                    status: "completed",
+                  },
+                },
+              },
+            },
           ],
-          200,
-          { "X-Has-More": "false" },
+          1,
+          4,
         ),
       );
 
     mockStreamFetch.mockResolvedValueOnce(
       createOpenSseResponse(
-        'id: 1\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:01Z","notification":{"jsonrpc":"2.0","method":"_posthog/console","params":{"sessionId":"run-1","level":"info","message":"hello"}}}\n\nid: 2\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:02Z","notification":{"jsonrpc":"2.0","method":"_posthog/console","params":{"sessionId":"run-1","level":"info","message":"live tail"}}}\n\n',
+        'id: 1\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:01Z","notification":{"jsonrpc":"2.0","method":"_posthog/console","params":{"sessionId":"run-1","level":"info","message":"hello"}}}\n\nid: 2\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:02Z","notification":{"jsonrpc":"2.0","method":"_posthog/console","params":{"sessionId":"run-1","level":"info","message":"live tail"}}}\n\nid: 3\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:02Z","event_id":"boot-1","notification":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"run-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hi "}}}}}\n\nid: 4\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:03Z","event_id":"boot-2","notification":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"run-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"there"}}}}}\n\nid: 5\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:04Z","event_id":"boot-3","notification":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"run-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"!"}}}}}\n\nid: 6\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:05Z","event_id":"boot-4","notification":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"run-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool-7","status":"in_progress"}}}}\n\nid: 7\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:05Z","event_id":"boot-5","notification":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"run-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool-8","status":"in_progress"}}}}\n\nid: 8\ndata: {"type":"notification","timestamp":"2026-01-01T00:00:05Z","event_id":"boot-6","notification":{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"run-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool-7","status":"completed"}}}}\n\n',
       ),
     );
 
@@ -314,8 +501,44 @@ describe("CloudTaskEngine", () => {
               },
             },
           },
+          {
+            type: "notification",
+            timestamp: "2026-01-01T00:00:02Z",
+            event_id: "boot-2",
+            first_event_id: "boot-1",
+            covered_event_ids: 5,
+            notification: {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "run-1",
+                update: {
+                  sessionUpdate: "agent_message",
+                  content: { type: "text", text: "hi there" },
+                },
+              },
+            },
+          },
+          {
+            type: "notification",
+            timestamp: "2026-01-01T00:00:05Z",
+            event_id: "boot-6",
+            covered_event_ids: ["boot-4"],
+            notification: {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "run-1",
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tool-7",
+                  status: "completed",
+                },
+              },
+            },
+          },
         ],
-        totalEntryCount: 2,
+        totalEntryCount: 4,
         status: "in_progress",
         stage: "build",
         output: null,
@@ -340,8 +563,41 @@ describe("CloudTaskEngine", () => {
               },
             },
           },
+          {
+            type: "notification",
+            timestamp: "2026-01-01T00:00:04Z",
+            event_id: "boot-3",
+            notification: {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "run-1",
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  content: { type: "text", text: "!" },
+                },
+              },
+            },
+          },
+          {
+            type: "notification",
+            timestamp: "2026-01-01T00:00:05Z",
+            event_id: "boot-5",
+            notification: {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId: "run-1",
+                update: {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: "tool-8",
+                  status: "in_progress",
+                },
+              },
+            },
+          },
         ],
-        totalEntryCount: 3,
+        totalEntryCount: 7,
       },
     ]);
 
@@ -357,52 +613,26 @@ describe("CloudTaskEngine", () => {
   });
 
   it.each([
-    { name: "active", status: "in_progress" as const },
-    { name: "terminal", status: "completed" as const },
+    { name: "active", status: "in_progress" as const, length: 4500 },
+    { name: "short active", status: "in_progress" as const, length: 100 },
+    { name: "terminal", status: "completed" as const, length: 4500 },
+    { name: "short terminal", status: "completed" as const, length: 100 },
   ])(
-    "bootstraps a long $name run from the tail window with the chain total",
-    async ({ status }) => {
+    "bootstraps a $name run with bounded history requests",
+    async ({ status, length }) => {
       const updates: unknown[] = [];
       service.on(CloudTaskEvent.Update, (payload) => updates.push(payload));
 
-      const chain = Array.from({ length: 4500 }, (_, i) => ({
+      const chain = Array.from({ length }, (_, i) => ({
         type: "notification",
         timestamp: "2026-01-01T00:00:00Z",
         notification: { jsonrpc: "2.0", method: `entry-${i}` },
       }));
-      const tailStart = chain.length - TRANSCRIPT_TAIL_WINDOW;
+      const tailStart = Math.max(0, chain.length - TRANSCRIPT_TAIL_WINDOW);
       const logRequests: Array<{ offset: number; limit: number }> = [];
-      mockNetFetch.mockImplementation((input: string | URL | Request) => {
-        const url = new URL(
-          typeof input === "string"
-            ? input
-            : input instanceof URL
-              ? input.toString()
-              : input.url,
-        );
-        if (!url.pathname.includes("/session_logs/")) {
-          return Promise.resolve(
-            createJsonResponse({
-              id: "run-1",
-              status,
-              stage: null,
-              output: null,
-              error_message: null,
-              branch: null,
-              updated_at: "2026-01-01T00:00:00Z",
-            }),
-          );
-        }
-        const offset = Number(url.searchParams.get("offset") ?? "0");
-        const limit = Number(url.searchParams.get("limit"));
+      mockLogEntriesPages({ status, branch: null }, (offset, limit) => {
         logRequests.push({ offset, limit });
-        const page = chain.slice(offset, offset + limit);
-        return Promise.resolve(
-          createJsonResponse(page, 200, {
-            "X-Has-More": String(offset + page.length < chain.length),
-            "X-Matching-Count": String(chain.length),
-          }),
-        );
+        return createChainPage(chain, offset, limit);
       });
       mockStreamFetch.mockResolvedValue(createOpenSseResponse(""));
 
@@ -424,13 +654,17 @@ describe("CloudTaskEngine", () => {
         totalEntryCount: number;
         windowStart?: number;
       };
-      expect(snapshot.windowStart).toBe(tailStart);
+      expect(snapshot.windowStart ?? 0).toBe(tailStart);
       expect(snapshot.totalEntryCount).toBe(chain.length);
-      expect(snapshot.newEntries).toHaveLength(TRANSCRIPT_TAIL_WINDOW);
+      expect(snapshot.newEntries).toHaveLength(
+        Math.min(length, TRANSCRIPT_TAIL_WINDOW),
+      );
       expect(snapshot.newEntries[0]).toEqual(chain[tailStart]);
       expect(logRequests).toEqual([
-        { offset: 0, limit: 1 },
-        { offset: tailStart, limit: TRANSCRIPT_TAIL_WINDOW },
+        { offset: 0, limit: TRANSCRIPT_TAIL_WINDOW },
+        ...(tailStart > 0
+          ? [{ offset: tailStart, limit: TRANSCRIPT_TAIL_WINDOW }]
+          : []),
       ]);
     },
   );
@@ -460,37 +694,10 @@ describe("CloudTaskEngine", () => {
       timestamp: "2026-01-01T00:00:00Z",
       notification: { jsonrpc: "2.0", method: "_posthog/console" },
     }));
-    mockNetFetch.mockImplementation((input: string | URL | Request) => {
-      const url = new URL(
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url,
-      );
-      if (!url.pathname.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse({
-            id: "run-1",
-            status: "in_progress",
-            stage: null,
-            output: null,
-            error_message: null,
-            branch: null,
-            updated_at: "2026-01-01T00:00:00Z",
-          }),
-        );
-      }
-      const offset = Number(url.searchParams.get("offset") ?? "0");
-      const limit = Number(url.searchParams.get("limit"));
-      const page = chain.slice(offset, offset + limit);
-      return Promise.resolve(
-        createJsonResponse(page, 200, {
-          "X-Has-More": String(offset + page.length < chain.length),
-          "X-Matching-Count": String(chain.length),
-        }),
-      );
-    });
+    mockLogEntriesPages(
+      { status: "in_progress", branch: null },
+      (offset, limit) => createChainPage(chain, offset, limit),
+    );
     mockStreamFetch.mockResolvedValue(createOpenSseResponse(""));
 
     unwindowedService.watch({
@@ -546,37 +753,10 @@ describe("CloudTaskEngine", () => {
     const unemitted = ["gap-1", "gap-2"].map(entry);
     const chain = [entry("history-0")];
 
-    mockNetFetch.mockImplementation((input: string | URL | Request) => {
-      const url = new URL(
-        typeof input === "string"
-          ? input
-          : input instanceof URL
-            ? input.toString()
-            : input.url,
-      );
-      if (!url.pathname.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse({
-            id: "run-1",
-            status: "in_progress",
-            stage: null,
-            output: null,
-            error_message: null,
-            branch: null,
-            updated_at: "2026-01-01T00:00:00Z",
-          }),
-        );
-      }
-      const offset = Number(url.searchParams.get("offset") ?? "0");
-      const limit = Number(url.searchParams.get("limit"));
-      const page = chain.slice(offset, offset + limit);
-      return Promise.resolve(
-        createJsonResponse(page, 200, {
-          "X-Has-More": String(offset + page.length < chain.length),
-          "X-Matching-Count": String(chain.length),
-        }),
-      );
-    });
+    mockLogEntriesPages(
+      { status: "in_progress", branch: null },
+      (offset, limit) => createChainPage(chain, offset, limit),
+    );
     mockStreamFetch.mockResolvedValue(
       createOpenSseResponse(
         streamed
@@ -680,7 +860,7 @@ describe("CloudTaskEngine", () => {
     expect(
       mockNetFetch.mock.calls.some(([input]) => {
         const url = typeof input === "string" ? input : input.toString();
-        return url.includes("/session_logs/");
+        return url.includes("/log_entries/");
       }),
     ).toBe(false);
   });
@@ -701,9 +881,7 @@ describe("CloudTaskEngine", () => {
           updated_at: "2026-01-01T00:00:00Z",
         }),
       )
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      );
+      .mockResolvedValueOnce(createLogEntriesResponse([]));
 
     const consoleEntry = (message: string) =>
       `data: {"type":"notification","timestamp":"2026-01-01T00:00:01Z","notification":{"jsonrpc":"2.0","method":"_posthog/console","params":{"sessionId":"run-1","level":"info","message":"${message}"}}}`;
@@ -758,10 +936,8 @@ describe("CloudTaskEngine", () => {
     // fetch run detail and history, plus post-bootstrap status verification.
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -841,9 +1017,7 @@ describe("CloudTaskEngine", () => {
           updated_at: "2026-01-01T00:00:00Z",
         }),
       )
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      );
+      .mockResolvedValueOnce(createLogEntriesResponse([]));
 
     mockStreamFetch
       .mockResolvedValueOnce(
@@ -897,9 +1071,7 @@ describe("CloudTaskEngine", () => {
           updated_at: "2026-01-01T00:00:00Z",
         }),
       )
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockResolvedValueOnce(
         createJsonResponse({
           id: "run-1",
@@ -992,13 +1164,9 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(createJsonResponse(runResponse))
-      .mockResolvedValueOnce(
-        createJsonResponse([historicalEntry], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([historicalEntry]))
       .mockResolvedValueOnce(createJsonResponse(runResponse))
-      .mockResolvedValueOnce(
-        createJsonResponse([historicalEntry], 200, { "X-Has-More": "false" }),
-      );
+      .mockResolvedValueOnce(createLogEntriesResponse([historicalEntry]));
 
     mockStreamFetch.mockResolvedValueOnce(
       createOpenSseResponse(`id: 1\ndata: ${JSON.stringify(liveEntry)}\n\n`),
@@ -1065,9 +1233,7 @@ describe("CloudTaskEngine", () => {
     expect(getWatcherEmittedEntryCount()).toBe(1);
 
     mockNetFetch.mockResolvedValueOnce(
-      createJsonResponse([historicalEntry, liveEntry], 200, {
-        "X-Has-More": "false",
-      }),
+      createLogEntriesResponse([historicalEntry, liveEntry]),
     );
 
     service.watch({
@@ -1078,6 +1244,70 @@ describe("CloudTaskEngine", () => {
     });
 
     await waitFor(() => getWatcherEmittedEntryCount() === 0);
+  });
+
+  it("does not replay a snapshot for a subscriber that joins while the watcher is still bootstrapping", async () => {
+    const updates: unknown[] = [];
+    service.on(CloudTaskEvent.Update, (payload) => updates.push(payload));
+
+    const historicalEntry = {
+      type: "notification",
+      timestamp: "2026-01-01T00:00:00Z",
+      notification: {
+        jsonrpc: "2.0",
+        method: "_posthog/console",
+        params: { sessionId: "run-1", level: "info", message: "history" },
+      },
+    };
+
+    mockNetFetch
+      .mockResolvedValueOnce(
+        createJsonResponse({
+          id: "run-1",
+          status: "in_progress",
+          stage: "build",
+          output: null,
+          error_message: null,
+          branch: "main",
+          updated_at: "2026-01-01T00:00:00Z",
+        }),
+      )
+      .mockResolvedValueOnce(createLogEntriesResponse([historicalEntry]));
+    mockStreamFetch.mockResolvedValueOnce(createOpenSseResponse(""));
+
+    const input = {
+      taskId: "task-1",
+      runId: "run-1",
+      apiHost: "https://app.example.com",
+      teamId: 2,
+    };
+    service.watch(input);
+    service.watch(input);
+
+    await waitFor(() =>
+      updates.some(
+        (update) => (update as { kind?: string }).kind === "snapshot",
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    const snapshots = updates.filter(
+      (update) => (update as { kind?: string }).kind === "snapshot",
+    );
+    expect(snapshots).toHaveLength(1);
+    // One history page for the bootstrap: the second watch fetched nothing.
+    const historyFetches = mockNetFetch.mock.calls.filter(([input]) =>
+      String(input instanceof Request ? input.url : input).includes(
+        "/log_entries/",
+      ),
+    );
+    expect(historyFetches).toHaveLength(1);
+
+    // The second subscriber still counts, so one unwatch keeps the watcher up.
+    service.unwatch("task-1", "run-1");
+    const watchers = (service as unknown as { watchers: Map<string, unknown> })
+      .watchers;
+    expect(watchers.has("task-1:run-1")).toBe(true);
   });
 
   it("ignores keepalive SSE events while keeping the stream open", async () => {
@@ -1096,9 +1326,7 @@ describe("CloudTaskEngine", () => {
           updated_at: "2026-01-01T00:00:00Z",
         }),
       )
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      );
+      .mockResolvedValueOnce(createLogEntriesResponse([]));
 
     mockStreamFetch.mockResolvedValueOnce(
       createOpenSseResponse(
@@ -1173,10 +1401,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
 
       statusFetchCount += 1;
@@ -1232,10 +1458,8 @@ describe("CloudTaskEngine", () => {
     // non-terminal run reconnects (see the test above); the stream-end sentinel must override that.
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -1294,7 +1518,7 @@ describe("CloudTaskEngine", () => {
       },
     };
 
-    // Hold the session_logs fetch open until the stream has already delivered
+    // Hold the log_entries fetch open until the stream has already delivered
     // stream-end and closed, so completion races the bootstrap snapshot.
     let releaseSessionLogs: (() => void) | undefined;
     const sessionLogsGate = new Promise<void>((resolve) => {
@@ -1303,11 +1527,9 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation(async (input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
+      if (url.includes("/log_entries/")) {
         await sessionLogsGate;
-        return createJsonResponse([historicalEntry], 200, {
-          "X-Has-More": "false",
-        });
+        return createLogEntriesResponse([historicalEntry]);
       }
       return createJsonResponse({
         id: "run-1",
@@ -1331,7 +1553,7 @@ describe("CloudTaskEngine", () => {
       teamId: 2,
     });
 
-    // Stream connects, delivers stream-end and EOFs while session_logs hangs.
+    // Stream connects, delivers stream-end and EOFs while log_entries hangs.
     await waitFor(() => mockStreamFetch.mock.calls.length === 1);
     await vi.advanceTimersByTimeAsync(1_000);
 
@@ -1367,10 +1589,8 @@ describe("CloudTaskEngine", () => {
     let runFetchCount = 0;
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       runFetchCount += 1;
       // First fetch bootstraps an active run; the stream then ends without ever
@@ -1441,10 +1661,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -1481,15 +1699,444 @@ describe("CloudTaskEngine", () => {
     );
   });
 
+  it.each([
+    { name: "fresh", resumeFromEntryCount: undefined, logFetches: 2 },
+    { name: "resumed", resumeFromEntryCount: 3, logFetches: 1 },
+  ])(
+    "rebuilds a $name watch from history when the proxy reports a trimmed resume position",
+    async ({ resumeFromEntryCount, logFetches }) => {
+      vi.useFakeTimers();
+
+      const updates: unknown[] = [];
+      service.on(CloudTaskEvent.Update, (payload) => updates.push(payload));
+
+      mockStreamTokenFetch.mockImplementation(() =>
+        Promise.resolve(
+          createJsonResponse({
+            token: "proxy-token",
+            stream_base_url: "https://proxy.example",
+          }),
+        ),
+      );
+
+      let sessionLogsFetches = 0;
+      mockNetFetch.mockImplementation((input: string | Request) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.includes("/log_entries/")) {
+          sessionLogsFetches += 1;
+          return Promise.resolve(createLogEntriesResponse([]));
+        }
+        return Promise.resolve(
+          createJsonResponse({
+            id: "run-1",
+            status: "in_progress",
+            stage: null,
+            output: null,
+            error_message: null,
+            branch: "main",
+            updated_at: "2026-01-01T00:00:00Z",
+          }),
+        );
+      });
+
+      mockStreamFetch
+        .mockImplementationOnce(() =>
+          Promise.resolve(
+            createSseResponse(
+              'id: 5-0\ndata: {"type":"notification","method":"session/update"}\n\n',
+            ),
+          ),
+        )
+        .mockImplementationOnce(() =>
+          Promise.resolve(
+            createSseResponse(
+              'event: end\ndata: {"type":"resync","reason":"trimmed"}\n\n',
+            ),
+          ),
+        )
+        .mockImplementation(() => Promise.resolve(createOpenSseResponse("")));
+
+      service.watch({
+        taskId: "task-1",
+        runId: "run-1",
+        apiHost: "https://app.example.com",
+        teamId: 2,
+        resumeFromEntryCount,
+      });
+
+      await waitFor(() => mockStreamFetch.mock.calls.length >= 3, 20_000);
+
+      expect(String(mockStreamTokenFetch.mock.calls[0][0])).toContain(
+        "stream_token/?resync=1",
+      );
+      const [resumeUrl, resumeInit] = mockStreamFetch.mock.calls[1];
+      expect(String(resumeUrl)).toContain("resync=1");
+      expect(
+        (resumeInit?.headers as Record<string, string>)["Last-Event-ID"],
+      ).toBe("5-0");
+
+      const [rebuiltUrl, rebuiltInit] = mockStreamFetch.mock.calls[2];
+      expect(String(rebuiltUrl)).not.toContain("start=latest");
+      expect(
+        (rebuiltInit?.headers as Record<string, string>)["Last-Event-ID"],
+      ).toBeUndefined();
+      expect(sessionLogsFetches).toBe(logFetches);
+      expect(mockStreamTokenFetch.mock.calls.length).toBe(2);
+      const snapshots = updates.filter(
+        (u) => (u as { kind?: string }).kind === "snapshot",
+      ) as Array<{ newEntries: unknown[]; rebuilt?: boolean }>;
+      expect(snapshots).toHaveLength(logFetches);
+      expect(snapshots[snapshots.length - 1]).toMatchObject({
+        rebuilt: true,
+        newEntries: [{ type: "notification", method: "session/update" }],
+      });
+      expect(snapshots[0].rebuilt).toBe(logFetches === 1 ? true : undefined);
+      expect(
+        updates.some((u) => (u as { kind?: string }).kind === "error"),
+      ).toBe(false);
+    },
+  );
+
+  it("rebuilds from a bounded window that still covers every retained live entry", async () => {
+    vi.useFakeTimers();
+
+    const updates: unknown[] = [];
+    service.on(CloudTaskEvent.Update, (payload) => updates.push(payload));
+
+    mockStreamTokenFetch.mockImplementation(() =>
+      Promise.resolve(
+        createJsonResponse({
+          token: "proxy-token",
+          stream_base_url: "https://proxy.example",
+        }),
+      ),
+    );
+
+    const liveCount = TRANSCRIPT_TAIL_WINDOW + 100;
+    const chain = Array.from({ length: liveCount }, (_, i) => toolCallEntry(i));
+    mockLogEntriesPersistedAfterFirstProbe(chain);
+
+    const liveFrames = chain
+      .map((entry, i) => `id: ${i + 1}\ndata: ${JSON.stringify(entry)}\n\n`)
+      .join("");
+    mockStreamFetch
+      .mockImplementationOnce(() =>
+        Promise.resolve(createSseResponse(liveFrames)),
+      )
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          createSseResponse(
+            'event: end\ndata: {"type":"resync","reason":"trimmed"}\n\n',
+          ),
+        ),
+      )
+      .mockImplementation(() => Promise.resolve(createOpenSseResponse("")));
+
+    service.watch({
+      taskId: "task-1",
+      runId: "run-1",
+      apiHost: "https://app.example.com",
+      teamId: 2,
+    });
+
+    await waitFor(
+      () =>
+        updates.filter(
+          (u) =>
+            (u as { kind?: string; rebuilt?: boolean }).kind === "snapshot" &&
+            (u as { rebuilt?: boolean }).rebuilt === true,
+        ).length === 1,
+      20_000,
+    );
+
+    const rebuilt = updates.filter(
+      (u) => (u as { rebuilt?: boolean }).rebuilt === true,
+    ) as Array<{
+      newEntries: unknown[];
+      totalEntryCount: number;
+      windowStart?: number;
+    }>;
+    const windowStart = liveCount - TRANSCRIPT_TAIL_WINDOW;
+    expect(rebuilt[0].windowStart).toBe(windowStart);
+    expect(rebuilt[0].newEntries).toEqual(chain.slice(windowStart));
+    expect(rebuilt[0].totalEntryCount).toBe(chain.length);
+  });
+
+  it("drops replayed entries the rebuilt snapshot already covers", async () => {
+    vi.useFakeTimers();
+
+    const updates: unknown[] = [];
+    service.on(CloudTaskEvent.Update, (payload) => updates.push(payload));
+
+    mockStreamTokenFetch.mockImplementation(() =>
+      Promise.resolve(
+        createJsonResponse({
+          token: "proxy-token",
+          stream_base_url: "https://proxy.example",
+        }),
+      ),
+    );
+
+    const chain = [toolCallEntry(0), toolCallEntry(1), toolCallEntry(2)];
+
+    mockLogEntriesPersistedAfterFirstProbe(chain);
+
+    const replays: Array<{ push: (payload: string) => void }> = [];
+    mockStreamFetch
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          createSseResponse(
+            chain
+              .map((e, i) => `id: ${i + 1}\ndata: ${JSON.stringify(e)}\n\n`)
+              .join(""),
+          ),
+        ),
+      )
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          createSseResponse(
+            'event: end\ndata: {"type":"resync","reason":"trimmed"}\n\n',
+          ),
+        ),
+      )
+      .mockImplementation(() => {
+        const replay = createControlledSseResponse();
+        replays.push(replay);
+        return Promise.resolve(replay.response);
+      });
+
+    service.watch({
+      taskId: "task-1",
+      runId: "run-1",
+      apiHost: "https://app.example.com",
+      teamId: 2,
+    });
+
+    await waitFor(
+      () => updates.some((u) => (u as { rebuilt?: boolean }).rebuilt === true),
+      20_000,
+    );
+
+    const rebuilt = updates.find(
+      (u) => (u as { rebuilt?: boolean }).rebuilt === true,
+    ) as { newEntries: unknown[]; totalEntryCount: number };
+    expect(rebuilt.newEntries).toEqual(chain);
+    expect(rebuilt.totalEntryCount).toBe(chain.length);
+
+    const afterSnapshot = updates.length;
+    replays[replays.length - 1].push(
+      `id: 9\ndata: ${JSON.stringify(chain[1])}\n\n`,
+    );
+    await vi.advanceTimersByTimeAsync(200);
+    expect(
+      updates
+        .slice(afterSnapshot)
+        .filter((u) => (u as { kind?: string }).kind === "logs"),
+    ).toEqual([]);
+
+    const fresh = toolCallEntry(3);
+    replays[replays.length - 1].push(
+      `id: 10\ndata: ${JSON.stringify(fresh)}\n\n`,
+    );
+    await waitFor(
+      () =>
+        updates
+          .slice(afterSnapshot)
+          .some((u) => (u as { kind?: string }).kind === "logs"),
+      20_000,
+    );
+    const live = updates
+      .slice(afterSnapshot)
+      .filter((u) => (u as { kind?: string }).kind === "logs") as Array<{
+      newEntries: unknown[];
+      totalEntryCount: number;
+    }>;
+    expect(live).toHaveLength(1);
+    expect(live[0].newEntries).toEqual([fresh]);
+    expect(live[0].totalEntryCount).toBe(chain.length + 1);
+  });
+
+  it("keeps replay deduplication across a reconnect that resumes from the cursor", async () => {
+    vi.useFakeTimers();
+
+    const updates: unknown[] = [];
+    service.on(CloudTaskEvent.Update, (payload) => updates.push(payload));
+
+    mockStreamTokenFetch.mockImplementation(() =>
+      Promise.resolve(
+        createJsonResponse({
+          token: "proxy-token",
+          stream_base_url: "https://proxy.example",
+        }),
+      ),
+    );
+
+    const chain = [toolCallEntry(0), toolCallEntry(1), toolCallEntry(2)];
+
+    mockLogEntriesPersistedAfterFirstProbe(chain);
+
+    const replays: Array<{
+      push: (payload: string) => void;
+      close: () => void;
+    }> = [];
+    mockStreamFetch
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          createSseResponse(
+            chain
+              .map((e, i) => `id: ${i + 1}\ndata: ${JSON.stringify(e)}\n\n`)
+              .join(""),
+          ),
+        ),
+      )
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          createSseResponse(
+            'event: end\ndata: {"type":"resync","reason":"trimmed"}\n\n',
+          ),
+        ),
+      )
+      .mockImplementation(() => {
+        const replay = createControlledSseResponse();
+        replays.push(replay);
+        return Promise.resolve(replay.response);
+      });
+
+    service.watch({
+      taskId: "task-1",
+      runId: "run-1",
+      apiHost: "https://app.example.com",
+      teamId: 2,
+    });
+
+    await waitFor(
+      () => updates.some((u) => (u as { rebuilt?: boolean }).rebuilt === true),
+      20_000,
+    );
+    const afterSnapshot = updates.length;
+    const streamCallsAtSnapshot = mockStreamFetch.mock.calls.length;
+
+    replays[replays.length - 1].push(
+      `id: 20\ndata: ${JSON.stringify(chain[0])}\n\n`,
+    );
+    await vi.advanceTimersByTimeAsync(200);
+    replays[replays.length - 1].close();
+
+    await waitFor(
+      () => mockStreamFetch.mock.calls.length > streamCallsAtSnapshot,
+      20_000,
+    );
+    const [resumedUrl, resumedInit] =
+      mockStreamFetch.mock.calls[streamCallsAtSnapshot];
+    expect(String(resumedUrl)).not.toContain("start=latest");
+    expect(
+      (resumedInit?.headers as Record<string, string>)["Last-Event-ID"],
+    ).toBe("20");
+
+    replays[replays.length - 1].push(
+      `id: 21\ndata: ${JSON.stringify(chain[1])}\n\n`,
+    );
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(
+      updates
+        .slice(afterSnapshot)
+        .filter((u) => (u as { kind?: string }).kind === "logs"),
+    ).toEqual([]);
+
+    const fresh = toolCallEntry(3);
+    replays[replays.length - 1].push(
+      `id: 22\ndata: ${JSON.stringify(fresh)}\n\n`,
+    );
+    await waitFor(
+      () =>
+        updates
+          .slice(afterSnapshot)
+          .some((u) => (u as { kind?: string }).kind === "logs"),
+      20_000,
+    );
+    const live = updates
+      .slice(afterSnapshot)
+      .filter((u) => (u as { kind?: string }).kind === "logs") as Array<{
+      newEntries: unknown[];
+      totalEntryCount: number;
+    }>;
+    expect(live).toHaveLength(1);
+    expect(live[0].newEntries).toEqual([fresh]);
+    expect(live[0].totalEntryCount).toBe(chain.length + 1);
+  });
+
+  it("keeps replaying the stream window when the rebuilt connection dies before its first event", async () => {
+    vi.useFakeTimers();
+
+    mockStreamTokenFetch.mockImplementation(() =>
+      Promise.resolve(
+        createJsonResponse({
+          token: "proxy-token",
+          stream_base_url: "https://proxy.example",
+        }),
+      ),
+    );
+
+    mockNetFetch.mockImplementation((input: string | Request) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
+      }
+      return Promise.resolve(
+        createJsonResponse({
+          id: "run-1",
+          status: "in_progress",
+          stage: null,
+          output: null,
+          error_message: null,
+          branch: "main",
+          updated_at: "2026-01-01T00:00:00Z",
+        }),
+      );
+    });
+
+    mockStreamFetch
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          createSseResponse(
+            'id: 5-0\ndata: {"type":"notification","method":"session/update"}\n\n',
+          ),
+        ),
+      )
+      .mockImplementationOnce(() =>
+        Promise.resolve(
+          createSseResponse(
+            'event: end\ndata: {"type":"resync","reason":"trimmed"}\n\n',
+          ),
+        ),
+      )
+      .mockImplementationOnce(() => Promise.resolve(createSseResponse("")))
+      .mockImplementation(() => Promise.resolve(createOpenSseResponse("")));
+
+    service.watch({
+      taskId: "task-1",
+      runId: "run-1",
+      apiHost: "https://app.example.com",
+      teamId: 2,
+    });
+
+    await waitFor(() => mockStreamFetch.mock.calls.length >= 4, 20_000);
+
+    const [retriedUrl, retriedInit] = mockStreamFetch.mock.calls[3];
+    expect(String(retriedUrl)).not.toContain("start=latest");
+    expect(
+      (retriedInit?.headers as Record<string, string>)["Last-Event-ID"],
+    ).toBeUndefined();
+  });
+
   it("drops the resume position when the stream leg changes", async () => {
     vi.useFakeTimers();
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -1568,32 +2215,7 @@ describe("CloudTaskEngine", () => {
       Promise.resolve(createJsonResponse({ detail: "Not found" }, 404)),
     );
 
-    let runFetchCount = 0;
-    mockNetFetch.mockImplementation((input: string | Request) => {
-      const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
-      }
-      runFetchCount += 1;
-      // Calls 1-3 (bootstrap, post-bootstrap verify, first legacy poll) report an
-      // active run; the second legacy poll reports terminal.
-      const terminal = runFetchCount >= 4;
-      return Promise.resolve(
-        createJsonResponse({
-          id: "run-1",
-          status: terminal ? "completed" : "in_progress",
-          stage: null,
-          output: null,
-          error_message: null,
-          branch: "main",
-          updated_at: terminal
-            ? "2026-01-01T00:00:05Z"
-            : "2026-01-01T00:00:00Z",
-        }),
-      );
-    });
+    mockRunTerminalFromFourthFetch();
 
     // The flag-off server never emits stream-end; every connection just EOFs.
     mockStreamFetch.mockImplementation(() =>
@@ -1626,77 +2248,72 @@ describe("CloudTaskEngine", () => {
     expect(mockStreamTokenFetch.mock.calls.length).toBe(1);
   });
 
-  it("a transient stream_token failure retries resolution instead of pinning to Django", async () => {
-    vi.useFakeTimers();
+  it.each([
+    { status: 503, detail: "unavailable" },
+    { status: 429, detail: "slow down" },
+  ])(
+    "retries read-target resolution after a transient $status from stream_token instead of pinning to Django",
+    async ({ status, detail }) => {
+      vi.useFakeTimers();
 
-    // The endpoint is momentarily down (503): unlike a 404, this must not cache a Django fallback.
-    // The next reconnect re-resolves and the watch upgrades to the durable proxy leg.
-    mockStreamTokenFetch
-      .mockImplementationOnce(() =>
-        Promise.resolve(createJsonResponse({ detail: "unavailable" }, 503)),
-      )
-      .mockImplementation(() =>
+      // The endpoint is momentarily down (503 or 429): unlike a 404, this must not cache a Django
+      // fallback. The next reconnect re-resolves and the watch upgrades to the durable proxy leg.
+      mockStreamTokenFetch
+        .mockImplementationOnce(() =>
+          Promise.resolve(createJsonResponse({ detail }, status)),
+        )
+        .mockImplementation(() =>
+          Promise.resolve(
+            createJsonResponse({
+              token: "fresh-token",
+              stream_base_url: "https://proxy.example",
+            }),
+          ),
+        );
+
+      mockNetFetch.mockImplementation((input: string | Request) => {
+        const url = typeof input === "string" ? input : input.url;
+        if (url.includes("/log_entries/")) {
+          return Promise.resolve(createLogEntriesResponse([]));
+        }
+        return Promise.resolve(createRunResponse("in_progress", "main"));
+      });
+
+      // Django leg (transient round) just EOFs to force a reconnect; once the proxy resolves it
+      // emits stream-end so the watch completes, proving durable streaming engaged after the retry.
+      const usedProxyLeg = (input: string | Request): boolean => {
+        const url = typeof input === "string" ? input : input.url;
+        return url.includes("proxy.example");
+      };
+      mockStreamFetch.mockImplementation((input: string | Request) =>
         Promise.resolve(
-          createJsonResponse({
-            token: "fresh-token",
-            stream_base_url: "https://proxy.example",
-          }),
+          usedProxyLeg(input)
+            ? createSseResponse("event: stream-end\ndata: {}\n\n")
+            : createSseResponse(""),
         ),
       );
 
-    mockNetFetch.mockImplementation((input: string | Request) => {
-      const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
+      service.watch({
+        taskId: "task-1",
+        runId: "run-1",
+        apiHost: "https://app.example.com",
+        teamId: 2,
+      });
+
+      const hasWatcher = (): boolean =>
+        (service as unknown as { watchers: Map<string, unknown> }).watchers.has(
+          "task-1:run-1",
         );
-      }
-      return Promise.resolve(
-        createJsonResponse({
-          id: "run-1",
-          status: "in_progress",
-          stage: null,
-          output: null,
-          error_message: null,
-          branch: "main",
-          updated_at: "2026-01-01T00:00:00Z",
-        }),
-      );
-    });
+      await waitFor(() => !hasWatcher(), 10_000);
 
-    // Django leg (transient round) just EOFs to force a reconnect; once the proxy resolves it
-    // emits stream-end so the watch completes, proving durable streaming engaged after the retry.
-    const usedProxyLeg = (input: string | Request): boolean => {
-      const url = typeof input === "string" ? input : input.url;
-      return url.includes("proxy.example");
-    };
-    mockStreamFetch.mockImplementation((input: string | Request) =>
-      Promise.resolve(
-        usedProxyLeg(input)
-          ? createSseResponse("event: stream-end\ndata: {}\n\n")
-          : createSseResponse(""),
-      ),
-    );
-
-    service.watch({
-      taskId: "task-1",
-      runId: "run-1",
-      apiHost: "https://app.example.com",
-      teamId: 2,
-    });
-
-    const hasWatcher = (): boolean =>
-      (service as unknown as { watchers: Map<string, unknown> }).watchers.has(
-        "task-1:run-1",
-      );
-    await waitFor(() => !hasWatcher(), 10_000);
-
-    // The 503 was not cached: resolution retried and the stream switched to the durable proxy leg.
-    expect(mockStreamTokenFetch.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(
-      mockStreamFetch.mock.calls.some(([input]) => usedProxyLeg(input)),
-    ).toBe(true);
-  });
+      // The transient status was not cached: resolution retried and the stream switched to the
+      // durable proxy leg.
+      expect(mockStreamTokenFetch.mock.calls.length).toBeGreaterThanOrEqual(2);
+      expect(
+        mockStreamFetch.mock.calls.some(([input]) => usedProxyLeg(input)),
+      ).toBe(true);
+    },
+  );
 
   it("proxy 401 re-resolves the read target and resumes with a fresh token", async () => {
     vi.useFakeTimers();
@@ -1721,10 +2338,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -1799,10 +2414,8 @@ describe("CloudTaskEngine", () => {
     let runFetchCount = 0;
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       runFetchCount += 1;
       const terminal = runFetchCount >= 2;
@@ -1859,10 +2472,8 @@ describe("CloudTaskEngine", () => {
     let runFetchCount = 0;
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       runFetchCount += 1;
       // Bootstrap sees an active run so the stream actually opens; the
@@ -1922,10 +2533,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(makeInProgressRun());
     });
@@ -1986,10 +2595,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -2091,9 +2698,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun()) // bootstrap: fetchTaskRun
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      ) // bootstrap: fetchSessionLogs
+      .mockResolvedValueOnce(createLogEntriesResponse([])) // bootstrap: fetchSessionLogs
       // Each stream error triggers handleStreamCompletion → fetchTaskRun
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
@@ -2159,9 +2764,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun()) // bootstrap: fetchTaskRun
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      ) // bootstrap: fetchSessionLogs
+      .mockResolvedValueOnce(createLogEntriesResponse([])) // bootstrap: fetchSessionLogs
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
     // First connection delivers an explicit backend error frame (accruing the
@@ -2253,9 +2856,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun())
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
     // Connections that fail immediately (under SSE_HEALTHY_CONNECTION_MS) are
@@ -2306,10 +2907,8 @@ describe("CloudTaskEngine", () => {
     let statusFetchCount = 0;
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       statusFetchCount += 1;
       return Promise.resolve(
@@ -2369,9 +2968,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun())
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
     // Each connection stays open with a keepalive for 65s (> the healthy
@@ -2452,9 +3049,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun())
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
     // Each connection opens, delivers nothing, then is transport-cut at 65s. Healthiness is
@@ -2510,10 +3105,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -2595,9 +3188,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun())
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
     // First 3 connections fail fast at the transport level and accrue reconnect attempts. The 4th
@@ -2700,9 +3291,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun())
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
     // First connection hangs forever: no bytes, no error, no EOF, simulating a half-open
@@ -2793,9 +3382,7 @@ describe("CloudTaskEngine", () => {
       .mockResolvedValueOnce(
         createJsonResponse({ id: "run-1", status: "in_progress" }),
       )
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockResolvedValue(
         createJsonResponse({ id: "run-1", status: "in_progress" }),
       );
@@ -2852,9 +3439,7 @@ describe("CloudTaskEngine", () => {
       .mockResolvedValueOnce(
         createJsonResponse({ id: "run-1", status: "in_progress" }),
       )
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      )
+      .mockResolvedValueOnce(createLogEntriesResponse([]))
       .mockResolvedValue(
         createJsonResponse({ id: "run-1", status: "in_progress" }),
       );
@@ -2950,9 +3535,7 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch
       .mockResolvedValueOnce(makeInProgressRun()) // bootstrap: fetchTaskRun
-      .mockResolvedValueOnce(
-        createJsonResponse([], 200, { "X-Has-More": "false" }),
-      ) // bootstrap: fetchSessionLogs
+      .mockResolvedValueOnce(createLogEntriesResponse([])) // bootstrap: fetchSessionLogs
       .mockImplementation(() => Promise.resolve(makeInProgressRun()));
 
     // Connections 1-4 each emit a backend error frame, pacing reconnects on streamErrorAttempts.
@@ -3041,10 +3624,8 @@ describe("CloudTaskEngine", () => {
     let statusFetchCount = 0;
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       statusFetchCount += 1;
       return Promise.resolve(
@@ -3079,6 +3660,9 @@ describe("CloudTaskEngine", () => {
     expect(statusFetchCount).toBeLessThanOrEqual(2);
   });
 
+  const ARCHIVED_LOG_URL =
+    "https://app.example.com/api/projects/2/tasks/task-1/runs/run-1/log_entries/?scope=run";
+
   it("loads archived logs when a terminal run has no persisted session logs", async () => {
     const updates: unknown[] = [];
     service.on(CloudTaskEvent.Update, (payload) => updates.push(payload));
@@ -3089,21 +3673,18 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
-      }
-      if (url === "https://logs.example.com/run-1.jsonl") {
+      if (url === ARCHIVED_LOG_URL) {
         return Promise.resolve(
           new Response(`${JSON.stringify(archivedEntry)}\n`, { status: 200 }),
         );
+      }
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
           id: "run-1",
           status: "completed",
-          log_url: "https://logs.example.com/run-1.jsonl",
           updated_at: "2026-01-01T00:00:00Z",
         }),
       );
@@ -3125,11 +3706,13 @@ describe("CloudTaskEngine", () => {
         status: "completed",
       }),
     );
-    expect(
-      mockNetFetch.mock.calls.find(
-        ([input]) => input === "https://logs.example.com/run-1.jsonl",
-      )?.[1]?.signal,
-    ).toBeInstanceOf(AbortSignal);
+    const archivedInit = mockNetFetch.mock.calls.find(
+      ([input]) => input === ARCHIVED_LOG_URL,
+    )?.[1];
+    expect(archivedInit?.headers).toEqual(
+      expect.objectContaining({ Authorization: "Bearer token" }),
+    );
+    expect(archivedInit?.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("keeps valid archived entries around malformed lines", async () => {
@@ -3142,23 +3725,20 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
-      }
-      if (url === "https://logs.example.com/run-1.jsonl") {
+      if (url === ARCHIVED_LOG_URL) {
         return Promise.resolve(
           new Response(`invalid\n${JSON.stringify(archivedEntry)}\n`, {
             status: 200,
           }),
         );
       }
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
+      }
       return Promise.resolve(
         createJsonResponse({
           id: "run-1",
           status: "completed",
-          log_url: "https://logs.example.com/run-1.jsonl",
           updated_at: "2026-01-01T00:00:00Z",
         }),
       );
@@ -3282,7 +3862,7 @@ describe("CloudTaskEngine", () => {
         }),
       )
       .mockResolvedValueOnce(
-        createJsonResponse(
+        createLogEntriesResponse(
           [
             {
               type: "notification",
@@ -3298,12 +3878,12 @@ describe("CloudTaskEngine", () => {
               },
             },
           ],
-          200,
-          { "X-Has-More": "true" },
+          0,
+          2,
         ),
       )
       .mockResolvedValueOnce(
-        createJsonResponse(
+        createLogEntriesResponse(
           [
             {
               type: "notification",
@@ -3319,8 +3899,8 @@ describe("CloudTaskEngine", () => {
               },
             },
           ],
-          200,
-          { "X-Has-More": "false" },
+          1,
+          2,
         ),
       );
 
@@ -3386,10 +3966,8 @@ describe("CloudTaskEngine", () => {
     // Default stream_token resolves with stream_base_url: null, so the read leg is Django.
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -3447,10 +4025,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -3497,76 +4073,6 @@ describe("CloudTaskEngine", () => {
     expect(mockStreamFetch.mock.calls.length).toBe(streamCallsAtFailure);
   });
 
-  it("treats a 429 from stream_token as transient and retries the read-target resolution", async () => {
-    vi.useFakeTimers();
-
-    // 429 is momentary like a 503: it must not cache a Django fallback. The next reconnect
-    // re-resolves and the watch upgrades to the durable proxy leg.
-    mockStreamTokenFetch
-      .mockImplementationOnce(() =>
-        Promise.resolve(createJsonResponse({ detail: "slow down" }, 429)),
-      )
-      .mockImplementation(() =>
-        Promise.resolve(
-          createJsonResponse({
-            token: "fresh-token",
-            stream_base_url: "https://proxy.example",
-          }),
-        ),
-      );
-
-    mockNetFetch.mockImplementation((input: string | Request) => {
-      const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
-      }
-      return Promise.resolve(
-        createJsonResponse({
-          id: "run-1",
-          status: "in_progress",
-          stage: null,
-          output: null,
-          error_message: null,
-          branch: "main",
-          updated_at: "2026-01-01T00:00:00Z",
-        }),
-      );
-    });
-
-    const usedProxyLeg = (input: string | Request): boolean => {
-      const url = typeof input === "string" ? input : input.url;
-      return url.includes("proxy.example");
-    };
-    mockStreamFetch.mockImplementation((input: string | Request) =>
-      Promise.resolve(
-        usedProxyLeg(input)
-          ? createSseResponse("event: stream-end\ndata: {}\n\n")
-          : createSseResponse(""),
-      ),
-    );
-
-    service.watch({
-      taskId: "task-1",
-      runId: "run-1",
-      apiHost: "https://app.example.com",
-      teamId: 2,
-    });
-
-    const hasWatcher = (): boolean =>
-      (service as unknown as { watchers: Map<string, unknown> }).watchers.has(
-        "task-1:run-1",
-      );
-    await waitFor(() => !hasWatcher(), 10_000);
-
-    // The 429 was not cached: resolution retried and the stream switched to the durable proxy leg.
-    expect(mockStreamTokenFetch.mock.calls.length).toBeGreaterThanOrEqual(2);
-    expect(
-      mockStreamFetch.mock.calls.some(([input]) => usedProxyLeg(input)),
-    ).toBe(true);
-  });
-
   it("caches a 403 from stream_token and falls back to Django legacy polling", async () => {
     vi.useFakeTimers();
 
@@ -3578,32 +4084,7 @@ describe("CloudTaskEngine", () => {
       Promise.resolve(createJsonResponse({ detail: "forbidden" }, 403)),
     );
 
-    let runFetchCount = 0;
-    mockNetFetch.mockImplementation((input: string | Request) => {
-      const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
-      }
-      runFetchCount += 1;
-      // Calls 1-3 (bootstrap, post-bootstrap verify, first legacy poll) report an active run; the
-      // second legacy poll reports terminal.
-      const terminal = runFetchCount >= 4;
-      return Promise.resolve(
-        createJsonResponse({
-          id: "run-1",
-          status: terminal ? "completed" : "in_progress",
-          stage: null,
-          output: null,
-          error_message: null,
-          branch: "main",
-          updated_at: terminal
-            ? "2026-01-01T00:00:05Z"
-            : "2026-01-01T00:00:00Z",
-        }),
-      );
-    });
+    mockRunTerminalFromFourthFetch();
 
     // Legacy mode: no stream-end ever arrives, so each clean EOF triggers a status poll.
     mockStreamFetch.mockImplementation(() =>
@@ -3649,10 +4130,8 @@ describe("CloudTaskEngine", () => {
     let runFetchCount = 0;
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       runFetchCount += 1;
       // Bootstrap (call 1) reports an active run so the stream opens; the stream-end stop path's
@@ -3706,10 +4185,8 @@ describe("CloudTaskEngine", () => {
 
     mockNetFetch.mockImplementation((input: string | Request) => {
       const url = typeof input === "string" ? input : input.url;
-      if (url.includes("/session_logs/")) {
-        return Promise.resolve(
-          createJsonResponse([], 200, { "X-Has-More": "false" }),
-        );
+      if (url.includes("/log_entries/")) {
+        return Promise.resolve(createLogEntriesResponse([]));
       }
       return Promise.resolve(
         createJsonResponse({
@@ -4406,5 +4883,378 @@ describe("CloudTaskEngine MCP relay", () => {
           ),
       ).toEqual([]);
     });
+  });
+});
+
+describe("CloudTaskEngine credential relay", () => {
+  let relayService: CloudTaskEngine;
+  let tokenStore: { get: ReturnType<typeof vi.fn> };
+  let analyticsMock: { track: ReturnType<typeof vi.fn> };
+  const commandResponse = vi.fn();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    mockAuthService.getCloudContext.mockResolvedValue({
+      apiHost: "https://app.example.com",
+      teamId: 2,
+      accountKey: "account-a",
+    });
+    const scopedLog = {
+      debug: vi.fn(),
+      info: vi.fn(),
+      warn: vi.fn(),
+      error: vi.fn(),
+    };
+    const loggerMock = { ...scopedLog, scope: vi.fn(() => scopedLog) };
+    analyticsMock = { track: vi.fn() };
+    tokenStore = { get: vi.fn() };
+    relayService = createCloudTaskEngine({
+      auth: mockAuthService as never,
+      analytics: analyticsMock as never,
+      logger: loggerMock,
+      claudeSubscriptionTokenStore: tokenStore as never,
+      streamFetch: fetchRouter,
+    });
+
+    mockNetFetch.mockReset();
+    commandResponse.mockReset();
+    commandResponse.mockImplementation(() =>
+      createJsonResponse({ result: {} }),
+    );
+    mockNetFetch.mockImplementation((url: string) =>
+      Promise.resolve(
+        url.includes("/command/")
+          ? commandResponse()
+          : url.includes("/api/users/@me/")
+            ? createJsonResponse({ id: 1 })
+            : createJsonResponse({
+                id: "run-1",
+                status: "in_progress",
+                state: {
+                  claude_model_access: "own-subscription",
+                  claude_subscription_user_id: 1,
+                },
+              }),
+      ),
+    );
+    mockStreamFetch.mockReset();
+    mockStreamTokenFetch.mockReset();
+    mockStreamTokenFetch.mockImplementation(() =>
+      Promise.resolve(
+        createJsonResponse({ token: "test-token", stream_base_url: null }),
+      ),
+    );
+    mockAuthService.authenticatedFetch.mockReset();
+    vi.stubGlobal("fetch", fetchRouter);
+    mockAuthService.authenticatedFetch.mockImplementation(
+      async (input: string | Request, init?: RequestInit) => {
+        return fetchRouter(input, {
+          ...init,
+          headers: {
+            ...(init?.headers ?? {}),
+            Authorization: "Bearer token",
+          },
+        });
+      },
+    );
+  });
+
+  afterEach(() => {
+    relayService.unwatchAll();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function credentialRequestSseLine(
+    overrides: Partial<{ requestId: string; expiresAt: string }> = {},
+  ): string {
+    const event = {
+      type: "credential_request",
+      requestId: overrides.requestId ?? "cred-req-1",
+      credential: "claude_subscription_token",
+      expiresAt:
+        overrides.expiresAt ?? new Date(Date.now() + 120_000).toISOString(),
+    };
+    return `data: ${JSON.stringify(event)}\n\n`;
+  }
+
+  async function watchRun(runId: string, designated = true): Promise<void> {
+    if (designated) {
+      await relayService.designateClaudeSubscription({
+        taskId: "task-1",
+        runId,
+      });
+    }
+    relayService.watch({
+      taskId: "task-1",
+      runId,
+      apiHost: "https://app.example.com",
+      teamId: 2,
+      resumeFromEntryCount: 0,
+    });
+  }
+
+  function commandPosts(): Array<{ method: string; params: unknown }> {
+    return mockNetFetch.mock.calls
+      .filter(([url]) => (url as string).includes("/command/"))
+      .map(
+        ([, init]) =>
+          JSON.parse((init as RequestInit).body as string) as {
+            method: string;
+            params: unknown;
+          },
+      );
+  }
+
+  it.each([{ id: 2 }, { id: "1" }, {}, null])(
+    "rejects an invalid run owner: %j",
+    async (user) => {
+      mockNetFetch.mockResolvedValueOnce(createJsonResponse(user));
+      await expect(
+        relayService.designateClaudeSubscription({
+          taskId: "task-1",
+          runId: "run-1",
+        }),
+      ).rejects.toThrow("Only the user who started");
+      expect(tokenStore.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it("retries a temporary auth failure before reading the token", async () => {
+    tokenStore.get.mockResolvedValue("sk-ant-oat01-fake-test-token");
+    mockStreamFetch.mockResolvedValueOnce(
+      createOpenSseResponse(credentialRequestSseLine()),
+    );
+    await watchRun("run-1");
+    mockAuthService.getCloudContext.mockRejectedValueOnce(
+      new Error("auth unavailable"),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tokenStore.get).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(commandPosts()).toHaveLength(1);
+  });
+
+  it.each([true, false])(
+    "answers a credential request after designation or restart: %s",
+    async (designated) => {
+      const token = "sk-ant-oat01-fake-test-token";
+      tokenStore.get.mockResolvedValue(token);
+      mockStreamFetch.mockResolvedValueOnce(
+        createOpenSseResponse(credentialRequestSseLine()),
+      );
+      await watchRun("run-1", designated);
+
+      await vi.advanceTimersByTimeAsync(0);
+      const post = commandPosts()[0];
+      expect(post.method).toBe("credential_response");
+      expect(post.params).toEqual({
+        requestId: "cred-req-1",
+        credential: "claude_subscription_token",
+        token,
+      });
+      expect(mockAuthService.authenticatedFetch).toHaveBeenCalledWith(
+        "https://app.example.com/api/projects/2/tasks/task-1/runs/run-1/command/",
+        expect.objectContaining({ redirect: "error" }),
+      );
+      expect(analyticsMock.track).toHaveBeenCalledWith(
+        ANALYTICS_EVENTS.CLOUD_CREDENTIAL_RELAY,
+        {
+          $update_person_last_seen_at: false,
+          credential: "claude_subscription_token",
+          outcome: "sent",
+        },
+      );
+    },
+  );
+
+  it.each([
+    { apiHost: "https://example.org", teamId: 2 },
+    { apiHost: "https://app.example.com", teamId: 3 },
+    { apiHost: "https://app.example.com", teamId: 2, accountKey: "account-b" },
+    null,
+  ])(
+    "does not send a token after the account context changes to %s",
+    async (context) => {
+      tokenStore.get.mockResolvedValue("sk-ant-oat01-fake-test-token");
+      mockStreamFetch.mockResolvedValueOnce(
+        createOpenSseResponse(credentialRequestSseLine()),
+      );
+      await watchRun("run-1");
+      mockAuthService.getCloudContext.mockResolvedValue(context);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(commandPosts()).toHaveLength(0);
+      expect(tokenStore.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it("ignores a duplicate request with the same requestId", async () => {
+    const token = "sk-ant-oat01-fake-test-token";
+    tokenStore.get.mockResolvedValue(token);
+    mockStreamFetch.mockResolvedValueOnce(
+      createOpenSseResponse(
+        credentialRequestSseLine() + credentialRequestSseLine(),
+      ),
+    );
+    await watchRun("run-1");
+
+    await vi.advanceTimersByTimeAsync(0);
+    expect(commandPosts()).toHaveLength(1);
+  });
+
+  it("reports no_token when the store has no token", async () => {
+    tokenStore.get.mockResolvedValue(null);
+    mockStreamFetch.mockResolvedValueOnce(
+      createOpenSseResponse(credentialRequestSseLine()),
+    );
+    await watchRun("run-1");
+
+    await vi.advanceTimersByTimeAsync(0);
+    const post = commandPosts()[0];
+    expect(post.method).toBe("credential_response");
+    expect(post.params).toEqual({
+      requestId: "cred-req-1",
+      credential: "claude_subscription_token",
+      error: "no_token",
+    });
+    expect(analyticsMock.track).toHaveBeenCalledWith(
+      ANALYTICS_EVENTS.CLOUD_CREDENTIAL_RELAY,
+      {
+        $update_person_last_seen_at: false,
+        credential: "claude_subscription_token",
+        outcome: "no_token",
+      },
+    );
+  });
+
+  it.each(["expired", "malformed", "observer", "other-project"])(
+    "does not disclose a token for an %s request",
+    async (scenario) => {
+      tokenStore.get.mockResolvedValue("sk-ant-oat01-fake-test-token");
+      mockStreamFetch.mockResolvedValueOnce(
+        createOpenSseResponse(
+          credentialRequestSseLine({
+            expiresAt:
+              scenario === "expired"
+                ? new Date(Date.now() - 1_000).toISOString()
+                : scenario === "malformed"
+                  ? "not-a-date"
+                  : new Date(Date.now() + 120_000).toISOString(),
+          }),
+        ),
+      );
+      if (scenario === "other-project") {
+        mockAuthService.getCloudContext.mockResolvedValue({
+          apiHost: "https://app.example.com",
+          teamId: 3,
+          accountKey: "account-a",
+        });
+        await relayService.designateClaudeSubscription({
+          taskId: "task-1",
+          runId: "run-1",
+        });
+      }
+      if (scenario === "observer") {
+        mockNetFetch.mockImplementation((url: string) =>
+          Promise.resolve(
+            createJsonResponse(
+              url.includes("/api/users/@me/")
+                ? { id: 2 }
+                : {
+                    id: "run-1",
+                    status: "in_progress",
+                    state: {
+                      claude_model_access: "own-subscription",
+                      claude_subscription_user_id: 1,
+                    },
+                  },
+            ),
+          ),
+        );
+      }
+      await watchRun(
+        "run-1",
+        scenario === "expired" || scenario === "malformed",
+      );
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(commandPosts()).toHaveLength(0);
+      expect(tokenStore.get).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([500, 503])(
+    "retries HTTP %s without reporting an early success",
+    async (status) => {
+      tokenStore.get.mockResolvedValue("sk-ant-oat01-fake-test-token");
+      mockStreamFetch.mockResolvedValueOnce(
+        createOpenSseResponse(credentialRequestSseLine()),
+      );
+      commandResponse.mockReturnValueOnce(
+        new Response("unavailable", { status }),
+      );
+      await watchRun("run-1");
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(commandPosts()).toHaveLength(1);
+      expect(analyticsMock.track).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(commandPosts()).toHaveLength(2);
+      expect(analyticsMock.track).toHaveBeenCalledWith(
+        ANALYTICS_EVENTS.CLOUD_CREDENTIAL_RELAY,
+        {
+          $update_person_last_seen_at: false,
+          credential: "claude_subscription_token",
+          outcome: "sent",
+        },
+      );
+    },
+  );
+
+  it("stops retries at the credential deadline", async () => {
+    tokenStore.get.mockResolvedValue("sk-ant-oat01-fake-test-token");
+    mockStreamFetch.mockResolvedValueOnce(
+      createOpenSseResponse(
+        credentialRequestSseLine({
+          expiresAt: new Date(Date.now() + 1_500).toISOString(),
+        }),
+      ),
+    );
+    commandResponse.mockImplementation(
+      () => new Response("unavailable", { status: 503 }),
+    );
+    await watchRun("run-1");
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(commandPosts()).toHaveLength(2);
+    expect(analyticsMock.track).toHaveBeenCalledWith(
+      ANALYTICS_EVENTS.CLOUD_CREDENTIAL_RELAY,
+      {
+        $update_person_last_seen_at: false,
+        credential: "claude_subscription_token",
+        outcome: "expired",
+      },
+    );
+  });
+
+  it("handles secure-store errors without exposing their contents", async () => {
+    tokenStore.get.mockRejectedValueOnce(new Error("secret-store-value"));
+    tokenStore.get.mockResolvedValue("sk-ant-oat01-fake-test-token");
+    mockStreamFetch.mockResolvedValueOnce(
+      createOpenSseResponse(credentialRequestSseLine()),
+    );
+    await watchRun("run-1");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(commandPosts()).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(commandPosts()).toMatchObject([
+      {
+        method: "credential_response",
+        params: {
+          requestId: "cred-req-1",
+          credential: "claude_subscription_token",
+          token: "sk-ant-oat01-fake-test-token",
+        },
+      },
+    ]);
   });
 });

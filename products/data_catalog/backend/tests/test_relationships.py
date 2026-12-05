@@ -6,7 +6,6 @@ from posthog.test.base import APIBaseTest, BaseTest, NonAtomicBaseTest
 from unittest.mock import patch
 
 from django.db import IntegrityError, close_old_connections, transaction
-from django.test import SimpleTestCase
 
 from parameterized import parameterized
 from rest_framework import status
@@ -24,7 +23,6 @@ from products.data_catalog.backend.logic import relationships
 from products.data_catalog.backend.logic.exceptions import CatalogConflict
 from products.data_catalog.backend.logic.relationships import accept_proposal, propose_relationship, reject_proposal
 from products.data_catalog.backend.models import RelationshipProposal
-from products.data_catalog.backend.presentation.serializers import RelationshipProposalSerializer
 from products.data_tools.backend.facade.models import DataWarehouseJoin
 
 # events and persons always exist in the HogQL database, so propose-time existence checks pass.
@@ -236,28 +234,45 @@ class TestRelationshipConcurrency(NonAtomicBaseTest):
         assert DataWarehouseJoin.objects.filter(team_id=self.team.id, field_name=_JOIN["field_name"]).count() == 1
 
 
-class TestRelationshipProposalSerializer(SimpleTestCase):
-    @parameterized.expand([(0.0,), (1.0,)])
-    def test_confidence_boundaries_are_valid(self, confidence: float) -> None:
-        serializer = RelationshipProposalSerializer(data={**_JOIN, "confidence": confidence})
-        assert serializer.is_valid(), serializer.errors
-
-    @parameterized.expand([(-0.01,), (1.01,)])
-    def test_confidence_outside_range_is_invalid(self, confidence: float) -> None:
-        serializer = RelationshipProposalSerializer(data={**_JOIN, "confidence": confidence})
-        assert not serializer.is_valid()
-        assert "confidence" in serializer.errors
-
-
 class TestRelationshipAPI(APIBaseTest):
     def setUp(self) -> None:
         super().setUp()
         self.url = f"/api/projects/{self.team.id}/data_catalog/relationship_proposals/"
 
+    @parameterized.expand(
+        [
+            (field, status_filter)
+            for field in ("source_table_name", "joining_table_name", "reasoning")
+            for status_filter in ("proposed", "rejected")
+        ]
+    )
+    def test_search_combines_with_status(self, field: str, status_filter: str) -> None:
+        matches: dict[str, RelationshipProposal] = {}
+        for proposal_status in (RelationshipStatus.PROPOSED, RelationshipStatus.REJECTED):
+            matches[proposal_status] = RelationshipProposal.objects.for_team(self.team.id).create(
+                team=self.team,
+                undirected_fingerprint=f"matching-{proposal_status}",
+                status=proposal_status,
+                **{**_JOIN, field: "activation"},
+            )
+        RelationshipProposal.objects.for_team(self.team.id).create(
+            team=self.team, undirected_fingerprint="unrelated", **_JOIN
+        )
+
+        response = self.client.get(self.url, {"search": "activation", "status": status_filter})
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        assert [row["id"] for row in response.json()["results"]] == [str(matches[status_filter].id)]
+
     def test_create_proposal(self) -> None:
         response = self.client.post(self.url, _JOIN, format="json")
         assert response.status_code == status.HTTP_201_CREATED, response.json()
         assert response.json()["status"] == RelationshipStatus.PROPOSED
+        proposal_id = response.json()["id"]
+        for table_name in (_JOIN["source_table_name"], _JOIN["joining_table_name"]):
+            listed = self.client.get(self.url, {"table_name": table_name})
+            assert [item["id"] for item in listed.json()["results"]] == [proposal_id]
+        assert self.client.get(self.url, {"table_name": "unrelated"}).json()["results"] == []
 
     def test_duplicate_pair_returns_409_with_proposal_id(self) -> None:
         # The dedupe conflict must render through the HTTP exception handler and hand back the
@@ -277,10 +292,6 @@ class TestRelationshipAPI(APIBaseTest):
         assert body["code"] == "catalog_conflict"
         assert "already exists" in body["detail"]
         assert body["extra"]["proposal_id"] == first.json()["id"]
-
-    def test_create_proposal_rejects_invalid_confidence(self) -> None:
-        response = self.client.post(self.url, {**_JOIN, "confidence": 1.01}, format="json")
-        assert response.status_code == status.HTTP_400_BAD_REQUEST
 
     def test_create_proposal_rejects_malformed_join_key(self) -> None:
         response = self.client.post(self.url, {**_JOIN, "source_table_key": "("}, format="json")

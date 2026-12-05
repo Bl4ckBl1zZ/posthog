@@ -6,6 +6,7 @@ from posthog.test.base import (
     ClickhouseTestMixin,
     QueryMatchingTest,
     _create_event,
+    _create_flag_evaluations,
     flush_persons_and_events,
     snapshot_postgres_queries,
     snapshot_postgres_queries_context,
@@ -18,25 +19,39 @@ from django.utils import timezone
 from parameterized import parameterized
 from rest_framework import status
 
+from posthog.constants import AvailableFeature
+from posthog.models.instance_setting import override_instance_config
 from posthog.models.organization import Organization
 from posthog.models.personal_api_key import PersonalAPIKey
 from posthog.models.team.team import Team
 from posthog.models.utils import generate_random_token_personal, hash_key_value
 
+from products.approvals.backend.models import ChangeRequest
 from products.cohorts.backend.models.cohort import Cohort
 from products.cohorts.backend.models.util import sort_cohorts_topologically
-from products.dashboards.backend.api.dashboard import Dashboard
+from products.dashboards.backend.models.dashboard import Dashboard
 from products.early_access_features.backend.models import EarlyAccessFeature
-from products.experiments.backend.models.experiment import Experiment
+from products.experiments.backend.facade.testing import create_experiment
 from products.feature_flags.backend.api.organization_feature_flag import (
+    DELETE_PERMISSION_ERROR,
+    DELETE_UNEXPECTED_ERROR,
     EXISTING_TARGET_SCHEDULE_DEPENDENCY_WARNING,
     MAX_COPY_FLAGS_TARGET_PROJECTS,
+    MAX_DELETE_FLAG_PROJECTS,
     TARGET_COPY_PERMISSION_ERROR,
     OrganizationFeatureFlagView,
 )
-from products.feature_flags.backend.encrypted_flag_payloads import REDACTED_PAYLOAD_VALUE
+from products.feature_flags.backend.encrypted_flag_payloads import (
+    REDACTED_PAYLOAD_VALUE,
+    encrypt_flag_payloads,
+    get_decrypted_flag_payload,
+)
+from products.feature_flags.backend.facade.enums import FlagEvaluationsMode
+from products.feature_flags.backend.flag_deletion import delete_flag
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
+from products.feature_flags.backend.models.organization_feature_flags_config import OrganizationFeatureFlagsConfig
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
+from products.product_tours.backend.models import ProductTour
 from products.surveys.backend.models import Survey
 
 
@@ -445,6 +460,72 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         ]
         self.organization.save()
 
+    def test_copy_rejects_a_source_in_another_config_format(self):
+        self.feature_flag_to_copy.filters = {
+            "version": 2,
+            "return_type": "boolean",
+            "default_value": False,
+            "rules": [],
+        }
+        self.feature_flag_to_copy.save()
+
+        response = self.client.post(
+            f"/api/organizations/{self.organization.id}/feature_flags/copy_flags",
+            {
+                "feature_flag_key": self.feature_flag_to_copy.key,
+                "from_project": self.feature_flag_to_copy.team_id,
+                "target_project_ids": [self.team_2.id],
+            },
+        )
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert "configuration format" in response.json()["error"]
+        assert not FeatureFlag.objects.filter(team=self.team_2, key=self.feature_flag_to_copy.key).exists()
+
+    def test_copy_names_a_dependency_in_another_config_format(self):
+        dependency = FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="other-format-dependency",
+            filters={"version": 2, "return_type": "boolean", "default_value": False, "rules": []},
+        )
+        self.feature_flag_to_copy.filters = {
+            "groups": [{"rollout_percentage": 100, "properties": [self._flag_dependency_property(dependency)]}]
+        }
+        self.feature_flag_to_copy.save()
+
+        response = self._post_copy_flag(self.feature_flag_to_copy, copy_dependencies=True)
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST, response.json()
+        assert response.json()["error"].startswith("Dependency flag 'other-format-dependency' uses")
+        assert not FeatureFlag.objects.filter(team=self.team_2, key=self.feature_flag_to_copy.key).exists()
+
+    @parameterized.expand(["evaluation_contexts", "tags"])
+    def test_copy_succeeds_when_target_requires_flag_metadata(self, requirement):
+        from products.feature_flags.backend.models.team_feature_flag_policy_config import TeamFeatureFlagPolicyConfig
+
+        if requirement == "evaluation_contexts":
+            self.team_2.require_evaluation_contexts = True
+            self.team_2.save()
+        else:
+            TeamFeatureFlagPolicyConfig.objects.update_or_create(team=self.team_2, defaults={"require_tags": True})
+
+        url = f"/api/organizations/{self.organization.id}/feature_flags/copy_flags"
+        data = {
+            "feature_flag_key": self.feature_flag_to_copy.key,
+            "from_project": self.feature_flag_to_copy.team_id,
+            "target_project_ids": [self.team_2.id],
+        }
+
+        # The evaluation contexts requirement sits behind FLAG_EVALUATION_TAGS, so without this
+        # the contexts case would pass whether or not the copy is exempt.
+        with patch("posthoganalytics.feature_enabled", return_value=True):
+            response = self.client.post(url, data)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["failed"] == []
+        assert FeatureFlag.objects.filter(team=self.team_2, key=self.feature_flag_key).exists()
+
     @snapshot_postgres_queries
     def test_copy_feature_flag_create_new(self):
         url = f"/api/organizations/{self.organization.id}/feature_flags/copy_flags"
@@ -564,7 +645,9 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         )
 
         # The following instances must remain linked to the existing flag after overwriting it
-        experiment = Experiment.objects.create(team=self.team_2, created_by=self.user, feature_flag_id=existing_flag.id)
+        experiment_id = create_experiment(
+            team_id=self.team_2.id, feature_flag_id=existing_flag.id, created_by_id=self.user.id
+        )
         survey = Survey.objects.create(team=self.team, created_by=self.user, linked_flag=existing_flag)
         feature = EarlyAccessFeature.objects.create(
             team=self.team,
@@ -655,7 +738,7 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
 
         # Linked instances must remain linked
         assert flag_response["created_by"]["id"] == self.user.id
-        assert experiment.id == flag_response["experiment_set"][0]
+        assert experiment_id == flag_response["experiment_set"][0]
         assert str(survey.id) == flag_response["surveys"][0]["id"]
         assert str(feature.id) == flag_response["features"][0]["id"]
         assert analytics_dashboard.id == flag_response["analytics_dashboards"][0]
@@ -773,8 +856,8 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         existing_deleted_flag.save()
 
         # Experiments restrict deleting soft-deleted flags
-        Experiment.objects.create(
-            team=target_project_2, created_by=self.user, feature_flag_id=existing_deleted_flag2.id
+        create_experiment(
+            team_id=target_project_2.id, feature_flag_id=existing_deleted_flag2.id, created_by_id=self.user.id
         )
 
         url = f"/api/organizations/{self.organization.id}/feature_flags/copy_flags"
@@ -1219,7 +1302,7 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         real_save = FeatureFlagSerializer.save
 
         def gated_save(serializer_self, **kwargs):
-            if kwargs.get("team_id") == self.team_2.id:
+            if serializer_self.context.get("team_id") == self.team_2.id:
                 raise ApprovalRequired(
                     change_request=change_request,
                     message="Approval required",
@@ -1427,6 +1510,34 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
                 traverse(next_cohort, index + 1)
 
         traverse(destination_head_cohort, 0)
+
+    def test_copy_feature_flag_fails_for_target_when_cohort_includes_deleted_cohort(self):
+        deleted_cohort = Cohort.objects.create(team=self.team, name="deleted child", deleted=True)
+        head_cohort = Cohort.objects.create(
+            team=self.team,
+            name="head",
+            filters={
+                "properties": {
+                    "type": "AND",
+                    "values": [{"key": "id", "type": "cohort", "value": deleted_cohort.pk}],
+                }
+            },
+        )
+        self.feature_flag_to_copy.filters = {
+            "groups": [{"properties": [{"key": "id", "type": "cohort", "value": head_cohort.pk}]}]
+        }
+        self.feature_flag_to_copy.save()
+
+        response = self._post_copy_flag(self.feature_flag_to_copy)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertEqual(body["success"], [])
+        self.assertEqual(len(body["failed"]), 1)
+        self.assertEqual(body["failed"][0]["project_id"], self.team_2.id)
+        self.assertIn("cohort_does_not_exist", body["failed"][0]["error_message"])
+        self.assertFalse(Cohort.objects.filter(team_id=self.team_2.id).exists())
+        self.assertFalse(FeatureFlag.objects.filter(team_id=self.team_2.id, key=self.feature_flag_key).exists())
 
     def test_copy_feature_flag_destination_cohort_not_overridden(self):
         cohort_name = "cohort-1"
@@ -1663,6 +1774,33 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
             # Dependency dropped: a warning is surfaced and the copy is forced inactive for review
             self.assertIn("flag_dependency_warnings", success)
             self.assertIn(expected_warning_substring, success["flag_dependency_warnings"][0])
+
+    def test_copy_feature_flag_fails_when_remapped_dependency_runtime_mismatches(self):
+        source_parent = FeatureFlag.objects.create(
+            team=self.team_1, created_by=self.user, key="parent-flag", active=True, evaluation_runtime="all"
+        )
+        FeatureFlag.objects.create(
+            team=self.team_2, created_by=self.user, key="parent-flag", active=True, evaluation_runtime="client"
+        )
+        dependent_flag = FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="dependent-flag",
+            active=True,
+            evaluation_runtime="server",
+            filters={
+                "groups": [{"rollout_percentage": 100, "properties": [self._flag_dependency_property(source_parent)]}]
+            },
+        )
+
+        response = self._post_copy_flag(dependent_flag, [self.team_2.id])
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        assert response.json()["success"] == []
+        [failure] = response.json()["failed"]
+        assert failure["project_id"] == self.team_2.id
+        assert "dependency_runtime_mismatch" in failure["error_message"]
+        assert not FeatureFlag.objects.filter(team=self.team_2, key="dependent-flag").exists()
 
     def test_copy_feature_flag_drops_disabled_source_dependency_even_when_target_same_key_flag_is_active(self):
         source_parent = FeatureFlag.objects.create(
@@ -1925,16 +2063,58 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         self.assertEqual(flag_response["has_encrypted_payloads"], True)
         self.assertEqual(flag_response["key"], encrypted_flag.key)
 
+        self.assertEqual(flag_response["filters"]["payloads"]["true"], REDACTED_PAYLOAD_VALUE)
+
         # Verify the flag in the database has encrypted payloads
         copied_flag = FeatureFlag.objects.get(key=encrypted_flag.key, team=target_project)
         self.assertTrue(copied_flag.is_remote_configuration)
         self.assertTrue(copied_flag.has_encrypted_payloads)
 
         # Verify the encrypted payload can be decrypted back to the original value
-        from products.feature_flags.backend.encrypted_flag_payloads import get_decrypted_flag_payload
-
         decrypted_payload = get_decrypted_flag_payload(copied_flag.filters["payloads"]["true"], should_decrypt=True)
         self.assertEqual(decrypted_payload, '{"key": "secret_value"}')
+
+    def test_copy_encrypted_payloads_flag_over_existing_flag_redacts_the_response(self):
+        target_project = self.team_2
+
+        source_filters = {
+            "groups": [{"rollout_percentage": 100}],
+            "payloads": {"true": '{"key": "secret_value"}'},
+        }
+        encrypt_flag_payloads({"has_encrypted_payloads": True, "filters": source_filters})
+        encrypted_flag = FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="encrypted-flag",
+            filters=source_filters,
+            is_remote_configuration=True,
+            has_encrypted_payloads=True,
+        )
+
+        target_filters = {
+            "groups": [{"rollout_percentage": 100}],
+            "payloads": {"true": '{"key": "target_value"}'},
+        }
+        encrypt_flag_payloads({"has_encrypted_payloads": True, "filters": target_filters})
+        FeatureFlag.objects.create(
+            team=target_project,
+            created_by=self.user,
+            key=encrypted_flag.key,
+            filters=target_filters,
+            is_remote_configuration=True,
+            has_encrypted_payloads=True,
+        )
+
+        response = self._post_copy_flag(encrypted_flag, [target_project.id])
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        flag_response = response.json()["success"][0]
+        self.assertEqual(flag_response["updated_existing"], True)
+        self.assertEqual(flag_response["filters"]["payloads"]["true"], REDACTED_PAYLOAD_VALUE)
+
+        copied_flag = FeatureFlag.objects.get(key=encrypted_flag.key, team=target_project)
+        stored_payload = get_decrypted_flag_payload(copied_flag.filters["payloads"]["true"], should_decrypt=True)
+        self.assertEqual(stored_payload, '{"key": "secret_value"}')
 
     def test_copy_encrypted_payloads_flag_to_multiple_projects(self):
         """Test that copying a flag with encrypted payloads to multiple projects works correctly."""
@@ -2019,6 +2199,21 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         self.assertEqual(body["reused_dependency_keys"], [])
         self.assertEqual(body["warnings"], ["Project not found."])
         self.assertEqual(body["reason"], "Project not found.")
+
+    def test_copy_feature_flag_dependency_requirements_aggregates_mixed_targets(self):
+        target_team_3 = Team.objects.create(organization=self.organization)
+        flag_a, _ = self._create_dependency_chain("flag-a", "flag-b")
+        FeatureFlag.objects.create(team=self.team_2, created_by=self.user, key="flag-b", active=True)
+
+        response = self._post_dependency_requirements(flag_a, [self.team_2.id, target_team_3.id])
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertTrue(body["can_copy_dependencies"])
+        self.assertEqual(body["dependency_count"], 1)
+        self.assertEqual(body["copied_dependency_keys"], ["flag-b"])
+        self.assertEqual(body["reused_dependency_keys"], [])
+        self.assertEqual(body["warnings"], [])
 
     def test_copy_feature_flag_rejects_more_than_50_target_projects(self):
         flag_to_copy = FeatureFlag.objects.create(
@@ -2114,6 +2309,71 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         copied_a = FeatureFlag.objects.get(team=self.team_2, key="flag-a")
         copied_dependency_keys = [prop["key"] for prop in copied_a.filters["groups"][0]["properties"]]
         self.assertEqual(copied_dependency_keys, [str(target_b.id), str(copied_c.id)])
+
+    def test_dependency_requirements_refuse_a_dependency_the_copy_would_create_with_an_unusable_runtime(self):
+        source_dependency = FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="client-only-dependency",
+            active=True,
+            evaluation_runtime="client",
+            filters={"groups": [{"rollout_percentage": 100}]},
+        )
+        source_flag = FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="server-dependent",
+            active=True,
+            evaluation_runtime="server",
+            filters={
+                "groups": [
+                    {"rollout_percentage": 100, "properties": [self._flag_dependency_property(source_dependency)]}
+                ]
+            },
+        )
+
+        response = self._post_dependency_requirements(source_flag)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertFalse(response.json()["can_copy_dependencies"])
+
+    def test_dependency_requirements_refuse_a_reused_target_whose_runtime_the_copy_cannot_use(self):
+        source_dependency = FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="runtime-dependency",
+            active=True,
+            evaluation_runtime="all",
+            filters={"groups": [{"rollout_percentage": 100}]},
+        )
+        source_flag = FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="runtime-dependent",
+            active=True,
+            evaluation_runtime="server",
+            filters={
+                "groups": [
+                    {"rollout_percentage": 100, "properties": [self._flag_dependency_property(source_dependency)]}
+                ]
+            },
+        )
+        FeatureFlag.objects.create(
+            team=self.team_2,
+            created_by=self.user,
+            key="runtime-dependency",
+            active=True,
+            evaluation_runtime="client",
+            filters={"groups": [{"rollout_percentage": 100}]},
+        )
+
+        response = self._post_dependency_requirements(source_flag)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        requirements = response.json()
+        self.assertFalse(requirements["can_copy_dependencies"])
+        self.assertEqual(requirements["reused_dependency_keys"], [])
+        self.assertIn("evaluates client-side only", requirements["warnings"][0])
 
     def test_copy_feature_flag_with_dependencies_ignores_restricted_transitive_dependency_under_reused_target(self):
         from products.access_control.backend.models.access_control import AccessControl
@@ -2643,7 +2903,7 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
             key=source_dependency.key,
             deleted=True,
         )
-        Experiment.objects.create(team=self.team_2, created_by=self.user, feature_flag_id=blocked_tombstone.id)
+        create_experiment(team_id=self.team_2.id, feature_flag_id=blocked_tombstone.id, created_by_id=self.user.id)
 
         response = self._post_copy_flag(
             flag_to_copy,
@@ -2955,6 +3215,179 @@ class TestOrganizationFeatureFlagCopy(APIBaseTest, QueryMatchingTest):
         self.assertEqual(existing_flag.filters, {"groups": [{"rollout_percentage": 10}]})
 
 
+class TestOrganizationFeatureFlagDeleteInProjects(APIBaseTest):
+    def setUp(self):
+        super().setUp()
+        self.team_2 = Team.objects.create(organization=self.organization)
+        self.team_3 = Team.objects.create(organization=self.organization)
+        self.flag_1, self.flag_2, self.flag_3 = (
+            FeatureFlag.objects.create(
+                team=team,
+                created_by=self.user,
+                key="shared-key",
+                filters={"groups": [{"rollout_percentage": 100}]},
+            )
+            for team in (self.team, self.team_2, self.team_3)
+        )
+
+    def _delete(self, project_ids: list[int], **headers: Any) -> Any:
+        return self.client.post(
+            f"/api/organizations/{self.organization.id}/feature_flags/delete_in_projects",
+            {"feature_flag_key": "shared-key", "project_ids": project_ids},
+            format="json",
+            **headers,
+        )
+
+    def _is_deleted(self, flag: FeatureFlag) -> bool:
+        return FeatureFlag.objects_including_soft_deleted.get(pk=flag.pk).deleted
+
+    def test_deletes_only_in_the_chosen_projects(self):
+        self.flag_2.filters = {
+            "version": 2,
+            "return_type": "boolean",
+            "rules": [],
+        }
+        self.flag_2.version = 4
+        self.flag_2.save()
+        team_without_flag = Team.objects.create(organization=self.organization)
+
+        response = self._delete([self.team.id, self.team_2.id, team_without_flag.id, self.team.id])
+
+        assert response.status_code == status.HTTP_200_OK, response.json()
+        assert response.json() == {
+            "deleted": [
+                {"project_id": self.team.id, "flag_id": self.flag_1.id},
+                {"project_id": self.team_2.id, "flag_id": self.flag_2.id},
+            ],
+            "failed": [{"project_id": team_without_flag.id, "error_message": "Feature flag not found."}],
+        }
+        assert [self._is_deleted(flag) for flag in (self.flag_1, self.flag_2, self.flag_3)] == [True, True, False]
+
+    @parameterized.expand(
+        [
+            ("early_access", "in use with early access features"),
+            ("survey", "belongs to a survey"),
+            ("survey_and_experiment", "belongs to a survey"),
+            ("archived_product_tour", "belongs to a product tour"),
+        ]
+    )
+    def test_blocked_project_does_not_stop_the_others(self, blocker, expected_error):
+        if blocker == "early_access":
+            EarlyAccessFeature.objects.create(team=self.team_2, name="Feature", stage="beta", feature_flag=self.flag_2)
+        elif blocker == "archived_product_tour":
+            ProductTour.objects.create(
+                team=self.team_2, name="Tour", internal_targeting_flag=self.flag_2, archived=True
+            )
+        else:
+            if blocker == "survey_and_experiment":
+                create_experiment(team_id=self.team_2.id, feature_flag_id=self.flag_2.id, created_by_id=self.user.id)
+            Survey.objects.create(team=self.team_2, name="Survey", type="popover", internal_targeting_flag=self.flag_2)
+
+        response = self._delete([self.team_2.id, self.team_3.id])
+
+        assert response.json()["deleted"] == [{"project_id": self.team_3.id, "flag_id": self.flag_3.id}]
+        (failure,) = response.json()["failed"]
+        assert failure["project_id"] == self.team_2.id
+        assert expected_error in failure["error_message"]
+        assert not self._is_deleted(self.flag_2)
+
+    def test_refuses_too_many_projects(self):
+        response = self._delete([*range(10_000, 10_000 + MAX_DELETE_FLAG_PROJECTS), self.team.id])
+
+        assert response.status_code == status.HTTP_400_BAD_REQUEST
+        assert response.json()["attr"] == "project_ids"
+        assert response.json()["code"] == "max_length"
+        assert not self._is_deleted(self.flag_1)
+
+    @parameterized.expand([("before_the_write", False), ("after_the_write", True)])
+    def test_unexpected_error_still_reports_the_other_projects(self, _name, error_after_write):
+        def fail_in_team_2(flag, *, team, user, request):
+            if team == self.team_2:
+                if error_after_write:
+                    delete_flag(flag, team=team, user=user, request=request)
+                raise RuntimeError("internal detail")
+            return delete_flag(flag, team=team, user=user, request=request)
+
+        with patch(
+            "products.feature_flags.backend.api.organization_feature_flag.delete_flag", side_effect=fail_in_team_2
+        ):
+            response = self._delete([self.team_2.id, self.team.id])
+
+        team_2_deleted = [{"project_id": self.team_2.id, "flag_id": self.flag_2.id}]
+        team_2_failed = [{"project_id": self.team_2.id, "error_message": DELETE_UNEXPECTED_ERROR}]
+        assert response.json() == {
+            "deleted": [
+                *(team_2_deleted if error_after_write else []),
+                {"project_id": self.team.id, "flag_id": self.flag_1.id},
+            ],
+            "failed": [] if error_after_write else team_2_failed,
+        }
+
+    @parameterized.expand(
+        [
+            ("private_project", "project", "none", "Project not found."),
+            ("flags_viewer", "feature_flag", "viewer", DELETE_PERMISSION_ERROR),
+            ("flag_denied", "feature_flag_object", "none", "Feature flag not found."),
+        ]
+    )
+    def test_requires_edit_access_in_each_project(self, _name, resource, access_level, expected_error):
+        from products.access_control.backend.models.access_control import AccessControl
+
+        self.organization.available_product_features = [
+            {"name": AvailableFeature.ACCESS_CONTROL, "key": AvailableFeature.ACCESS_CONTROL}
+        ]
+        self.organization.save()
+        resource_ids = {"project": str(self.team_2.id), "feature_flag_object": str(self.flag_2.id)}
+        AccessControl.objects.create(
+            team=self.team_2,
+            resource="project" if resource == "project" else "feature_flag",
+            resource_id=resource_ids.get(resource),
+            access_level=access_level,
+        )
+        self.client.force_login(self._create_user("member@posthog.com"))
+
+        response = self._delete([self.team_2.id, self.team_3.id])
+
+        assert response.json() == {
+            "deleted": [{"project_id": self.team_3.id, "flag_id": self.flag_3.id}],
+            "failed": [{"project_id": self.team_2.id, "error_message": expected_error}],
+        }
+        assert not self._is_deleted(self.flag_2)
+
+    def test_refuses_a_project_of_another_organization(self):
+        other_organization = Organization.objects.create(name="Other organization")
+        other_team = Team.objects.create(organization=other_organization)
+        self.user.join(organization=other_organization)
+        self.user.current_organization = self.organization
+        self.user.current_team = self.team
+        self.user.save()
+        other_flag = FeatureFlag.objects.create(team=other_team, created_by=self.user, key="shared-key")
+
+        response = self._delete([other_team.id])
+
+        assert response.json() == {
+            "deleted": [],
+            "failed": [{"project_id": other_team.id, "error_message": "Project not found."}],
+        }
+        assert not self._is_deleted(other_flag)
+
+    @parameterized.expand(
+        [
+            ("write_scope", ["feature_flag:write"], status.HTTP_200_OK),
+            ("read_scope", ["feature_flag:read"], status.HTTP_403_FORBIDDEN),
+        ]
+    )
+    def test_personal_api_key_needs_the_write_scope(self, _name, scopes, expected_status):
+        self.client.logout()
+        value = generate_random_token_personal()
+        PersonalAPIKey.objects.create(label="test", user=self.user, secure_value=hash_key_value(value), scopes=scopes)
+
+        response = self._delete([self.team.id], headers={"authorization": f"Bearer {value}"})
+
+        assert response.status_code == expected_status
+        assert self._is_deleted(self.flag_1) == (expected_status == status.HTTP_200_OK)
+
+
 class TestOrganizationFeatureFlagCopyPersonalAPIKey(APIBaseTest):
     """Verify the `copy_flags` action accepts personal API keys with `feature_flag:write` scope.
 
@@ -3045,6 +3478,25 @@ class TestOrganizationFeatureFlagCopyPersonalAPIKey(APIBaseTest):
         response = self._post_with_key(value)
 
         assert response.status_code == status.HTTP_403_FORBIDDEN
+
+    def test_personal_api_key_receives_the_decrypted_payloads(self):
+        filters = {"groups": [{"rollout_percentage": 100}], "payloads": {"true": '{"key": "secret_value"}'}}
+        encrypt_flag_payloads({"has_encrypted_payloads": True, "filters": filters})
+        FeatureFlag.objects.create(
+            team=self.team_1,
+            created_by=self.user,
+            key="encrypted-key-to-copy",
+            filters=filters,
+            is_remote_configuration=True,
+            has_encrypted_payloads=True,
+        )
+        self.body["feature_flag_key"] = "encrypted-key-to-copy"
+        value = self._create_key(scopes=["feature_flag:write"])
+
+        response = self._post_with_key(value)
+
+        assert response.status_code == status.HTTP_200_OK
+        assert response.json()["success"][0]["filters"]["payloads"]["true"] == '{"key": "secret_value"}'
 
 
 class TestOrganizationFeatureFlagCopySchedules(APIBaseTest):
@@ -3803,7 +4255,24 @@ class TestOrganizationFeatureFlagEvaluations(ClickhouseTestMixin, APIBaseTest):
         for entry in body:
             assert "evaluations_7d" in entry
 
-    def test_evaluation_counts_match_events(self):
+    @parameterized.expand(
+        [
+            ("events", FlagEvaluationsMode.EVENTS, 2, 1),
+            ("read_flag_evaluations", FlagEvaluationsMode.READ_FLAG_EVALUATIONS, 1, 3),
+            ("flag_evaluations_only", FlagEvaluationsMode.FLAG_EVALUATIONS_ONLY, 1, 3),
+            (
+                "read_flag_evaluations_while_reads_are_forced_to_events",
+                FlagEvaluationsMode.READ_FLAG_EVALUATIONS,
+                2,
+                1,
+                True,
+            ),
+        ]
+    )
+    def test_evaluation_counts_come_from_the_table_the_mode_selects(
+        self, _name, mode, team_count, other_team_count, reads_forced_to_events=False
+    ):
+        OrganizationFeatureFlagsConfig.objects.filter(organization=self.organization).update(flag_evaluations_mode=mode)
         _create_event(
             team=self.team,
             distinct_id="u1",
@@ -3823,12 +4292,14 @@ class TestOrganizationFeatureFlagEvaluations(ClickhouseTestMixin, APIBaseTest):
             properties={"$feature_flag": "shared_flag", "$feature_flag_response": False},
         )
         flush_persons_and_events()
+        _create_flag_evaluations(self.team.id, "shared_flag")
+        _create_flag_evaluations(self.other_team.id, "shared_flag", count=3)
 
-        body = self.client.get(self._url("shared_flag")).json()
+        with override_instance_config("FLAG_EVALUATIONS_READS_FORCE_EVENTS", reads_forced_to_events):
+            body = self.client.get(self._url("shared_flag")).json()
         by_team = {entry["team_id"]: entry["evaluations_7d"] for entry in body}
 
-        assert by_team[self.team.id] == 2
-        assert by_team[self.other_team.id] == 1
+        assert by_team == {self.team.id: team_count, self.other_team.id: other_team_count}
 
     def test_clickhouse_failure_returns_null_evaluations(self):
         with patch(
@@ -3893,6 +4364,10 @@ class TestOrganizationFeatureFlagCopyApprovalGate(APIBaseTest):
         assert len(body["failed"]) == 1
         assert body["failed"][0]["project_id"] == self.team_2.id
         assert not FeatureFlag.objects.filter(team=self.team_2, key=self.source_flag.key).exists()
+
+        # The reported change request has to be one an approver can still act on.
+        assert body["failed"][0]["approval_pending"] is True
+        assert ChangeRequest.objects.filter(pk=body["failed"][0]["change_request_id"]).exists()
 
     def test_copy_active_flag_onto_existing_active_target_is_gated(self, _mock_enabled):
         # Existing destination flag is enabled via update() — covered by Task 2; assert it here too.

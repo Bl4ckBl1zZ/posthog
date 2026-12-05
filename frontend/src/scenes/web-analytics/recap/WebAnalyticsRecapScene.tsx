@@ -11,10 +11,8 @@ import { FEATURE_FLAGS } from 'lib/constants'
 import { IconLink, IconSlack } from 'lib/lemon-ui/icons'
 import { Spinner } from 'lib/lemon-ui/Spinner'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
+import { openAiPrompt } from 'lib/utils/openAiPrompt'
 import { SceneExport } from 'scenes/sceneTypes'
-
-import { sidePanelStateLogic } from '~/layout/navigation-3000/sidepanel/sidePanelStateLogic'
-import { SidePanelTab } from '~/types'
 
 import type {
     GoalApi,
@@ -38,7 +36,7 @@ function buildRecapMaxPrompt(recap: WebAnalyticsRecapResponseApi): string {
     const change = (c: WoWChangeApi | null): string =>
         c ? ` (${c.direction === 'Up' ? 'up' : 'down'} ${c.percent}%)` : ''
     return (
-        `!Here's my website analytics recap for the past week on ${recap.project_name}: ` +
+        `Here's my website analytics recap for the past week on ${recap.project_name}: ` +
         `${recap.visitors.current.toLocaleString()} visitors${change(recap.visitors.change)}, ` +
         `${recap.pageviews.current.toLocaleString()} pageviews${change(recap.pageviews.change)}, ` +
         `bounce rate ${Math.round(recap.bounce_rate.current)}%${change(recap.bounce_rate.change)}. ` +
@@ -143,11 +141,33 @@ function LeaderboardRow({
     )
 }
 
+function RecapPlaceholder({
+    title,
+    description,
+    action,
+    icon,
+}: {
+    title: string
+    description: string
+    action: React.ReactNode
+    icon?: React.ReactNode
+}): JSX.Element {
+    return (
+        <div className="flex flex-col items-center justify-center h-full gap-2 text-center px-4">
+            {icon}
+            <h2>{title}</h2>
+            <p className="text-secondary max-w-md">{description}</p>
+            {action}
+        </div>
+    )
+}
+
 export function WebAnalyticsRecapScene(): JSX.Element {
     const { featureFlags } = useValues(featureFlagLogic)
-    const { recap: loadedRecap, recapLoading } = useValues(webAnalyticsRecapLogic)
+    const { recap: loadedRecap, recapLoading, recapLoadFailed } = useValues(webAnalyticsRecapLogic)
     const recap = loadedRecap as WebAnalyticsRecapResponseApi | null
     const {
+        loadRecap,
         recordReachedEnd,
         recordCtaClicked,
         copyRecapLink,
@@ -155,7 +175,7 @@ export function WebAnalyticsRecapScene(): JSX.Element {
         copyRecapForEmail,
         goToWebAnalytics,
     } = useActions(webAnalyticsRecapLogic)
-    const { openSidePanel } = useActions(sidePanelStateLogic)
+
     const { trigger: triggerHogfetti, HogfettiComponent } = useHogfetti({ count: 60, power: 6, duration: 2500 })
 
     const endRef = useRef<HTMLDivElement>(null)
@@ -200,18 +220,37 @@ export function WebAnalyticsRecapScene(): JSX.Element {
         )
     }
 
+    if (recapLoadFailed && !recap) {
+        return (
+            <RecapPlaceholder
+                title="Couldn't load your recap"
+                description="Something went wrong while building this recap. Try again, and if it keeps happening contact support."
+                action={
+                    <LemonButton
+                        type="primary"
+                        loading={recapLoading}
+                        onClick={() => loadRecap()}
+                        data-attr="web-analytics-recap-retry"
+                    >
+                        Try again
+                    </LemonButton>
+                }
+            />
+        )
+    }
+
     if (!recap) {
         return (
-            <div className="flex flex-col items-center justify-center h-full gap-2 text-center px-4">
-                <span className="text-2xl">🦔</span>
-                <h2>Your recap isn't ready yet</h2>
-                <p className="text-secondary max-w-md">
-                    We couldn't build a recap for this project right now. Once there's some traffic, check back here.
-                </p>
-                <LemonButton type="primary" onClick={() => goToWebAnalytics('go_to_web_analytics')}>
-                    Go to web analytics
-                </LemonButton>
-            </div>
+            <RecapPlaceholder
+                icon={<span className="text-2xl">🦔</span>}
+                title="Your recap isn't ready yet"
+                description="We couldn't build a recap for this project right now. Once there's some traffic, check back here."
+                action={
+                    <LemonButton type="primary" onClick={() => goToWebAnalytics('go_to_web_analytics')}>
+                        Go to web analytics
+                    </LemonButton>
+                }
+            />
         )
     }
 
@@ -444,7 +483,7 @@ export function WebAnalyticsRecapScene(): JSX.Element {
                                 icon={<IconSparkles />}
                                 onClick={() => {
                                     recordCtaClicked('ask_posthog_ai')
-                                    openSidePanel(SidePanelTab.Max, buildRecapMaxPrompt(recap))
+                                    void openAiPrompt(buildRecapMaxPrompt(recap))
                                 }}
                             >
                                 Ask PostHog AI about your week

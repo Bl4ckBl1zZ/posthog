@@ -1,7 +1,7 @@
 import { CheckIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
 import { toSuggestedReviewerWriteContent } from "@posthog/core/inbox/artefacts";
 import { selectSuggestedReviewersArtefact } from "@posthog/core/inbox/reportArtefacts";
-import { Button, Spinner } from "@posthog/quill";
+import { Button } from "@posthog/quill";
 import type { InboxReportActionSurface } from "@posthog/shared/analytics-events";
 import type {
   AvailableSuggestedReviewer,
@@ -24,7 +24,9 @@ import {
   useReportActionResultTracker,
   useReportActionTracker,
 } from "@posthog/ui/features/inbox/hooks/useReportActionTracker";
-import { useDeferredValue, useMemo, useState } from "react";
+import { useDebounce } from "@posthog/ui/primitives/hooks/useDebounce";
+import { LoadingState } from "@posthog/ui/primitives/LoadingState";
+import { useMemo, useState } from "react";
 
 function reviewerMatchesAvailable(
   reviewer: SuggestedReviewer,
@@ -60,7 +62,7 @@ export function ReviewerSearchList({
   const artefact = selectSuggestedReviewersArtefact(data?.results ?? []);
   const reviewers = useMemo(() => artefact?.content ?? [], [artefact]);
   const [query, setQuery] = useState("");
-  const deferredQuery = useDeferredValue(query);
+  const debouncedQuery = useDebounce(query, 300);
   const { mutate: updateReviewers, isPending } = useUpdateSuggestedReviewers(
     report.id,
   );
@@ -71,14 +73,14 @@ export function ReviewerSearchList({
     refetch: refetchAvailableReviewers,
   } = useInboxAvailableSuggestedReviewers({
     enabled: !!client && enabled,
-    query: deferredQuery,
+    query: debouncedQuery,
   });
   const options = useMemo(() => {
     const built = buildSuggestedReviewerFilterOptions(
       availableReviewers?.results ?? [],
       currentUser,
     );
-    const normalizedQuery = deferredQuery.trim().toLowerCase();
+    const normalizedQuery = debouncedQuery.trim().toLowerCase();
     if (!normalizedQuery) return built;
     return built.filter(
       (option) =>
@@ -86,7 +88,7 @@ export function ReviewerSearchList({
         option.email.toLowerCase().includes(normalizedQuery) ||
         option.github_login.toLowerCase().includes(normalizedQuery),
     );
-  }, [availableReviewers?.results, currentUser, deferredQuery]);
+  }, [availableReviewers?.results, currentUser, debouncedQuery]);
 
   const toggleReviewer = (option: AvailableSuggestedReviewer): void => {
     const existing = reviewers.find((reviewer) =>
@@ -102,6 +104,8 @@ export function ReviewerSearchList({
       updateReviewers(
         {
           content: toSuggestedReviewerWriteContent(next),
+          action: "remove",
+          targets: toSuggestedReviewerWriteContent([existing]),
           optimisticReviewers: next,
         },
         {
@@ -123,6 +127,9 @@ export function ReviewerSearchList({
       github_login: option.github_login,
       github_name: option.name || null,
       relevant_commits: [],
+      // The server settles a manual add on this source. Without it the row claims the agent
+      // picked the reviewer until the refetch lands.
+      source_label: "Added by teammate",
       user: {
         id: 0,
         uuid: option.uuid,
@@ -142,6 +149,8 @@ export function ReviewerSearchList({
           ...toSuggestedReviewerWriteContent(reviewers),
           { user_uuid: option.uuid },
         ],
+        action: "add",
+        targets: [{ user_uuid: option.uuid }],
         optimisticReviewers: [...reviewers, optimisticEntry],
       },
       {
@@ -187,9 +196,7 @@ export function ReviewerSearchList({
       <div className="max-h-[280px] overflow-y-auto">
         {artefactsLoading ||
         (isFetching && !availableReviewers?.results.length) ? (
-          <div className="flex items-center justify-center py-3">
-            <Spinner />
-          </div>
+          <LoadingState className="py-3" />
         ) : failedWithoutData ? (
           <div className="flex flex-col items-start gap-2 px-1 py-2">
             <span className="text-[13px] text-gray-10">

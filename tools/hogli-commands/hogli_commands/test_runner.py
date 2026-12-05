@@ -24,6 +24,18 @@ from hogli_commands.change_detection import changed_files
 _PYTHON_ROOTS = ("posthog/", "ee/", "products/", "common/", "dags/", "tools/", "services/")
 
 _DESKTOP_ROOT = "products/desktop"
+_AGENT_WORKSPACE_ROOT = "packages/agent"
+_NESTED_VITEST_ROOTS = (_DESKTOP_ROOT, _AGENT_WORKSPACE_ROOT)
+_MCP_ROOT = "services/mcp"
+_MCP_VITEST_CONFIGS_BY_DIR = (
+    ("tests/hono", "vitest.hono.config.mts"),
+    ("tests/live", "vitest.live.config.mts"),
+)
+_MCP_INTEGRATION_CONFIG = "vitest.integration.config.mts"
+
+# CI runs each product with these arguments from products/<name>/. PRODUCT_PYTEST_ARGV in
+# .github/scripts/turbo-discover.js holds the same list for the CI matrix, so change both.
+PRODUCT_PYTEST_ARGV = ("-c", "../../pytest.ini", "--rootdir", "../..", "-v", "--tb=short", ".")
 
 
 def _is_test_file(path: str, rs_cfg_test: set[str] | None = None) -> bool:
@@ -36,7 +48,7 @@ def _is_test_file(path: str, rs_cfg_test: set[str] | None = None) -> bool:
     """
     name = PurePosixPath(path).name
     if path.endswith(".py"):
-        return name.startswith("test_") or (name.startswith("eval_") and path.startswith("ee/hogai/eval/"))
+        return name.startswith("test_")
     if path.endswith((".test.ts", ".test.tsx")):
         return True
     if path.endswith(".spec.ts") and path.startswith("playwright/"):
@@ -138,20 +150,54 @@ class TestRunConfig:
 
 _DIRECTORY_HINT_MIN_FILES = 10
 _PYTEST_VERBOSITY_ARGS = {"-q", "--quiet", "-v", "-vv", "-vvv", "--verbose", "-s", "--capture"}
+_DEV_STACK_BAKE_MANIFEST = Path("/opt/posthog/dev-stack-bake.json")
 
 
 def _in_cloud_task_sandbox() -> bool:
     return bool(os.environ.get("POSTHOG_TASK_RUN_ID")) and not os.environ.get("HOGLI_TEST_VERBOSE")
 
 
+def _seeded_test_database_ready() -> bool:
+    try:
+        import psycopg
+
+        with psycopg.connect(
+            host=os.environ.get("PGHOST", "localhost"),
+            port=os.environ.get("PGPORT", "5432"),
+            user=os.environ.get("PGUSER", "posthog"),
+            password=os.environ.get("PGPASSWORD", "posthog"),
+            dbname="test_posthog",
+            connect_timeout=2,
+        ) as connection:
+            row = connection.execute("SELECT to_regclass('posthog_team')").fetchone()
+            return bool(row and row[0] is not None)
+    except Exception:
+        return False
+
+
+def _warn_if_dev_stack_is_down(command: list[str]) -> None:
+    if command[:1] != ["pytest"] or not os.environ.get("POSTHOG_TASK_RUN_ID"):
+        return
+    if not _DEV_STACK_BAKE_MANIFEST.exists() or _seeded_test_database_ready():
+        return
+    click.secho(
+        "The migrated test_posthog database is not reachable, so a test that needs one will "
+        "fail or replay every migration. This image ships it: run `bootstrap-dev-stack`, then "
+        "`hogli start -y -d && hogli wait`. Do not start your own database container, because "
+        "it takes the port the baked stack needs. See docs/internal/cloud-task-sandbox.md.",
+        fg="yellow",
+    )
+
+
 def _quiet_pytest_in_cloud_sandbox(command: list[str], extra_args: list[str]) -> list[str]:
     """A cloud task agent reads pytest output as tokens, so in a sandbox the default swaps
-    ``-s`` (stream every print) for ``-q`` unless the agent chose a verbosity."""
+    ``-s`` (stream every print) and the product run's ``-v`` (one line per test) for ``-q``
+    unless the agent chose a verbosity."""
     if command[:1] != ["pytest"] or not _in_cloud_task_sandbox():
         return command
     if any(arg.split("=", 1)[0] in _PYTEST_VERBOSITY_ARGS for arg in extra_args):
         return command
-    return ["-q" if arg == "-s" else arg for arg in command]
+    return ["-q" if arg in ("-s", "-v") else arg for arg in command]
 
 
 def _hint_scoped_run(dir_path: str) -> None:
@@ -403,21 +449,29 @@ def _detect_go_test(file_only: str) -> TestRunConfig:
     )
 
 
-def _detect_desktop_vitest(path: str, node_id: str | None = None) -> TestRunConfig:
-    """Detect Vitest configuration for the desktop nested workspace.
+def _nested_vitest_root(path: str) -> str | None:
+    for workspace_root in _NESTED_VITEST_ROOTS:
+        if path == workspace_root or path.startswith(workspace_root + "/"):
+            return workspace_root
+    return None
 
-    products/desktop is a standalone pnpm workspace whose packages test with
-    Vitest; the root Jest config ignores the whole tree, so run vitest from the
-    nearest desktop package (its own config and deps). For the workspace root
-    itself, defer to desktop's `pnpm test` (turbo), which is what desktop CI runs.
+
+def _detect_desktop_vitest(path: str, node_id: str | None = None) -> TestRunConfig:
+    """Detect Vitest configuration for a nested standalone workspace.
+
+    products/desktop and packages/agent are standalone pnpm workspaces whose packages
+    test with Vitest; the root Jest config does not collect them, so run vitest from the
+    nearest package (its own config and deps). For a workspace root itself, defer to its
+    `pnpm test` (turbo), which is what desktop CI runs.
     """
+    workspace_root = _nested_vitest_root(path) or _DESKTOP_ROOT
     package_json = _find_nearest(path, "package.json")
     pkg_dir = str(package_json.parent.relative_to(REPO_ROOT)) if package_json else None
-    if pkg_dir is None or pkg_dir in (_DESKTOP_ROOT, "products", "."):
+    if pkg_dir is None or pkg_dir in (workspace_root, "products", "packages", "."):
         return TestRunConfig(
             test_type="vitest",
-            command=["pnpm", "--dir", _DESKTOP_ROOT, "test"],
-            description="Desktop tests via turbo (nested workspace)",
+            command=["pnpm", "--dir", workspace_root, "test"],
+            description=f"{workspace_root} tests via turbo (nested workspace)",
         )
 
     rel = str(PurePosixPath(path).relative_to(pkg_dir))
@@ -430,21 +484,104 @@ def _detect_desktop_vitest(path: str, node_id: str | None = None) -> TestRunConf
     return TestRunConfig(
         test_type="vitest",
         command=command,
-        description=f"Desktop Vitest (in {pkg_dir})",
+        description=f"Vitest (in {pkg_dir})",
+    )
+
+
+def _is_under(path: str, root: str) -> bool:
+    return path == root or path.startswith(root + "/")
+
+
+def _mcp_vitest_config(rel: str) -> str | None:
+    for directory, config in _MCP_VITEST_CONFIGS_BY_DIR:
+        if _is_under(rel, directory):
+            return config
+    if rel.endswith(".integration.test.ts"):
+        return _MCP_INTEGRATION_CONFIG
+    return None
+
+
+def _detect_mcp_vitest(path: str, node_id: str | None = None) -> TestRunConfig:
+    rel = str(PurePosixPath(path).relative_to(_MCP_ROOT))
+    command = ["pnpm", "--dir", _MCP_ROOT, "exec", "vitest", "run"]
+    config = _mcp_vitest_config(rel)
+    if config:
+        command.extend(["--config", config])
+    if rel != ".":
+        command.append(rel)
+    if node_id:
+        command.extend(["-t", node_id])
+    return TestRunConfig(
+        test_type="vitest",
+        command=command,
+        description=f"Vitest (in {_MCP_ROOT}, {config or 'default config'})",
+    )
+
+
+def _standalone_uv_project(path: str) -> str | None:
+    lockfile = _find_nearest(path, "uv.lock")
+    repo_root = REPO_ROOT.resolve()
+    if lockfile is None or lockfile.parent == repo_root:
+        return None
+    return str(lockfile.parent.relative_to(repo_root))
+
+
+def _detect_uv_project_test(path: str, project_dir: str, node_id: str | None = None) -> TestRunConfig:
+    target = str(PurePosixPath(path).relative_to(project_dir))
+    if node_id:
+        target = f"{target}::{node_id}"
+    return TestRunConfig(
+        test_type="uv-project",
+        command=["uv", "run", "--project", ".", "--all-groups", "--all-extras", "pytest", "-s", target],
+        description=f"pytest in the {project_dir} uv project",
+        env={"UV_PROJECT_ENVIRONMENT": ""},
+        cwd=REPO_ROOT / project_dir,
+    )
+
+
+def _bun_test_script(package_json: Path) -> str | None:
+    """The name of the package.json script that runs `bun test`, if the package has one."""
+    try:
+        scripts = json.loads(package_json.read_text()).get("scripts", {})
+    except (json.JSONDecodeError, OSError):
+        return None
+    return next((name for name, command in scripts.items() if "bun test" in command), None)
+
+
+def _detect_bun_test(
+    file_only: str, package_json: Path, pkg_name: str, script: str, node_id: str | None = None
+) -> TestRunConfig:
+    pkg_dir = package_json.parent.relative_to(REPO_ROOT)
+    rel = str(PurePosixPath(file_only).relative_to(pkg_dir))
+    command = ["pnpm", f"--filter={pkg_name}", "run", script]
+    if rel != ".":
+        # Bun reads an argument without `./` as a name filter, not as a path.
+        command.append(f"./{rel}")
+    if node_id:
+        command.extend(["-t", node_id])
+    return TestRunConfig(
+        test_type="bun",
+        command=command,
+        description=f"Bun test (via {pkg_name} {script})",
     )
 
 
 def _detect_jest_test(file_only: str, file_path: str, node_id: str | None = None) -> TestRunConfig:
     """Detect Jest test configuration by finding the nearest package.json.
 
-    Tests under products/ are collected by the root @posthog/frontend jest config (its
-    `roots` include ../products), which carries the path aliases and transforms they
-    rely on. The product's own package.json has no jest config, so route them to
-    @posthog/frontend; jest treats the path as a testPathPattern and matches it there.
+    Tests under products/ and common/esbuilder/ are collected by the root @posthog/frontend
+    jest config (its `roots` include both), which carries the path aliases and transforms they
+    rely on. Their own package.json has no jest config, so route them to @posthog/frontend;
+    jest treats the path as a testPathPattern and matches it there.
+
+    A package whose scripts run `bun test` uses `bun:test`, which Jest cannot run, so
+    its tests go to that script instead.
     """
-    if file_only.startswith(_DESKTOP_ROOT + "/"):
+    if _nested_vitest_root(file_only):
         return _detect_desktop_vitest(file_only, node_id)
-    if file_only.startswith("products/"):
+    if _is_under(file_only, _MCP_ROOT):
+        return _detect_mcp_vitest(file_only, node_id)
+    if file_only.startswith(("products/", "common/esbuilder/")):
         pkg_name: str | None = "@posthog/frontend"
     else:
         package_json = _find_nearest(file_only, "package.json")
@@ -453,6 +590,9 @@ def _detect_jest_test(file_only: str, file_path: str, node_id: str | None = None
         pkg_name = _parse_package_json_name(package_json)
         if not pkg_name:
             raise click.UsageError(f"No name field in {package_json.relative_to(REPO_ROOT)}")
+        bun_script = _bun_test_script(package_json)
+        if bun_script:
+            return _detect_bun_test(file_only, package_json, pkg_name, bun_script, node_id)
 
     command = ["pnpm", f"--filter={pkg_name}", "exec", "jest", file_only]
     if node_id:
@@ -462,6 +602,28 @@ def _detect_jest_test(file_only: str, file_path: str, node_id: str | None = None
         test_type="jest",
         command=command,
         description=f"Jest test (via {pkg_name})",
+    )
+
+
+def _detect_product_folder(dir_path: str) -> TestRunConfig | None:
+    """A whole product folder runs the command CI runs for it, so a local run collects the same
+    tests and skips the same subtrees (products/conftest.py)."""
+    normalized = dir_path.rstrip("/")
+    parts = PurePosixPath(normalized).parts
+    if len(parts) != 2 or parts[0] != "products":
+        return None
+    # products/desktop is its own Vitest workspace, not a backend product.
+    if _nested_vitest_root(normalized):
+        return None
+    product_dir = REPO_ROOT / "products" / parts[1]
+    if not product_dir.is_dir():
+        return None
+    return TestRunConfig(
+        test_type="product",
+        command=["pytest", *PRODUCT_PYTEST_ARGV],
+        description=f"Product tests from products/{parts[1]} (pytest, as CI runs them)",
+        env=_python_env(),
+        cwd=product_dir,
     )
 
 
@@ -475,25 +637,19 @@ def _detect_directory(dir_path: str) -> TestRunConfig:
     if _find_nearest(dir_path, "Cargo.toml"):
         return _detect_rust_test(dir_path)
 
-    # Desktop nested workspace: Vitest, not the root turbo/pytest/Jest routing
+    # Nested standalone workspaces: Vitest, not the root pytest/Jest routing
     normalized = dir_path.rstrip("/")
-    if normalized == _DESKTOP_ROOT or normalized.startswith(_DESKTOP_ROOT + "/"):
+    if _nested_vitest_root(normalized):
         return _detect_desktop_vitest(normalized)
+    if _is_under(normalized, _MCP_ROOT):
+        return _detect_mcp_vitest(normalized)
+    uv_project = _standalone_uv_project(normalized)
+    if uv_project:
+        return _detect_uv_project_test(normalized, uv_project)
 
-    # Product root: use Turbo pipeline (only for top-level product dirs)
-    if dir_path.startswith("products/"):
-        parts = PurePosixPath(dir_path.rstrip("/")).parts
-        if len(parts) == 2:
-            product_name = parts[1]
-            pkg_json = REPO_ROOT / "products" / product_name / "package.json"
-            if pkg_json.exists():
-                pkg_name = _parse_package_json_name(pkg_json)
-                if pkg_name:
-                    return TestRunConfig(
-                        test_type="turbo",
-                        command=["pnpm", "turbo", "run", "backend:test", f"--filter={pkg_name}"],
-                        description=f"Product tests via Turbo ({pkg_name})",
-                    )
+    product = _detect_product_folder(normalized)
+    if product is not None:
+        return product
 
     # Playwright: directory is under playwright/
     if dir_path.startswith("playwright/") or dir_path == "playwright":
@@ -518,8 +674,16 @@ def _detect_directory(dir_path: str) -> TestRunConfig:
 
     raise click.UsageError(
         f"Could not detect test type for directory: {dir_path}\n\n"
-        "Supported: Python, Jest, Playwright, Rust, Go, Product (Turbo) directories"
+        "Supported: Python, Jest, Bun, Playwright, Rust, Go, and product directories"
     )
+
+
+def runs_on_playwright(file_path: str) -> bool:
+    """Whether `hogli test <file_path>` hands the path to Playwright, resolved from the current directory."""
+    try:
+        return detect_test_type(_resolve_to_repo_relative(file_path)).test_type == "playwright"
+    except click.UsageError:
+        return False
 
 
 def detect_test_type(file_path: str) -> TestRunConfig:
@@ -551,17 +715,11 @@ def detect_test_type(file_path: str) -> TestRunConfig:
             description="Playwright E2E test",
         )
 
-    # 2. Python eval tests (special pytest config)
-    if file_only.startswith("ee/hogai/eval/") and ext == ".py":
-        return TestRunConfig(
-            test_type="python-eval",
-            command=["pytest", "-c", "ee/hogai/eval/pytest.ini", "-s", file_path],
-            description="Python eval test (pytest with eval config)",
-            env=_python_env(),
-        )
-
-    # 3. Python tests
+    # 2. Python tests
     if ext == ".py" and any(file_only.startswith(root) for root in _PYTHON_ROOTS):
+        uv_project = _standalone_uv_project(file_only)
+        if uv_project:
+            return _detect_uv_project_test(file_only, uv_project, node_id)
         return TestRunConfig(
             test_type="python",
             command=["pytest", "-s", file_path],
@@ -569,15 +727,15 @@ def detect_test_type(file_path: str) -> TestRunConfig:
             env=_python_env(),
         )
 
-    # 4. Jest tests (*.test.ts, *.test.tsx) — finds nearest package.json to determine pnpm filter
+    # 3. Jest tests (*.test.ts, *.test.tsx) — finds nearest package.json to determine pnpm filter
     if file_only.endswith((".test.ts", ".test.tsx")):
         return _detect_jest_test(file_only, file_path, node_id)
 
-    # 5. Rust tests — finds nearest Cargo.toml; supports node IDs (path.rs::test_name)
+    # 4. Rust tests — finds nearest Cargo.toml; supports node IDs (path.rs::test_name)
     if ext == ".rs":
         return _detect_rust_test(file_only, node_id)
 
-    # 6. Go — any .go file or go.mod; finds nearest go.mod and runs from module root
+    # 5. Go — any .go file or go.mod; finds nearest go.mod and runs from module root
     if ext == ".go" or PurePosixPath(file_only).name == "go.mod":
         return _detect_go_test(file_only)
 
@@ -667,11 +825,12 @@ def _run_grouped(detected: list[tuple[str, TestRunConfig]], extra_args: list[str
         groups.setdefault(config.test_type, []).append((f, config))
 
     for test_type, entries in groups.items():
-        if test_type in ("python", "python-eval"):
+        if test_type == "python":
             # pytest can take multiple files at once
             cfg = entries[0][1]
             command = cfg.command[:-1] + [f for f, _ in entries]
             click.secho(f"Running {len(entries)} Python test file(s)...", fg="cyan")
+            _warn_if_dev_stack_is_down(command)
             _run(_quiet_pytest_in_cloud_sandbox(command, extra_args) + extra_args, env=cfg.env_or_none, cwd=cfg.cwd)
         elif test_type == "jest":
             # Sub-group by package so each pnpm --filter is correct
@@ -685,14 +844,47 @@ def _run_grouped(detected: list[tuple[str, TestRunConfig]], extra_args: list[str
                 command = cfg.command[:-1] + pkg_files
                 click.secho(f"Running {len(pkg_files)} Jest test file(s) ({pkg})...", fg="cyan")
                 _run(command + extra_args, env=cfg.env_or_none, cwd=cfg.cwd)
+        elif test_type == "uv-project":
+            by_project: dict[Path | None, list[TestRunConfig]] = {}
+            for _, cfg in entries:
+                by_project.setdefault(cfg.cwd, []).append(cfg)
+            for configs in by_project.values():
+                cfg = configs[0]
+                command = cfg.command[:-1] + [c.command[-1] for c in configs]
+                click.secho(f"Running {len(configs)} Python test file(s) ({cfg.description})...", fg="cyan")
+                _run(command + extra_args, env=cfg.env_or_none, cwd=cfg.cwd)
+        elif test_type == "bun":
+            targets_by_script: dict[tuple[str, ...], list[str]] = {}
+            for _, cfg in entries:
+                targets_by_script.setdefault(tuple(cfg.command[:-1]), []).append(cfg.command[-1])
+            for script_command, targets in targets_by_script.items():
+                click.secho(f"Running {len(targets)} Bun test file(s) ({script_command[1]})...", fg="cyan")
+                _run([*script_command, *targets, *extra_args])
         else:
+            # Go runs a whole package per file, so every test file of one package detects the same command.
+            already_run: set[tuple[tuple[str, ...], Path | None]] = set()
             for f, cfg in entries:
+                run_key = (tuple(cfg.command), cfg.cwd)
+                if run_key in already_run:
+                    continue
+                already_run.add(run_key)
                 click.secho(f"Running: {f}", fg="cyan")
                 _run(cfg.command + extra_args, env=cfg.env_or_none, cwd=cfg.cwd)
 
 
-def _run_changed(extra_args: list[str]) -> None:
-    """Find changed test files and tests for changed source files, then run them."""
+@dataclass(frozen=True, kw_only=True, slots=True)
+class ChangedTests:
+    directly_changed: set[str]
+    discovered: set[str]
+    skipped_playwright_specs: set[str]
+
+    @property
+    def all_files(self) -> list[str]:
+        return sorted(self.directly_changed | self.discovered)
+
+
+def changed_test_files(*, skip_playwright: bool = False) -> ChangedTests:
+    """The changed test files, and the test files found for changed source files."""
     changed = _get_changed_files()
 
     directly_changed = {f for f in changed if _is_test_file(f)}
@@ -702,7 +894,26 @@ def _run_changed(extra_args: list[str]) -> None:
         if not _is_test_file(f):
             discovered.update(_find_test_files_for_source(f))
 
-    all_test_files = sorted(directly_changed | discovered)
+    playwright_specs: set[str] = set()
+    if skip_playwright:
+        playwright_specs = {f for f in directly_changed | discovered if f.startswith("playwright/")}
+        directly_changed -= playwright_specs
+        discovered -= playwright_specs
+
+    return ChangedTests(
+        directly_changed=directly_changed, discovered=discovered, skipped_playwright_specs=playwright_specs
+    )
+
+
+def _run_changed(extra_args: list[str], skip_playwright: bool = False) -> None:
+    """Find changed test files and tests for changed source files, then run them."""
+    tests = changed_test_files(skip_playwright=skip_playwright)
+    if tests.skipped_playwright_specs:
+        click.secho(f"Skipping {len(tests.skipped_playwright_specs)} Playwright spec(s).", fg="yellow")
+    directly_changed = tests.directly_changed
+    discovered = tests.discovered
+
+    all_test_files = tests.all_files
 
     if not all_test_files:
         click.secho("No test files found for changes on this branch.", fg="yellow")
@@ -723,6 +934,57 @@ def _run_changed(extra_args: list[str]) -> None:
     _run_grouped(_detect_all(all_test_files), extra_args)
 
 
+def _run_config(config: TestRunConfig, extra_args: list[str]) -> None:
+    click.secho(f"Detected: {config.description}", fg="cyan")
+    _warn_if_dev_stack_is_down(config.command)
+    _run(
+        _quiet_pytest_in_cloud_sandbox(config.command, extra_args) + extra_args, env=config.env_or_none, cwd=config.cwd
+    )
+
+
+def _run_product_setup_script(product_dir: Path) -> None:
+    # pytest does not run a product's prebackend:test script, which prepares what its tests need
+    # (canvas installs its builder's node_modules there). CI runs the same install in its own step.
+    package_json = product_dir / "package.json"
+    if not package_json.exists():
+        return
+    scripts = json.loads(package_json.read_text()).get("scripts", {})
+    if "prebackend:test" in scripts:
+        _run(["pnpm", "run", "prebackend:test"], cwd=product_dir)
+
+
+def _run_product(config: TestRunConfig, extra_args: list[str]) -> None:
+    """Run a product's Python tests as CI does, then each other test type in the folder (Jest, Go,
+    and the rest) through the grouped runner, so the folder stays fully covered.
+
+    Extra arguments go to pytest only, because the other runners reject pytest's flags. Every stage
+    runs even when an earlier one fails, and the command then exits with the first failure.
+    """
+    assert config.cwd is not None
+    detected = _detect_all(_find_test_files(config.cwd.relative_to(REPO_ROOT).as_posix()))
+    has_python_tests = any(file_config.test_type == "python" for _, file_config in detected)
+    other_types: dict[str, list[tuple[str, TestRunConfig]]] = {}
+    for test_file, file_config in detected:
+        if file_config.test_type != "python":
+            other_types.setdefault(file_config.test_type, []).append((test_file, file_config))
+    failure: SystemExit | None = None
+    # A folder with only other test types skips pytest, which would exit 5 because it collects nothing.
+    # A folder with no tests at all still runs pytest, so that the command reports exit 5.
+    if has_python_tests or not other_types:
+        try:
+            _run_product_setup_script(config.cwd)
+            _run_config(config, extra_args)
+        except SystemExit as error:
+            failure = error
+    for entries in other_types.values():
+        try:
+            _run_grouped(entries, [])
+        except SystemExit as error:
+            failure = failure or error
+    if failure is not None:
+        raise failure
+
+
 # ---------------------------------------------------------------------------
 # --watch: re-run tests on file changes
 # ---------------------------------------------------------------------------
@@ -733,9 +995,10 @@ def _run_watch(file_path: str, extra_args: list[str]) -> None:
     resolved = _resolve_to_repo_relative(file_path)
     config = detect_test_type(resolved)
 
-    if config.test_type in ("python", "python-eval"):
-        # Use nodemon for Python, matching bin/tests behavior
-        watch_dirs = ["./posthog", "./common/hogvm/python", "./ee", "./dags", "./products"]
+    if config.test_type in ("python", "product"):
+        # Use nodemon for Python, matching bin/tests behavior. A product run starts in its own
+        # folder, so the watch dirs are absolute.
+        watch_dirs = [str(REPO_ROOT / d) for d in ("posthog", "common/hogvm/python", "ee", "dags", "products")]
 
         # Build the inner command as a properly shell-escaped string for nodemon --exec
         inner_parts = list(config.command) + list(extra_args)
@@ -748,8 +1011,11 @@ def _run_watch(file_path: str, extra_args: list[str]) -> None:
             nodemon_cmd.extend(["-w", d])
         nodemon_cmd.extend(["--ext", "py", "--exec", inner_cmd])
 
+        if config.test_type == "product":
+            assert config.cwd is not None
+            _run_product_setup_script(config.cwd)
         click.secho(f"Watching: {config.description}", fg="cyan")
-        _run(nodemon_cmd)
+        _run(nodemon_cmd, cwd=config.cwd)
 
     elif config.test_type == "jest":
         # Jest has built-in --watch
@@ -773,8 +1039,10 @@ def _run_watch(file_path: str, extra_args: list[str]) -> None:
     help=(
         "Auto-detect test type and run the correct test runner.\n\n"
         "Accepts files, directories, and pytest node IDs. Detects Python "
-        "(pytest), Jest, Playwright, Rust (cargo test), Go (go test), and "
-        "product directories (Turbo) based on file extension or directory context.\n\n"
+        "(pytest), Jest, Bun, Playwright, Rust (cargo test), Go (go test), and "
+        "product directories (the pytest command CI runs, then the product's other tests, such as Jest and Go; "
+        "extra arguments go to pytest only) "
+        "based on file extension or directory context.\n\n"
         "Extra arguments are passed through to the underlying test runner.\n\n"
         "Examples:\n\n"
         "\b\n"
@@ -783,6 +1051,7 @@ def _run_watch(file_path: str, extra_args: list[str]) -> None:
         "  hogli test posthog/api/test/test_user.py --watch                  # re-run on changes\n"
         "  hogli test frontend/src/lib/utils.test.ts                         # single Jest file\n"
         '  hogli test "frontend/src/lib/utils.test.ts::my test name"         # Jest by name pattern\n'
+        "  hogli test hog/src/core/paths.test.ts                             # Bun test in hog\n"
         "  hogli test playwright/e2e/sql-editor.spec.ts                      # Playwright spec\n"
         "  hogli test cli/src/utils/throttler.rs                             # single Rust module\n"
         "  hogli test cli/src/utils/throttler.rs::test_create                # single Rust test\n"
@@ -793,16 +1062,21 @@ def _run_watch(file_path: str, extra_args: list[str]) -> None:
 )
 @click.argument("file_path", required=False, type=click.Path())
 @click.option("--changed", is_flag=True, help="Run tests changed on this branch, plus tests for changed source files")
+@click.option(
+    "--skip-playwright",
+    is_flag=True,
+    help="With --changed, leave out Playwright specs, which need a running stack",
+)
 @click.option("--watch", is_flag=True, help="Re-run tests on file changes (Python and Jest)")
 @click.pass_context
-def test_command(ctx: click.Context, file_path: str | None, changed: bool, watch: bool) -> None:
+def test_command(ctx: click.Context, file_path: str | None, changed: bool, skip_playwright: bool, watch: bool) -> None:
     """Auto-detect test type and run the correct test runner."""
     if changed:
         if file_path:
             raise click.UsageError("Cannot combine --changed with a file path.")
         if watch:
             raise click.UsageError("Cannot combine --changed with --watch.")
-        _run_changed(list(ctx.args))
+        _run_changed(list(ctx.args), skip_playwright=skip_playwright)
         return
 
     if not file_path:
@@ -820,6 +1094,10 @@ def test_command(ctx: click.Context, file_path: str | None, changed: bool, watch
     # For directories, check if multiple test types are present and run each group.
     if abs_path.is_dir():
         _hint_scoped_run(resolved)
+        product = _detect_product_folder(resolved)
+        if product is not None:
+            _run_product(product, list(ctx.args))
+            return
         multi_type = _check_multi_type(resolved)
         if multi_type is not None:
             detected, types = multi_type
@@ -830,9 +1108,4 @@ def test_command(ctx: click.Context, file_path: str | None, changed: bool, watch
             _run_grouped(detected, list(ctx.args))
             return
 
-    config = detect_test_type(resolved)
-    click.secho(f"Detected: {config.description}", fg="cyan")
-    extra_args = list(ctx.args)
-    _run(
-        _quiet_pytest_in_cloud_sandbox(config.command, extra_args) + extra_args, env=config.env_or_none, cwd=config.cwd
-    )
+    _run_config(detect_test_type(resolved), list(ctx.args))

@@ -16,7 +16,9 @@ import { VisualReviewClient, type Run } from './client.js'
 import { hashImageWithDimensions } from './hasher.js'
 import { log, reportRunOutcome } from './outcome.js'
 import { scanDirectory } from './scanner.js'
+import { reportNoRunNeeded } from './skip.js'
 import { readBaselineHashes, readSnapshotsFile } from './snapshots.js'
+import { buildStoryIndex, type StoryIndexMap } from './storyIndex.js'
 
 program.name('vr').description('Visual Review CLI for snapshot testing').version('0.0.1')
 
@@ -59,6 +61,7 @@ program
     .description('Compare local screenshots against baseline (no API calls)')
     .requiredOption('--dir <path>', 'Directory containing PNG screenshots')
     .requiredOption('--baseline <path>', 'Path to snapshots.yml baseline file')
+    .option('--partial', 'Screenshots cover only part of the baseline (a shard); skip the removed check')
     .action(async (options: VerifyOptions) => {
         try {
             const exitCode = await runVerify(options)
@@ -104,6 +107,30 @@ run.command('create')
         }
     })
 
+run.command('skip')
+    .description('Report that a commit needs no visual run, so Visual Review posts a passing status for it')
+    .requiredOption('--type <type>', 'Run type (e.g., storybook, playwright)')
+    .requiredOption('--commit <sha>', 'Git commit SHA')
+    .requiredOption('--branch <name>', 'Git branch name')
+    .requiredOption('--baseline <path>', 'Path to snapshots.yml baseline file')
+    .option('--pr <number>', 'PR number')
+    .option('--api <url>', 'API URL (overrides snapshots.yml config)')
+    .option('--team <id>', 'Team ID (overrides snapshots.yml config)')
+    .option('--repo <id>', 'Repo ID (UUID, overrides snapshots.yml config)')
+    .option('--token <value>', 'Personal API token')
+    .option('--cookie <value>', 'Session cookie')
+    .action(async (options: RunSkipOptions) => {
+        if (!baselineExists(options.baseline)) {
+            process.exit(0)
+        }
+        try {
+            process.exit(await runSkip(options))
+        } catch (error) {
+            console.error('Error:', error)
+            process.exit(1)
+        }
+    })
+
 run.command('upload')
     .description('Hash and upload snapshots from a shard')
     .requiredOption('--run-id <id>', 'Run ID from `run create`')
@@ -113,7 +140,19 @@ run.command('upload')
     .option('--team <id>', 'Team ID (overrides snapshots.yml config)')
     .option('--token <value>', 'Personal API token')
     .option('--cookie <value>', 'Session cookie')
+    .option(
+        '--storybook-index <path>',
+        "Storybook index.json of the build these snapshots came from. Sends the story-to-file map Visual Review uses to find each snapshot's owning team."
+    )
+    .option(
+        '--storybook-root <dir>',
+        'Directory Storybook ran in, relative to the repository root. Required with --storybook-index.'
+    )
     .action(async (options: RunUploadOptions) => {
+        if (options.storybookIndex && !options.storybookRoot) {
+            console.error('Error: --storybook-root is required with --storybook-index')
+            process.exit(2)
+        }
         if (!baselineExists(options.baseline)) {
             process.exit(0)
         }
@@ -158,6 +197,7 @@ program.parse()
 interface VerifyOptions {
     dir: string
     baseline: string
+    partial?: boolean
 }
 
 interface SubmitOptions {
@@ -192,6 +232,19 @@ interface RunCreateOptions {
     partial?: boolean
 }
 
+interface RunSkipOptions {
+    type: string
+    commit: string
+    branch: string
+    baseline: string
+    pr?: string
+    api?: string
+    team?: string
+    repo?: string
+    token?: string
+    cookie?: string
+}
+
 interface RunUploadOptions {
     runId: string
     dir: string
@@ -200,6 +253,8 @@ interface RunUploadOptions {
     team?: string
     token?: string
     cookie?: string
+    storybookIndex?: string
+    storybookRoot?: string
 }
 
 interface RunCompleteOptions {
@@ -332,6 +387,37 @@ async function runCreate(options: RunCreateOptions): Promise<string> {
     return result.run_id
 }
 
+async function runSkip(options: RunSkipOptions): Promise<number> {
+    const { client, repo } = makeClient(options)
+    return reportNoRunNeeded(client, {
+        repo_id: repo,
+        run_type: options.type,
+        commit_sha: options.commit,
+        branch: options.branch,
+        pr_number: options.pr ? parseInt(options.pr, 10) : undefined,
+    })
+}
+
+// The map only attributes snapshots to teams, so a map that cannot be read or sent must not fail the
+// upload of the snapshots themselves.
+function readStoryIndex(
+    indexPath: string | undefined,
+    storybookRoot: string | undefined,
+    runId: string
+): StoryIndexMap | undefined {
+    if (!indexPath || !storybookRoot) {
+        return undefined
+    }
+    try {
+        const map = buildStoryIndex(readFileSync(indexPath, 'utf-8'), storybookRoot)
+        log(`[run:${runId}] Story index: ${map.storyCount} stories, ${map.hash.slice(0, 12)}`)
+        return map
+    } catch (error) {
+        log(`[run:${runId}] Could not read the Storybook index, sending snapshots without it: ${error}`)
+        return undefined
+    }
+}
+
 async function runUpload(options: RunUploadOptions): Promise<void> {
     const { client } = makeClient(options)
     const runId = options.runId
@@ -362,6 +448,7 @@ async function runUpload(options: RunUploadOptions): Promise<void> {
 
     log(`[run:${runId}] Sending ${snapshots.length} snapshots to backend`)
 
+    const storyIndex = readStoryIndex(options.storybookIndex, options.storybookRoot, runId)
     const addResult = await client.addSnapshots(runId, {
         snapshots: snapshots.map((s) => ({
             identifier: s.identifier,
@@ -369,7 +456,17 @@ async function runUpload(options: RunUploadOptions): Promise<void> {
             width: s.width,
             height: s.height,
         })),
+        storyIndexHash: storyIndex?.hash,
     })
+
+    if (storyIndex && addResult.story_index_upload) {
+        try {
+            await client.uploadToS3(addResult.story_index_upload, storyIndex.content, 'application/json')
+            log(`[run:${runId}] Uploaded story index ${storyIndex.hash.slice(0, 12)}`)
+        } catch (error) {
+            log(`[run:${runId}] Story index upload failed: ${error}`)
+        }
+    }
 
     log(`[run:${runId}] Registered ${addResult.added} snapshot(s), ${addResult.uploads.length} upload(s) needed`)
 
@@ -411,7 +508,7 @@ async function runComplete(options: RunCompleteOptions): Promise<number> {
 
     log(`[run:${runId}] Completing run`)
 
-    let run = await client.completeRun(runId)
+    let run = await client.completeRun(runId, process.env.JOB_CHECK_RUN_ID)
 
     log(`[run:${runId}] Status: ${run.status}`)
 
@@ -436,7 +533,7 @@ async function runComplete(options: RunCompleteOptions): Promise<number> {
     return reportRunOutcome(
         client,
         run,
-        `${api}/project/${team}/visual_review/runs/${runId}`,
+        `${api}/project/${team}/visual-review/runs/${runId}`,
         options.purpose ?? 'review',
         options.tolerateDrift ?? false
     )
@@ -450,14 +547,19 @@ async function runVerify(options: VerifyOptions): Promise<number> {
 
     const scanned = scanDirectory(dirPath)
 
-    if (scanned.length === 0) {
-        console.error('No PNGs found in directory')
-        return 1
-    }
-
     const baselineHashes = readBaselineHashes(baselinePath)
     if (Object.keys(baselineHashes).length === 0) {
         console.error('No baseline hashes found — run `vr submit` on a PR first')
+        return 1
+    }
+
+    if (scanned.length === 0) {
+        // A shard whose story files all skip their screenshot writes no PNG, and that is not a mismatch.
+        if (options.partial) {
+            log('No PNGs found in directory, nothing to verify')
+            return 0
+        }
+        console.error('No PNGs found in directory')
         return 1
     }
 
@@ -481,7 +583,7 @@ async function runVerify(options: VerifyOptions): Promise<number> {
     }
 
     const currentIds = new Set(scanned.map((s) => s.identifier))
-    const removed = Object.keys(baselineHashes).filter((id) => !currentIds.has(id))
+    const removed = options.partial ? [] : Object.keys(baselineHashes).filter((id) => !currentIds.has(id))
 
     const unchanged = scanned.length - changed.length - added.length
     log(
@@ -639,7 +741,7 @@ async function runSubmit(options: SubmitOptions): Promise<number> {
         }
     }
 
-    let run = await client.completeRun(runId)
+    let run = await client.completeRun(runId, process.env.JOB_CHECK_RUN_ID)
     log(`[run:${runId}] Status: ${run.status}`)
 
     if (run.status !== 'completed' && run.status !== 'failed') {
@@ -664,7 +766,7 @@ async function runSubmit(options: SubmitOptions): Promise<number> {
     return reportRunOutcome(
         client,
         run,
-        `${api}/project/${team}/visual_review/runs/${runId}`,
+        `${api}/project/${team}/visual-review/runs/${runId}`,
         purpose,
         options.tolerateDrift ?? false
     )

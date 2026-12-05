@@ -1,5 +1,6 @@
 import { getAppContext } from 'lib/utils/getAppContext'
 import { SurveyRatingResults } from 'scenes/surveys/surveyLogic'
+import { urls } from 'scenes/urls'
 
 import {
     EventPropertyFilter,
@@ -22,12 +23,14 @@ import {
     buildAggregateQuery,
     buildOpenEndedQuery,
     buildSurveyExampleInvocationGlobals,
-    buildPartialResponsesFilter,
+    buildSurveyRespondentsQuery,
+    buildSurveyResponsesExportQuery,
     buildSurveyOptionalBooleanPropertyFilter,
     buildSurveyTimestampFilter,
     calculateNpsBreakdown,
     createAnswerFilterHogQLExpression,
     doesSurveyRepeatOnEveryEvent,
+    withIntroScreenEnabled,
     getExpressionCommentForQuestion,
     getSurveyNotificationFilters,
     getRecurringSurveyScheduleInfo,
@@ -36,7 +39,11 @@ import {
     getSurveyDisplayConditionsSummary,
     getSurveyEndDateForQuery,
     getSurveyResponse,
+    getSurveyResponseOutcomeBreakdown,
+    getSurveyResponseStatus,
+    transformSurveyResponseRows,
     getSurveyStartDateForQuery,
+    clampPreviewPageIndex,
     isSimpleSurveyAudienceTargeting,
     sanitizeColor,
     sanitizeSurvey,
@@ -60,6 +67,127 @@ afterEach(() => {
 })
 
 describe('survey utils', () => {
+    it('exports readable answers without table-only payloads or link questions', () => {
+        const survey = {
+            id: 'export-survey',
+            questions: [
+                { type: SurveyQuestionType.Open, question: 'What worked?\nWhat could improve?' },
+                { type: SurveyQuestionType.MultipleChoice, question: 'Tools', choices: ['Brush', 'Pen'] },
+                { type: SurveyQuestionType.Rating, question: 'Helpful?', scale: 2, display: 'emoji' },
+                { type: SurveyQuestionType.Link, question: 'Visit the guide' },
+                { type: SurveyQuestionType.Open, question: 'Tools' },
+                { type: SurveyQuestionType.Open, question: '' },
+            ],
+        } as Survey
+        const query = buildSurveyResponsesExportQuery(survey, {
+            timestampFilter: 'AND timestamp >= now() - INTERVAL 7 DAY',
+            answerFilters: [],
+            archivedResponsesFilter: "AND uuid NOT IN ('archived-response')",
+        })
+
+        expect(query.columns).toEqual([
+            'Respondent ID',
+            'Email',
+            'Submitted at (UTC)',
+            'Status',
+            'Q1: What worked? What could improve?',
+            'Q2: Tools',
+            'Q3: Helpful?',
+            'Q5: Tools',
+            'Q6',
+        ])
+        expect(query.source).toMatchObject({ kind: 'HogQLQuery' })
+        const sql = (query.source as { query: string }).query
+        expect(sql).toContain("arrayStringConcat(arrayMap(choice -> JSONExtractString(choice), q1_answer), ', ')")
+        expect(sql).toContain("'Thumbs up'")
+        expect(sql).toContain("'Thumbs down'")
+        expect(sql).toContain('GROUP BY submission_key')
+        expect(sql).toContain('AND timestamp >= now() - INTERVAL 7 DAY')
+        expect(sql).toContain("HAVING uuid NOT IN ('archived-response')")
+        expect(sql).not.toMatch(/AS response\b|AS actions\b|AS answer_\d|LIMIT 100/)
+        expect(sql).toContain(
+            "coalesce(nullIf(JSONExtractString(person_properties, '$email'), ''), nullIf(JSONExtractString(person_properties, 'email'), ''), '') AS Email"
+        )
+        expect(sql.split(' FROM (')[0]).not.toMatch(/person_properties AS|event_properties/)
+    })
+
+    it.each([
+        ['Quotes " and ` ticks \\ path', '`Q1: Quotes " and `` ticks \\\\ path`'],
+        ['Estado\n¿Todo bien?', '"Q1: Estado ¿Todo bien?"'],
+    ])('escapes export heading %s as a HogQL identifier', (question, alias) => {
+        const query = buildSurveyResponsesExportQuery(
+            { id: 'export-survey', questions: [{ type: SurveyQuestionType.Open, question }] } as Survey,
+            { timestampFilter: '', answerFilters: [], archivedResponsesFilter: '' }
+        )
+        expect((query.source as { query: string }).query).toContain(`AS ${alias}`)
+    })
+
+    it.each<{ counts: [number, number, number]; percentages: number[] }>([
+        { counts: [2, 1, 2], percentages: [0.4, 0.2, 0.4] },
+        { counts: [0, 1, 3], percentages: [0, 0.25, 0.75] },
+        { counts: [3, 0, 0], percentages: [1, 0, 0] },
+        { counts: [0, 0, 0], percentages: [0, 0, 0] },
+    ])('calculates response outcome shares for $counts', ({ counts, percentages }) => {
+        expect(getSurveyResponseOutcomeBreakdown(counts)).toEqual(
+            ['Completed', 'Dismissed', 'Abandoned'].map((label, index) => ({
+                label,
+                count: counts[index],
+                percentage: percentages[index],
+            }))
+        )
+    })
+
+    it.each([
+        ['survey sent', { $survey_completed: false }, 'Abandoned'],
+        ['survey dismissed', { $survey_partially_completed: true }, 'Dismissed'],
+        ['survey abandoned', { $survey_partially_completed: 'true' }, 'Abandoned'],
+        ['survey sent', {}, null],
+        ['survey dismissed', { $survey_completed: true, $survey_partially_completed: true }, null],
+    ])('labels %s using completion and dismissal status', (event, properties, expected) => {
+        expect(getSurveyResponseStatus(event, properties)).toBe(expected)
+    })
+
+    it.each(['completed', 'abandoned'])('renders merged answers and the %s outcome', (outcome) => {
+        const survey = {
+            questions: [
+                { id: 'rating', type: SurveyQuestionType.Rating },
+                { id: 'text', type: SurveyQuestionType.Open },
+            ],
+        } as Survey
+        const rows = [
+            {
+                result: [
+                    [
+                        'event-id',
+                        'respondent',
+                        '2026-09-08T12:00:00Z',
+                        'person-id',
+                        '{}',
+                        JSON.stringify({
+                            $survey_id: 'survey-id',
+                            $survey_response_text: 'Final answer',
+                            $survey_completed: false,
+                        }),
+                        outcome,
+                        ['9', 'Final answer'],
+                        SurveyEventName.SENT,
+                    ],
+                ],
+            },
+        ]
+        const [row] = transformSurveyResponseRows(rows, survey)
+        expect(Array.isArray(row.result) ? row.result[0] : null).toMatchObject({
+            uuid: 'event-id',
+            event: SurveyEventName.SENT,
+            properties: {
+                $survey_response_rating: '9',
+                $survey_response_text: 'Final answer',
+                $survey_completed: outcome === 'completed',
+                $survey_partially_completed: outcome !== 'completed',
+            },
+        })
+    })
+
     beforeAll(() => {
         // Mock CSS.supports
         global.CSS = {
@@ -379,6 +507,18 @@ describe('survey utils', () => {
         })
     })
 
+    describe('clampPreviewPageIndex', () => {
+        it.each([
+            ['keeps the intro page while the intro is enabled', -1, true, -1],
+            ['falls back to question 0 when the intro is disabled', -1, false, 0],
+            ['keeps question pages regardless of the toggle', 2, false, 2],
+            ['maps a null page index to question 0', null, true, 0],
+        ] as const)('%s', (_name, pageIndex, displayIntroScreen, expected) => {
+            const survey = { appearance: { displayIntroScreen } }
+            expect(clampPreviewPageIndex(pageIndex, survey)).toBe(expected)
+        })
+    })
+
     describe('sanitizeSurveyAppearance', () => {
         it('returns null for null input', () => {
             expect(sanitizeSurveyAppearance(null)).toBeNull()
@@ -404,6 +544,32 @@ describe('survey utils', () => {
             expect(result?.submitButtonColor).toBe('#000000')
             expect(result?.submitButtonTextColor).toBe('#cccccc')
         })
+
+        it.each([
+            ['introScreenHeader', '<b>Welcome</b><script>alert(1)</script>', '<b>Welcome</b>'],
+            ['introScreenDescription', '<p onclick="alert(1)">Takes a minute</p>', '<p>Takes a minute</p>'],
+            ['introScreenHeader', undefined, ''],
+        ] as const)('sanitizes %s HTML (%s)', (field, value, expected) => {
+            const result = sanitizeSurveyAppearance({ [field]: value })
+
+            expect(result?.[field]).toBe(expected)
+        })
+
+        it.each([
+            ['text', 'a < b && c > d'],
+            ['html', 'a &lt; b &amp;&amp; c &gt; d'],
+            [undefined, 'a &lt; b &amp;&amp; c &gt; d'],
+        ] as const)(
+            'sanitizes the intro description only as HTML when its content type is %s',
+            (contentType, expected) => {
+                const result = sanitizeSurveyAppearance({
+                    introScreenDescription: 'a < b && c > d',
+                    introScreenDescriptionContentType: contentType,
+                })
+
+                expect(result?.introScreenDescription).toBe(expected)
+            }
+        )
 
         it('removes surveyPopupDelaySeconds for external surveys', () => {
             const input: SurveyAppearance = {
@@ -431,6 +597,38 @@ describe('survey utils', () => {
             expect(result?.backgroundColor).toBe('#ffffff')
             expect(result?.submitButtonColor).toBe('#000000')
             expect(result?.surveyPopupDelaySeconds).toBe(5)
+        })
+    })
+
+    describe('withIntroScreenEnabled', () => {
+        it.each([
+            ['no appearance', undefined, { displayIntroScreen: true, introScreenDescriptionContentType: 'text' }],
+            [
+                'an unset content type',
+                { introScreenHeader: 'Welcome' },
+                { displayIntroScreen: true, introScreenHeader: 'Welcome', introScreenDescriptionContentType: 'text' },
+            ],
+            [
+                'an existing html content type',
+                { introScreenDescriptionContentType: 'html' },
+                { displayIntroScreen: true, introScreenDescriptionContentType: 'html' },
+            ],
+            [
+                'an existing html description with an unset content type',
+                { introScreenDescription: '<b>Hi</b>' },
+                {
+                    displayIntroScreen: true,
+                    introScreenDescription: '<b>Hi</b>',
+                    introScreenDescriptionContentType: 'html',
+                },
+            ],
+            [
+                'an existing text description',
+                { introScreenDescription: 'Hi', introScreenDescriptionContentType: 'text' },
+                { displayIntroScreen: true, introScreenDescription: 'Hi', introScreenDescriptionContentType: 'text' },
+            ],
+        ] as [string, SurveyAppearance | undefined, SurveyAppearance][])('%s', (_name, appearance, expected) => {
+            expect(withIntroScreenEnabled(appearance)).toEqual(expected)
         })
     })
 
@@ -638,6 +836,18 @@ describe('survey utils', () => {
 
             expect(result.conditions).toBeNull()
         })
+    })
+
+    it.each([undefined, 'test-1'])('keeps the linked flag and variant %s in display conditions', (variant) => {
+        const survey = {
+            linked_flag: { id: 123, key: 'survey-test-flag' },
+            conditions: { linkedFlagVariant: variant },
+        } as Survey
+
+        expect(getSurveyDisplayConditionsSummary(survey)).toEqual([
+            { type: 'flag', label: 'Feature flag', value: 'survey-test-flag', href: urls.featureFlag(123) },
+            ...(variant ? [{ type: 'flag_variant', label: 'Variant', value: variant }] : []),
+        ])
     })
 
     describe('audience targeting summaries', () => {
@@ -1013,55 +1223,6 @@ describe('survey utils', () => {
         })
     })
 
-    describe('buildPartialResponsesFilter', () => {
-        it('keeps missing survey_completed values eligible for complete-response queries', () => {
-            const survey = {
-                id: 'test-survey-id',
-                created_at: '2024-11-19T00:00:00Z',
-                end_date: null,
-                enable_partial_responses: false,
-            } as Survey
-
-            expect(buildPartialResponsesFilter(survey)).toBe(
-                `AND ${buildSurveyOptionalBooleanPropertyFilter(SurveyEventProperties.SURVEY_COMPLETED, 'false')}`
-            )
-        })
-
-        it('uses same date bounds as buildSurveyTimestampFilter', () => {
-            const survey = {
-                id: 'test-survey-id',
-                created_at: '2024-11-19T00:00:00Z',
-                end_date: '2024-11-25T00:00:00Z',
-                enable_partial_responses: true,
-            } as Survey
-            const dateRange = { date_from: '2024-11-20', date_to: '2024-11-22' }
-
-            const timestampFilter = buildSurveyTimestampFilter(survey, dateRange)
-            const partialFilter = buildPartialResponsesFilter(survey, dateRange)
-
-            const fromMatch = timestampFilter.match(/timestamp >= '([^']+)'/)
-            const toMatch = timestampFilter.match(/timestamp <= '([^']+)'/)
-
-            expect(partialFilter).toContain(`greaterOrEquals(timestamp, '${fromMatch?.[1]}')`)
-            expect(partialFilter).toContain(`lessOrEquals(timestamp, '${toMatch?.[1]}')`)
-        })
-
-        it('uses direct property access for fixed survey properties', () => {
-            const survey = {
-                id: 'test-survey-id',
-                created_at: '2024-11-19T00:00:00Z',
-                end_date: null,
-                enable_partial_responses: true,
-            } as Survey
-
-            const partialFilter = buildPartialResponsesFilter(survey)
-
-            expect(partialFilter).toContain('properties.`$survey_id`')
-            expect(partialFilter).toContain('properties.`$survey_submission_id`')
-            expect(partialFilter).not.toContain('JSONExtractString')
-        })
-    })
-
     describe('submission merging in the results queries', () => {
         const buildSurvey = (enablePartialResponses: boolean): Survey =>
             ({
@@ -1099,33 +1260,24 @@ describe('survey utils', () => {
 
             const query = buildAggregateQuery(survey, buildFilters(survey))
 
-            expect(query).toContain(`argMaxIf(q${index}_raw, timestamp, ${presenceExpr}) AS q${index}_answer`)
+            expect(query).toContain(
+                `argMaxIf(q${index}_raw, tuple(timestamp, event_uuid), ${presenceExpr}) AS q${index}_answer`
+            )
             expect(query).toContain('GROUP BY submission_key')
         })
 
-        it('requires a completed event per submission rather than per event when partial responses are off', () => {
-            const survey = buildSurvey(false)
-
-            const query = buildAggregateQuery(survey, buildFilters(survey))
-
-            // The completed check has to run over the grouped submission. Back in the event-level
-            // WHERE it removes the partial events before their answers can be merged, which is
-            // exactly how a rating sent on its own event went missing.
-            expect(query).toContain('HAVING countIf(is_completed_event) > 0')
-            expect(query).toContain(
-                `${buildSurveyOptionalBooleanPropertyFilter(
-                    SurveyEventProperties.SURVEY_COMPLETED,
-                    'false'
-                )} AS is_completed_event`
-            )
-        })
-
-        it('surfaces every submission regardless of completion when partial responses are on', () => {
-            const survey = buildSurvey(true)
-
-            const query = buildAggregateQuery(survey, buildFilters(survey))
-
-            expect(query).not.toContain('is_completed_event')
+        it.each([true, false])('includes captured answers with partial collection set to %s', (enabled) => {
+            const survey = buildSurvey(enabled)
+            for (const query of [
+                buildAggregateQuery(survey, buildFilters(survey)),
+                buildOpenEndedQuery(survey, buildFilters(survey))?.query,
+            ]) {
+                expect(query).toContain("event = 'survey sent'")
+                expect(query).toContain("'survey dismissed', 'survey abandoned'")
+                expect(query).toContain(SurveyEventProperties.SURVEY_PARTIALLY_COMPLETED)
+                expect(query).toContain('GROUP BY submission_key')
+                expect(query).not.toContain('HAVING countIf(is_completed_event) > 0')
+            }
         })
 
         it('applies answer and archive filters to the merged answer, not to single events', () => {
@@ -1149,6 +1301,29 @@ describe('survey utils', () => {
             expect(query).toContain("(q0_answer = '2')")
             expect(query).not.toContain("getSurveyResponse(0, 'q-rating') = '2'")
             expect(query).toContain("uuid NOT IN ('archived-uuid')")
+        })
+
+        it.each(['count', 'people'] as const)(
+            'keeps people who dismissed after answering in the %s respondents query',
+            (select) => {
+                const survey = buildSurvey(true)
+
+                const query = buildSurveyRespondentsQuery(survey, buildFilters(survey), select)
+
+                // The event filter already drops dismissals without an answer, so a filter on the merged
+                // outcome would only drop people whose answers the results still show.
+                expect(query).toContain("'survey dismissed', 'survey abandoned'")
+                expect(query).not.toContain("outcome != 'dismissed'")
+            }
+        )
+
+        it('counts respondents with an email from the email alone, not the whole person properties', () => {
+            const survey = buildSurvey(true)
+
+            const query = buildSurveyRespondentsQuery(survey, buildFilters(survey), 'count')
+
+            expect(query).toContain('argMax(respondent_email, tuple(timestamp, event_uuid))')
+            expect(query).not.toContain('person_properties')
         })
 
         it('counts an unanswered optional single choice when the merge yields null instead of an empty string', () => {

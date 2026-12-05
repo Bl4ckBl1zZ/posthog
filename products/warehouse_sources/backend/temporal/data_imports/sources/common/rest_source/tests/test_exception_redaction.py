@@ -9,6 +9,9 @@ from requests import Response
 from requests.exceptions import ConnectionError as RequestsConnectionError
 
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.rest_source.auth import APIKeyAuth
+from products.warehouse_sources.backend.temporal.data_imports.sources.common.rest_source.config_setup import (
+    create_response_hooks,
+)
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.rest_source.rest_client import (
     RESTClient,
     RESTClientRetryableError,
@@ -66,7 +69,7 @@ def _make_connection_error(secret: str) -> RequestsConnectionError:
     url = f"https://api.example.com/items?api_key={quote(secret, safe='')}"
     return RequestsConnectionError(
         f"HTTPSConnectionPool(host='api.example.com', port=443): Max retries exceeded with url: {url} "
-        "(Caused by ProxyError('Cannot connect to proxy.'))"
+        "(Caused by ProxyError('Unable to connect to proxy'))"
     )
 
 
@@ -88,6 +91,25 @@ class TestExceptionRedaction:
         assert "***" in message
         assert "400" in message
 
+    @patch(f"{MODULE}.make_tracked_session")
+    def test_client_error_raised_by_response_hook_masks_secret(self, MockSession) -> None:
+        # A response hook (response_actions) falls back to raise_for_status for unmatched 4xx; that
+        # error must be redacted just like the no-hook path.
+        mock_session = _make_client(SECRET, MockSession)
+        mock_session.send.return_value = _make_response(400, SECRET, reason="Bad Request")
+        client = RESTClient(
+            base_url="https://api.example.com",
+            auth=APIKeyAuth(api_key=SECRET, name="api_key", location="query"),
+            max_retry_attempts=1,
+        )
+        hooks = create_response_hooks([{"status_code": 404, "action": "ignore"}])
+        with pytest.raises(Exception) as excinfo:
+            list(client.paginate(path="/items", hooks=hooks))
+        message = str(excinfo.value)
+        assert SECRET not in message
+        assert "***" in message
+        assert "400" in message
+
     @parameterized.expand(
         [
             # Twilio's shape: the code and the docs link are what name the cause.
@@ -100,6 +122,13 @@ class TestExceptionRedaction:
             # A slug code, wrapped one level down, as GitHub and Linode return it.
             ("wrapped_slug", b'{"errors": [{"code": "missing_field"}]}', "code=missing_field"),
             ("oauth_style", b'{"error": "invalid_grant"}', "code=invalid_grant"),
+            # Orb's RFC 7807 shape: the error class is only the anchor of the `type` link.
+            (
+                "problem_type_with_anchor",
+                b'{"type": "https://docs.withorb.com/reference/error-responses#400-request-validation-errors",'
+                b' "status": 400, "title": "Request validation error", "detail": "account 4021"}',
+                "https://docs.withorb.com/reference/error-responses#400-request-validation-errors",
+            ),
         ]
     )
     @patch(f"{MODULE}.make_tracked_session")
@@ -127,6 +156,8 @@ class TestExceptionRedaction:
             ("prose_in_a_code_key", b'{"code": "account 4021 is past due"}'),
             # A link that carries state is not a docs link.
             ("link_with_query", b'{"more_info": "https://api.example.com/docs?account=4021"}'),
+            ("link_with_key_value_anchor", b'{"more_info": "https://api.example.com/docs#account=4021"}'),
+            ("link_with_prose_anchor", b'{"type": "https://api.example.com/docs#account 4021 is past due"}'),
             ("html_error_page", b"<html><body>account 4021 is past due</body></html>"),
             ("empty", b""),
         ]

@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import (
     APIBaseTest,
     ClickhouseTestMixin,
@@ -40,7 +40,7 @@ from posthog.models.team import WeekStartDay
 from posthog.models.utils import UUIDT
 from posthog.test.test_utils import create_group_type_mapping_without_created_at
 
-from products.actions.backend.models.action import Action
+from products.actions.backend.facade import testing as action_fixtures
 from products.cohorts.backend.models.cohort import Cohort
 from products.product_analytics.backend.hogql_queries.lifecycle.lifecycle_query_runner import LifecycleQueryRunner
 
@@ -49,7 +49,7 @@ def create_action(**kwargs):
     team = kwargs.pop("team")
     name = kwargs.pop("name")
     event_name = kwargs.pop("event_name")
-    action = Action.objects.create(team=team, name=name, steps_json=[{"event": event_name}])
+    action = action_fixtures.create_action(team=team, name=name, steps_json=[{"event": event_name}])
     return action
 
 
@@ -59,7 +59,7 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
     def _create_events(self, data, event="$pageview"):
         person_result = []
         for id, timestamps_and_groups in data:
-            with freeze_time(timestamps_and_groups[0][0]):
+            with time_machine.travel(timestamps_and_groups[0][0], tick=False):
                 person_result.append(
                     _create_person(
                         team_id=self.team.pk,
@@ -96,7 +96,7 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
         )
 
         # Create the group on Jan 9th so that the first event on Jan 9th marks it as "new"
-        with freeze_time("2020-01-09T12:00:00Z"):
+        with time_machine.travel("2020-01-09T12:00:00Z", tick=False):
             create_group(
                 team_id=self.team.pk,
                 group_type_index=0,
@@ -187,14 +187,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "new",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": 4.0,
@@ -238,14 +233,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "returning",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": 3.0,
@@ -289,14 +279,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "resurrecting",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": -3.0,
@@ -340,14 +325,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "dormant",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
             ],
             response.results,
@@ -360,7 +340,7 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
         )
 
         # Create company:1 on Jan 9th so that the first event on Jan 9th marks it as "new"
-        with freeze_time("2020-01-09T12:00:00Z"):
+        with time_machine.travel("2020-01-09T12:00:00Z", tick=False):
             create_group(
                 team_id=self.team.pk,
                 group_type_index=1,
@@ -369,7 +349,7 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
             )
 
         # Create company:2 on Jan 12th so that the first event on Jan 12th marks it as "new"
-        with freeze_time("2020-01-12T12:00:00Z"):
+        with time_machine.travel("2020-01-12T12:00:00Z", tick=False):
             create_group(
                 team_id=self.team.pk,
                 group_type_index=1,
@@ -461,14 +441,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "new",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": 6.0,
@@ -512,14 +487,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "returning",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": 3.0,
@@ -563,14 +533,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "resurrecting",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": -4.0,
@@ -614,14 +579,9 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "dormant",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
             ],
             response.results,
@@ -634,7 +594,7 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
         )
 
         # Create groups with specific created_at times that are DIFFERENT from person's created_at
-        with freeze_time("2020-01-05T12:00:00Z"):  # Group created before the test period
+        with time_machine.travel("2020-01-05T12:00:00Z", tick=False):  # Group created before the test period
             create_group(
                 team_id=self.team.pk,
                 group_type_index=0,
@@ -642,7 +602,7 @@ class TestLifecycleQueryRetentionGroupAggregation(ClickhouseTestMixin, APIBaseTe
                 properties={"name": "early org"},
             )
 
-        with freeze_time("2020-01-12T12:00:00Z"):  # Group created during the test period
+        with time_machine.travel("2020-01-12T12:00:00Z", tick=False):  # Group created during the test period
             create_group(
                 team_id=self.team.pk,
                 group_type_index=0,
@@ -737,7 +697,7 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
     def _create_events(self, data, event="$pageview"):
         person_result = []
         for id, timestamps in data:
-            with freeze_time(timestamps[0]):
+            with time_machine.travel(timestamps[0], tick=False):
                 person_result.append(
                     _create_person(
                         team_id=self.team.pk,
@@ -883,7 +843,7 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
         )
         flush_persons_and_events()
 
-        with freeze_time("2020-01-12T09:00:00Z"):
+        with time_machine.travel("2020-01-12T09:00:00Z", tick=False):
             query = LifecycleQuery(
                 dateRange=DateRange(date_from="-4d", excludeIncompletePeriods=True),
                 interval=IntervalType.DAY,
@@ -961,14 +921,9 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "new",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": 2.0,
@@ -1012,14 +967,9 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "returning",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": 4.0,
@@ -1063,14 +1013,9 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "resurrecting",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
                 {
                     "count": -7.0,
@@ -1114,14 +1059,9 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
                         "18-Jan-2020",
                         "19-Jan-2020",
                     ],
+                    "order": 0,
+                    "custom_name": None,
                     "status": "dormant",
-                    "action": {
-                        "id": "$pageview",
-                        "math": "total",
-                        "name": "$pageview",
-                        "order": 0,
-                        "type": "events",
-                    },
                 },
             ],
             response.results,
@@ -1571,7 +1511,7 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
         )
 
     def test_lifecycle_virtual_person_property_hogql_filter(self):
-        with freeze_time("2020-01-12T12:00:00Z"):
+        with time_machine.travel("2020-01-12T12:00:00Z", tick=False):
             _create_person(
                 team_id=self.team.pk,
                 distinct_ids=["p1"],
@@ -1616,7 +1556,7 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
         )
 
     def test_lifecycle_virtual_person_property_filter(self):
-        with freeze_time("2020-01-12T12:00:00Z"):
+        with time_machine.travel("2020-01-12T12:00:00Z", tick=False):
             _create_person(
                 team_id=self.team.pk,
                 distinct_ids=["p1"],
@@ -1665,7 +1605,7 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
         )
 
     def test_lifecycle_trends_distinct_id_repeat(self):
-        with freeze_time("2020-01-12T12:00:00Z"):
+        with time_machine.travel("2020-01-12T12:00:00Z", tick=False):
             _create_person(
                 team_id=self.team.pk,
                 distinct_ids=["p1", "another_p1"],
@@ -1750,21 +1690,17 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
 
         pageview_action = create_action(team=self.team, name="$pageview", event_name="$pageview")
 
-        result = (
-            LifecycleQueryRunner(
-                team=self.team,
-                query=LifecycleQuery(
-                    dateRange=DateRange(date_from="2020-01-12T00:00:00Z", date_to="2020-01-19T00:00:00Z"),
-                    interval=IntervalType.DAY,
-                    series=[ActionsNode(id=pageview_action.pk)],
-                ),
-            )
-            .calculate()
-            .results
-        )
+        response = LifecycleQueryRunner(
+            team=self.team,
+            query=LifecycleQuery(
+                dateRange=DateRange(date_from="2020-01-12T00:00:00Z", date_to="2020-01-19T00:00:00Z"),
+                interval=IntervalType.DAY,
+                series=[ActionsNode(id=pageview_action.id)],
+            ),
+        ).calculate()
 
         assertLifecycleResults(
-            result,
+            response.results,
             [
                 {"status": "dormant", "data": [0, -2, -1, 0, -2, 0, -1, 0]},
                 {"status": "new", "data": [1, 0, 0, 1, 0, 0, 0, 0]},
@@ -1772,6 +1708,7 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
                 {"status": "returning", "data": [1, 1, 0, 0, 0, 0, 0, 0]},
             ],
         )
+        assert response.action_names == {str(pageview_action.id): "$pageview"}
 
     def test_lifecycle_trend_all_time(self):
         self._create_events(
@@ -1793,7 +1730,7 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
             ]
         )
 
-        with freeze_time("2020-01-17T13:01:01Z"):
+        with time_machine.travel("2020-01-17T13:01:01Z", tick=False):
             result = (
                 LifecycleQueryRunner(
                     team=self.team,
@@ -2318,20 +2255,25 @@ class TestLifecycleQueryRunner(ClickhouseTestMixin, APIBaseTest):
                 IntervalType.WEEK,
                 "2020-01-14",
                 "2020-01-19",
+                datetime(2020, 1, 5, tzinfo=UTC),
             ),
             (
                 "month_interval_mid_month",
                 IntervalType.MONTH,
                 "2020-01-14",
                 "2020-01-19",
+                datetime(2019, 12, 1, tzinfo=UTC),
             ),
         ]
     )
-    @freeze_time("2020-01-20T00:00:00Z")
-    def test_lifecycle_interval_boundary_filtering(self, _name, interval, date_from, date_to):
+    @time_machine.travel("2020-01-20T00:00:00Z", tick=False)
+    def test_lifecycle_interval_boundary_filtering(self, _name, interval, date_from, date_to, expected_read_from):
         self._create_test_events()
 
         response = self._run_lifecycle_query(date_from, date_to, interval)
+
+        assert response.resolved_date_range is not None
+        assert response.resolved_date_range.read_from == expected_read_from
 
         statuses = [r["status"] for r in response.results]
         assert statuses == ["new", "returning", "resurrecting", "dormant"]

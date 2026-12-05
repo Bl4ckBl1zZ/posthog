@@ -1,3 +1,4 @@
+pub mod coalesce;
 pub mod error;
 pub mod postgres;
 pub mod types;
@@ -7,7 +8,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 
 pub use error::{StorageError, StorageResult};
-pub use types::{AttachOutcome, DistinctIdMapping, Person, PersonStub, StubOutcome};
+pub use types::{AttachOutcome, DistinctIdMapping, Person, PersonAttach, PersonStub, StubOutcome};
 
 pub const DB_QUERY_DURATION: &str = "personhog_identity_db_query_duration_ms";
 
@@ -18,10 +19,17 @@ pub const DB_QUERY_DURATION: &str = "personhog_identity_db_query_duration_ms";
 pub trait IdentityStorage: Send + Sync {
     /// Batch-resolve (team_id, distinct_id) keys to persons on the primary.
     /// Returns a map keyed by (team_id, distinct_id); unresolved keys are absent.
+    /// Persons carry identity only (no properties): the leader owns those.
     async fn resolve_distinct_ids(
         &self,
         keys: &[(i64, String)],
     ) -> StorageResult<HashMap<(i64, String), Person>>;
+
+    /// Person ids from live distinct id rows, without reading the person table.
+    async fn resolve_person_ids(
+        &self,
+        keys: &[(i64, String)],
+    ) -> StorageResult<HashMap<(i64, String), i64>>;
 
     /// Expand person ids to their live distinct id rows on the primary.
     /// With a per-person limit, identified ids survive the cut and the
@@ -52,4 +60,11 @@ pub trait IdentityStorage: Send + Sync {
         person_id: i64,
         distinct_ids: &[String],
     ) -> StorageResult<HashMap<String, AttachOutcome>>;
+
+    /// Several attaches in one statement, with outcomes in attach order. A
+    /// (team_id, distinct_id) key must not appear twice in one call.
+    async fn attach_distinct_ids_batch(
+        &self,
+        attaches: &[PersonAttach],
+    ) -> StorageResult<Vec<HashMap<String, AttachOutcome>>>;
 }

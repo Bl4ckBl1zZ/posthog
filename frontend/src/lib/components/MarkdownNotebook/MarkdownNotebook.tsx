@@ -1,6 +1,7 @@
 import './MarkdownNotebook.scss'
 
 import clsx from 'clsx'
+import posthog from 'posthog-js'
 import {
     ClipboardEvent as ReactClipboardEvent,
     Component,
@@ -19,13 +20,17 @@ import {
     useMemo,
     useRef,
     useState,
+    useSyncExternalStore,
 } from 'react'
+import { flushSync } from 'react-dom'
 
 import { IconCode, IconComment, IconDrag } from '@posthog/icons'
-import { LemonButton } from '@posthog/lemon-ui'
+import { LemonButton, Tooltip } from '@posthog/lemon-ui'
 
 import { Spinner } from 'lib/lemon-ui/Spinner'
-import { downloadFile } from 'lib/utils/dom'
+import { findMountedCodeEditorWithin } from 'lib/monaco/mountedCodeEditors'
+import { copyToClipboard } from 'lib/utils/copyToClipboard'
+import { downloadFile, isMac, uuid } from 'lib/utils/dom'
 import { lazyWithRetry } from 'lib/utils/retryImport'
 
 // Monaco is heavy, so the markdown source editor only loads when the source drawer opens.
@@ -34,6 +39,13 @@ const LazyCodeEditor = lazyWithRetry(() =>
 )
 
 import { mergeNotebookMarkdownChanges } from './collaboration'
+import {
+    isInsideNotebookColumns,
+    groupNotebookColumns,
+    makeColumnsNodes,
+    resizeNotebookColumns,
+    isColumnLayoutNode,
+} from './columnLayout'
 import {
     ComponentPanelCacheEntry,
     ComponentPanelVisibility,
@@ -44,6 +56,8 @@ import {
     shouldPersistComponentPanelProps,
     withPersistedComponentPanelProps,
 } from './componentPanels'
+import type { NotebookComponentRunHandler } from './componentRunHandlers'
+import type { MarkdownNotebookVisualGroup } from './documentModel'
 import {
     MarkdownNotebookTextSurface,
     areNotebookDocumentsEqual,
@@ -145,6 +159,7 @@ import {
     getSelectedBlocksQuoted,
 } from './FormattingToolbar'
 import { markNotebookNodeFreshlyInserted } from './freshlyInserted'
+import { stackGutterThreads } from './gutterThreadLayout'
 import {
     InlineMarkSelection,
     areInlineSelectionsFullyMarked,
@@ -171,6 +186,20 @@ import {
     omitInsertCommands,
 } from './InsertMenu'
 import {
+    findNotebookJupyterCellIndex,
+    getNotebookJupyterCellRange,
+    getNotebookJupyterCells,
+    NotebookJupyterCell,
+} from './jupyterCells'
+import {
+    MarkdownNotebookJupyterModeConfig,
+    NotebookJupyterCommand,
+    NotebookJupyterCommands,
+    NotebookJupyterContext,
+    NotebookJupyterStore,
+    resolveNotebookJupyterKey,
+} from './jupyterMode'
+import {
     deleteListItemSelectionRange,
     getListItemIndex,
     getListItemParagraphReplacement,
@@ -187,6 +216,8 @@ import {
     serializeMarkdownNotebook,
 } from './markdown'
 import { NOTEBOOK_AI_WRITING_PLACEHOLDER } from './notebookAI'
+import { NotebookColumns } from './NotebookColumns'
+import { installNotebookTextSelection } from './notebookTextSelection'
 import {
     NotebookOperation,
     applyNotebookOperations,
@@ -215,6 +246,7 @@ import {
     getTableCellRefKey,
     getTableColumnCount,
     getTableEdgeCellPosition,
+    isTableEmpty,
     makeEmptyTableRow,
     normalizeTableRow,
     tableCellPositionsEqual,
@@ -237,12 +269,19 @@ import {
 } from './types'
 import { cloneNotebookNode, getInlineText, getNodeFingerprint, normalizeInlineNodes } from './utils'
 
+export type NotebookBtwContext = {
+    markdown: string
+    selectedMarkdown?: string
+}
+
 export type MarkdownNotebookProps = {
     value: string
     onChange?: (value: string) => void
     onAskAI?: (request: MarkdownNotebookAskAIRequest) => void
+    onBtw?: (context: NotebookBtwContext) => void
     aiPromptAuthorName?: string
     isAskAIDisabled?: boolean
+    askAIDisabledReason?: string
     createAIConversationId?: () => string
     mode?: NotebookMode
     registry?: NotebookComponentRegistry
@@ -286,6 +325,9 @@ export type MarkdownNotebookProps = {
     canvasHeader?: ReactNode
     className?: string
     autoFocus?: boolean
+    /** Called on Cmd/Ctrl+S. Without it the key stays with the browser. */
+    onSaveRequested?: () => void
+    jupyterMode?: MarkdownNotebookJupyterModeConfig | null
     showDebug?: boolean
     debugOpen?: boolean
     onDebugOpenChange?: (isOpen: boolean) => void
@@ -303,6 +345,7 @@ export type MarkdownNotebookAskAIRequest = {
     markdownWithResponse: string
     selectedMarkdown?: string
     selectedRefId?: string
+    retainedQuestionMarkdown?: string
 }
 
 type CommitDocumentOptions = {
@@ -349,6 +392,9 @@ const POINTER_INERT_LINK_CONTAINER_SELECTOR =
 
 const UNDO_TYPING_GROUP_MS = 1000
 
+/** How long the pointer rests on a link in an editable block before the open-link hint appears. */
+const LINK_HINT_DELAY_MS = 400
+
 /** How many recent local serializations to remember for save-echo detection. Must comfortably
  * cover the keystrokes that can land between a save being sent and its response echoing back. */
 const MAX_TRACKED_LOCAL_SNAPSHOTS = 100
@@ -377,6 +423,18 @@ const COMMENT_GUTTER_MIN_CONTAINER_WIDTH_PX = 960
 
 /** Vertical spacing between stacked comment threads in the gutter. */
 const GUTTER_COMMENT_GAP_PX = 8
+
+function getRefHighlightTops(canvas: HTMLElement): Map<string, number> {
+    const tops = new Map<string, number>()
+    canvas.querySelectorAll<HTMLElement>('[data-notebook-ref]').forEach((element) => {
+        const refId = element.dataset.notebookRef
+        const rect = element.getBoundingClientRect()
+        if (refId && rect.height > 0) {
+            tops.set(refId, Math.min(tops.get(refId) ?? Infinity, rect.top))
+        }
+    })
+    return tops
+}
 
 /** Short, human-skimmable id shared by a `<ref>` highlight and its `<Comment ref>` thread. */
 function createNotebookRefId(): string {
@@ -573,6 +631,54 @@ class MarkdownNotebookCrashReporter extends Component<{ children: ReactNode }, M
     }
 }
 
+function arraysShallowEqual(a: readonly unknown[], b: readonly unknown[]): boolean {
+    if (a.length !== b.length) {
+        return false
+    }
+    for (let index = 0; index < a.length; index++) {
+        if (!Object.is(a[index], b[index])) {
+            return false
+        }
+    }
+    return true
+}
+
+const NO_JUPYTER_STORE_SUBSCRIPTION = (): (() => void) => () => {}
+
+/**
+ * A text group's card. In Jupyter mode it reads its own cell's selection from the store, so a
+ * selection change re-renders the cards it affects instead of the whole editor.
+ */
+function MarkdownNotebookTextGroup({
+    className,
+    jupyterStore,
+    cellId,
+    children,
+}: {
+    className: string
+    jupyterStore: NotebookJupyterStore | null
+    cellId: string
+    children: ReactNode
+}): JSX.Element {
+    const subscribe = jupyterStore?.subscribe ?? NO_JUPYTER_STORE_SUBSCRIPTION
+    const isActive = useSyncExternalStore(subscribe, () => jupyterStore?.getState().activeCellId === cellId)
+    const isSelected = useSyncExternalStore(subscribe, () => {
+        const selected = jupyterStore?.getState().selectedCellIds
+        return !!selected && selected.size > 1 && selected.has(cellId)
+    })
+    return (
+        <div
+            className={clsx(
+                className,
+                isActive && 'MarkdownNotebook__text-group--jupyter-active',
+                isSelected && 'MarkdownNotebook__text-group--jupyter-selected'
+            )}
+        >
+            {children}
+        </div>
+    )
+}
+
 export function MarkdownNotebook(props: MarkdownNotebookProps): JSX.Element {
     return (
         <MarkdownNotebookCrashReporter>
@@ -585,8 +691,10 @@ function MarkdownNotebookEditor({
     value,
     onChange,
     onAskAI,
+    onBtw,
     aiPromptAuthorName = 'You',
-    isAskAIDisabled: isAIPromptSubmitDisabled = false,
+    isAskAIDisabled = false,
+    askAIDisabledReason,
     createAIConversationId = createDefaultAIConversationId,
     mode = 'edit',
     registry,
@@ -609,11 +717,14 @@ function MarkdownNotebookEditor({
     canvasHeader,
     className,
     autoFocus = false,
+    onSaveRequested,
+    jupyterMode = null,
     showDebug = false,
     debugOpen,
     onDebugOpenChange,
     'data-attr': dataAttr = 'markdown-notebook',
 }: MarkdownNotebookProps): JSX.Element {
+    const isAIPromptSubmitDisabled = isAskAIDisabled || !!askAIDisabledReason
     const mergedRegistry = useMemo(
         () => mergeMarkdownNotebookRegistries(getMarkdownNotebookDefaultRegistry(), registry),
         [registry]
@@ -622,11 +733,21 @@ function MarkdownNotebookEditor({
         ensureEditableNotebookDocument(parseMarkdownNotebook(value))
     )
     const [floatingToolbar, setFloatingToolbar] = useState<FloatingToolbarState | null>(null)
+    const [linkHintRect, setLinkHintRect] = useState<DOMRect | null>(null)
+    const hoveredLinkRef = useRef<Element | null>(null)
+    const linkedCommentShellRef = useRef<HTMLElement | null>(null)
+    const linkHintTimeoutRef = useRef<number | null>(null)
     const [insertMenu, setInsertMenu] = useState<InsertMenuState | null>(null)
     const [insertMenuPosition, setInsertMenuPosition] = useState<InsertMenuPosition | null>(null)
     const [activeRowIndex, setActiveRowIndex] = useState<number | null>(null)
     const [activeBoundaryIndex, setActiveBoundaryIndex] = useState<number | null>(null)
     const [focusedRowIndex, setFocusedRowIndex] = useState<number | null>(null)
+    // Mirror for updateActiveBoundaryFromRow: a memoized row keeps its cached hover handlers, so
+    // the handler must read the current suppress state through a ref, not its render's closure.
+    const suppressInsertBoundaryRef = useRef(false)
+    useEffect(() => {
+        suppressInsertBoundaryRef.current = focusedRowIndex !== null || !!insertMenu
+    }, [focusedRowIndex, insertMenu])
     const [draggingNodeId, setDraggingNodeId] = useState<string | null>(null)
     const [dropBoundaryIndex, setDropBoundaryIndex] = useState<number | null>(null)
     const [isExternalDragOver, setIsExternalDragOver] = useState(false)
@@ -641,6 +762,7 @@ function MarkdownNotebookEditor({
     // Margin layout needs the container to fit the text column plus the full comment
     // gutter; below that, threads flow inline instead of hanging off-screen.
     const [fitsCommentGutter, setFitsCommentGutter] = useState(true)
+    const [activeCommentNodeId, setActiveCommentNodeId] = useState<string | null>(null)
     const [debugMarkdown, setDebugMarkdown] = useState(() => serializeMarkdownNotebook(document))
     const debugDrawerId = useId()
     const insertMenuDomId = useId()
@@ -652,6 +774,12 @@ function MarkdownNotebookEditor({
     const listItemRefs = useRef<Record<string, HTMLElement | null>>({})
     const tableCellRefs = useRef<Record<string, HTMLElement | null>>({})
     const rootEditableInputHtmlByNodeIdRef = useRef<Record<string, string>>({})
+    // Reuse a row's rendered element while its inputs are unchanged. React skips reconciling a child
+    // whose element keeps the same reference, so a keystroke or a hover frame re-renders only the
+    // rows whose inputs changed, not every row in a long notebook.
+    const rowElementCacheRef = useRef<
+        Map<string, { node: NotebookBlockNode; inputs: readonly unknown[]; element: JSX.Element }>
+    >(new Map())
     const blockDragNodeIdRef = useRef<string | null>(null)
     const isTextSelectionPointerActiveRef = useRef(false)
     const floatingToolbarRevealTimeoutRef = useRef<number | null>(null)
@@ -897,28 +1025,42 @@ function MarkdownNotebookEditor({
         }
     }, [isDebugLogging, logDebugEntry])
 
-    // Stack margin comment threads in the gutter so neighbors never overlap: each thread
-    // starts at its anchor row's top unless the previous thread reaches below it, in which
-    // case it is pushed down just past that thread.
+    // Threads line up with their `<ref>` highlight rather than the block top, so several threads on
+    // one long paragraph do not all start at its first line. A block comment uses its own row.
     useLayoutEffect(() => {
         if (!hasDiscussionComments || !fitsCommentGutter) {
             return
         }
 
-        const commentNodeIds = document.nodes.filter(isDiscussionCommentNode).map((node) => node.id)
+        const commentNodes = document.nodes.filter(isDiscussionCommentNode)
         const layoutGutterComments = (): void => {
-            let nextAvailableTop = -Infinity
-            for (const nodeId of commentNodeIds) {
-                const shell = blockRefs.current[nodeId]
+            const canvas = canvasRef.current
+            if (!canvas) {
+                return
+            }
+            const highlightTops = getRefHighlightTops(canvas)
+            const threads = commentNodes.flatMap((node) => {
+                const shell = blockRefs.current[node.id]
                 const row = shell?.closest('.MarkdownNotebook__row')
                 if (!shell || !(row instanceof HTMLElement)) {
-                    continue
+                    return []
                 }
                 const rowTop = row.getBoundingClientRect().top
-                const offset = Math.max(0, nextAvailableTop - rowTop)
-                shell.style.top = `${offset}px`
-                nextAvailableTop = rowTop + offset + shell.offsetHeight + GUTTER_COMMENT_GAP_PX
-            }
+                const refId = getDiscussionCommentRefId(node)
+                const anchorTop = refId ? highlightTops.get(refId) : undefined
+                return [{ nodeId: node.id, shell, rowTop, anchorTop: anchorTop ?? rowTop, height: shell.offsetHeight }]
+            })
+            threads.sort((left, right) => left.anchorTop - right.anchorTop)
+
+            const tops = stackGutterThreads(
+                threads,
+                threads.findIndex((thread) => thread.nodeId === activeCommentNodeId),
+                canvas.getBoundingClientRect().top,
+                GUTTER_COMMENT_GAP_PX
+            )
+            threads.forEach(({ shell, rowTop }, index) => {
+                shell.style.top = `${tops[index] - rowTop}px`
+            })
         }
 
         layoutGutterComments()
@@ -929,22 +1071,22 @@ function MarkdownNotebookEditor({
         if (canvasRef.current) {
             resizeObserver.observe(canvasRef.current)
         }
-        commentNodeIds.forEach((nodeId) => {
-            const shell = blockRefs.current[nodeId]
+        commentNodes.forEach((node) => {
+            const shell = blockRefs.current[node.id]
             if (shell) {
                 resizeObserver.observe(shell)
             }
         })
         return () => {
             resizeObserver.disconnect()
-            commentNodeIds.forEach((nodeId) => {
-                const shell = blockRefs.current[nodeId]
+            commentNodes.forEach((node) => {
+                const shell = blockRefs.current[node.id]
                 if (shell) {
                     shell.style.top = ''
                 }
             })
         }
-    }, [document, hasDiscussionComments, fitsCommentGutter])
+    }, [document, hasDiscussionComments, fitsCommentGutter, activeCommentNodeId])
 
     const clearFloatingToolbarRevealTimeout = useCallback((): void => {
         if (floatingToolbarRevealTimeoutRef.current === null) {
@@ -971,6 +1113,17 @@ function MarkdownNotebookEditor({
             setDebugOpen(false)
         }
     }, [setDebugOpen, showDebug])
+
+    useEffect(() => {
+        // Node ids are content-derived, so an edit gives the changed node a new id and orphans its
+        // old cache entry. Drop entries for ids that no longer exist so the map stays bounded.
+        const liveNodeIds = new Set(document.nodes.map((node) => node.id))
+        for (const nodeId of rowElementCacheRef.current.keys()) {
+            if (!liveNodeIds.has(nodeId)) {
+                rowElementCacheRef.current.delete(nodeId)
+            }
+        }
+    }, [document.nodes])
 
     const mapRemoteCaretAnchors = useCallback(
         (previousDocument: NotebookDocument, nextDocument: NotebookDocument, remoteMergeVersion?: number): void => {
@@ -1047,11 +1200,12 @@ function MarkdownNotebookEditor({
         if (restoreSelectionRequest) {
             // Map the caret through the incoming change so it stays at the same place in
             // the text, not at the same numeric offset.
-            restoreSelectionRef.current = mapRestoreSelectionThroughDocumentChange(
+            const mappedRequest = mapRestoreSelectionThroughDocumentChange(
                 restoreSelectionRequest,
                 previousDocument,
                 reconciledDocument
             )
+            restoreSelectionRef.current = mappedRequest && { ...mappedRequest, preserveViewport: true }
         }
         setDebugMarkdown(value)
         // The base is intentionally left untouched: an external `value` change is a local-side
@@ -1065,6 +1219,14 @@ function MarkdownNotebookEditor({
         const request = restoreSelectionRef.current
         if (request) {
             restoreSelectionRef.current = null
+            const activeElement = window.document.activeElement
+            if (
+                request.preserveViewport &&
+                (!notebookRef.current?.contains(activeElement) ||
+                    (activeElement instanceof HTMLElement && isNativeEditableElement(activeElement)))
+            ) {
+                return
+            }
             if ('textRanges' in request) {
                 restoreTextSelectionRanges(request.textRanges, blockRefs.current, listItemRefs.current)
                 return
@@ -1083,9 +1245,13 @@ function MarkdownNotebookEditor({
                             ? undefined
                             : listItemRefs.current[getListItemRefKey(request.nodeId, request.listItemIndex)]))
             if (element) {
-                element.focus()
+                if (!request.preserveViewport) {
+                    element.focus()
+                }
                 restoreSelection(element, request.start, request.end)
-                scrollNotebookElementIntoView(element)
+                if (!request.preserveViewport) {
+                    scrollNotebookElementIntoView(element)
+                }
             }
             return
         }
@@ -1108,7 +1274,11 @@ function MarkdownNotebookEditor({
 
         const firstTextNode = getRenderedNodes()[0]
         const firstElement = firstTextNode ? blockRefs.current[firstTextNode.id] : null
-        firstElement?.focus()
+        if (firstElement) {
+            // The host may have restored a scroll position, such as when the reader goes back to a notebook.
+            firstElement.focus({ preventScroll: true })
+            restoreSelection(firstElement, 0, 0)
+        }
         // oxlint-disable-next-line exhaustive-deps
     }, [autoFocus, mode])
 
@@ -1273,7 +1443,7 @@ function MarkdownNotebookEditor({
                     previousDocument,
                     reconciledDocument
                 )
-                restoreSelectionRef.current = mappedRequest
+                restoreSelectionRef.current = mappedRequest && { ...mappedRequest, preserveViewport: true }
                 // Re-publish the corrected caret right away, so collaborators see this
                 // client's caret at its mapped position instead of the stale offset.
                 if (mappedRequest && 'nodeId' in mappedRequest) {
@@ -2055,55 +2225,65 @@ function MarkdownNotebookEditor({
         [commitDocument]
     )
 
-    const insertTableRowAtCurrentSelection = useCallback((): boolean => {
-        const element = getSelectedInlineEditableElementOfType(
-            notebookRef.current,
-            'MarkdownNotebook__table-cell-content'
-        )
-        const position = element ? getTableCellPositionFromElement(element) : null
-        const nodeId = element?.dataset.markdownNotebookNodeId
-        if (!element || !position || !nodeId) {
-            return false
-        }
-
-        const currentDocument = documentRef.current
-        const nodes = currentDocument.nodes.length ? currentDocument.nodes : [emptyNodeRef.current]
-        const node = nodes.find((currentNode) => currentNode.id === nodeId)
-        if (!node || node.type !== 'table') {
-            return false
-        }
-
-        if (position.section === 'header' && node.rows.length) {
-            const targetPosition: TableCellPosition = {
-                section: 'body',
-                rowIndex: 0,
-                columnIndex: position.columnIndex,
+    const insertTableRowAtCurrentSelection = useCallback(
+        (source: 'enter' | 'tab' = 'enter'): boolean => {
+            const element = getSelectedInlineEditableElementOfType(
+                notebookRef.current,
+                'MarkdownNotebook__table-cell-content'
+            )
+            const position = element ? getTableCellPositionFromElement(element) : null
+            const nodeId = element?.dataset.markdownNotebookNodeId
+            if (!element || !position || !nodeId) {
+                return false
             }
-            const cellElement = tableCellRefs.current[getTableCellRefKey(node.id, targetPosition)]
-            if (cellElement) {
-                cellElement.focus()
-                restoreSelection(cellElement, 0, 0)
+
+            const currentDocument = documentRef.current
+            const nodes = currentDocument.nodes.length ? currentDocument.nodes : [emptyNodeRef.current]
+            const node = nodes.find((currentNode) => currentNode.id === nodeId)
+            if (!node || node.type !== 'table') {
+                return false
             }
+
+            if (position.section === 'header' && node.rows.length) {
+                const targetPosition: TableCellPosition = {
+                    section: 'body',
+                    rowIndex: 0,
+                    columnIndex: position.columnIndex,
+                }
+                const cellElement = tableCellRefs.current[getTableCellRefKey(node.id, targetPosition)]
+                if (cellElement) {
+                    cellElement.focus()
+                    restoreSelection(cellElement, 0, 0)
+                }
+                return true
+            }
+
+            const columnCount = getTableColumnCount(node)
+            const insertIndex =
+                position.section === 'header' ? 0 : Math.max(0, Math.min(position.rowIndex + 1, node.rows.length))
+            const nextRows = node.rows.map((row) => normalizeTableRow(row, columnCount))
+            nextRows.splice(insertIndex, 0, makeEmptyTableRow(columnCount))
+            restoreSelectionRef.current = {
+                nodeId: node.id,
+                tableCell: {
+                    section: 'body',
+                    rowIndex: insertIndex,
+                    columnIndex: source === 'tab' ? 0 : position.columnIndex,
+                },
+                start: 0,
+                end: 0,
+            }
+            commitDocument({
+                ...currentDocument,
+                nodes: nodes.map((currentNode) =>
+                    currentNode.id === node.id ? { ...node, rows: nextRows } : currentNode
+                ),
+            })
+            posthog.capture('notebook table structure changed', { action: 'add', dimension: 'row', source })
             return true
-        }
-
-        const columnCount = getTableColumnCount(node)
-        const insertIndex =
-            position.section === 'header' ? 0 : Math.max(0, Math.min(position.rowIndex + 1, node.rows.length))
-        const nextRows = node.rows.map((row) => normalizeTableRow(row, columnCount))
-        nextRows.splice(insertIndex, 0, makeEmptyTableRow(columnCount))
-        restoreSelectionRef.current = {
-            nodeId: node.id,
-            tableCell: { section: 'body', rowIndex: insertIndex, columnIndex: position.columnIndex },
-            start: 0,
-            end: 0,
-        }
-        commitDocument({
-            ...currentDocument,
-            nodes: nodes.map((currentNode) => (currentNode.id === node.id ? { ...node, rows: nextRows } : currentNode)),
-        })
-        return true
-    }, [commitDocument])
+        },
+        [commitDocument]
+    )
 
     const startInsertMenuAtCurrentTextSelection = useCallback(
         (query: string = ''): boolean => {
@@ -2206,6 +2386,9 @@ function MarkdownNotebookEditor({
                 return false
             }
 
+            if (isColumnLayoutNode(previousNode)) {
+                return true
+            }
             const isEmptyTextBlock = !getInlineText(node.children).length
 
             if (previousNode.type === 'list') {
@@ -2669,6 +2852,16 @@ function MarkdownNotebookEditor({
 
     const replaceNodeWithInsertedComponent = useCallback(
         (nodeId: string, nextNode: NotebookComponentBlockNode): void => {
+            if (nextNode.tagName === 'Columns') {
+                const inserted = makeColumnsNodes(nextNode)
+                restoreSelectionRef.current = { nodeId: inserted[2].id, start: 0, end: 0 }
+                commitDocument({
+                    ...documentRef.current,
+                    nodes: documentRef.current.nodes.flatMap((node) => (node.id === nodeId ? inserted : [node])),
+                })
+                posthog.capture('notebook columns inserted', { columns: 2 })
+                return
+            }
             const definition = getMarkdownNotebookComponentDefinition(mergedRegistry, nextNode.tagName)
             const insertedPanels = getInsertedComponentPanelVisibility(nextNode)
             const insertedNode = withPersistedComponentPanelProps(nextNode, definition, insertedPanels)
@@ -2676,7 +2869,7 @@ function MarkdownNotebookEditor({
             focusNodeRef.current = nextNode.id
             replaceNode(nodeId, insertedNode)
         },
-        [mergedRegistry, replaceNode]
+        [mergedRegistry, replaceNode, commitDocument]
     )
 
     const insertMenuApi = useMemo<MarkdownNotebookInsertMenuApi>(
@@ -2809,6 +3002,9 @@ function MarkdownNotebookEditor({
             nodeId: string,
             options?: { source?: 'slash' | 'selection'; selectedMarkdown?: string; selectedRefId?: string }
         ): void => {
+            if (askAIDisabledReason) {
+                return
+            }
             onInteractionStateChange?.(true)
             const currentDocument = documentRef.current
             const nodes = currentDocument.nodes.length ? currentDocument.nodes : [emptyNodeRef.current]
@@ -2859,7 +3055,7 @@ function MarkdownNotebookEditor({
                 selectedRefId: options?.selectedRefId,
             })
         },
-        [commitDocument, onInteractionStateChange]
+        [askAIDisabledReason, commitDocument, onInteractionStateChange]
     )
 
     const updateAIPromptQuery = (nodeId: string, query: string): void => {
@@ -2871,6 +3067,35 @@ function MarkdownNotebookEditor({
         })
     }
 
+    const openBtw = useCallback(
+        (selectedMarkdown?: string): void => {
+            if (!onBtw || askAIDisabledReason) {
+                return
+            }
+            onBtw({ markdown: serializeMarkdownNotebook(documentRef.current), selectedMarkdown })
+            setFloatingToolbar(null)
+        },
+        [onBtw, askAIDisabledReason]
+    )
+
+    const openBtwFromSlash = useCallback(
+        (nodeId: string): void => {
+            if (!onBtw || askAIDisabledReason) {
+                return
+            }
+            const currentDocument = documentRef.current
+            const nextDocument = {
+                ...currentDocument,
+                nodes: currentDocument.nodes.map((node) =>
+                    node.id === nodeId ? { ...makeEmptyParagraph('btw'), id: nodeId } : node
+                ),
+            }
+            commitDocument(nextDocument)
+            onBtw({ markdown: serializeMarkdownNotebook(nextDocument) })
+        },
+        [onBtw, askAIDisabledReason, commitDocument]
+    )
+
     const renderedNodes = getRenderedNodes()
     const aiWritingPlaceholderNodeIds = useMemo(() => getAIWritingPlaceholderNodeIds(document.nodes), [document.nodes])
     const focusAIPromptNodeId = useMemo(
@@ -2879,6 +3104,7 @@ function MarkdownNotebookEditor({
     )
     const showInsertBoundaries = mode === 'edit' && document.nodes.length > 0
     const placeholderNodeId = hasNotebookContent(renderedNodes) ? null : renderedNodes[0]?.id
+    const insideColumns = isInsideNotebookColumns(document.nodes, insertMenu?.nodeId)
     const insertCommands = useMemo(
         () =>
             omitInsertCommands(
@@ -2901,16 +3127,21 @@ function MarkdownNotebookEditor({
                         restoreSelectionRef.current = { nodeId, start: 0, end: 0 }
                     },
                     onAskAI ? openAIPrompt : undefined,
-                    false,
-                    extraInsertCommands ? extraInsertCommands(insertMenuApi) : []
+                    !!askAIDisabledReason,
+                    extraInsertCommands ? extraInsertCommands(insertMenuApi) : [],
+                    onBtw ? openBtwFromSlash : undefined
                 ),
-                hiddenInsertCommandKeys
+                [...(hiddenInsertCommandKeys ?? []), ...(insideColumns ? ['component-Columns'] : [])]
             ),
         [
+            insideColumns,
             mergedRegistry,
             replaceNodeWithInsertedComponent,
             replaceNode,
             onAskAI,
+            onBtw,
+            openBtwFromSlash,
+            askAIDisabledReason,
             openAIPrompt,
             extraInsertCommands,
             hiddenInsertCommandKeys,
@@ -3080,6 +3311,12 @@ function MarkdownNotebookEditor({
 
     useEffect(() => clearFloatingToolbarRevealTimeout, [clearFloatingToolbarRevealTimeout])
 
+    useEffect(() => {
+        if (mode === 'edit' && canvasRef.current) {
+            return installNotebookTextSelection(canvasRef.current)
+        }
+    }, [mode])
+
     const updateSelectedComponentBlocksFromSelection = useCallback((): void => {
         const nextSelectedComponentNodeIds =
             mode === 'edit'
@@ -3108,7 +3345,7 @@ function MarkdownNotebookEditor({
             return
         }
 
-        const handleDocumentSelectionChange = (): void => {
+        const updateSelectionToolbar = (): void => {
             if (isTextSelectionPointerActiveRef.current) {
                 setFloatingToolbar(null)
             } else {
@@ -3116,6 +3353,10 @@ function MarkdownNotebookEditor({
                     Math.max(0, floatingToolbarRevealAfterRef.current - Date.now())
                 )
             }
+        }
+
+        const handleDocumentSelectionChange = (): void => {
+            updateSelectionToolbar()
             updateSelectedComponentBlocksFromSelection()
             // Non-text blocks (queries, dividers, comments…) never produce a text caret, so
             // fall back to the focused block — collaborators still see who is on it.
@@ -3128,6 +3369,18 @@ function MarkdownNotebookEditor({
                         blockRefs.current
                     )
             )
+        }
+
+        let viewportUpdateFrame: number | null = null
+        const handleViewportChange = (): void => {
+            // Scrolling moves the toolbar, not the selection or a collaborator's caret.
+            if (viewportUpdateFrame !== null || window.getSelection()?.isCollapsed !== false) {
+                return
+            }
+            viewportUpdateFrame = window.requestAnimationFrame(() => {
+                viewportUpdateFrame = null
+                updateSelectionToolbar()
+            })
         }
 
         const handleDocumentPointerStart = (event: MouseEvent | PointerEvent | TouchEvent): void => {
@@ -3144,9 +3397,9 @@ function MarkdownNotebookEditor({
         window.document.addEventListener('focusin', handleDocumentSelectionChange)
         window.document.addEventListener('mousedown', handleDocumentPointerStart, true)
         window.document.addEventListener('pointerdown', handleDocumentPointerStart, true)
-        window.document.addEventListener('touchstart', handleDocumentPointerStart, true)
-        window.addEventListener('resize', handleDocumentSelectionChange)
-        window.addEventListener('scroll', handleDocumentSelectionChange, true)
+        window.document.addEventListener('touchstart', handleDocumentPointerStart, { capture: true, passive: true })
+        window.addEventListener('resize', handleViewportChange)
+        window.addEventListener('scroll', handleViewportChange, { capture: true, passive: true })
 
         return () => {
             window.document.removeEventListener('selectionchange', handleDocumentSelectionChange)
@@ -3154,8 +3407,11 @@ function MarkdownNotebookEditor({
             window.document.removeEventListener('mousedown', handleDocumentPointerStart, true)
             window.document.removeEventListener('pointerdown', handleDocumentPointerStart, true)
             window.document.removeEventListener('touchstart', handleDocumentPointerStart, true)
-            window.removeEventListener('resize', handleDocumentSelectionChange)
-            window.removeEventListener('scroll', handleDocumentSelectionChange, true)
+            window.removeEventListener('resize', handleViewportChange)
+            window.removeEventListener('scroll', handleViewportChange, true)
+            if (viewportUpdateFrame !== null) {
+                window.cancelAnimationFrame(viewportUpdateFrame)
+            }
         }
     }, [
         mode,
@@ -3338,6 +3594,12 @@ function MarkdownNotebookEditor({
         writeSystemClipboardText(markdown)
     }
 
+    const copyComponentNode = (componentNode: NotebookComponentBlockNode): void => {
+        const markdown = serializeNotebookNodes([componentNode])
+        notebookClipboardMarkdownRef.current = markdown
+        void copyToClipboard(markdown, 'block')
+    }
+
     const pasteNotebookClipboardAfterNode = (nodeId: string): void => {
         const fallbackMarkdown = notebookClipboardMarkdownRef.current
         const pasteMarkdown = (markdown: string | null): void => {
@@ -3352,8 +3614,32 @@ function MarkdownNotebookEditor({
         void readSystemClipboardText().then(pasteMarkdown)
     }
 
+    const getJupyterClipboardCell = (target: EventTarget | null): NotebookJupyterCell | null => {
+        if (!jupyterMode || mode !== 'edit' || !window.getSelection()?.isCollapsed) {
+            return null
+        }
+        if (target === jupyterCommandSinkRef.current) {
+            return findJupyterCell(jupyterStore.getState().activeCellId)
+        }
+        const component = getFocusedComponentNode(
+            target instanceof Element ? target : null,
+            documentRef.current.nodes,
+            blockRefs.current
+        )
+        return component ? findJupyterCell(component.id) : null
+    }
+
     const handleCopy = (event: ReactClipboardEvent<HTMLDivElement>): void => {
         if (event.target instanceof HTMLElement && isNativeEditableElement(event.target)) {
+            return
+        }
+
+        const cell = getJupyterClipboardCell(event.target)
+        if (cell) {
+            const targets = getJupyterTargetCells(cell)
+            const markdown = copyJupyterCells(targets)
+            event.preventDefault()
+            setClipboardMarkdown(event.clipboardData, markdown)
             return
         }
 
@@ -3394,6 +3680,16 @@ function MarkdownNotebookEditor({
 
     const handleCut = (event: ReactClipboardEvent<HTMLDivElement>): void => {
         if (mode !== 'edit' || (event.target instanceof HTMLElement && isNativeEditableElement(event.target))) {
+            return
+        }
+
+        const cell = getJupyterClipboardCell(event.target)
+        if (cell) {
+            const targets = getJupyterTargetCells(cell)
+            const markdown = copyJupyterCells(targets)
+            event.preventDefault()
+            setClipboardMarkdown(event.clipboardData, markdown)
+            deleteJupyterCells(targets)
             return
         }
 
@@ -3479,6 +3775,17 @@ function MarkdownNotebookEditor({
                 insertExternalNodesAtBoundary(result, boundaryIndex)
                 return
             }
+        }
+
+        const cell = getJupyterClipboardCell(event.target)
+        if (cell) {
+            const markdown = getClipboardMarkdown(event.clipboardData)
+            if (markdown) {
+                event.preventDefault()
+                event.stopPropagation()
+                insertJupyterNodesAt(cell.endIndex + 1, copyJupyterNodes(markdown), 'command')
+            }
+            return
         }
 
         const targetComponentNode = getFocusedComponentNode(event.target, documentRef.current.nodes, blockRefs.current)
@@ -3978,10 +4285,12 @@ function MarkdownNotebookEditor({
     const focusDiscussionCommentForRef = (refId: string): void => {
         const commentNode = documentRef.current.nodes.find((node) => getDiscussionCommentRefId(node) === refId)
         const element = commentNode ? blockRefs.current[commentNode.id] : null
-        if (!element) {
+        if (!commentNode || !element) {
             return
         }
 
+        // Stacking can leave the selected thread below its highlight. Scroll after its new position is applied.
+        flushSync(() => setActiveCommentNodeId(commentNode.id))
         scrollNotebookElementIntoView(element)
         element.classList.add('MarkdownNotebook__component-shell--comment-flash')
         window.setTimeout(() => element.classList.remove('MarkdownNotebook__component-shell--comment-flash'), 1600)
@@ -3996,6 +4305,11 @@ function MarkdownNotebookEditor({
             if (textarea instanceof HTMLTextAreaElement) {
                 textarea.focus()
                 textarea.setSelectionRange(textarea.value.length, textarea.value.length)
+                return
+            }
+            const replyButton = element?.querySelector('[data-attr="notebook-discussion-comment-reply"]')
+            if (replyButton instanceof HTMLElement) {
+                replyButton.click()
                 return
             }
             element?.focus()
@@ -4028,6 +4342,65 @@ function MarkdownNotebookEditor({
         }
     }, [mode])
 
+    const clearLinkHint = useCallback((): void => {
+        if (linkHintTimeoutRef.current !== null) {
+            window.clearTimeout(linkHintTimeoutRef.current)
+            linkHintTimeoutRef.current = null
+        }
+        hoveredLinkRef.current = null
+        setLinkHintRect(null)
+    }, [])
+
+    useEffect(() => clearLinkHint, [clearLinkHint])
+
+    // The hint is positioned from the link's rect at hover time, so a scroll would strand it
+    useEffect(() => {
+        if (!linkHintRect) {
+            return
+        }
+        window.addEventListener('scroll', clearLinkHint, { capture: true, passive: true })
+        return () => window.removeEventListener('scroll', clearLinkHint, { capture: true })
+    }, [linkHintRect, clearLinkHint])
+
+    const linkDiscussionCommentToRef = (refId: string | null): void => {
+        const commentNode = refId
+            ? documentRef.current.nodes.find((node) => getDiscussionCommentRefId(node) === refId)
+            : undefined
+        const shell = commentNode ? blockRefs.current[commentNode.id] : null
+        if (shell === linkedCommentShellRef.current) {
+            return
+        }
+        linkedCommentShellRef.current?.classList.remove('MarkdownNotebook__component-shell--comment-linked')
+        shell?.classList.add('MarkdownNotebook__component-shell--comment-linked')
+        linkedCommentShellRef.current = shell ?? null
+    }
+
+    // Links in editable blocks only open on modifier-click, which nothing else on screen tells
+    // the reader. Leaving the link for any other part of the canvas lands here too and clears it.
+    const handleCanvasMouseOver = (event: ReactMouseEvent<HTMLDivElement>): void => {
+        linkDiscussionCommentToRef(
+            event.target instanceof Element
+                ? (event.target.closest('[data-notebook-ref]')?.getAttribute('data-notebook-ref') ?? null)
+                : null
+        )
+        const linkElement = mode === 'edit' && event.target instanceof Element ? event.target.closest('a[href]') : null
+        if (!linkElement || !linkElement.closest(POINTER_INERT_LINK_CONTAINER_SELECTOR)) {
+            if (hoveredLinkRef.current) {
+                clearLinkHint()
+            }
+            return
+        }
+        if (linkElement === hoveredLinkRef.current) {
+            return
+        }
+        clearLinkHint()
+        hoveredLinkRef.current = linkElement
+        linkHintTimeoutRef.current = window.setTimeout(() => {
+            linkHintTimeoutRef.current = null
+            setLinkHintRect(linkElement.getBoundingClientRect())
+        }, LINK_HINT_DELAY_MS)
+    }
+
     const handleCanvasClick = (event: ReactMouseEvent<HTMLDivElement>): void => {
         if (!(event.target instanceof Element)) {
             return
@@ -4051,6 +4424,10 @@ function MarkdownNotebookEditor({
         const refId = event.target.closest('[data-notebook-ref]')?.getAttribute('data-notebook-ref')
         if (refId) {
             focusDiscussionCommentForRef(refId)
+            return
+        }
+        if (!event.target.closest('.MarkdownNotebook__row--margin-comment')) {
+            setActiveCommentNodeId(null)
         }
     }
 
@@ -4368,6 +4745,9 @@ function MarkdownNotebookEditor({
     }, [insertMenu])
 
     const requestFocusForNode = useCallback((node: NotebookBlockNode, placement: 'start' | 'end'): boolean => {
+        if (isColumnLayoutNode(node)) {
+            return false
+        }
         const offsetForChildren = (children: NotebookInlineNode[]): number =>
             placement === 'start' ? 0 : getInlineText(children).length
 
@@ -4454,6 +4834,27 @@ function MarkdownNotebookEditor({
         return true
     }, [commitDocument, requestFocusAfterRemovingNode])
 
+    const deleteEmptyTableAtCurrentSelection = useCallback((): boolean => {
+        const element = getSelectedInlineEditableElementOfType(
+            notebookRef.current,
+            'MarkdownNotebook__table-cell-content'
+        )
+        const nodeId = element?.dataset.markdownNotebookNodeId
+        if (!element || !nodeId) {
+            return false
+        }
+
+        const nodes = documentRef.current.nodes.length ? documentRef.current.nodes : [emptyNodeRef.current]
+        const node = nodes.find((currentNode) => currentNode.id === nodeId)
+        if (!node || node.type !== 'table' || !isTableEmpty(node)) {
+            return false
+        }
+
+        requestFocusAfterRemovingNode(nodeId)
+        deleteNodeWithRefCleanup(nodeId)
+        return true
+    }, [deleteNodeWithRefCleanup, requestFocusAfterRemovingNode])
+
     const insertParagraphBelowTrailingCodeBlockAtCurrentSelection = useCallback((): boolean => {
         const element = getSelectedInlineEditableElementOfType(notebookRef.current, 'MarkdownNotebook__code-block')
         const nodeId = element?.dataset.markdownNotebookNodeId
@@ -4537,6 +4938,10 @@ function MarkdownNotebookEditor({
             let targetIndex = nodeIndex + step
             while (targetIndex >= 0 && targetIndex < nodes.length) {
                 const targetNode = nodes[targetIndex]
+                if (isColumnLayoutNode(targetNode)) {
+                    targetIndex += step
+                    continue
+                }
                 if (isTextBlockNode(targetNode)) {
                     const element = blockRefs.current[targetNode.id]
                     if (!element) {
@@ -4627,7 +5032,9 @@ function MarkdownNotebookEditor({
 
             const nextPosition = positions[currentIndex + (direction === 'next' ? 1 : -1)]
             if (!nextPosition) {
-                return moveFocusToAdjacentNode(nodeId, direction, offset)
+                return direction === 'next'
+                    ? insertTableRowAtCurrentSelection('tab')
+                    : moveFocusToAdjacentNode(nodeId, direction, offset)
             }
 
             const element = tableCellRefs.current[getTableCellRefKey(nodeId, nextPosition)]
@@ -4643,7 +5050,7 @@ function MarkdownNotebookEditor({
             restoreSelection(element, targetOffset, targetOffset)
             return true
         },
-        [moveFocusToAdjacentNode]
+        [moveFocusToAdjacentNode, insertTableRowAtCurrentSelection]
     )
 
     const moveTableCellFocusAtCurrentSelection = useCallback(
@@ -4794,7 +5201,22 @@ function MarkdownNotebookEditor({
     }
 
     const handleNotebookKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
-        if (mode !== 'edit' || event.altKey || !(event.metaKey || event.ctrlKey)) {
+        if (mode !== 'edit') {
+            return
+        }
+
+        // Claimed before the native-editable guard below, so Cmd+S inside a code editor does not
+        // fall through to the browser's "save page" dialog.
+        if (
+            onSaveRequested &&
+            (event.metaKey || event.ctrlKey) &&
+            !event.altKey &&
+            !event.shiftKey &&
+            event.key.toLowerCase() === 's'
+        ) {
+            event.preventDefault()
+            event.stopPropagation()
+            onSaveRequested()
             return
         }
 
@@ -4805,7 +5227,30 @@ function MarkdownNotebookEditor({
             return
         }
 
+        // Placed after the native-editable guard, so Monaco keeps Alt+Up/Down for moving a line.
+        if (
+            event.altKey &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.shiftKey &&
+            (event.key === 'ArrowUp' || event.key === 'ArrowDown')
+        ) {
+            if (moveActiveBlock(event.key === 'ArrowUp' ? 'previous' : 'next')) {
+                event.preventDefault()
+                event.stopPropagation()
+            }
+            return
+        }
+
+        if (event.altKey || !(event.metaKey || event.ctrlKey)) {
+            return
+        }
+
         const key = event.key.toLowerCase()
+        // Native clipboard events carry both markdown and plain text and work without async clipboard permissions.
+        if (!event.shiftKey && ['c', 'x', 'v'].includes(key) && getJupyterClipboardCell(event.target)) {
+            return
+        }
         const inlineMarkShortcuts: Partial<Record<string, NotebookInlineMark['type']>> = {
             b: 'bold',
             i: 'italic',
@@ -4927,7 +5372,7 @@ function MarkdownNotebookEditor({
     const updateActiveBoundaryFromRow = (event: ReactMouseEvent<HTMLElement>, rowIndex: number): void => {
         setActiveRowIndex(rowIndex)
 
-        if (focusedRowIndex !== null || insertMenu) {
+        if (suppressInsertBoundaryRef.current) {
             setActiveBoundaryIndex(null)
             return
         }
@@ -4951,6 +5396,8 @@ function MarkdownNotebookEditor({
     }
 
     const handleCanvasMouseLeave = (): void => {
+        clearLinkHint()
+        linkDiscussionCommentToRef(null)
         setActiveRowIndex(null)
         setActiveBoundaryIndex(null)
     }
@@ -4986,17 +5433,17 @@ function MarkdownNotebookEditor({
         return Math.max(1, Math.min(boundaryIndex, renderedNodes.length))
     }
 
-    const moveBlockToBoundary = (nodeId: string, boundaryIndex: number): void => {
+    const moveBlockToBoundary = (nodeId: string, boundaryIndex: number): boolean => {
         const currentDocument = documentRef.current
         const nodes = currentDocument.nodes.length ? currentDocument.nodes : [emptyNodeRef.current]
         const fromIndex = nodes.findIndex((node) => node.id === nodeId)
         if (fromIndex <= 0) {
-            return
+            return false
         }
 
         const clampedBoundaryIndex = Math.max(1, Math.min(boundaryIndex, nodes.length))
         if (clampedBoundaryIndex === fromIndex || clampedBoundaryIndex === fromIndex + 1) {
-            return
+            return false
         }
 
         const nextNodes = [...nodes]
@@ -5007,7 +5454,870 @@ function MarkdownNotebookEditor({
             movedNode
         )
         commitDocument({ ...currentDocument, nodes: nextNodes })
+        return true
     }
+
+    // A text block never holds focus, because the canvas is the single editing host, so it has to
+    // be resolved from the caret instead.
+    const getKeyboardActiveNodeId = (): string | null => {
+        const nodes = documentRef.current.nodes
+        const activeElement = window.document.activeElement
+        if (activeElement instanceof HTMLElement) {
+            const nodeIdsByElement = new Map<HTMLElement, string>()
+            for (const node of nodes) {
+                const blockElement = blockRefs.current[node.id]
+                if (blockElement) {
+                    nodeIdsByElement.set(blockElement, node.id)
+                }
+            }
+
+            // Focus often sits on a control inside the block rather than on the block itself, such as
+            // a cell's Run button, so the owning block is the nearest one above the focused element.
+            for (let element: HTMLElement | null = activeElement; element; element = element.parentElement) {
+                const focusedNodeId = nodeIdsByElement.get(element)
+                if (focusedNodeId) {
+                    return focusedNodeId
+                }
+            }
+        }
+
+        const anchorNode = window.getSelection()?.anchorNode ?? null
+        const anchorElement = anchorNode instanceof HTMLElement ? anchorNode : (anchorNode?.parentElement ?? null)
+        const blockElement = anchorElement?.closest('[data-markdown-notebook-node-id]')
+        if (!(blockElement instanceof HTMLElement) || !canvasRef.current?.contains(blockElement)) {
+            return null
+        }
+
+        return blockElement.dataset.markdownNotebookNodeId ?? null
+    }
+
+    // `moveBlockToBoundary` takes an insert boundary rather than an index, which is why moving down
+    // is `+ 2` and not `+ 1`.
+    const moveActiveBlock = (direction: 'previous' | 'next'): boolean => {
+        const nodeId = getKeyboardActiveNodeId()
+        if (!nodeId) {
+            return false
+        }
+
+        const fromIndex = documentRef.current.nodes.findIndex((node) => node.id === nodeId)
+        if (fromIndex < 0) {
+            return false
+        }
+
+        const neighbour = documentRef.current.nodes[fromIndex + (direction === 'previous' ? -1 : 1)]
+        if (neighbour && isColumnLayoutNode(neighbour)) {
+            return false
+        }
+        return moveBlockToBoundary(nodeId, direction === 'previous' ? fromIndex - 1 : fromIndex + 2)
+    }
+
+    const jupyterStoreRef = useRef<NotebookJupyterStore | null>(null)
+    if (!jupyterStoreRef.current) {
+        jupyterStoreRef.current = new NotebookJupyterStore()
+    }
+    const jupyterStore = jupyterStoreRef.current
+    const jupyterCommandSinkRef = useRef<HTMLDivElement | null>(null)
+    // Runs once React has rendered a just-committed document, to focus a cell that did not exist
+    // before. A timer rather than an animation frame, because a hidden tab never runs a frame.
+    const afterJupyterCommit = (callback: () => void): void => {
+        window.setTimeout(callback, 0)
+    }
+
+    const getNotebookNodes = (): NotebookBlockNode[] =>
+        documentRef.current.nodes.length ? documentRef.current.nodes : [emptyNodeRef.current]
+
+    const isJupyterCellNode = (node: NotebookBlockNode | undefined): node is NotebookComponentBlockNode =>
+        !!jupyterMode && node?.type === 'component' && jupyterMode.cellTagNames.includes(node.tagName)
+
+    const getJupyterCells = (): NotebookJupyterCell[] => getNotebookJupyterCells(getNotebookNodes(), isJupyterCellNode)
+
+    const findJupyterCell = (cellOrNodeId: string | null): NotebookJupyterCell | null => {
+        const cells = getJupyterCells()
+        return cells[findNotebookJupyterCellIndex(cells, cellOrNodeId)] ?? null
+    }
+
+    // The cells a command acts on: the whole selection when it includes the cell, else the cell alone.
+    const getJupyterTargetCells = (cell: NotebookJupyterCell): NotebookJupyterCell[] => {
+        const selected = jupyterStore.getState().selectedCellIds
+        if (selected.size > 1 && selected.has(cell.id)) {
+            return getJupyterCells().filter((candidate) => selected.has(candidate.id))
+        }
+        return [cell]
+    }
+
+    const createJupyterCellNode = (tagName?: string): NotebookComponentBlockNode | null => {
+        if (!jupyterMode) {
+            return null
+        }
+        const cellTagName = tagName ?? jupyterMode.newCellTagName
+        const definition = getMarkdownNotebookComponentDefinition(mergedRegistry, cellTagName)
+        if (!definition) {
+            return null
+        }
+        const defaultProps = definition.insertCommand?.defaultProps ?? definition.defaultProps
+        const props = typeof defaultProps === 'function' ? defaultProps() : { ...defaultProps }
+        const node: NotebookComponentBlockNode = {
+            id: makeEmptyParagraph(`component-${cellTagName}`).id,
+            type: 'component',
+            tagName: cellTagName,
+            props,
+        }
+        return withPersistedComponentPanelProps(node, definition, getInsertedComponentPanelVisibility(node))
+    }
+
+    const serializeJupyterNodes = (nodes: NotebookBlockNode[]): string =>
+        serializeMarkdownNotebook({ ...documentRef.current, nodes })
+
+    const copyJupyterNodes = (markdown: string): NotebookBlockNode[] =>
+        rekeyNotebookNodes(parseMarkdownNotebook(markdown).nodes, uuid()).map((node) =>
+            isJupyterCellNode(node) && jupyterMode?.prepareCellCopy ? jupyterMode.prepareCellCopy(node) : node
+        )
+
+    // Text placed next to text would otherwise join its card, merging two markdown cells into one.
+    const withJupyterCellBoundaries = (nodes: NotebookBlockNode[], start: number, end: number): NotebookBlockNode[] =>
+        nodes.map((node, index) =>
+            (index === start || index === end) && index > 0 && isTextGroupNode(node) && !node.startsGroup
+                ? { ...node, startsGroup: true }
+                : node
+        )
+
+    // Replaces nodes [start, end) with `replacement`, keeping the title row first.
+    const replaceJupyterNodeRange = (start: number, end: number, replacement: NotebookBlockNode[]): void => {
+        const nodes = getNotebookNodes()
+        const from = Math.max(1, Math.min(start, nodes.length))
+        const to = Math.max(from, Math.min(end, nodes.length))
+        const nextNodes = [...nodes.slice(0, from), ...replacement, ...nodes.slice(to)]
+        replacement.forEach((node) => markNotebookNodeFreshlyInserted(node.id))
+        commitDocument(
+            {
+                ...documentRef.current,
+                nodes: replacement.length
+                    ? withJupyterCellBoundaries(nextNodes, from, from + replacement.length)
+                    : nextNodes,
+            },
+            { coalesce: false }
+        )
+    }
+
+    const focusJupyterTextNode = (node: NotebookBlockNode): boolean => {
+        if (isTextBlockNode(node)) {
+            const element = blockRefs.current[node.id]
+            if (element) {
+                element.focus()
+                restoreSelection(element, 0, 0)
+                return true
+            }
+            restoreSelectionRef.current = { nodeId: node.id, start: 0, end: 0 }
+            return true
+        }
+        if (node.type === 'list' && node.items.length) {
+            const element = listItemRefs.current[getListItemRefKey(node.id, 0)]
+            if (element) {
+                element.focus()
+                restoreSelection(element, 0, 0)
+                return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * Selects a cell. Command mode puts focus on the cell itself (a code cell's shell, or for a
+     * markdown cell an invisible sink, since the canvas is the editing host for text), so letter
+     * keys run commands instead of typing. Edit mode puts the caret in the cell's source.
+     */
+    const focusJupyterCell = (cellOrNodeId: string, cellMode: 'command' | 'edit', selectedCellIds?: string[]): void => {
+        const cell = findJupyterCell(cellOrNodeId)
+        const cellId = cell?.id ?? cellOrNodeId
+        jupyterStore.setActiveCell(cellId, selectedCellIds)
+        const nodes = getNotebookNodes()
+        const firstNode = nodes.find((node) => node.id === cellId)
+        const element = blockRefs.current[cellId]
+
+        if (!cell || cell.kind !== 'markdown') {
+            if (cellMode === 'edit' && isJupyterCellNode(firstNode)) {
+                const editor = findMountedCodeEditorWithin(element ?? null)
+                if (editor) {
+                    editor.editor.focus()
+                } else {
+                    // The cell or its editor is not mounted yet; the shell retries once it is.
+                    jupyterStore.requestEditFocus(cellId)
+                }
+                return
+            }
+            if (element) {
+                element.focus({ preventScroll: true })
+                scrollNotebookElementIntoView(element)
+            } else {
+                focusNodeRef.current = cellId
+            }
+            return
+        }
+
+        if (cellMode === 'edit') {
+            const editableNode = cell.nodeIds
+                .map((nodeId) => nodes.find((node) => node.id === nodeId))
+                .find((node): node is NotebookBlockNode => !!node && (isTextBlockNode(node) || node.type === 'list'))
+            if (editableNode) {
+                focusJupyterTextNode(editableNode)
+            }
+            return
+        }
+
+        window.getSelection()?.removeAllRanges()
+        jupyterCommandSinkRef.current?.focus({ preventScroll: true })
+        if (element) {
+            scrollNotebookElementIntoView(element)
+        }
+    }
+
+    // Edit mode at one end of a cell's source, as arrowing out of a neighbour lands there.
+    const focusJupyterCellEdge = (cellId: string, edge: 'start' | 'end'): void => {
+        const cell = findJupyterCell(cellId)
+        if (!cell) {
+            return
+        }
+        const nodes = getNotebookNodes()
+        if (cell.kind === 'code') {
+            jupyterStore.setActiveCell(cell.id)
+            const mounted = findMountedCodeEditorWithin(blockRefs.current[cell.id] ?? null)
+            if (!mounted) {
+                jupyterStore.requestEditFocus(cell.id)
+                return
+            }
+            const model = mounted.editor.getModel()
+            const lineNumber = edge === 'end' ? (model?.getLineCount() ?? 1) : 1
+            mounted.editor.focus()
+            mounted.editor.setPosition({
+                lineNumber,
+                column: edge === 'end' ? (model?.getLineMaxColumn(lineNumber) ?? 1) : 1,
+            })
+            return
+        }
+        if (cell.kind === 'block') {
+            focusJupyterCell(cell.id, 'command')
+            return
+        }
+        const editableNodes = cell.nodeIds
+            .map((nodeId) => nodes.find((node) => node.id === nodeId))
+            .filter((node): node is NotebookBlockNode => !!node && isTextBlockNode(node))
+        const target = edge === 'end' ? editableNodes[editableNodes.length - 1] : editableNodes[0]
+        const element = target ? blockRefs.current[target.id] : null
+        if (!target || !element || !isTextBlockNode(target)) {
+            focusJupyterCell(cell.id, 'edit')
+            return
+        }
+        jupyterStore.setActiveCell(cell.id)
+        const offset = edge === 'end' ? getInlineText(target.children).length : 0
+        element.focus()
+        restoreSelection(element, offset, offset)
+    }
+
+    const insertJupyterNodesAt = (
+        index: number,
+        insertedNodes: NotebookBlockNode[],
+        cellMode: 'command' | 'edit'
+    ): void => {
+        const firstNode = insertedNodes[0]
+        if (!firstNode) {
+            return
+        }
+        replaceJupyterNodeRange(index, index, insertedNodes)
+        jupyterStore.setActiveCell(firstNode.id)
+        if (firstNode.type === 'component') {
+            focusNodeRef.current = firstNode.id
+            jupyterStore.requestEditFocus(cellMode === 'edit' && isJupyterCellNode(firstNode) ? firstNode.id : null)
+        } else {
+            // Text renders on the next commit, so focus it once it exists.
+            afterJupyterCommit(() => focusJupyterCell(firstNode.id, cellMode))
+        }
+    }
+
+    const getJupyterCodeCellNode = (cell: NotebookJupyterCell): NotebookComponentBlockNode | null => {
+        const node = getNotebookNodes()[cell.startIndex]
+        return cell.kind === 'code' && isJupyterCellNode(node) ? node : null
+    }
+
+    const runJupyterCell = (cell: NotebookJupyterCell): void => {
+        const handler = jupyterStore.getState().runHandlers.get(cell.id)
+        if (cell.kind === 'code' && handler && !handler.disabledReason) {
+            handler.run()
+        }
+    }
+
+    const insertJupyterCodeCell = (index: number, cellMode: 'command' | 'edit'): void => {
+        const node = createJupyterCellNode()
+        if (node) {
+            insertJupyterNodesAt(index, [node], cellMode)
+        }
+    }
+
+    // Past the trailing blank paragraph the editor keeps for typing, when there is one.
+    const getJupyterAppendIndex = (): number => {
+        const nodes = getNotebookNodes()
+        const lastNode = nodes[nodes.length - 1]
+        return isBlankInsertMenuButtonRow(lastNode) && nodes.length > 1 ? nodes.length - 1 : nodes.length
+    }
+
+    const advanceFromJupyterCell = (cell: NotebookJupyterCell): void => {
+        const cells = getJupyterCells()
+        const index = findNotebookJupyterCellIndex(cells, cell.id)
+        const nextCell = cells[index + 1]
+        const nodes = getNotebookNodes()
+        const nextIsTrailingBlank =
+            !!nextCell &&
+            index + 2 === cells.length &&
+            nextCell.nodeIds.length === 1 &&
+            isBlankInsertMenuButtonRow(nodes[nextCell.startIndex])
+        if (!nextCell || nextIsTrailingBlank) {
+            insertJupyterCodeCell(cell.endIndex + 1, 'edit')
+            return
+        }
+        focusJupyterCell(nextCell.id, 'command')
+    }
+
+    const deleteJupyterCells = (
+        targets: NotebookJupyterCell[],
+        afterDelete: 'select-next' | 'edit-previous' = 'select-next'
+    ): void => {
+        const nodes = getNotebookNodes()
+        // The title row is never deleted; a markdown cell holding it loses only its other blocks.
+        const removedIndexes = targets
+            .flatMap((cell) =>
+                Array.from({ length: cell.endIndex - cell.startIndex + 1 }, (_, offset) => cell.startIndex + offset)
+            )
+            .filter((index) => index > 0)
+        if (!removedIndexes.length) {
+            return
+        }
+        jupyterStore.deletedCells.push(
+            removedIndexes.map((index) => ({ markdown: serializeJupyterNodes([nodes[index]]), index }))
+        )
+        const cells = getJupyterCells()
+        const lastTarget = targets[targets.length - 1]
+        const lastIndex = findNotebookJupyterCellIndex(cells, lastTarget.id)
+        const firstIndex = findNotebookJupyterCellIndex(cells, targets[0].id)
+        const neighbour =
+            afterDelete === 'edit-previous'
+                ? (cells[firstIndex - 1] ?? cells[lastIndex + 1])
+                : (cells[lastIndex + 1] ?? cells[firstIndex - 1])
+        commitDocument(
+            removeNotebookNodesWithRefCleanup(
+                documentRef.current,
+                new Set(removedIndexes.map((index) => nodes[index].id))
+            ),
+            { coalesce: false }
+        )
+        if (neighbour) {
+            afterJupyterCommit(() =>
+                afterDelete === 'edit-previous'
+                    ? focusJupyterCellEdge(neighbour.id, 'end')
+                    : focusJupyterCell(neighbour.id, 'command')
+            )
+        }
+    }
+
+    const undoDeleteJupyterCells = (): void => {
+        const deleted = jupyterStore.deletedCells.pop()
+        if (!deleted?.length) {
+            return
+        }
+        let nodes = getNotebookNodes()
+        const restoredIds: string[] = []
+        for (const { markdown, index } of deleted) {
+            const parsedNodes = parseMarkdownNotebook(markdown).nodes
+            // A restored cell keeps its own nodeId, so its run history and execution count come back with it.
+            const restored = rekeyNotebookNodes(parsedNodes, uuid()).map((node, nodeIndex) => {
+                const originalNode = parsedNodes[nodeIndex]
+                return node.type === 'component' &&
+                    originalNode?.type === 'component' &&
+                    typeof originalNode.props.nodeId === 'string'
+                    ? { ...node, props: { ...node.props, nodeId: originalNode.props.nodeId } }
+                    : node
+            })
+            const insertIndex = Math.max(1, Math.min(index, nodes.length))
+            nodes = [...nodes.slice(0, insertIndex), ...restored, ...nodes.slice(insertIndex)]
+            restoredIds.push(...restored.map((node) => node.id))
+        }
+        commitDocument({ ...documentRef.current, nodes }, { coalesce: false })
+        const firstRestoredId = restoredIds[0]
+        if (firstRestoredId) {
+            afterJupyterCommit(() => focusJupyterCell(firstRestoredId, 'command'))
+        }
+    }
+
+    const copyJupyterCells = (targets: NotebookJupyterCell[]): string => {
+        const nodes = getNotebookNodes()
+        jupyterStore.clipboard = serializeJupyterNodes(
+            targets.flatMap((cell) => nodes.slice(cell.startIndex, cell.endIndex + 1))
+        )
+        return jupyterStore.clipboard
+    }
+
+    const pasteJupyterCells = (cell: NotebookJupyterCell, position: 'above' | 'below'): void => {
+        if (!jupyterStore.clipboard) {
+            return
+        }
+        insertJupyterNodesAt(
+            position === 'above' ? cell.startIndex : cell.endIndex + 1,
+            copyJupyterNodes(jupyterStore.clipboard),
+            'command'
+        )
+    }
+
+    const convertJupyterCellsToMarkdown = (targets: NotebookJupyterCell[]): void => {
+        if (!jupyterMode) {
+            return
+        }
+        // Back to front, so converting one cell never shifts the indexes of the ones before it.
+        let firstConvertedId: string | null = null
+        for (const cell of [...targets].reverse()) {
+            const node = getJupyterCodeCellNode(cell)
+            if (!node) {
+                continue
+            }
+            const parsedNodes = rekeyNotebookNodes(parseMarkdownNotebook(jupyterMode.getCellSource(node)).nodes, uuid())
+            const markdownNodes = parsedNodes.length ? parsedNodes : [makeEmptyParagraph(`markdown-${node.id}`)]
+            replaceJupyterNodeRange(cell.startIndex, cell.endIndex + 1, markdownNodes)
+            firstConvertedId = markdownNodes[0].id
+        }
+        if (firstConvertedId) {
+            const convertedId = firstConvertedId
+            afterJupyterCommit(() => focusJupyterCell(convertedId, 'command'))
+        }
+    }
+
+    const convertJupyterCellsToCode = (targets: NotebookJupyterCell[]): void => {
+        if (!jupyterMode) {
+            return
+        }
+        let firstConvertedId: string | null = null
+        for (const cell of [...targets].reverse()) {
+            if (cell.kind !== 'markdown') {
+                continue
+            }
+            const start = Math.max(cell.startIndex, 1)
+            if (start > cell.endIndex) {
+                continue // only the title is left, and the title stays text
+            }
+            const source = serializeJupyterNodes(getNotebookNodes().slice(start, cell.endIndex + 1)).trim()
+            const emptyCell = createJupyterCellNode()
+            if (!emptyCell) {
+                return
+            }
+            const codeCell = jupyterMode.withCellSource(emptyCell, source)
+            replaceJupyterNodeRange(start, cell.endIndex + 1, [codeCell])
+            firstConvertedId = codeCell.id
+        }
+        if (firstConvertedId) {
+            focusNodeRef.current = firstConvertedId
+            jupyterStore.setActiveCell(firstConvertedId)
+        }
+    }
+
+    // Shift+M: the selected cells, or the cell and the one below it, become one cell of their kind.
+    const mergeJupyterCells = (cell: NotebookJupyterCell): void => {
+        if (!jupyterMode) {
+            return
+        }
+        const cells = getJupyterCells()
+        let targets = getJupyterTargetCells(cell)
+        if (targets.length === 1) {
+            const next = cells[findNotebookJupyterCellIndex(cells, cell.id) + 1]
+            targets = next ? [cell, next] : []
+        }
+        const indexes = targets.map((target) => findNotebookJupyterCellIndex(cells, target.id))
+        const isContiguous = indexes.every((index, position) => position === 0 || index === indexes[position - 1] + 1)
+        if (targets.length < 2 || !isContiguous) {
+            return
+        }
+        const nodes = getNotebookNodes()
+        if (targets.every((target) => target.kind === 'markdown')) {
+            // Consecutive text blocks share a card unless one starts a new card, so dropping those
+            // starts is the whole merge.
+            const startIds = new Set(targets.slice(1).map((target) => target.id))
+            commitDocument(
+                {
+                    ...documentRef.current,
+                    nodes: nodes.map((node) => (startIds.has(node.id) ? { ...node, startsGroup: false } : node)),
+                },
+                { coalesce: false }
+            )
+            afterJupyterCommit(() => focusJupyterCell(targets[0].id, 'command'))
+            return
+        }
+        const codeNodes = targets.map(getJupyterCodeCellNode)
+        const [first] = codeNodes
+        if (!first || codeNodes.some((node) => !node || node.tagName !== first.tagName)) {
+            return
+        }
+        const source = codeNodes.map((node) => jupyterMode.getCellSource(node!)).join('\n\n')
+        const removedIds = new Set(codeNodes.slice(1).map((node) => node!.id))
+        commitDocument(
+            {
+                ...documentRef.current,
+                nodes: nodes
+                    .filter((node) => !removedIds.has(node.id))
+                    .map((node) => (node.id === first.id ? jupyterMode.withCellSource(first, source) : node)),
+            },
+            { coalesce: false }
+        )
+        focusNodeRef.current = first.id
+        jupyterStore.setActiveCell(first.id)
+    }
+
+    const splitJupyterCodeCell = (nodeId: string, offset: number): void => {
+        if (!jupyterMode) {
+            return
+        }
+        const nodes = getNotebookNodes()
+        const index = nodes.findIndex((node) => node.id === nodeId)
+        const node = nodes[index]
+        if (!isJupyterCellNode(node)) {
+            return
+        }
+        const source = jupyterMode.getCellSource(node)
+        const before = source.slice(0, offset).replace(/\s+$/, '')
+        const after = source.slice(offset).replace(/^\s*\n/, '')
+        const [copy] = copyJupyterNodes(serializeJupyterNodes([node]))
+        if (!copy || !isJupyterCellNode(copy)) {
+            return
+        }
+        const secondCell = jupyterMode.withCellSource(copy, after)
+        markNotebookNodeFreshlyInserted(secondCell.id)
+        commitDocument(
+            {
+                ...documentRef.current,
+                nodes: [
+                    ...nodes.slice(0, index),
+                    { ...node, props: { ...node.props, code: before } },
+                    secondCell,
+                    ...nodes.slice(index + 1),
+                ],
+            },
+            { coalesce: false }
+        )
+        jupyterStore.setActiveCell(secondCell.id)
+        focusNodeRef.current = secondCell.id
+        jupyterStore.requestEditFocus(secondCell.id)
+    }
+
+    // In a markdown cell the split falls between blocks: the block holding the caret opens a new cell.
+    const splitJupyterMarkdownCell = (nodeId: string): void => {
+        const cell = findJupyterCell(nodeId)
+        if (!cell || cell.kind !== 'markdown' || cell.id === nodeId) {
+            return
+        }
+        commitDocument(
+            {
+                ...documentRef.current,
+                nodes: getNotebookNodes().map((node) => (node.id === nodeId ? { ...node, startsGroup: true } : node)),
+            },
+            { coalesce: false }
+        )
+        jupyterStore.setActiveCell(nodeId)
+    }
+
+    const moveJupyterCell = (cell: NotebookJupyterCell, direction: 'up' | 'down'): void => {
+        const cells = getJupyterCells()
+        const index = findNotebookJupyterCellIndex(cells, cell.id)
+        const neighbour = cells[direction === 'up' ? index - 1 : index + 1]
+        // The title row stays first, so nothing moves above the cell that holds it.
+        if (!neighbour || neighbour.startIndex === 0 || cell.startIndex === 0) {
+            return
+        }
+        const nodes = getNotebookNodes()
+        const moved = nodes.slice(cell.startIndex, cell.endIndex + 1)
+        const passed = nodes.slice(neighbour.startIndex, neighbour.endIndex + 1)
+        const [start, end] =
+            direction === 'up' ? [neighbour.startIndex, cell.endIndex + 1] : [cell.startIndex, neighbour.endIndex + 1]
+        if (nodes.slice(start, end).some(isColumnLayoutNode)) {
+            return
+        }
+        const reordered = direction === 'up' ? [...moved, ...passed] : [...passed, ...moved]
+        const nextNodes = [...nodes.slice(0, start), ...reordered, ...nodes.slice(end)]
+        // Where the second of the two swapped cells now starts.
+        const middle = start + (direction === 'up' ? moved.length : passed.length)
+        commitDocument(
+            {
+                ...documentRef.current,
+                nodes: withJupyterCellBoundaries(withJupyterCellBoundaries(nextNodes, start, middle), middle, end),
+            },
+            { coalesce: false }
+        )
+        if (cell.kind === 'markdown') {
+            afterJupyterCommit(() => focusJupyterCell(cell.id, 'command'))
+        } else {
+            focusNodeRef.current = cell.id
+        }
+    }
+
+    const toggleJupyterCellOutput = (cell: NotebookJupyterCell): void => {
+        const node = getJupyterCodeCellNode(cell)
+        if (!node) {
+            return
+        }
+        const definition = getMarkdownNotebookComponentDefinition(mergedRegistry, node.tagName)
+        const panels = getComponentPanelVisibility(node, DEFAULT_COMPONENT_PANEL_VISIBILITY)
+        if (panels.results && node.props.hideInput === true) {
+            return
+        }
+        updateNode(node.id, (currentNode) => {
+            if (currentNode.type !== 'component') {
+                return currentNode
+            }
+            const props = { ...currentNode.props }
+            delete props.hideInput
+            return withPersistedComponentPanelProps({ ...currentNode, props }, definition, {
+                ...panels,
+                results: !panels.results,
+            })
+        })
+    }
+
+    const executeJupyterCommand = (command: NotebookJupyterCommand, cellOrNodeId: string | null): void => {
+        jupyterMode?.onCommand?.(command)
+        const cell = findJupyterCell(cellOrNodeId ?? jupyterStore.getState().activeCellId)
+        if (command === 'toggle-line-numbers') {
+            jupyterStore.toggleLineNumbers()
+            return
+        }
+        if (command === 'show-shortcuts') {
+            jupyterStore.setShortcutsOpen(true)
+            return
+        }
+        if (command === 'restart-kernel') {
+            jupyterMode?.onRestartKernel?.()
+            return
+        }
+        if (command === 'undo-delete') {
+            undoDeleteJupyterCells()
+            return
+        }
+        if (!cell) {
+            return
+        }
+        const cells = getJupyterCells()
+        const index = findNotebookJupyterCellIndex(cells, cell.id)
+        switch (command) {
+            case 'run':
+                runJupyterCell(cell)
+                focusJupyterCell(cell.id, 'command')
+                return
+            case 'run-and-advance':
+                runJupyterCell(cell)
+                advanceFromJupyterCell(cell)
+                return
+            case 'run-and-insert-below':
+                runJupyterCell(cell)
+                insertJupyterCodeCell(cell.endIndex + 1, 'edit')
+                return
+            case 'enter-edit-mode':
+                if (cell.kind !== 'block') {
+                    focusJupyterCell(cell.id, 'edit')
+                }
+                return
+            case 'enter-command-mode':
+                focusJupyterCell(cell.id, 'command')
+                return
+            case 'insert-above':
+            case 'insert-below':
+                insertJupyterCodeCell(command === 'insert-above' ? cell.startIndex : cell.endIndex + 1, 'command')
+                return
+            case 'delete':
+                deleteJupyterCells(getJupyterTargetCells(cell))
+                return
+            case 'copy':
+                copyJupyterCells(getJupyterTargetCells(cell))
+                return
+            case 'cut':
+                copyJupyterCells(getJupyterTargetCells(cell))
+                deleteJupyterCells(getJupyterTargetCells(cell))
+                return
+            case 'paste-above':
+            case 'paste-below':
+                pasteJupyterCells(cell, command === 'paste-above' ? 'above' : 'below')
+                return
+            case 'to-markdown':
+                convertJupyterCellsToMarkdown(getJupyterTargetCells(cell))
+                return
+            case 'to-code':
+                convertJupyterCellsToCode(getJupyterTargetCells(cell))
+                return
+            case 'merge':
+                mergeJupyterCells(cell)
+                return
+            case 'split':
+                // A code cell splits from its editor binding, which knows the cursor offset.
+                return
+            case 'select-previous':
+            case 'select-next': {
+                const target = cells[command === 'select-previous' ? index - 1 : index + 1]
+                if (target) {
+                    focusJupyterCell(target.id, 'command')
+                }
+                return
+            }
+            case 'extend-selection-up':
+            case 'extend-selection-down': {
+                const target = cells[command === 'extend-selection-up' ? index - 1 : index + 1]
+                if (!target) {
+                    return
+                }
+                const anchor = jupyterStore.selectionAnchorCellId ?? cell.id
+                focusJupyterCell(target.id, 'command', getNotebookJupyterCellRange(cells, anchor, target.id))
+                return
+            }
+            case 'move-up':
+            case 'move-down':
+                moveJupyterCell(cell, command === 'move-up' ? 'up' : 'down')
+                return
+            case 'interrupt': {
+                // Like Jupyter, this stops the cell that executes, not a selected cell that only waits its turn.
+                const isExecuting = (handler: NotebookComponentRunHandler | undefined): boolean =>
+                    !!handler?.isRunning && !handler.isQueued
+                const handlers = jupyterStore.getState().runHandlers
+                const handler = isExecuting(handlers.get(cell.id))
+                    ? handlers.get(cell.id)
+                    : [...handlers.values()].find(isExecuting)
+                handler?.interrupt?.()
+                return
+            }
+            case 'toggle-output':
+                toggleJupyterCellOutput(cell)
+                return
+        }
+    }
+
+    const jupyterCommandsImplRef = useRef<Omit<NotebookJupyterCommands, 'config' | 'store'> | null>(null)
+    jupyterCommandsImplRef.current = {
+        executeCommand: executeJupyterCommand,
+        insertCell: (nodeId, position, options = {}) => {
+            const cell = nodeId ? findJupyterCell(nodeId) : null
+            insertJupyterCodeCell(
+                cell ? (position === 'above' ? cell.startIndex : cell.endIndex + 1) : getJupyterAppendIndex(),
+                options.edit ? 'edit' : 'command'
+            )
+        },
+        splitCell: splitJupyterCodeCell,
+        moveEditFocus: (cellId, direction) => {
+            const cells = getJupyterCells()
+            const target = cells[findNotebookJupyterCellIndex(cells, cellId) + (direction === 'previous' ? -1 : 1)]
+            if (target) {
+                focusJupyterCellEdge(target.id, direction === 'previous' ? 'end' : 'start')
+            }
+        },
+        deleteEmptyCell: (cellId) => {
+            const cell = findJupyterCell(cellId)
+            if (cell) {
+                deleteJupyterCells([cell], 'edit-previous')
+            }
+        },
+        getCellKind: (cellId) => findJupyterCell(cellId)?.kind ?? null,
+        startCellDrag: (event, nodeId) => handleBlockDragStart(event, nodeId),
+        endCellDrag: () => handleBlockDragEnd(),
+    }
+
+    const jupyterCommands = useMemo<NotebookJupyterCommands | null>(() => {
+        if (!jupyterMode) {
+            return null
+        }
+        // Stable forwarders, so a cell re-renders only for its own slice of state and never because
+        // the editor re-rendered; each call reaches the implementation from the latest render.
+        const impl = (): Omit<NotebookJupyterCommands, 'config' | 'store'> => jupyterCommandsImplRef.current!
+        return {
+            config: jupyterMode,
+            store: jupyterStore,
+            executeCommand: (...args) => impl().executeCommand(...args),
+            insertCell: (...args) => impl().insertCell(...args),
+            splitCell: (...args) => impl().splitCell(...args),
+            moveEditFocus: (...args) => impl().moveEditFocus(...args),
+            deleteEmptyCell: (...args) => impl().deleteEmptyCell(...args),
+            getCellKind: (...args) => impl().getCellKind(...args),
+            startCellDrag: (...args) => impl().startCellDrag(...args),
+            endCellDrag: () => impl().endCellDrag(),
+        }
+    }, [jupyterMode, jupyterStore])
+
+    const handleJupyterTextKeyDown = (event: KeyboardEvent<HTMLDivElement>): boolean => {
+        if (!jupyterMode || mode !== 'edit' || insertMenu || event.target !== event.currentTarget) {
+            return false
+        }
+        const nodeId = getKeyboardActiveNodeId()
+        const cell = findJupyterCell(nodeId)
+        if (!nodeId || !cell || cell.kind !== 'markdown') {
+            return false
+        }
+        const { command } = resolveNotebookJupyterKey(
+            {
+                key: event.key,
+                shiftKey: event.shiftKey,
+                altKey: event.altKey,
+                metaKey: event.metaKey,
+                ctrlKey: event.ctrlKey,
+                inEditor: true,
+            },
+            null,
+            Date.now()
+        )
+        if (!command || command === 'run-and-advance') {
+            return false
+        }
+        event.preventDefault()
+        event.stopPropagation()
+        if (command === 'split') {
+            splitJupyterMarkdownCell(nodeId)
+        } else {
+            executeJupyterCommand(command, cell.id)
+        }
+        return true
+    }
+
+    const handleJupyterCommandSinkKeyDown = (event: KeyboardEvent<HTMLDivElement>): void => {
+        const { command, pending } = resolveNotebookJupyterKey(
+            {
+                key: event.key,
+                shiftKey: event.shiftKey,
+                altKey: event.altKey,
+                metaKey: event.metaKey,
+                ctrlKey: event.ctrlKey,
+                inEditor: false,
+            },
+            jupyterStore.pendingKey,
+            Date.now()
+        )
+        jupyterStore.pendingKey = pending
+        if (!command && !pending) {
+            return
+        }
+        event.preventDefault()
+        event.stopPropagation()
+        if (command) {
+            executeJupyterCommand(command, jupyterStore.getState().activeCellId)
+        }
+    }
+
+    // A text block never takes focus (the canvas is the editing host), so the active cell follows
+    // the caret instead, for the toolbar's insert and paste targets.
+    useEffect(() => {
+        if (!jupyterMode) {
+            return
+        }
+        const handleSelectionChange = (): void => {
+            const anchorNode = window.getSelection()?.anchorNode ?? null
+            const anchorElement = anchorNode instanceof HTMLElement ? anchorNode : (anchorNode?.parentElement ?? null)
+            const blockElement = anchorElement?.closest('[data-markdown-notebook-node-id]')
+            if (blockElement instanceof HTMLElement && canvasRef.current?.contains(blockElement)) {
+                const cellId = findJupyterCell(blockElement.dataset.markdownNotebookNodeId ?? null)?.id ?? null
+                if (cellId && cellId !== jupyterStore.getState().activeCellId) {
+                    jupyterStore.setActiveCell(cellId)
+                }
+            }
+        }
+        window.document.addEventListener('selectionchange', handleSelectionChange)
+        return () => window.document.removeEventListener('selectionchange', handleSelectionChange)
+        // oxlint-disable-next-line exhaustive-deps
+    }, [jupyterMode, jupyterStore])
 
     const handleBlockDragStart = (event: ReactDragEvent<HTMLDivElement>, nodeId: string): void => {
         event.stopPropagation()
@@ -5394,7 +6704,8 @@ function MarkdownNotebookEditor({
         }
 
         let responseNodeIndex = -1
-        const keepQuestion = currentPromptNode?.props.keepQuestion === true
+        let retainedQuestionMarkdown: string | undefined
+        const keepQuestion = currentPromptNode?.props.keepQuestion !== false
         const nodesWithResponse = nodes.flatMap((currentNode, index): NotebookBlockNode[] => {
             if (currentNode.id !== nodeId || !isPromptComponentNode(currentNode)) {
                 return [currentNode]
@@ -5413,6 +6724,7 @@ function MarkdownNotebookEditor({
             responseNodeIndex = index + 1
             const questionNode = makeRetainedAIQuestionNode(aiPromptAuthorName, query, `ai-question-${currentNode.id}`)
             questionNode.startsGroup = currentNode.startsGroup
+            retainedQuestionMarkdown = serializeMarkdownNotebook({ ...currentDocument, nodes: [questionNode] })
             return [questionNode, responseNode]
         })
         if (responseNodeIndex === -1) {
@@ -5444,6 +6756,7 @@ function MarkdownNotebookEditor({
             markdownWithResponse,
             selectedMarkdown,
             selectedRefId,
+            retainedQuestionMarkdown,
         })
         return true
     }
@@ -5511,6 +6824,10 @@ function MarkdownNotebookEditor({
         // Events from native editable elements (e.g. the AI prompt textarea) are excluded, because the DOM
         // selection can still point at a previously focused block.
         if (event.target instanceof HTMLElement && isNativeEditableElement(event.target)) {
+            return
+        }
+
+        if (handleJupyterTextKeyDown(event)) {
             return
         }
 
@@ -5590,7 +6907,8 @@ function MarkdownNotebookEditor({
             !event.ctrlKey &&
             (deleteListItemRangeAtCurrentSelection() ||
                 deleteListItemAtCurrentSelection(event.key === 'Backspace' ? 'backward' : 'forward') ||
-                deleteEmptyCodeBlockAtCurrentSelection())
+                deleteEmptyCodeBlockAtCurrentSelection() ||
+                deleteEmptyTableAtCurrentSelection())
         ) {
             event.preventDefault()
             event.stopPropagation()
@@ -5799,20 +7117,30 @@ function MarkdownNotebookEditor({
 
         return (
             <div
+                data-markdown-notebook-node-id={node.id}
                 className={clsx(
                     'MarkdownNotebook__row',
                     isInsertMenuOpen && 'MarkdownNotebook__row--insert-menu-open',
                     isAIPromptOpen && 'MarkdownNotebook__row--ai-prompt',
                     isAIWritingNode && 'MarkdownNotebook__row--ai-writing',
                     isDiscussionCommentNode(node) && 'MarkdownNotebook__row--margin-comment',
+                    isJupyterCellNode(node) && 'MarkdownNotebook__row--jupyter-cell',
                     draggingNodeId === node.id && 'MarkdownNotebook__row--dragging'
                 )}
                 onMouseEnter={(event) => updateActiveBoundaryFromRow(event, index)}
                 onMouseMove={(event) => updateActiveBoundaryFromRow(event, index)}
-                onFocusCapture={() => handleRowFocus(index)}
+                onClickCapture={isDiscussionCommentNode(node) ? () => setActiveCommentNodeId(node.id) : undefined}
+                onFocusCapture={(event) => {
+                    handleRowFocus(index)
+                    // Moving a pressed control before mouseup would cancel its click.
+                    if (isDiscussionCommentNode(node) && !event.currentTarget.matches(':active')) {
+                        setActiveCommentNodeId(node.id)
+                    }
+                }}
                 onBlurCapture={(event) => handleRowBlur(event, index)}
             >
-                {isDraggableRow ? (
+                {/* A Jupyter code cell drags from its whole prompt column instead. */}
+                {isDraggableRow && !isJupyterCellNode(node) ? (
                     <div
                         className="MarkdownNotebook__drag-handle"
                         contentEditable={false}
@@ -5917,6 +7245,12 @@ function MarkdownNotebookEditor({
                     },
                     updateNode,
                     replaceNodeWithNodes,
+                    onBtw: onBtw
+                        ? () => openBtw(serializeMarkdownNotebook({ ...documentRef.current, nodes: [node] }))
+                        : undefined,
+                    askAIDisabledReason,
+                    // Shared renders have no editor to paste into, matching the legacy notebook's `!isShared` gate.
+                    copyNode: hideResourceLinks ? undefined : copyComponentNode,
                     deleteNode: () => deleteNodeWithRefCleanup(node.id),
                     deleteNodeAndFocusAdjacent: () => {
                         requestFocusAfterRemovingNode(node.id)
@@ -5994,14 +7328,125 @@ function MarkdownNotebookEditor({
         )
     }
 
+    const renderMemoizedNotebookRow = (node: NotebookBlockNode, index: number): JSX.Element => {
+        const rowInsertMenu = insertMenu && insertMenu.nodeId === node.id ? insertMenu : null
+        // Every value renderNotebookRow reads for this row, beyond the node object itself. A reused
+        // row keeps its cached handlers, and each one is safe: it reads refs/state setters/props, or
+        // it reads state captured here (so a change re-renders the row with fresh handlers). Add a
+        // dependency here whenever renderNotebookRow starts reading a new per-row value.
+        const inputs: readonly unknown[] = [
+            index,
+            mode,
+            aiWritingNodeIndexSet.has(index),
+            aiWritingPlaceholderNodeIds.has(node.id),
+            rowInsertMenu ? (rowInsertMenu.mode ?? 'tools') : null,
+            rowInsertMenu ? rowInsertMenu.query : null,
+            rowInsertMenu ? rowInsertMenu.selectedIndex : null,
+            rowInsertMenu ? insertMenuPosition : null,
+            draggingNodeId === node.id,
+            dropIndicatorTarget?.index === index ? dropIndicatorTarget.position : null,
+            selectedComponentNodeIds.has(node.id),
+            activeRowIndex === index,
+            focusAIPromptNodeId === node.id ? (focusAIPromptRequest ?? null) : null,
+            isAIPromptSubmitDisabled,
+            componentPanelCache[node.id],
+            placeholderNodeId === node.id ? placeholder : null,
+            hideResourceLinks,
+            allowViewModeFilters,
+            mergedRegistry,
+            insertCommands,
+            jupyterMode,
+        ]
+        const cached = rowElementCacheRef.current.get(node.id)
+        if (cached && cached.node === node && arraysShallowEqual(cached.inputs, inputs)) {
+            return cached.element
+        }
+        const element = renderNotebookRow(node, index)
+        rowElementCacheRef.current.set(node.id, { node, inputs, element })
+        return element
+    }
+
     const firstTextGroupKey = renderedNodeGroups.find((group) => group.type === 'text')?.key
 
-    return (
+    const renderVisualGroup = (group: MarkdownNotebookVisualGroup): JSX.Element => {
+        if (group.type === 'text') {
+            const lastItem = group.items[group.items.length - 1]
+            const chunks: { surface: MarkdownNotebookTextSurface; items: typeof group.items }[] = []
+            for (const item of group.items) {
+                const lastChunk = chunks[chunks.length - 1]
+                // Code blocks never merge: each one is its own surface with its own line
+                // numbers and copy button.
+                if (lastChunk && lastChunk.surface === item.surface && item.surface !== 'code') {
+                    lastChunk.items.push(item)
+                } else {
+                    chunks.push({ surface: item.surface, items: [item] })
+                }
+            }
+
+            return (
+                <Fragment key={group.key}>
+                    <MarkdownNotebookTextGroup
+                        className={clsx(
+                            'MarkdownNotebook__text-group',
+                            group.key === firstTextGroupKey &&
+                                showDebug &&
+                                'MarkdownNotebook__text-group--with-debug-toolbar'
+                        )}
+                        jupyterStore={jupyterMode ? jupyterStore : null}
+                        cellId={group.items[0].node.id}
+                    >
+                        {group.key === firstTextGroupKey ? renderDebugToolbar() : null}
+                        {chunks.map((chunk) => {
+                            const chunkLastIndex = chunk.items[chunk.items.length - 1].index
+                            const rows = chunk.items.map(({ node, index }) => (
+                                <Fragment key={node.id}>
+                                    {renderMemoizedNotebookRow(node, index)}
+                                    {chunk.surface === 'text' && index < chunkLastIndex
+                                        ? renderInsertBoundaryButton(index + 1, {
+                                              isGapClickable: false,
+                                          })
+                                        : null}
+                                </Fragment>
+                            ))
+
+                            return (
+                                <Fragment key={chunk.items[0].node.id}>
+                                    {chunk.surface === 'quote' ? (
+                                        <div className="MarkdownNotebook__blockquote-group">{rows}</div>
+                                    ) : chunk.surface === 'code' ? (
+                                        <div className="MarkdownNotebook__code-group">{rows}</div>
+                                    ) : (
+                                        rows
+                                    )}
+                                    {chunkLastIndex < lastItem.index
+                                        ? renderInsertBoundaryButton(chunkLastIndex + 1, {
+                                              isGapClickable: false,
+                                          })
+                                        : null}
+                                </Fragment>
+                            )
+                        })}
+                    </MarkdownNotebookTextGroup>
+                    {renderInsertBoundaryButton(lastItem.index + 1)}
+                </Fragment>
+            )
+        }
+
+        return (
+            <Fragment key={group.key}>
+                {renderMemoizedNotebookRow(group.node, group.index)}
+                {renderInsertBoundaryButton(group.index + 1)}
+            </Fragment>
+        )
+    }
+
+    const notebookElement = (
         <div
             className={clsx(
                 'MarkdownNotebook',
                 isDebugOpen && 'MarkdownNotebook--debug-open',
                 mode === 'edit' && 'MarkdownNotebook--edit',
+                jupyterMode && 'MarkdownNotebook--jupyter',
                 hasDiscussionComments &&
                     (fitsCommentGutter ? 'MarkdownNotebook--comments-margin' : 'MarkdownNotebook--comments-inline'),
                 className
@@ -6023,6 +7468,16 @@ function MarkdownNotebookEditor({
                         </div>
                     ) : null}
                     {canvasHeader ? <div className="MarkdownNotebook__canvas-header">{canvasHeader}</div> : null}
+                    {jupyterMode && mode === 'edit' ? (
+                        <div
+                            ref={jupyterCommandSinkRef}
+                            className="MarkdownNotebook__jupyter-command-sink"
+                            tabIndex={-1}
+                            role="presentation"
+                            data-attr="notebook-jupyter-command-sink"
+                            onKeyDown={handleJupyterCommandSinkKeyDown}
+                        />
+                    ) : null}
                     <div
                         className="MarkdownNotebook__canvas"
                         ref={canvasRef}
@@ -6037,6 +7492,7 @@ function MarkdownNotebookEditor({
                         aria-activedescendant={activeInsertMenuOptionDomId}
                         onInput={handleRootEditableInput}
                         onKeyDown={handleRootEditableKeyDown}
+                        onMouseOver={handleCanvasMouseOver}
                         onMouseLeave={handleCanvasMouseLeave}
                         onClick={handleCanvasClick}
                         onDragStartCapture={() => {
@@ -6050,77 +7506,125 @@ function MarkdownNotebookEditor({
                         onDragLeave={handleCanvasDragLeave}
                     >
                         {renderInsertBoundaryButton(0)}
-                        {renderedNodeGroups.map((group) => {
-                            if (group.type === 'text') {
-                                const lastItem = group.items[group.items.length - 1]
-                                const chunks: { surface: MarkdownNotebookTextSurface; items: typeof group.items }[] = []
-                                for (const item of group.items) {
-                                    const lastChunk = chunks[chunks.length - 1]
-                                    // Code blocks never merge: each one is its own surface with its own line
-                                    // numbers and copy button.
-                                    if (lastChunk && lastChunk.surface === item.surface && item.surface !== 'code') {
-                                        lastChunk.items.push(item)
-                                    } else {
-                                        chunks.push({ surface: item.surface, items: [item] })
-                                    }
-                                }
-
-                                return (
-                                    <Fragment key={group.key}>
-                                        <div
-                                            className={clsx(
-                                                'MarkdownNotebook__text-group',
-                                                group.key === firstTextGroupKey &&
-                                                    showDebug &&
-                                                    'MarkdownNotebook__text-group--with-debug-toolbar'
-                                            )}
-                                        >
-                                            {group.key === firstTextGroupKey ? renderDebugToolbar() : null}
-                                            {chunks.map((chunk) => {
-                                                const chunkLastIndex = chunk.items[chunk.items.length - 1].index
-                                                const rows = chunk.items.map(({ node, index }) => (
-                                                    <Fragment key={node.id}>
-                                                        {renderNotebookRow(node, index)}
-                                                        {chunk.surface === 'text' && index < chunkLastIndex
-                                                            ? renderInsertBoundaryButton(index + 1, {
-                                                                  isGapClickable: false,
-                                                              })
-                                                            : null}
-                                                    </Fragment>
-                                                ))
-
-                                                return (
-                                                    <Fragment key={chunk.items[0].node.id}>
-                                                        {chunk.surface === 'quote' ? (
-                                                            <div className="MarkdownNotebook__blockquote-group">
-                                                                {rows}
-                                                            </div>
-                                                        ) : chunk.surface === 'code' ? (
-                                                            <div className="MarkdownNotebook__code-group">{rows}</div>
-                                                        ) : (
-                                                            rows
-                                                        )}
-                                                        {chunkLastIndex < lastItem.index
-                                                            ? renderInsertBoundaryButton(chunkLastIndex + 1, {
-                                                                  isGapClickable: false,
-                                                              })
-                                                            : null}
-                                                    </Fragment>
-                                                )
-                                            })}
-                                        </div>
-                                        {renderInsertBoundaryButton(lastItem.index + 1)}
-                                    </Fragment>
-                                )
-                            }
-
-                            return (
+                        {groupNotebookColumns(renderedNodeGroups).map((group) =>
+                            group.type === 'columns' ? (
                                 <Fragment key={group.key}>
-                                    {renderNotebookRow(group.node, group.index)}
-                                    {renderInsertBoundaryButton(group.index + 1)}
+                                    <NotebookColumns
+                                        group={group}
+                                        mode={mode}
+                                        renderGroup={renderVisualGroup}
+                                        onAddBlock={openInsertMenuAtBoundary}
+                                        onCountChange={(count) => {
+                                            commitDocument({
+                                                ...documentRef.current,
+                                                nodes: resizeNotebookColumns(documentRef.current.nodes, group, count),
+                                            })
+                                            posthog.capture('notebook columns configured', {
+                                                columns: count,
+                                                property: 'count',
+                                            })
+                                        }}
+                                        onWidthsChange={(widths) => {
+                                            const columnWidths = new Map(
+                                                group.columns.map((column, index) => [
+                                                    column.start.node.id,
+                                                    widths[index],
+                                                ])
+                                            )
+                                            commitDocument({
+                                                ...documentRef.current,
+                                                nodes: documentRef.current.nodes.map((node) =>
+                                                    node.type === 'component' && columnWidths.has(node.id)
+                                                        ? {
+                                                              ...node,
+                                                              props: {
+                                                                  ...node.props,
+                                                                  width: columnWidths.get(node.id)!,
+                                                              },
+                                                          }
+                                                        : node
+                                                ),
+                                            })
+                                            posthog.capture('notebook columns configured', {
+                                                columns: group.columns.length,
+                                                property: 'widths',
+                                            })
+                                        }}
+                                        onRemoveLayout={() => {
+                                            const markerIds = new Set([
+                                                group.start.node.id,
+                                                group.end.node.id,
+                                                ...group.columns.flatMap((column) => [
+                                                    column.start.node.id,
+                                                    column.end.node.id,
+                                                ]),
+                                            ])
+                                            commitDocument({
+                                                ...documentRef.current,
+                                                nodes: documentRef.current.nodes.filter(
+                                                    (node) => !markerIds.has(node.id)
+                                                ),
+                                            })
+                                            posthog.capture('notebook columns removed')
+                                        }}
+                                    />
+                                    {renderInsertBoundaryButton(group.end.index + 1)}
                                 </Fragment>
+                            ) : (
+                                renderVisualGroup(group)
                             )
-                        })}
+                        )}
+                        {jupyterCommands && mode === 'edit' ? (
+                            <div
+                                className="MarkdownNotebook__jupyter-add-cell"
+                                contentEditable={false}
+                                data-attr="notebook-jupyter-add-cell"
+                            >
+                                <LemonButton
+                                    size="small"
+                                    type="secondary"
+                                    aria-label="Add a cell"
+                                    tooltip="Add a cell"
+                                    data-attr="notebook-jupyter-add-cell-menu"
+                                    onClick={() => openInsertMenuAtBoundary(getJupyterAppendIndex())}
+                                >
+                                    /
+                                </LemonButton>
+                                <LemonButton
+                                    size="small"
+                                    type="secondary"
+                                    data-attr="notebook-jupyter-add-text"
+                                    onClick={() =>
+                                        insertJupyterNodesAt(
+                                            getJupyterAppendIndex(),
+                                            [makeEmptyParagraph('text')],
+                                            'edit'
+                                        )
+                                    }
+                                >
+                                    Add text
+                                </LemonButton>
+                                {jupyterMode?.cellTagNames.map((tagName) => {
+                                    const definition = getMarkdownNotebookComponentDefinition(mergedRegistry, tagName)
+                                    return definition?.insertCommand ? (
+                                        <LemonButton
+                                            key={tagName}
+                                            size="small"
+                                            type="secondary"
+                                            data-attr="notebook-jupyter-add-code"
+                                            onClick={() => {
+                                                const node = createJupyterCellNode(tagName)
+                                                if (node) {
+                                                    insertJupyterNodesAt(getJupyterAppendIndex(), [node], 'edit')
+                                                }
+                                            }}
+                                        >
+                                            {`Add ${definition.label}`}
+                                        </LemonButton>
+                                    ) : null
+                                })}
+                            </div>
+                        ) : null}
                     </div>
                     {adjustedRemoteCarets?.length ? (
                         <RemoteCaretOverlay
@@ -6130,6 +7634,23 @@ function MarkdownNotebookEditor({
                             listItemRefs={listItemRefs}
                             containerRef={mainRef}
                         />
+                    ) : null}
+                    {linkHintRect && mode === 'edit' && !floatingToolbar ? (
+                        // A link in the canvas is raw HTML, so no Tooltip can wrap it; this empty
+                        // box sits over the hovered link and anchors the tooltip instead. The
+                        // formatting toolbar has its own open-link button and would sit under it.
+                        <Tooltip visible title={`${isMac() ? '⌘' : 'Ctrl'} + click to open link`}>
+                            <span
+                                aria-hidden
+                                className="MarkdownNotebook__link-hint-anchor"
+                                style={{
+                                    top: linkHintRect.top,
+                                    left: linkHintRect.left,
+                                    width: linkHintRect.width,
+                                    height: linkHintRect.height,
+                                }}
+                            />
+                        </Tooltip>
                     ) : null}
                     {floatingToolbar && mode === 'edit' ? (
                         <FormattingToolbar
@@ -6157,7 +7678,8 @@ function MarkdownNotebookEditor({
                             setBlockStyle={setSelectedBlockStyle}
                             copySelection={copyFloatingToolbarSelection}
                             askAIAboutSelection={onAskAI ? askAIAboutSelection : undefined}
-                            isAskAIDisabled={false}
+                            btwAboutSelection={onBtw ? () => openBtw(floatingToolbar.selectedMarkdown) : undefined}
+                            askAIDisabledReason={askAIDisabledReason}
                             startInlineCommentAtSelection={
                                 canStartInlineCommentAtSelection() ? startInlineCommentAtSelection : undefined
                             }
@@ -6220,4 +7742,6 @@ function MarkdownNotebookEditor({
             </div>
         </div>
     )
+
+    return <NotebookJupyterContext.Provider value={jupyterCommands}>{notebookElement}</NotebookJupyterContext.Provider>
 }

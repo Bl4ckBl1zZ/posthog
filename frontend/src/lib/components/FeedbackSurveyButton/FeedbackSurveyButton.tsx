@@ -1,12 +1,16 @@
 import posthog, { DisplaySurveyType, type Properties } from 'posthog-js'
 import { useEffect, useState } from 'react'
 
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { LemonButton } from 'lib/lemon-ui/LemonButton'
+
+import { QuillFeedbackSurveyButton } from './QuillFeedbackSurveyButton'
 
 export interface FeedbackSurveyButtonProps {
     surveyId: string
     properties?: Properties
     'data-attr'?: string
+    quill?: boolean
 }
 
 /**
@@ -18,8 +22,10 @@ export function FeedbackSurveyButton({
     surveyId,
     properties,
     'data-attr': dataAttr,
+    quill = false,
 }: FeedbackSurveyButtonProps): JSX.Element {
     const [surveysLoaded, setSurveysLoaded] = useState(false)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     useEffect(
         () =>
@@ -30,6 +36,17 @@ export function FeedbackSurveyButton({
             }),
         []
     )
+
+    if (todayRailNav || quill) {
+        return (
+            <QuillFeedbackSurveyButton
+                surveyId={surveyId}
+                properties={properties}
+                data-attr={dataAttr}
+                surveysLoaded={surveysLoaded}
+            />
+        )
+    }
 
     return (
         <LemonButton

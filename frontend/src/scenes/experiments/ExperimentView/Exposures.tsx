@@ -3,35 +3,43 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 import { IconCheckCircle, IconCorrelationAnalysis, IconInfo, IconPencil, IconWarning } from '@posthog/icons'
 import { LemonButton, LemonCollapse, LemonTable, LemonTag, Spinner, Tooltip } from '@posthog/lemon-ui'
-import {
-    LineChart,
-    type LineChartConfig,
-    TimeSeriesLineChart,
-    type TimeSeriesLineChartConfig,
-} from '@posthog/quill-charts'
+import { TimeSeriesLineChart, type TimeSeriesLineChartConfig } from '@posthog/quill-charts'
 
 import { useChartConfig, useChartTheme } from 'lib/charts/hooks'
 import { humanFriendlyLargeNumber, humanFriendlyNumber } from 'lib/utils/numbers'
 import { pluralize } from 'lib/utils/strings'
 import { teamLogic } from 'scenes/teamLogic'
 
-import { ExperimentExposureCriteria, ExperimentExposureQueryResponse } from '~/queries/schema/schema-general'
+import { ExperimentExposureQueryResponse } from '~/queries/schema/schema-general'
 
 import { EXPERIMENT_VARIANT_MULTIPLE } from 'products/experiments/frontend/constants'
+import {
+    getTotalExposures,
+    reportsMismatch,
+    sampleRatioLine,
+    serverSampleRatioFinding,
+} from 'products/experiments/frontend/health/exposureHealth'
+import { useHealthFindingReporting } from 'products/experiments/frontend/health/useHealthFindingReporting'
+import { zeroExposureCause } from 'products/experiments/frontend/health/zeroExposureCause'
+import { ZeroExposureCauseHeader } from 'products/experiments/frontend/health/ZeroExposureCauseHeader'
+import { ZeroExposureCauseState } from 'products/experiments/frontend/health/ZeroExposureCauseState'
+import { filterLowMultipleVariant, resolveMultipleVariantHandling } from 'products/experiments/frontend/utils'
 
 import { experimentLogic } from '../experimentLogic'
-import { getActivationConfig, isDefaultExposureConfig } from '../exposureContract'
-import { filterLowMultipleVariant, getExposureConfigDisplayName, resolveMultipleVariantHandling } from '../utils'
+import { experimentSceneLogic } from '../experimentSceneLogic'
 import { exposureCriteriaModalLogic } from './exposureCriteriaModalLogic'
-import { buildExposureSeries } from './exposuresTransforms'
+import { buildExposureSeries, getExposureCriteriaLabel } from './exposuresTransforms'
+import { MicroChart } from './MicroChart'
 import { VariantTag } from './VariantTag'
-
-const srmFailureTooltipText =
-    "The distribution of users across variants doesn't match your configured rollout percentages (p < 0.001). This may indicate issues with randomization or data collection."
 
 // Below this, a load looks like any other; above it, the user has no way to tell a slow query
 // from a stuck one, so we start showing elapsed time and a way to retry.
 const SLOW_LOAD_THRESHOLD_SECONDS = 20
+
+const MISMATCH_LINE_STYLE = {
+    warning: { className: 'text-warning font-semibold', icon: <IconWarning className="text-sm" /> },
+    info: { className: 'text-secondary', icon: <IconInfo className="text-sm" /> },
+}
 
 /** Seconds since `active` last became true, ticking every second, reset to 0 when it goes false. */
 function useElapsedSeconds(active: boolean): number {
@@ -55,36 +63,6 @@ function useElapsedSeconds(active: boolean): number {
     return elapsed
 }
 
-interface MicroChartProps {
-    exposures: ExperimentExposureQueryResponse
-}
-
-const CHART_CONFIG: LineChartConfig = {
-    hideXAxis: true,
-    hideYAxis: true,
-    showGrid: false,
-    showCrosshair: false,
-    curve: 'monotone',
-    margins: { top: 1, right: 0, bottom: 1, left: 0 },
-    tooltip: { enabled: false },
-}
-
-export function MicroChart({ exposures }: MicroChartProps): JSX.Element | null {
-    const theme = useChartTheme()
-    const timeseries = exposures?.timeseries
-    const { labels, series } = useMemo(() => buildExposureSeries(timeseries ?? []), [timeseries])
-
-    if (!timeseries?.length) {
-        return null
-    }
-
-    return (
-        <div className="inline-flex flex-col w-[60px] h-[20px] pointer-events-none border-b border-r border-primary">
-            <LineChart series={series} labels={labels} theme={theme} config={CHART_CONFIG} />
-        </div>
-    )
-}
-
 interface ExposuresChartProps {
     exposures: ExperimentExposureQueryResponse
 }
@@ -105,24 +83,6 @@ function ExposuresChart({ exposures }: ExposuresChartProps): JSX.Element {
     )
 }
 
-function getExposureCriteriaLabel(
-    exposureCriteria: ExperimentExposureCriteria | undefined,
-    defaultEvent: string
-): string {
-    const activationConfig = getActivationConfig(exposureCriteria)
-    if (activationConfig) {
-        return `Default (${defaultEvent}) + activation (${getExposureConfigDisplayName(activationConfig)})`
-    }
-
-    const exposureConfig = exposureCriteria?.exposure_config
-    if (!exposureConfig || isDefaultExposureConfig(exposureConfig)) {
-        return `Default (${defaultEvent})`
-    }
-
-    const displayName = getExposureConfigDisplayName(exposureConfig)
-    return `Custom (${displayName})`
-}
-
 export function Exposures(): JSX.Element {
     const {
         exposures,
@@ -132,23 +92,21 @@ export function Exposures(): JSX.Element {
         experiment,
         excludedVariants,
         resolvedExposureEvent,
+        healthUi,
+        healthFindings,
     } = useValues(experimentLogic)
     const { openExposureCriteriaModal } = useActions(exposureCriteriaModalLogic)
-    const { refreshExperimentResults } = useActions(experimentLogic)
+    const { refreshExperimentResults, reportHealthChecksOpened } = useActions(experimentLogic)
+    const { setActiveTabKey } = useActions(experimentSceneLogic)
 
     const [isCollapsed, setIsCollapsed] = useState(true)
     const exposuresElapsedSeconds = useElapsedSeconds(exposuresLoading)
     const exposuresLoadingSlowly = exposuresLoading && exposuresElapsedSeconds >= SLOW_LOAD_THRESHOLD_SECONDS
 
-    let totalExposures = 0
+    const totalExposures = getTotalExposures(exposures)
     const variants: Array<{ variant: string; count: number; percentage: number }> = []
 
     if (exposures?.timeseries) {
-        for (const series of exposures.timeseries) {
-            const count = exposures.total_exposures?.[series.variant] || 0
-            totalExposures += Number(count)
-        }
-
         for (const series of exposures.timeseries) {
             const count = exposures.total_exposures?.[series.variant] || 0
             variants.push({
@@ -167,13 +125,59 @@ export function Exposures(): JSX.Element {
     const multipleTreatmentLabel =
         resolvedHandling === 'first_seen' ? 'using first seen variant' : 'excluded from analysis'
 
-    // Detect sample ratio mismatch (p < 0.001 is significant)
-    const hasSRM = exposures?.sample_ratio_mismatch != null && exposures.sample_ratio_mismatch.p_value < 0.001
+    const srmLine = sampleRatioLine(exposures, healthUi === 'panel')
+    const hasSRM = reportsMismatch(srmLine)
 
-    const handleCollapseChange = useCallback((activeKey: string | null) => {
-        const isOpen = activeKey === 'cumulative-exposures'
-        setIsCollapsed(!isOpen)
-    }, [])
+    // The open panel says "No exposures yet" for a draft and after a failed exposure query too.
+    // Only a launched experiment with an answer that holds no exposure is the zero-exposure state.
+    // The answer holds a series for every configured variant, with zero counts, so only the total tells.
+    const hasZeroExposures = !isExperimentDraft && !exposuresLoading && exposures != null && totalExposures === 0
+
+    // With the health findings, the health chip reports the finding as shown. The card reports the same finding, so that
+    // opening the card's evidence counts against the chip's "shown" event and not a second one.
+    const srmFinding = healthUi === 'panel' ? serverSampleRatioFinding(exposures) : undefined
+    const { reportOpened: reportSrmOpened } = useHealthFindingReporting(
+        hasSRM && !isExperimentDraft && !exposuresLoading
+            ? srmFinding
+                ? {
+                      code: 'srm',
+                      subcode: srmFinding.subcode ?? undefined,
+                      severity: srmFinding.severity,
+                      reason: srmFinding.reason ?? undefined,
+                  }
+                : { code: 'srm' }
+            : null,
+        !srmFinding
+    )
+    // With the health findings, the card names the cause the server found, in the collapsed header too. Without them,
+    // the collapsed header shows the total only, so the zero-exposure state is on screen in the open panel alone.
+    const zeroCause = hasZeroExposures && healthUi === 'panel' ? zeroExposureCause(healthFindings) : null
+    const { reportOpened: reportZeroExposuresOpened, reportActedOn: reportZeroExposuresActedOn } =
+        useHealthFindingReporting(
+            zeroCause
+                ? {
+                      code: zeroCause.code,
+                      subcode: zeroCause.subcode ?? undefined,
+                      severity: zeroCause.severity,
+                      reason: zeroCause.reason ?? undefined,
+                  }
+                : hasZeroExposures && healthUi === 'warnings'
+                  ? { code: 'zero_exposures' }
+                  : null,
+            !!zeroCause || !isCollapsed
+        )
+
+    const handleCollapseChange = useCallback(
+        (activeKey: string | null) => {
+            const isOpen = activeKey === 'cumulative-exposures'
+            setIsCollapsed(!isOpen)
+            if (isOpen) {
+                reportSrmOpened('evidence')
+                reportZeroExposuresOpened('evidence')
+            }
+        },
+        [reportSrmOpened, reportZeroExposuresOpened]
+    )
 
     const headerContent = {
         style: { backgroundColor: 'var(--color-bg-table)' },
@@ -181,7 +185,7 @@ export function Exposures(): JSX.Element {
             <div className="flex items-center gap-3 metric-cell min-h-[33px]">
                 <span className="metric-cell-header font-bold inline-flex items-center gap-1">
                     Exposures
-                    <Tooltip title="Cumulative unique users exposed to the experiment. A user is counted once at first exposure, not per event.">
+                    <Tooltip title="Cumulative unique users exposed to the experiment. A user is counted once at first exposure, not per event. Each metric counts its own exposures and can exclude users whose conversion or retention window hasn't elapsed, so metric results can show fewer.">
                         <IconInfo className="text-secondary text-base" />
                     </Tooltip>
                 </span>
@@ -206,6 +210,8 @@ export function Exposures(): JSX.Element {
                                     </span>
                                 )}
                             </div>
+                        ) : zeroCause ? (
+                            <ZeroExposureCauseHeader cause={zeroCause} />
                         ) : (
                             <>
                                 <span>
@@ -226,8 +232,8 @@ export function Exposures(): JSX.Element {
                                         ))}
                                     </div>
                                 )}
-                                {hasSRM && (
-                                    <Tooltip title={srmFailureTooltipText}>
+                                {srmLine?.tone === 'warning' && (
+                                    <Tooltip title={srmLine.tooltip}>
                                         <IconWarning className="text-warning text-lg" />
                                     </Tooltip>
                                 )}
@@ -287,7 +293,17 @@ export function Exposures(): JSX.Element {
                                         </div>
                                     )}
                                 </div>
-                            ) : !exposures?.timeseries?.length ? (
+                            ) : zeroCause ? (
+                                <ZeroExposureCauseState
+                                    cause={zeroCause}
+                                    exposures={exposures}
+                                    onActedOn={reportZeroExposuresActedOn}
+                                    onShowWhy={() => {
+                                        setActiveTabKey('health')
+                                        reportHealthChecksOpened('exposures_card')
+                                    }}
+                                />
+                            ) : totalExposures === 0 ? (
                                 <div className="relative border rounded h-[200px] flex justify-center items-center">
                                     <div className="text-center">
                                         <IconCorrelationAnalysis className="text-3xl mb-2 text-tertiary" />
@@ -301,7 +317,10 @@ export function Exposures(): JSX.Element {
                                                 size="xsmall"
                                                 className="flex items-center gap-2"
                                                 type="secondary"
-                                                onClick={() => openExposureCriteriaModal(exposureCriteria)}
+                                                onClick={() => {
+                                                    reportZeroExposuresActedOn('edit_exposure_criteria')
+                                                    openExposureCriteriaModal(exposureCriteria)
+                                                }}
                                             >
                                                 Edit exposure criteria
                                             </LemonButton>
@@ -458,16 +477,16 @@ export function Exposures(): JSX.Element {
                                             },
                                         ]}
                                     />
-                                    {exposures?.sample_ratio_mismatch != null && (
+                                    {srmLine && exposures?.sample_ratio_mismatch != null && (
                                         <div className="flex items-center gap-1 text-xs mt-2">
-                                            {hasSRM ? (
+                                            {reportsMismatch(srmLine) ? (
                                                 <>
-                                                    <Tooltip title={srmFailureTooltipText}>
-                                                        <span className="flex items-center gap-1 text-warning cursor-pointer">
-                                                            <IconWarning className="text-sm" />
-                                                            <span className="font-semibold">
-                                                                Sample ratio mismatch detected
-                                                            </span>
+                                                    <Tooltip title={srmLine.tooltip}>
+                                                        <span
+                                                            className={`flex items-center gap-1 cursor-pointer ${MISMATCH_LINE_STYLE[srmLine.tone].className}`}
+                                                        >
+                                                            {MISMATCH_LINE_STYLE[srmLine.tone].icon}
+                                                            <span>{srmLine.label}</span>
                                                         </span>
                                                     </Tooltip>
                                                     <span className="text-muted">
@@ -476,12 +495,10 @@ export function Exposures(): JSX.Element {
                                                 </>
                                             ) : (
                                                 <>
-                                                    <Tooltip title="No sample ratio mismatch detected. The difference between actual and expected exposures is within normal random variation.">
+                                                    <Tooltip title={srmLine.tooltip}>
                                                         <span className="flex items-center gap-1 text-success cursor-pointer">
                                                             <IconCheckCircle className="text-sm" />
-                                                            <span>
-                                                                Exposure distribution matches rollout percentages
-                                                            </span>
+                                                            <span>{srmLine.label}</span>
                                                         </span>
                                                     </Tooltip>
                                                     <span className="text-muted">

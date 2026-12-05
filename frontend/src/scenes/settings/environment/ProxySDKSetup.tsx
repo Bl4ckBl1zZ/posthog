@@ -1,21 +1,19 @@
-import { useValues } from 'kea'
+import { useActions, useValues } from 'kea'
 import { useMemo, useState } from 'react'
 
 import { LemonButton, LemonModal, LemonSelect, LemonSkeleton } from '@posthog/lemon-ui'
 
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { Link } from 'lib/lemon-ui/Link'
-import { OnboardingDocsContentWrapper } from 'scenes/onboarding/shared/OnboardingDocsContentWrapper'
-import SetupWizardBanner from 'scenes/onboarding/shared/SetupWizardBanner'
+import SetupWizardBanner from 'lib/onboarding/SetupWizardBanner'
+import { eventUsageLogic } from 'lib/utils/eventUsageLogic'
+import { OnboardingDocsContentWrapper } from 'scenes/settings/environment/OnboardingDocsContentWrapper'
 import { teamLogic } from 'scenes/teamLogic'
 
 import { SDKKey } from '~/types'
 
-import {
-    buildSDKSelectOptions,
-    filterRequiredSteps,
-    filterToFirstRequiredStep,
-    SDK_CONFIGS,
-} from './SDKSetupInstructions'
+import { QuillSDKSetupInstructions } from './QuillSDKSetupInstructions'
+import { buildSDKSelectOptions, filterRequiredSteps, SDK_CONFIGS } from './SDKSetupInstructions'
 
 const PROXY_SDK_OPTIONS = buildSDKSelectOptions(['web', 'mobile'])
 
@@ -23,8 +21,33 @@ export function ProxySDKSetup(): JSX.Element {
     const { currentTeam, currentTeamLoading } = useValues(teamLogic)
     const [selectedSDK, setSelectedSDK] = useState<SDKKey>(SDKKey.JS_WEB)
     const [showFullSetup, setShowFullSetup] = useState(false)
+    const { reportSDKSetupInstructionsSDKSelected } = useActions(eventUsageLogic)
+
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     const config = useMemo(() => SDK_CONFIGS[selectedSDK], [selectedSDK])
+
+    const handleSelectSDK = (value: SDKKey): void => {
+        setSelectedSDK(value)
+        setShowFullSetup(false)
+        reportSDKSetupInstructionsSDKSelected(value, 'settings_reverse_proxy_setup')
+    }
+
+    if (todayRailNav) {
+        return (
+            <QuillSDKSetupInstructions
+                loading={currentTeamLoading && !currentTeam}
+                config={config}
+                options={PROXY_SDK_OPTIONS}
+                selectedSDK={selectedSDK}
+                onSelectSDK={handleSelectSDK}
+                showFullSetup={showFullSetup}
+                setShowFullSetup={setShowFullSetup}
+                useReverseProxy
+                filterRequiredSteps={filterRequiredSteps}
+            />
+        )
+    }
 
     if (currentTeamLoading && !currentTeam) {
         return (
@@ -45,15 +68,12 @@ export function ProxySDKSetup(): JSX.Element {
         <div className="space-y-4 max-w-200">
             <LemonSelect
                 value={selectedSDK}
-                onChange={(value) => {
-                    setSelectedSDK(value)
-                    setShowFullSetup(false)
-                }}
+                onChange={handleSelectSDK}
                 options={PROXY_SDK_OPTIONS}
                 className="max-w-80"
             />
             <OnboardingDocsContentWrapper snippets={snippets} minimal useReverseProxy>
-                <Installation modifySteps={filterToFirstRequiredStep} />
+                <Installation modifySteps={filterRequiredSteps} />
             </OnboardingDocsContentWrapper>
             <div className="flex items-center gap-2">
                 <LemonButton type="secondary" size="small" onClick={() => setShowFullSetup(true)}>
@@ -71,7 +91,7 @@ export function ProxySDKSetup(): JSX.Element {
             >
                 {wizardIntegrationName && <SetupWizardBanner integrationName={wizardIntegrationName} />}
                 <OnboardingDocsContentWrapper snippets={snippets} useReverseProxy>
-                    <Installation modifySteps={filterRequiredSteps} />
+                    <Installation />
                 </OnboardingDocsContentWrapper>
                 <div className="mt-4">
                     <Link to={docsLink} target="_blank">

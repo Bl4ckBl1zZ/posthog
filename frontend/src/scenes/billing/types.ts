@@ -3,6 +3,7 @@ export enum BillingGaugeItemKind {
     CurrentUsage = 'current_usage',
     ProjectedUsage = 'projected_usage',
     BillingLimit = 'billing_limit',
+    IncludedUsage = 'included_usage',
 }
 
 export type BillingGaugeItemType = {
@@ -10,15 +11,22 @@ export type BillingGaugeItemType = {
     text: string | JSX.Element
     prefix?: string
     value: number
+    tooltip?: string
 }
 
-export type BillingSectionId = 'overview' | 'usage' | 'spend' | 'alerts'
+export type BillingSectionId = 'overview' | 'usage' | 'spend' | 'alerts' | 'help'
 
 export interface BillingFilters {
     usage_types?: string[]
     team_ids?: number[]
     breakdowns?: ('type' | 'team')[]
     interval?: 'day' | 'week' | 'month'
+    /**
+     * With a project breakdown, show only this many highest-usage projects and fold the rest
+     * into a single "all other projects" series. Only sent when breaking down by project.
+     * `null` means show every project, which organizations with many projects cannot chart.
+     */
+    top_projects?: number | null
 }
 
 export type BillingUsageInteractionProps = {
@@ -35,12 +43,10 @@ export type BillingUsageInteractionProps = {
     interval: BillingFilters['interval']
 }
 
-export type BillingSeriesForCsv = {
-    id: number
-    label: string
-    data: number[]
-}
-
-export interface BuildBillingCsvOptions {
-    decimals?: number
-}
+/** How the usage and spend breakdowns are drawn.
+ *
+ * A line shows each series' own shape over time. A stacked bar shows what the total is made of,
+ * which is the question a spend breakdown is usually asked. Stacking only means something when
+ * every series shares a unit, so the logics gate it - see canStackSeries.
+ */
+export type BillingChartType = 'line' | 'bar'

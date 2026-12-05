@@ -27,7 +27,15 @@ from posthog.security.url_validation import validate_url_and_pin_ips
 
 
 class SSRFBlockedError(Exception):
-    """URL failed SSRF validation. The message is the block reason."""
+    """URL failed SSRF validation. The message is the block reason.
+
+    `host_not_found` is True when DNS answered that the host does not exist or has no address,
+    which a retry does not change.
+    """
+
+    def __init__(self, *args: object, host_not_found: bool = False) -> None:
+        super().__init__(*args)
+        self.host_not_found = host_not_found
 
 
 def select_pinned_ip(
@@ -52,7 +60,7 @@ def select_pinned_ip(
     return None
 
 
-def _canonical_host(hostname: str) -> str:
+def canonical_host(hostname: str) -> str:
     """Return the host in the same ASCII form ``requests`` connects to.
 
     ``requests`` IDNA-encodes non-ASCII hosts before opening the connection
@@ -91,7 +99,7 @@ class PinnedIPAdapter(HTTPAdapter):
         self._current_original_host: str | None = None
 
     def pin(self, hostname: str, ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> None:
-        self._pin_map[_canonical_host(hostname)] = str(ip)
+        self._pin_map[canonical_host(hostname)] = str(ip)
 
     def send(  # type: ignore[override]
         self,
@@ -103,7 +111,7 @@ class PinnedIPAdapter(HTTPAdapter):
         proxies: dict[str, str] | None = None,
     ) -> requests.Response:
         parsed = urlparse.urlparse(request.url or "")
-        host = _canonical_host(parsed.hostname or "")
+        host = canonical_host(parsed.hostname or "")
         ip_str = self._pin_map.get(host)
 
         if ip_str is None:
@@ -162,7 +170,9 @@ def pinned_session(url: str) -> Iterator[requests.Session]:
     """
     verdict = validate_url_and_pin_ips(url)
     if not verdict.allowed:
-        raise SSRFBlockedError(verdict.reason or "URL blocked by SSRF protection")
+        raise SSRFBlockedError(
+            verdict.reason or "URL blocked by SSRF protection", host_not_found=verdict.host_not_found
+        )
 
     adapter = PinnedIPAdapter()
     hostname = (urlparse.urlparse(url).hostname or "").lower()

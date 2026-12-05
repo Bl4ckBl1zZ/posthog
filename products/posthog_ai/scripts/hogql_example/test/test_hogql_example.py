@@ -5,8 +5,11 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+import time_machine
 from posthog.test.base import BaseTest
 from unittest.mock import MagicMock, patch
+
+from parameterized import parameterized
 
 import products.posthog_ai.scripts.hogql_example as hogql_example_module
 from products.posthog_ai.scripts.hogql_example import render_hogql_example
@@ -37,7 +40,7 @@ class TestRenderHogQLExample(BaseTest):
 
     These guard against regressions where the rendered HogQL would silently
     drift to wall-clock time, or where the renderer would corrupt global
-    process state (the freezegun bug we replaced with `pin_now`).
+    process state.
     """
 
     def setUp(self) -> None:
@@ -58,6 +61,53 @@ class TestRenderHogQLExample(BaseTest):
         assert "2025-12-10" in result
         assert "2025-12-03" in result
 
+    @patch("django.conf.settings.DEBUG", True)
+    def test_render_does_not_mock_the_global_clock(self) -> None:
+        # Clock mocking is process-global, so a freeze here hands concurrent Temporal
+        # activities and request handlers the wrong time. A single-threaded test cannot
+        # observe that, so assert the renderer never travels at all.
+        def _explode(*args: object, **kwargs: object) -> object:
+            raise AssertionError(
+                "render_hogql_example called time_machine.travel — this mocks the clock "
+                "process-globally and corrupts concurrent workers. Use _pin_runner_now instead."
+            )
+
+        with patch.object(time_machine, "travel", _explode):
+            render_hogql_example(
+                {
+                    "kind": "TrendsQuery",
+                    "series": [{"kind": "EventsNode", "event": "$pageview"}],
+                    "dateRange": {"date_from": "-7d"},
+                }
+            )
+
+    @parameterized.expand(
+        [
+            (
+                "trends",
+                {
+                    "kind": "TrendsQuery",
+                    "series": [{"kind": "EventsNode", "event": "$pageview"}],
+                    "dateRange": {"date_from": "-30d"},
+                },
+            ),
+            ("sessions", {"kind": "SessionsQuery", "select": ["session_id"], "after": "-24h"}),
+            ("recordings", {"kind": "RecordingsQuery", "date_from": "-3d", "limit": 20}),
+        ]
+    )
+    @patch("django.conf.settings.DEBUG", True)
+    def test_output_does_not_depend_on_the_wall_clock(self, _name: str, query: dict) -> None:
+        with time_machine.travel("2026-03-01T10:15:00Z", tick=False):
+            first = render_hogql_example(query)
+        with time_machine.travel("2027-07-19T22:40:00Z", tick=False):
+            second = render_hogql_example(query)
+
+        assert first == second
+
+
+class TestRenderHogQLExampleMocked:
+    """Cheap mock-based tests for control-flow branches that don't need a DB."""
+
     def test_pins_context_now_as_well_as_the_date_range(self) -> None:
         # Some runners resolve sub-ranges off `context.now` rather than off query_date_range, so
         # both surfaces have to be pinned. A stub stands in for the runner because the branch is
@@ -69,53 +119,9 @@ class TestRenderHogQLExample(BaseTest):
 
         assert runner.context.now == hogql_example_module._FROZEN_DATETIME
 
-    @patch("django.conf.settings.DEBUG", True)
-    def test_render_does_not_use_freezegun(self) -> None:
-        # The bug: freezegun was used to set `now` for relative date ranges,
-        # but it monkey-patches `datetime.datetime` process-globally. Concurrent
-        # code (Temporal activities, Django request handlers) calling
-        # `timezone.now()` during the freeze races with `tz_offsets.pop()` on
-        # exit, crashing with `IndexError: list index out of range`.
-        #
-        # Single-threaded tests can't observe the race directly because the
-        # freeze cleans up before assertions run. Instead, assert the renderer
-        # never enters `freeze_time` at all — that's the only safe contract.
-        import freezegun
-
-        def _explode(*args: object, **kwargs: object) -> object:
-            raise AssertionError(
-                "render_hogql_example called freezegun.freeze_time — this monkey-patches "
-                "datetime globally and crashes concurrent workers. Use _pin_runner_now instead."
-            )
-
-        with patch.object(freezegun, "freeze_time", _explode):
-            render_hogql_example(
-                {
-                    "kind": "TrendsQuery",
-                    "series": [{"kind": "EventsNode", "event": "$pageview"}],
-                    "dateRange": {"date_from": "-7d"},
-                }
-            )
-
-    @patch("django.conf.settings.DEBUG", True)
-    def test_output_is_deterministic_across_calls(self) -> None:
-        query = {
-            "kind": "TrendsQuery",
-            "series": [{"kind": "EventsNode", "event": "$pageview"}],
-            "dateRange": {"date_from": "-30d"},
-        }
-
-        first = render_hogql_example(query)
-        second = render_hogql_example(query)
-
-        assert first == second
-
-
-class TestRenderHogQLExampleMocked:
-    """Cheap mock-based tests for control-flow branches that don't need a DB."""
-
     @patch("posthog.hogql.printer.utils.to_printed_hogql", return_value="SELECT 1")
-    @patch("posthog.hogql.filters.replace_filters")
+    @patch("posthog.hogql.database.database.Database.create_for")
+    @patch("posthog.hogql.filters.ReplaceFilters")
     @patch("posthog.hogql_queries.query_runner.get_query_runner")
     @patch("posthog.models.team.Team.objects.first")
     @patch("django.conf.settings.DEBUG", True)
@@ -124,6 +130,7 @@ class TestRenderHogQLExampleMocked:
         mock_first: MagicMock,
         mock_get_runner: MagicMock,
         _mock_replace_filters: MagicMock,
+        _mock_create_database: MagicMock,
         _mock_to_hogql: MagicMock,
     ) -> None:
         fake_team = MagicMock()

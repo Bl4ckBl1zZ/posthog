@@ -2,13 +2,14 @@ from typing import TYPE_CHECKING
 
 from posthog.schema import AgentMode
 
+from products.session_replay.backend.facade.max_tools import FilterSessionRecordingsTool
+
 from ee.hogai.chat_agent.executables import (
     ChatAgentExecutable,
     ChatAgentPlanExecutable,
     ChatAgentPlanToolsExecutable,
     ChatAgentToolsExecutable,
 )
-from ee.hogai.tools.replay.filter_session_recordings import FilterSessionRecordingsTool
 from ee.hogai.tools.todo_write import TodoWriteExample
 
 from ..factory import AgentModeDefinition
@@ -99,18 +100,20 @@ class SessionReplayAgentToolkit(AgentToolkit):
     @property
     def tools(self) -> list[type["MaxTool"]]:
         # Lazy import keeps the product dependency off this module's import path (see test_toolkit_imports).
-        from products.replay_vision.backend.max_tools import (
+        from products.replay_vision.backend.facade.max_tools import (
             AnalyzeReplayVisionImpactTool,
+            CompareReplayVisionVariantsTool,
             CreateReplayVisionScannerTool,
             DeleteReplayVisionScannerTool,
             EstimateReplayVisionScannerTool,
+            GetReplayVisionObservationStatsTool,
             GetReplayVisionQuotaTool,
+            GetReplayVisionScanResultsTool,
             LabelReplayVisionObservationTool,
             ListReplayVisionScannersTool,
             RetryReplayVisionObservationTool,
             ScanReplayVisionSessionsTool,
             SearchReplayVisionObservationsTool,
-            SuggestReplayVisionTagsTool,
             UpdateReplayVisionScannerTool,
         )
 
@@ -118,16 +121,18 @@ class SessionReplayAgentToolkit(AgentToolkit):
             FilterSessionRecordingsTool,
             SearchReplayVisionObservationsTool,
             ScanReplayVisionSessionsTool,
+            GetReplayVisionScanResultsTool,
+            GetReplayVisionObservationStatsTool,
             RetryReplayVisionObservationTool,
             GetReplayVisionQuotaTool,
             CreateReplayVisionScannerTool,
             UpdateReplayVisionScannerTool,
             AnalyzeReplayVisionImpactTool,
+            CompareReplayVisionVariantsTool,
             DeleteReplayVisionScannerTool,
             EstimateReplayVisionScannerTool,
             LabelReplayVisionObservationTool,
             ListReplayVisionScannersTool,
-            SuggestReplayVisionTagsTool,
         ]
         return tools
 

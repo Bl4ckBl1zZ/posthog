@@ -15,6 +15,8 @@
  *   --service <name>       Service to migrate (default: session-recordings)
  *   --mode <mode>          Mode: migrate | sync (default: migrate)
  *   --force                Overwrite existing objects in destination
+ *   --skip-existing        In migrate mode, never write a key the destination already has
+ *   --dest-bucket <name>   In migrate mode, write into this bucket instead of the service's own
  *   --dry-run              Show what would be migrated without copying
  *   --workers <n>          Number of concurrent workers (default: 5)
  *   --resume               Resume from last checkpoint
@@ -33,6 +35,8 @@
  *   media-uploads          User uploaded media
  *   exports                Exported assets (CSV, PNG, PDF, videos)
  *   source-maps            Error tracking source maps
+ *   ai-blobs               Offloaded AI payloads (separate bucket)
+ *   general-storage        The whole posthog bucket, minus session recordings and query cache
  */
 
 const {
@@ -42,8 +46,11 @@ const {
     PutObjectCommand,
     HeadObjectCommand,
     CreateBucketCommand,
+    DeleteObjectCommand,
 } = require('@aws-sdk/client-s3')
+const { createHash } = require('crypto')
 const { existsSync, readFileSync, writeFileSync } = require('fs')
+const { Transform, pipeline } = require('stream')
 
 // Service configurations
 const SERVICES = {
@@ -89,6 +96,28 @@ const SERVICES = {
         prefix: 'symbolsets/',
         description: 'Error tracking source maps',
         bidirectional: true,
+        conflictResolution: 'newest',
+        critical: true,
+    },
+    'ai-blobs': {
+        bucket: 'ai-blobs',
+        prefix: 'aio/',
+        description: 'Offloaded AI payloads',
+        bidirectional: true,
+        conflictResolution: 'newest',
+        critical: true,
+    },
+    // The posthog bucket holds far more prefixes than the named services above
+    // (tasks, legal documents, notebook frames, identity matching, and every prefix a
+    // product adds later), so a salvage that copies only those loses the rest. This
+    // service covers the bucket and carves out what belongs elsewhere: session
+    // recordings live in the SeaweedFS replay store, and PostHog rebuilds the query cache.
+    'general-storage': {
+        bucket: 'posthog',
+        prefix: '',
+        excludePrefixes: ['session_recordings/', 'session_recordings_lts/', 'query_cache/'],
+        description: 'The whole posthog bucket, minus session recordings and query cache',
+        bidirectional: false,
         conflictResolution: 'newest',
         critical: true,
     },
@@ -207,6 +236,8 @@ function parseArgs() {
         service: 'session-recordings',
         mode: 'migrate',
         force: false,
+        skipExisting: false,
+        destBucket: null,
         dryRun: false,
         workers: 5,
         resume: false,
@@ -228,6 +259,12 @@ function parseArgs() {
                 break
             case '--force':
                 options.force = true
+                break
+            case '--skip-existing':
+                options.skipExisting = true
+                break
+            case '--dest-bucket':
+                options.destBucket = args[++i]
                 break
             case '--dry-run':
                 options.dryRun = true
@@ -257,6 +294,11 @@ function parseArgs() {
                 console.error(`Unknown option: ${args[i]}`)
                 process.exit(1)
         }
+    }
+
+    if (options.destBucket && (options.mode !== 'migrate' || options.revert)) {
+        console.error('--dest-bucket works only in migrate mode, without --revert')
+        process.exit(1)
     }
 
     return options
@@ -320,6 +362,11 @@ async function createS3Client(endpoint, accessKeyId, secretAccessKey) {
             secretAccessKey,
         },
         forcePathStyle: true,
+        // By default the SDK checksums every upload. Over plain HTTP it reads a streamed body into
+        // memory to do that, which brings back the whole-object buffering that streaming avoids.
+        // copyObject checks each copy against an MD5 it takes while streaming instead.
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+        responseChecksumValidation: 'WHEN_REQUIRED',
     })
 }
 
@@ -390,10 +437,10 @@ async function getObjectMetadata(client, bucket, key) {
     }
 }
 
-async function objectsAreSame(sourceClient, destClient, bucket, key) {
+async function objectsAreSame(sourceClient, destClient, bucket, key, destBucket = bucket) {
     const [sourceMetadata, destMetadata] = await Promise.all([
         getObjectMetadata(sourceClient, bucket, key),
-        getObjectMetadata(destClient, bucket, key),
+        getObjectMetadata(destClient, destBucket, key),
     ])
 
     // If destination doesn't exist, they're not the same
@@ -410,25 +457,50 @@ async function objectsAreSame(sourceClient, destClient, bucket, key) {
     return !needsSync(sourceMetadata, destMetadata)
 }
 
-async function copyObject(sourceClient, destClient, bucket, key) {
+async function copyObject(sourceClient, destClient, bucket, key, destBucket = bucket) {
     const getCommand = new GetObjectCommand({ Bucket: bucket, Key: key })
     const response = await sourceClient.send(getCommand)
 
-    const chunks = []
-    for await (const chunk of response.Body) {
-        chunks.push(chunk)
-    }
-    const buffer = Buffer.concat(chunks)
-
-    const putCommand = new PutObjectCommand({
-        Bucket: bucket,
-        Key: key,
-        Body: buffer,
-        ContentType: response.ContentType || 'application/octet-stream',
+    // Stream the body into the upload, so memory stays flat however large the object is. A
+    // stream needs its length up front, and GetObject always reports it.
+    const md5 = createHash('md5')
+    const body = new Transform({
+        transform(chunk, _encoding, callback) {
+            md5.update(chunk)
+            callback(null, chunk)
+        },
     })
-    await destClient.send(putCommand)
+    pipeline(response.Body, body, () => {})
+    const putCommand = new PutObjectCommand({
+        Bucket: destBucket,
+        Key: key,
+        Body: body,
+        ContentLength: response.ContentLength,
+        ContentType: response.ContentType || 'application/octet-stream',
+        ContentEncoding: response.ContentEncoding,
+        ContentDisposition: response.ContentDisposition,
+        ContentLanguage: response.ContentLanguage,
+        CacheControl: response.CacheControl,
+        Metadata: response.Metadata,
+    })
+    const put = await destClient.send(putCommand)
 
-    return { size: buffer.length }
+    const read = md5.digest('hex')
+    const stored = plainMd5(put.ETag)
+    const source = plainMd5(response.ETag)
+    if (stored !== read || (source && source !== read)) {
+        // Remove the bad copy, so a retry with --skip-existing copies the object again.
+        await destClient.send(new DeleteObjectCommand({ Bucket: destBucket, Key: key }))
+        throw new Error(`Copy of ${key} does not match its source (read ${read}, stored ${stored}, source ${source})`)
+    }
+
+    return { size: response.ContentLength }
+}
+
+// A single-part upload's ETag is the object's MD5. A multipart one is not, so it returns null.
+function plainMd5(etag) {
+    const value = (etag || '').replace(/"/g, '')
+    return /^[0-9a-f]{32}$/.test(value) ? value : null
 }
 
 async function listAllObjectsWithMetadata(client, bucket, prefix) {
@@ -451,6 +523,13 @@ async function listAllObjectsWithMetadata(client, bucket, prefix) {
     } while (continuationToken)
 
     return allObjects
+}
+
+function excludeByPrefix(objects, config) {
+    if (!config.excludePrefixes || config.excludePrefixes.length === 0) {
+        return objects
+    }
+    return objects.filter((obj) => !config.excludePrefixes.some((prefix) => obj.Key.startsWith(prefix)))
 }
 
 function needsSync(objA, objB) {
@@ -524,7 +603,8 @@ async function migrateService(serviceName, config, options, checkpoint) {
     console.log(`📦 Migrating: ${serviceName}`)
     console.log(`   ${config.description}`)
     console.log(`   Direction: ${direction}`)
-    console.log(`   Bucket: ${config.bucket}`)
+    const destBucket = options.destBucket || config.bucket
+    console.log(`   Bucket: ${config.bucket}${destBucket === config.bucket ? '' : ` → ${destBucket}`}`)
     console.log(`   Prefix: ${config.prefix}`)
     console.log(`${'='.repeat(80)}\n`)
 
@@ -548,13 +628,13 @@ async function migrateService(serviceName, config, options, checkpoint) {
     const destClient = options.revert ? minioClient : seaweedfsClient
 
     // Ensure bucket exists in destination
-    await ensureBucketExists(destClient, config.bucket)
+    await ensureBucketExists(destClient, destBucket)
 
     // Test connectivity
-    const minioOk = await testConnectivity(minioClient, 'MinIO', config.bucket)
-    const seaweedfsOk = await testConnectivity(seaweedfsClient, 'SeaweedFS', config.bucket)
+    const sourceOk = await testConnectivity(sourceClient, sourceName, config.bucket)
+    const destOk = await testConnectivity(destClient, destName, destBucket)
 
-    if (!minioOk || !seaweedfsOk) {
+    if (!sourceOk || !destOk) {
         throw new Error('Failed to connect to storage backends')
     }
 
@@ -577,6 +657,8 @@ async function migrateService(serviceName, config, options, checkpoint) {
 
         continuationToken = response.NextContinuationToken
     } while (continuationToken)
+
+    allObjects = excludeByPrefix(allObjects, config)
 
     console.log(`✅ Found ${allObjects.length} objects`)
 
@@ -628,13 +710,26 @@ async function migrateService(serviceName, config, options, checkpoint) {
                     if (!obj) break
 
                     try {
+                        // A copy gets a new timestamp, so the identical check below never matches an
+                        // object an earlier run copied. --skip-existing keeps a newer destination
+                        // object instead of reverting it to the source copy.
+                        const existsInDest =
+                            options.skipExisting && (await getObjectMetadata(destClient, destBucket, obj.Key))
                         // Check if objects are identical (same size, timestamp, content)
-                        const areSame = await objectsAreSame(sourceClient, destClient, config.bucket, obj.Key)
+                        const areSame =
+                            existsInDest ||
+                            (await objectsAreSame(sourceClient, destClient, config.bucket, obj.Key, destBucket))
                         if (areSame && !options.force) {
                             checkpoint.markSkipped(serviceName)
                             progress.increment('skipped')
                         } else {
-                            const result = await copyObject(sourceClient, destClient, config.bucket, obj.Key)
+                            const result = await copyObject(
+                                sourceClient,
+                                destClient,
+                                config.bucket,
+                                obj.Key,
+                                destBucket
+                            )
                             checkpoint.markCompleted(serviceName, obj.Key)
                             progress.increment('completed', result.size)
                         }
@@ -664,7 +759,7 @@ async function migrateService(serviceName, config, options, checkpoint) {
     console.log('📊 Migration Summary')
     console.log(`${'='.repeat(80)}`)
     console.log(`✅ Completed: ${progress.completed}`)
-    console.log(`⊘  Skipped:   ${progress.skipped} (already identical in destination)`)
+    console.log(`⊘  Skipped:   ${progress.skipped} (already in destination)`)
     console.log(`✗  Failed:    ${progress.failed}`)
     console.log(`📦 Data transferred: ${(progress.bytesTransferred / 1024 / 1024).toFixed(2)} MB`)
     console.log(`⏱  Total time: ${Math.floor((Date.now() - progress.startTime) / 1000)}s`)
@@ -678,6 +773,9 @@ async function migrateService(serviceName, config, options, checkpoint) {
             console.log(`   ... and ${failedObjects.length - 10} more`)
         }
         console.log(`\n💡 Run with --resume to retry failed objects`)
+        // A caller that deletes the source after this has to be able to tell a clean copy
+        // from a partial one, and the summary above is the only other signal.
+        throw new Error(`${failedObjects.length} of ${objectsToProcess.length} objects failed to copy`)
     }
 }
 
@@ -712,10 +810,12 @@ async function syncService(serviceName, config, options, checkpoint) {
 
     // List objects from both sides
     console.log(`📋 Listing objects from both storages...`)
-    const [minioObjects, seaweedfsObjects] = await Promise.all([
+    const [allMinioObjects, allSeaweedfsObjects] = await Promise.all([
         listAllObjectsWithMetadata(minioClient, config.bucket, config.prefix),
         listAllObjectsWithMetadata(seaweedfsClient, config.bucket, config.prefix),
     ])
+    const minioObjects = excludeByPrefix(allMinioObjects, config)
+    const seaweedfsObjects = excludeByPrefix(allSeaweedfsObjects, config)
 
     console.log(`✅ MinIO: ${minioObjects.length} objects`)
     console.log(`✅ SeaweedFS: ${seaweedfsObjects.length} objects`)

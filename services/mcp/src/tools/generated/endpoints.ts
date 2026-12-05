@@ -75,7 +75,8 @@ const endpointDelete = (): ToolBase<ReturnType<typeof EndpointDeleteSchema>, Sch
 
 const EndpointGetSchema = () => {
     const EndpointsRetrieveParams = orvalSchemas.EndpointsRetrieveParams()
-    return EndpointsRetrieveParams.omit({ project_id: true })
+    const EndpointsRetrieveQueryParams = orvalSchemas.EndpointsRetrieveQueryParams()
+    return EndpointsRetrieveParams.omit({ project_id: true }).extend(EndpointsRetrieveQueryParams.shape)
 }
 
 const endpointGet = (): ToolBase<
@@ -89,6 +90,9 @@ const endpointGet = (): ToolBase<
         const result = await context.api.request<Schemas.EndpointVersionResponse>({
             method: 'GET',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/endpoints/${encodeURIComponent(String(params.name))}/`,
+            query: {
+                version: params.version,
+            },
         })
         return await withPostHogUrl(context, result, `/endpoints/${result.name}`)
     },
@@ -114,6 +118,7 @@ const endpointLogs = (): ToolBase<ReturnType<typeof EndpointLogsSchema>, unknown
                 instance_id: params.instance_id,
                 level: params.level,
                 limit: params.limit,
+                offset: params.offset,
                 search: params.search,
             },
         })
@@ -121,27 +126,13 @@ const endpointLogs = (): ToolBase<ReturnType<typeof EndpointLogsSchema>, unknown
     },
 })
 
-const EndpointMaterializationConditionsSchema = () => z.object({})
-
-const endpointMaterializationConditions = (): ToolBase<
-    ReturnType<typeof EndpointMaterializationConditionsSchema>,
-    Schemas.EndpointMaterializationConditions
-> => ({
-    name: 'endpoint-materialization-conditions',
-    schema: EndpointMaterializationConditionsSchema(),
-    handler: async (context: Context, _params: z.infer<ReturnType<typeof EndpointMaterializationConditionsSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const result = await context.api.request<Schemas.EndpointMaterializationConditions>({
-            method: 'GET',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/endpoints/materialization_conditions/`,
-        })
-        return result
-    },
-})
-
 const EndpointMaterializationStatusSchema = () => {
     const EndpointsMaterializationStatusRetrieveParams = orvalSchemas.EndpointsMaterializationStatusRetrieveParams()
-    return EndpointsMaterializationStatusRetrieveParams.omit({ project_id: true })
+    const EndpointsMaterializationStatusRetrieveQueryParams =
+        orvalSchemas.EndpointsMaterializationStatusRetrieveQueryParams()
+    return EndpointsMaterializationStatusRetrieveParams.omit({ project_id: true }).extend(
+        EndpointsMaterializationStatusRetrieveQueryParams.shape
+    )
 }
 
 const endpointMaterializationStatus = (): ToolBase<
@@ -155,37 +146,11 @@ const endpointMaterializationStatus = (): ToolBase<
         const result = await context.api.request<Schemas.EndpointMaterialization>({
             method: 'GET',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/endpoints/${encodeURIComponent(String(params.name))}/materialization_status/`,
+            query: {
+                version: params.version,
+            },
         })
         return await withPostHogUrl(context, result, `/endpoints/${result.name}`)
-    },
-})
-
-const EndpointMaterializationSuggestionSchema = () => {
-    const EndpointsMaterializationSuggestionCreateBody = orvalSchemas.EndpointsMaterializationSuggestionCreateBody()
-    const EndpointsMaterializationSuggestionCreateParams = orvalSchemas.EndpointsMaterializationSuggestionCreateParams()
-    return EndpointsMaterializationSuggestionCreateParams.omit({ project_id: true }).extend(
-        EndpointsMaterializationSuggestionCreateBody.shape
-    )
-}
-
-const endpointMaterializationSuggestion = (): ToolBase<
-    ReturnType<typeof EndpointMaterializationSuggestionSchema>,
-    WithPostHogUrl<Schemas.EndpointMaterializationSuggestion>
-> => ({
-    name: 'endpoint-materialization-suggestion',
-    schema: EndpointMaterializationSuggestionSchema(),
-    handler: async (context: Context, params: z.infer<ReturnType<typeof EndpointMaterializationSuggestionSchema>>) => {
-        const projectId = await context.stateManager.getProjectId()
-        const body: Record<string, unknown> = {}
-        if (params.version !== undefined) {
-            body['version'] = params.version
-        }
-        const result = await context.api.request<Schemas.EndpointMaterializationSuggestion>({
-            method: 'POST',
-            path: `/api/projects/${encodeURIComponent(String(projectId))}/endpoints/${encodeURIComponent(String(params.name))}/materialization_suggestion/`,
-            body,
-        })
-        return await withPostHogUrl(context, result, `/endpoints/${params.name}`)
     },
 })
 
@@ -420,7 +385,7 @@ const EndpointsMaterializationPreviewSchema = () => {
 
 const endpointsMaterializationPreview = (): ToolBase<
     ReturnType<typeof EndpointsMaterializationPreviewSchema>,
-    unknown
+    WithPostHogUrl<Schemas.MaterializationPreviewResponse>
 > => ({
     name: 'endpoints-materialization-preview',
     schema: EndpointsMaterializationPreviewSchema(),
@@ -433,7 +398,7 @@ const endpointsMaterializationPreview = (): ToolBase<
         if (params.bucket_overrides !== undefined) {
             body['bucket_overrides'] = params.bucket_overrides
         }
-        const result = await context.api.request<unknown>({
+        const result = await context.api.request<Schemas.MaterializationPreviewResponse>({
             method: 'POST',
             path: `/api/projects/${encodeURIComponent(String(projectId))}/endpoints/${encodeURIComponent(String(params.name))}/materialization_preview/`,
             body,
@@ -447,9 +412,7 @@ export const GENERATED_TOOLS: Record<string, () => ToolBase<ZodObjectAny>> = {
     'endpoint-delete': endpointDelete,
     'endpoint-get': endpointGet,
     'endpoint-logs': endpointLogs,
-    'endpoint-materialization-conditions': endpointMaterializationConditions,
     'endpoint-materialization-status': endpointMaterializationStatus,
-    'endpoint-materialization-suggestion': endpointMaterializationSuggestion,
     'endpoint-openapi-spec': endpointOpenapiSpec,
     'endpoint-run': endpointRun,
     'endpoint-update': endpointUpdate,

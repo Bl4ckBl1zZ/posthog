@@ -20,18 +20,33 @@ import type {
     CopyFlagsDependencyRequirementsResponseApi,
     CopyFlagsRequestApi,
     CopyFlagsResponseApi,
+    CreateFeatureFlagReplicationLinkApi,
+    CreateStaticCohortForFlagResponseApi,
+    DeleteFlagInProjectsRequestApi,
+    DeleteFlagInProjectsResponseApi,
     DependentFlagApi,
-    EnvironmentsEvaluationContextSuggestionsDestroyParams,
     EvaluationContextSuggestionRequestApi,
     EvaluationContextSuggestionResponseApi,
     FeatureFlagApi,
+    FeatureFlagCodeAnalysisApi,
+    FeatureFlagCodeAnalysisStartApi,
+    FeatureFlagCodeAnalysisTargetApi,
+    FeatureFlagCodeCleanupStartApi,
     FeatureFlagCreateRequestSchemaApi,
+    FeatureFlagReplicationLinkApi,
+    FeatureFlagRequestUsageListParams,
+    FeatureFlagRequestUsageResponseApi,
+    FeatureFlagRestoreVersionRequestApi,
+    FeatureFlagRollOutToEveryoneRequestApi,
+    FeatureFlagSetActiveRequestApi,
+    FeatureFlagSetReleaseConditionRolloutRequestApi,
     FeatureFlagStatusResponseApi,
     FeatureFlagTestEvaluationRequestApi,
     FeatureFlagTestEvaluationResponseApi,
     FeatureFlagVersionResponseApi,
     FeatureFlagsActivityRetrieveParams,
     FeatureFlagsAllActivityRetrieveParams,
+    FeatureFlagsCodeAnalysisTargetRetrieveParams,
     FeatureFlagsEvaluationReasonsRetrieveParams,
     FeatureFlagsListParams,
     FeatureFlagsMyFlagsRetrieveParams,
@@ -55,6 +70,8 @@ import type {
     StaffCacheMutationApi,
     StaffCacheMutationResponseApi,
     StaffCacheStatusResponseApi,
+    StaffFlagEvaluationsModeMutationApi,
+    StaffFlagEvaluationsModeResponseApi,
     StaffTeamConfigApi,
     StaffTeamConfigListResponseApi,
     StaffTeamConfigMutationApi,
@@ -262,9 +279,13 @@ export const getFeatureFlagsStaffTeamConfigListUrl = (params: FeatureFlagsStaffT
  * Staff-only, unscoped read/write for TeamFeatureFlagsConfig: behavior rollout gates and the
  * per-team feature-flag count override.
  *
- * Single-team writes only, by design. Rollout settings are changed after staff verify SDK
+ * set() writes one team only, by design. Rollout settings are changed after staff verify SDK
  * compatibility, and max_feature_flags_override is a per-customer capacity grant. Neither is a
- * bulk operation, unlike the cache tools' rebuild and clear.
+ * bulk operation, unlike the cache tools' rebuild and clear. flag_evaluations_mode belongs to the
+ * organization, and only set_flag_evaluations_mode() writes it, for the organizations of the given
+ * teams. It uses the same helpers as the set_flag_evaluations_mode command, including the guard
+ * against lowering an organization, and it writes every organization of a request in one
+ * transaction.
  *
  * set() takes partial updates: omit a setting to leave it unchanged, and send
  * max_feature_flags_override as null to clear the override.
@@ -290,9 +311,13 @@ export const getFeatureFlagsStaffTeamConfigSetCreateUrl = () => {
  * Staff-only, unscoped read/write for TeamFeatureFlagsConfig: behavior rollout gates and the
  * per-team feature-flag count override.
  *
- * Single-team writes only, by design. Rollout settings are changed after staff verify SDK
+ * set() writes one team only, by design. Rollout settings are changed after staff verify SDK
  * compatibility, and max_feature_flags_override is a per-customer capacity grant. Neither is a
- * bulk operation, unlike the cache tools' rebuild and clear.
+ * bulk operation, unlike the cache tools' rebuild and clear. flag_evaluations_mode belongs to the
+ * organization, and only set_flag_evaluations_mode() writes it, for the organizations of the given
+ * teams. It uses the same helpers as the set_flag_evaluations_mode command, including the guard
+ * against lowering an organization, and it writes every organization of a request in one
+ * transaction.
  *
  * set() takes partial updates: omit a setting to leave it unchanged, and send
  * max_feature_flags_override as null to clear the override.
@@ -310,6 +335,43 @@ export const featureFlagsStaffTeamConfigSetCreate = async (
         headers: { 'Content-Type': 'application/json', ...options?.headers },
         body: JSON.stringify(staffTeamConfigMutationApi),
     })
+}
+
+export const getFeatureFlagsStaffTeamConfigSetFlagEvaluationsModeCreateUrl = () => {
+    return `/api/feature_flags_staff_team_config/set_flag_evaluations_mode/`
+}
+
+/**
+ * Staff-only, unscoped read/write for TeamFeatureFlagsConfig: behavior rollout gates and the
+ * per-team feature-flag count override.
+ *
+ * set() writes one team only, by design. Rollout settings are changed after staff verify SDK
+ * compatibility, and max_feature_flags_override is a per-customer capacity grant. Neither is a
+ * bulk operation, unlike the cache tools' rebuild and clear. flag_evaluations_mode belongs to the
+ * organization, and only set_flag_evaluations_mode() writes it, for the organizations of the given
+ * teams. It uses the same helpers as the set_flag_evaluations_mode command, including the guard
+ * against lowering an organization, and it writes every organization of a request in one
+ * transaction.
+ *
+ * set() takes partial updates: omit a setting to leave it unchanged, and send
+ * max_feature_flags_override as null to clear the override.
+ *
+ * Registered on the root router so it is not team-nested; staff act on teams they do not
+ * belong to, same as staff_cache.py / staff_teams.py.
+ */
+export const featureFlagsStaffTeamConfigSetFlagEvaluationsModeCreate = async (
+    staffFlagEvaluationsModeMutationApi: StaffFlagEvaluationsModeMutationApi,
+    options?: RequestInit
+): Promise<StaffFlagEvaluationsModeResponseApi> => {
+    return apiMutator<StaffFlagEvaluationsModeResponseApi>(
+        getFeatureFlagsStaffTeamConfigSetFlagEvaluationsModeCreateUrl(),
+        {
+            ...options,
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...options?.headers },
+            body: JSON.stringify(staffFlagEvaluationsModeMutationApi),
+        }
+    )
 }
 
 export const getFeatureFlagsStaffTeamsListUrl = (params: FeatureFlagsStaffTeamsListParams) => {
@@ -396,6 +458,28 @@ export const featureFlagsCopyFlagsDependencyRequirementsCreate = async (
             body: JSON.stringify(copyFlagsDependencyRequirementsRequestApi),
         }
     )
+}
+
+export const getOrgFeatureFlagsDeleteInProjectsUrl = (organizationId: string) => {
+    return `/api/organizations/${organizationId}/feature_flags/delete_in_projects/`
+}
+
+/**
+ * Delete the flag with a given key from several projects.
+ *
+ * Each project is independent: a failure in one does not stop or undo the others.
+ */
+export const orgFeatureFlagsDeleteInProjects = async (
+    organizationId: string,
+    deleteFlagInProjectsRequestApi: DeleteFlagInProjectsRequestApi,
+    options?: RequestInit
+): Promise<DeleteFlagInProjectsResponseApi> => {
+    return apiMutator<DeleteFlagInProjectsResponseApi>(getOrgFeatureFlagsDeleteInProjectsUrl(organizationId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(deleteFlagInProjectsRequestApi),
+    })
 }
 
 export const getOrgFeatureFlagsKeysUrl = (organizationId: string, params?: OrgFeatureFlagsKeysParams) => {
@@ -499,38 +583,65 @@ export const organizationsProjectsEvaluationContextSuggestionsDestroy = async (
     )
 }
 
-export const getEnvironmentsEvaluationContextSuggestionsCreateUrl = (projectId: string, id: number) => {
-    return `/api/projects/${projectId}/environments/${id}/evaluation_context_suggestions/`
+export const getFeatureFlagReplicationLinksListUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/feature_flag_replication_links/`
 }
 
 /**
- * Hide an evaluation context name from the flag editor's suggestion list, or restore it.
- *
- * POST hides the name; DELETE restores it. The underlying context row and any flags already
- * using it are never modified — this only controls what gets suggested.
+ * List the links where this project sends feature flags or receives them.
+ * @summary List replication links
  */
-export const environmentsEvaluationContextSuggestionsCreate = async (
+export const featureFlagReplicationLinksList = async (
     projectId: string,
-    id: number,
-    evaluationContextSuggestionRequestApi: EvaluationContextSuggestionRequestApi,
     options?: RequestInit
-): Promise<EvaluationContextSuggestionResponseApi> => {
-    return apiMutator<EvaluationContextSuggestionResponseApi>(
-        getEnvironmentsEvaluationContextSuggestionsCreateUrl(projectId, id),
-        {
-            ...options,
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', ...options?.headers },
-            body: JSON.stringify(evaluationContextSuggestionRequestApi),
-        }
-    )
+): Promise<FeatureFlagReplicationLinkApi[]> => {
+    return apiMutator<FeatureFlagReplicationLinkApi[]>(getFeatureFlagReplicationLinksListUrl(projectId), {
+        ...options,
+        method: 'GET',
+    })
 }
 
-export const getEnvironmentsEvaluationContextSuggestionsDestroyUrl = (
+export const getFeatureFlagReplicationLinksCreateUrl = (projectId: string) => {
+    return `/api/projects/${projectId}/feature_flag_replication_links/`
+}
+
+/**
+ * Let this project send feature flags to another project of the organization. Flags replicate only after each flag opts in. Requires admin access to both projects.
+ * @summary Link a project to receive flags
+ */
+export const featureFlagReplicationLinksCreate = async (
     projectId: string,
-    id: number,
-    params: EnvironmentsEvaluationContextSuggestionsDestroyParams
-) => {
+    createFeatureFlagReplicationLinkApi: CreateFeatureFlagReplicationLinkApi,
+    options?: RequestInit
+): Promise<FeatureFlagReplicationLinkApi> => {
+    return apiMutator<FeatureFlagReplicationLinkApi>(getFeatureFlagReplicationLinksCreateUrl(projectId), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(createFeatureFlagReplicationLinkApi),
+    })
+}
+
+export const getFeatureFlagReplicationLinksDestroyUrl = (projectId: string, id: string) => {
+    return `/api/projects/${projectId}/feature_flag_replication_links/${id}/`
+}
+
+/**
+ * Stop sending feature flags between the two projects. Requires admin access to this project, so either project can stop the replication.
+ * @summary Remove a replication link
+ */
+export const featureFlagReplicationLinksDestroy = async (
+    projectId: string,
+    id: string,
+    options?: RequestInit
+): Promise<void> => {
+    return apiMutator<void>(getFeatureFlagReplicationLinksDestroyUrl(projectId, id), {
+        ...options,
+        method: 'DELETE',
+    })
+}
+
+export const getFeatureFlagRequestUsageListUrl = (projectId: string, params: FeatureFlagRequestUsageListParams) => {
     const normalizedParams = new URLSearchParams()
 
     Object.entries(params || {}).forEach(([key, value]) => {
@@ -542,29 +653,19 @@ export const getEnvironmentsEvaluationContextSuggestionsDestroyUrl = (
     const stringifiedParams = normalizedParams.toString()
 
     return stringifiedParams.length > 0
-        ? `/api/projects/${projectId}/environments/${id}/evaluation_context_suggestions/?${stringifiedParams}`
-        : `/api/projects/${projectId}/environments/${id}/evaluation_context_suggestions/`
+        ? `/api/projects/${projectId}/feature_flag_request_usage/?${stringifiedParams}`
+        : `/api/projects/${projectId}/feature_flag_request_usage/`
 }
 
-/**
- * Hide an evaluation context name from the flag editor's suggestion list, or restore it.
- *
- * POST hides the name; DELETE restores it. The underlying context row and any flags already
- * using it are never modified — this only controls what gets suggested.
- */
-export const environmentsEvaluationContextSuggestionsDestroy = async (
+export const featureFlagRequestUsageList = async (
     projectId: string,
-    id: number,
-    params: EnvironmentsEvaluationContextSuggestionsDestroyParams,
+    params: FeatureFlagRequestUsageListParams,
     options?: RequestInit
-): Promise<EvaluationContextSuggestionResponseApi> => {
-    return apiMutator<EvaluationContextSuggestionResponseApi>(
-        getEnvironmentsEvaluationContextSuggestionsDestroyUrl(projectId, id, params),
-        {
-            ...options,
-            method: 'DELETE',
-        }
-    )
+): Promise<FeatureFlagRequestUsageResponseApi> => {
+    return apiMutator<FeatureFlagRequestUsageResponseApi>(getFeatureFlagRequestUsageListUrl(projectId, params), {
+        ...options,
+        method: 'GET',
+    })
 }
 
 export const getFeatureFlagsListUrl = (projectId: string, params?: FeatureFlagsListParams) => {
@@ -738,6 +839,32 @@ export const featureFlagsActivityRetrieve = async (
     })
 }
 
+export const getFeatureFlagsAnalyzeCodeCreateUrl = (projectId: string, id: number) => {
+    return `/api/projects/${projectId}/feature_flags/${id}/analyze_code/`
+}
+
+/**
+ * Start a read-only analysis of where the project's GitHub repository checks this flag.
+ *
+ * An agent clones the repository, finds every check of the flag, and reports the code each outcome runs.
+ * It does not change code or the flag. Returns 400 when no repository can be chosen (see
+ * `code_analysis_target`), 403 when AI data processing is not approved or the request comes from a task
+ * sandbox, and 409 when an analysis is already running.
+ */
+export const featureFlagsAnalyzeCodeCreate = async (
+    projectId: string,
+    id: number,
+    featureFlagCodeAnalysisStartApi?: FeatureFlagCodeAnalysisStartApi,
+    options?: RequestInit
+): Promise<FeatureFlagCodeAnalysisApi> => {
+    return apiMutator<FeatureFlagCodeAnalysisApi>(getFeatureFlagsAnalyzeCodeCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(featureFlagCodeAnalysisStartApi),
+    })
+}
+
 export const getFeatureFlagsArchiveCreateUrl = (projectId: string, id: number) => {
     return `/api/projects/${projectId}/feature_flags/${id}/archive/`
 }
@@ -762,6 +889,70 @@ export const featureFlagsArchiveCreate = async (
     })
 }
 
+export const getFeatureFlagsCodeAnalysisRetrieveUrl = (projectId: string, id: number) => {
+    return `/api/projects/${projectId}/feature_flags/${id}/code_analysis/`
+}
+
+/**
+ * The latest code analysis of this flag: where the project's GitHub repository checks the flag, and
+ * the code each outcome runs.
+ *
+ * Poll until `is_terminal` is true. `result` is filled once the run completes. Returns 404 when the
+ * flag has never been analyzed.
+ */
+export const featureFlagsCodeAnalysisRetrieve = async (
+    projectId: string,
+    id: number,
+    options?: RequestInit
+): Promise<FeatureFlagCodeAnalysisApi> => {
+    return apiMutator<FeatureFlagCodeAnalysisApi>(getFeatureFlagsCodeAnalysisRetrieveUrl(projectId, id), {
+        ...options,
+        method: 'GET',
+    })
+}
+
+export const getFeatureFlagsCodeAnalysisTargetRetrieveUrl = (
+    projectId: string,
+    id: number,
+    params?: FeatureFlagsCodeAnalysisTargetRetrieveParams
+) => {
+    const normalizedParams = new URLSearchParams()
+
+    Object.entries(params || {}).forEach(([key, value]) => {
+        if (value !== undefined) {
+            normalizedParams.append(key, value === null ? 'null' : String(value))
+        }
+    })
+
+    const stringifiedParams = normalizedParams.toString()
+
+    return stringifiedParams.length > 0
+        ? `/api/projects/${projectId}/feature_flags/${id}/code_analysis_target/?${stringifiedParams}`
+        : `/api/projects/${projectId}/feature_flags/${id}/code_analysis_target/`
+}
+
+/**
+ * Repository a code analysis of this flag would read.
+ *
+ * Resolution order: the requested repository, else the one the last analysis used, else the
+ * environment's default flag cleanup repository, else the only connected repository. When the
+ * project has several repositories and none is chosen (`source=ambiguous`), pass one in `repository`.
+ */
+export const featureFlagsCodeAnalysisTargetRetrieve = async (
+    projectId: string,
+    id: number,
+    params?: FeatureFlagsCodeAnalysisTargetRetrieveParams,
+    options?: RequestInit
+): Promise<FeatureFlagCodeAnalysisTargetApi> => {
+    return apiMutator<FeatureFlagCodeAnalysisTargetApi>(
+        getFeatureFlagsCodeAnalysisTargetRetrieveUrl(projectId, id, params),
+        {
+            ...options,
+            method: 'GET',
+        }
+    )
+}
+
 export const getFeatureFlagsCreateStaticCohortForFlagCreateUrl = (projectId: string, id: number) => {
     return `/api/projects/${projectId}/feature_flags/${id}/create_static_cohort_for_flag/`
 }
@@ -774,35 +965,15 @@ export const getFeatureFlagsCreateStaticCohortForFlagCreateUrl = (projectId: str
 export const featureFlagsCreateStaticCohortForFlagCreate = async (
     projectId: string,
     id: number,
-    featureFlagApi: NonReadonly<FeatureFlagApi>,
     options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getFeatureFlagsCreateStaticCohortForFlagCreateUrl(projectId, id), {
-        ...options,
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', ...options?.headers },
-        body: JSON.stringify(featureFlagApi),
-    })
-}
-
-export const getFeatureFlagsDashboardCreateUrl = (projectId: string, id: number) => {
-    return `/api/projects/${projectId}/feature_flags/${id}/dashboard/`
-}
-
-/**
- * Create, read, update and delete feature flags. [See docs](https://posthog.com/docs/feature-flags) for more information on feature flags.
- *
- * If you're looking to use feature flags on your application, you can either use our JavaScript Library or our dedicated endpoint to check if feature flags are enabled for a given user.
- */
-export const featureFlagsDashboardCreate = async (
-    projectId: string,
-    id: number,
-    options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getFeatureFlagsDashboardCreateUrl(projectId, id), {
-        ...options,
-        method: 'POST',
-    })
+): Promise<CreateStaticCohortForFlagResponseApi> => {
+    return apiMutator<CreateStaticCohortForFlagResponseApi>(
+        getFeatureFlagsCreateStaticCohortForFlagCreateUrl(projectId, id),
+        {
+            ...options,
+            method: 'POST',
+        }
+    )
 }
 
 export const getFeatureFlagsDependentFlagsListUrl = (projectId: string, id: number) => {
@@ -836,15 +1007,21 @@ export const getFeatureFlagsDisableCreateUrl = (projectId: string, id: number) =
  *
  * A disabled flag stops evaluating for every consumer, including a linked experiment or a
  * session replay setting. Read the full definition first to report that impact.
+ *
+ * Send the `version` your last read returned. A flag whose `filters.version` is 2 requires
+ * it, and for any flag a change after that version is refused with 409.
  */
 export const featureFlagsDisableCreate = async (
     projectId: string,
     id: number,
+    featureFlagSetActiveRequestApi?: FeatureFlagSetActiveRequestApi,
     options?: RequestInit
 ): Promise<FeatureFlagApi> => {
     return apiMutator<FeatureFlagApi>(getFeatureFlagsDisableCreateUrl(projectId, id), {
         ...options,
         method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(featureFlagSetActiveRequestApi),
     })
 }
 
@@ -857,37 +1034,51 @@ export const getFeatureFlagsEnableCreateUrl = (projectId: string, id: number) =>
  *
  * Sets `active` to true and changes nothing else. Targeting, variants, payloads, tags and
  * archived state are left as they are. An archived flag is refused: unarchive it first. A
- * flag whose own flag dependencies are disabled is also refused. An already-enabled flag
- * is returned unchanged.
+ * flag whose own flag dependencies are disabled or use an unsupported configuration
+ * format is also refused, as is a flag whose release conditions target a deleted cohort.
+ * An already-enabled flag is returned unchanged.
+ *
+ * Send the `version` your last read returned. A flag whose `filters.version` is 2 requires
+ * it, and for any flag a change after that version is refused with 409.
  */
 export const featureFlagsEnableCreate = async (
     projectId: string,
     id: number,
+    featureFlagSetActiveRequestApi?: FeatureFlagSetActiveRequestApi,
     options?: RequestInit
 ): Promise<FeatureFlagApi> => {
     return apiMutator<FeatureFlagApi>(getFeatureFlagsEnableCreateUrl(projectId, id), {
         ...options,
         method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(featureFlagSetActiveRequestApi),
     })
 }
 
-export const getFeatureFlagsEnrichUsageDashboardCreateUrl = (projectId: string, id: number) => {
-    return `/api/projects/${projectId}/feature_flags/${id}/enrich_usage_dashboard/`
+export const getFeatureFlagsOpenCleanupPrCreateUrl = (projectId: string, id: number) => {
+    return `/api/projects/${projectId}/feature_flags/${id}/open_cleanup_pr/`
 }
 
 /**
- * Create, read, update and delete feature flags. [See docs](https://posthog.com/docs/feature-flags) for more information on feature flags.
+ * Open a draft pull request that removes this stale flag's checks from the code.
  *
- * If you're looking to use feature flags on your application, you can either use our JavaScript Library or our dedicated endpoint to check if feature flags are enabled for a given user.
+ * An agent starts from the checks the latest code analysis found, keeps the code for one outcome, and
+ * opens the pull request in the repository the analysis read. It does not change the flag. Returns 400
+ * when the flag isn't stale, the analysis found no checks, or an outcome must be chosen (see
+ * `cleanup` on `code_analysis`), 403 when AI data processing is not approved or the request comes from a
+ * task sandbox, and 409 when a cleanup pull request is still being opened.
  */
-export const featureFlagsEnrichUsageDashboardCreate = async (
+export const featureFlagsOpenCleanupPrCreate = async (
     projectId: string,
     id: number,
+    featureFlagCodeCleanupStartApi?: FeatureFlagCodeCleanupStartApi,
     options?: RequestInit
-): Promise<void> => {
-    return apiMutator<void>(getFeatureFlagsEnrichUsageDashboardCreateUrl(projectId, id), {
+): Promise<FeatureFlagCodeAnalysisApi> => {
+    return apiMutator<FeatureFlagCodeAnalysisApi>(getFeatureFlagsOpenCleanupPrCreateUrl(projectId, id), {
         ...options,
         method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(featureFlagCodeCleanupStartApi),
     })
 }
 
@@ -908,6 +1099,81 @@ export const featureFlagsRemoteConfigRetrieve = async (
     return apiMutator<void>(getFeatureFlagsRemoteConfigRetrieveUrl(projectId, id), {
         ...options,
         method: 'GET',
+    })
+}
+
+export const getFeatureFlagsRollOutToEveryoneCreateUrl = (projectId: string, id: number) => {
+    return `/api/projects/${projectId}/feature_flags/${id}/roll_out_to_everyone/`
+}
+
+/**
+ * Serve a feature flag to every user.
+ *
+ * Adds a release condition with no property filters at 100% and keeps the existing
+ * conditions below it. Payloads, holdout and every other field are left as they are. On a
+ * boolean flag, removing the new condition restores the previous targeting. On a
+ * multivariate flag the variant distribution is rewritten as well, so removing the
+ * condition restores the audience but not the old split. A flag that already leads with
+ * such a condition gains no second one.
+ *
+ * This changes targeting only. A disabled flag still serves nobody, and a holdout is
+ * evaluated before release conditions, so users in one keep getting the holdout variant
+ * instead of the rollout. A flag gated on early access enrollment is refused, because that
+ * gate is evaluated before release conditions too and no targeting change gets past it.
+ *
+ * A multivariate flag needs `variant_key`, and every other flag rejects it. A release
+ * condition decides who the flag serves, not which variant they get, so rolling a
+ * multivariate flag out to everyone also gives the named variant 100% of the variant
+ * distribution and every other variant 0%. To serve everyone and keep the current split
+ * between variants, update the flag instead.
+ *
+ * Send the `version` your last read returned. A change to the flag after that version is
+ * refused with 409. Read the flag again and decide the rollout against its current
+ * definition.
+ */
+export const featureFlagsRollOutToEveryoneCreate = async (
+    projectId: string,
+    id: number,
+    featureFlagRollOutToEveryoneRequestApi: FeatureFlagRollOutToEveryoneRequestApi,
+    options?: RequestInit
+): Promise<FeatureFlagApi> => {
+    return apiMutator<FeatureFlagApi>(getFeatureFlagsRollOutToEveryoneCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(featureFlagRollOutToEveryoneRequestApi),
+    })
+}
+
+export const getFeatureFlagsSetReleaseConditionRolloutCreateUrl = (projectId: string, id: number) => {
+    return `/api/projects/${projectId}/feature_flags/${id}/set_release_condition_rollout/`
+}
+
+/**
+ * Set what percentage of one release condition's audience a feature flag is served to.
+ *
+ * Changes `rollout_percentage` on the release condition at `condition_index` and nothing
+ * else. The condition's property filters, every other condition, the variants, payloads,
+ * holdout and every remaining field are left as they are.
+ *
+ * Send the `version` your last read returned. A change to the flag after that version is
+ * refused with 409, because a condition index only names the condition you read. Read the
+ * flag again and decide the percentage against its current definition.
+ *
+ * On a multivariate flag this sets how many of the matching users get a variant at all. It
+ * does not change how the variants are split between them.
+ */
+export const featureFlagsSetReleaseConditionRolloutCreate = async (
+    projectId: string,
+    id: number,
+    featureFlagSetReleaseConditionRolloutRequestApi: FeatureFlagSetReleaseConditionRolloutRequestApi,
+    options?: RequestInit
+): Promise<FeatureFlagApi> => {
+    return apiMutator<FeatureFlagApi>(getFeatureFlagsSetReleaseConditionRolloutCreateUrl(projectId, id), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(featureFlagSetReleaseConditionRolloutRequestApi),
     })
 }
 
@@ -964,7 +1230,8 @@ export const getFeatureFlagsUnarchiveCreateUrl = (projectId: string, id: number)
  * Restore an archived feature flag to the default flag list.
  *
  * Sets `archived` to false and changes nothing else. The flag stays disabled; enable it
- * with a separate call. An already-unarchived flag is returned unchanged.
+ * with a separate call. A flag whose release conditions target a deleted cohort is
+ * refused: remove that condition first. An already-unarchived flag is returned unchanged.
  */
 export const featureFlagsUnarchiveCreate = async (
     projectId: string,
@@ -995,6 +1262,38 @@ export const featureFlagsVersionsRetrieve = async (
     return apiMutator<FeatureFlagVersionResponseApi>(getFeatureFlagsVersionsRetrieveUrl(projectId, id, versionNumber), {
         ...options,
         method: 'GET',
+    })
+}
+
+export const getFeatureFlagsVersionsRestoreCreateUrl = (projectId: string, id: number, versionNumber: number) => {
+    return `/api/projects/${projectId}/feature_flags/${id}/versions/${versionNumber}/restore/`
+}
+
+/**
+ * Restore a past version of a feature flag.
+ *
+ * Sets the flag's release conditions, variants, payloads, name and evaluation options back to
+ * what they were at `version_number`. Read that version first with the versions endpoint to see
+ * what will change. The flag's key, its enabled state, and its archived state stay as they are,
+ * as do tags, evaluation contexts and how its cohorts are defined. The restore is saved as a new
+ * version, so it can be undone by restoring the version before it.
+ *
+ * Send the flag's current `version`. A change after that version is refused with 409. An
+ * approval policy that gates the change opens a change request instead. A restore to a version
+ * that matches the current configuration writes nothing and returns the flag.
+ */
+export const featureFlagsVersionsRestoreCreate = async (
+    projectId: string,
+    id: number,
+    versionNumber: number,
+    featureFlagRestoreVersionRequestApi: FeatureFlagRestoreVersionRequestApi,
+    options?: RequestInit
+): Promise<FeatureFlagApi> => {
+    return apiMutator<FeatureFlagApi>(getFeatureFlagsVersionsRestoreCreateUrl(projectId, id, versionNumber), {
+        ...options,
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...options?.headers },
+        body: JSON.stringify(featureFlagRestoreVersionRequestApi),
     })
 }
 
@@ -1046,8 +1345,9 @@ export const getFeatureFlagsBulkDeleteCreateUrl = (projectId: string) => {
  *
  * Returns same format as bulk_delete for UI compatibility.
  *
- * Uses bulk operations for efficiency: database updates are batched and cache
- * invalidation happens once at the end rather than per-flag.
+ * Config version 1 flags are deleted with batched updates, and cache invalidation
+ * runs once at the end. Config version 2 flags are deleted one at a time through
+ * ``update_flag``. Each one bumps its ``version`` and commits on its own.
  */
 export const featureFlagsBulkDeleteCreate = async (
     projectId: string,

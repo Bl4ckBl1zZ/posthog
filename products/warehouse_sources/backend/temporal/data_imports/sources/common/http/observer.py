@@ -5,8 +5,8 @@ successful responses and exceptions. The observer:
 
 - emits a structlog log line with the scrubbed full URL, status, latency
   and request/response sizes, plus all `JobContext` labels;
-- updates OTel counters/histograms labelled by `team_id`, `source_type`,
-  `host`, and `status_class`;
+- updates OTel counters/histograms labelled by `source_type` and
+  `status_class` (the request counter also by `team_id` and `host`);
 - delegates to the sampling subsystem, which is a cheap no-op when
   capture is disabled in Redis.
 
@@ -19,10 +19,15 @@ from __future__ import annotations
 
 import time
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import structlog
 from requests import PreparedRequest, Response
+
+from posthog.helpers.url_scrubbing import REDACTED
 
 from products.warehouse_sources.backend.temporal.data_imports.sources.common.http.context import (
     JobContext,
@@ -44,6 +49,18 @@ from products.warehouse_sources.backend.temporal.data_imports.sources.common.htt
 
 logger = structlog.get_logger(__name__)
 _fallback_logger = logging.getLogger(__name__)
+
+_redact_request_urls: ContextVar[bool] = ContextVar("redact_request_urls", default=False)
+
+
+@contextmanager
+def redact_request_urls() -> Iterator[None]:
+    # Download redirects can carry credentials in both paths and query parameters.
+    token = _redact_request_urls.set(True)
+    try:
+        yield
+    finally:
+        _redact_request_urls.reset(token)
 
 
 @dataclass(frozen=True)
@@ -114,6 +131,10 @@ def record_request(
         scrubbed_url = redact_literal_values(scrubbed_url, redact_values)
         template = redact_literal_values(template, redact_values)
     host = host_of(raw_url)
+    if _redact_request_urls.get():
+        scrubbed_url = REDACTED
+        template = REDACTED
+        capture = False
     status_code = response.status_code if response is not None else None
     error_class = type(exception).__name__ if exception is not None else None
     request_bytes = _request_size(request)
@@ -181,11 +202,11 @@ def _emit_metrics(record: RequestRecord, *, host: str, ctx: JobContext | None) -
     if ctx is None:
         return
     try:
-        attrs = {"host": host, "status_class": status_class(record.status_code)}
-        get_http_requests_counter(ctx.team_id, ctx.source_type).add(1, attrs)
-        get_http_latency_histogram(ctx.team_id, ctx.source_type).record(record.latency_ms, attrs)
+        histogram_attrs = {"status_class": status_class(record.status_code)}
+        get_http_requests_counter(ctx.team_id, ctx.source_type).add(1, {**histogram_attrs, "host": host})
+        get_http_latency_histogram(ctx.source_type).record(record.latency_ms, histogram_attrs)
         if record.response_bytes:
-            get_http_response_bytes_histogram(ctx.team_id, ctx.source_type).record(record.response_bytes, attrs)
+            get_http_response_bytes_histogram(ctx.source_type).record(record.response_bytes, histogram_attrs)
     except Exception:
         _fallback_logger.debug("Failed to record HTTP metric", exc_info=True)
 

@@ -37,6 +37,7 @@ class DuckgresServer(CreatedMetaFields, UpdatedMetaFields, UUIDModel):
     database = models.CharField(max_length=255, default="ducklake")
     username = models.CharField(max_length=255)
     password = EncryptedTextField(max_length=500)
+    trino_password = EncryptedTextField(max_length=500, null=True, blank=True)
 
     # DuckLake catalog Postgres connection — a separate metadata store from the
     # query server above. Nullable: an org may have a provisioned server before its
@@ -87,6 +88,8 @@ class ManagedWarehouseSourceLifecycle(models.Model):
     )
     generation = models.PositiveBigIntegerField(default=0)
     desired_active = models.BooleanField(default=True)
+    internal_only = models.BooleanField(default=False, db_default=False)
+    background_loading_enabled = models.BooleanField(default=False, db_default=False)
     legacy_conversion_generation = models.PositiveBigIntegerField(null=True, blank=True)
 
     class Meta:
@@ -124,11 +127,7 @@ class ManagedWarehouseSourceJob(TeamScopedRootMixin, CreatedMetaFields, UpdatedM
         db_constraint=False,
     )
     created_by = models.ForeignKey(
-        "posthog.User",
-        on_delete=models.SET_NULL,
-        null=True,
-        blank=True,
-        db_constraint=False,
+        "posthog.User", on_delete=models.SET_NULL, null=True, blank=True, db_constraint=False, related_name="+"
     )
     environment_id = models.BigIntegerField()
     schema_id = models.UUIDField()
@@ -275,3 +274,23 @@ class ManagedWarehouseViewTranslationResult(TeamScopedRootMixin, UpdatedMetaFiel
                 name="mw_view_translation_status_idx",
             )
         ]
+
+
+class ManagedWarehouseOrgSettings(UUIDModel):
+    """Per-organization spend controls for the managed warehouse console."""
+
+    organization = models.OneToOneField(
+        "posthog.Organization",
+        on_delete=models.CASCADE,
+        related_name="+",
+        db_constraint=False,
+    )
+    max_scan_bytes_per_query = models.BigIntegerField(null=True, blank=True)
+    monthly_budget_usd = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True)
+    budget_alert_month = models.DateField(null=True, blank=True)
+    budget_alert_threshold = models.PositiveSmallIntegerField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        db_table = "posthog_managedwarehouseorgsettings"

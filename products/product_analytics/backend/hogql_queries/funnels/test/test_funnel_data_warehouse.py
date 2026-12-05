@@ -2,7 +2,7 @@ from datetime import datetime
 from pathlib import Path
 
 import pytest
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import (
     BaseTest,
     ClickhouseTestMixin,
@@ -33,8 +33,11 @@ from posthog.schema import (
     StepOrderValue,
 )
 
+from posthog.hogql.constants import LimitContext
+
 from posthog.errors import ExposedCHQueryError
 from posthog.hogql_queries.actors_query_runner import ActorsQueryRunner
+from posthog.settings import HOGQL_INCREASED_MAX_EXECUTION_TIME
 from posthog.test.test_journeys import journeys_for
 from posthog.types import AnyPropertyFilter
 
@@ -183,13 +186,16 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
         )
         return table_one.name, table_two.name
 
+    @parameterized.expand([("fixed_start", "2025-11-01"), ("all_time_rows_before_first_event", "all")])
     @snapshot_clickhouse_queries
-    def test_funnels_data_warehouse(self):
+    def test_funnels_data_warehouse(self, _name, date_from):
         table_name = self.setup_data_warehouse()
+        _create_event(team=self.team, event="$pageview", distinct_id="person1", timestamp="2025-11-06T12:00:00Z")
+        flush_persons_and_events()
 
         funnels_query = FunnelsQuery(
             kind="FunnelsQuery",
-            dateRange=DateRange(date_from="2025-11-01"),
+            dateRange=DateRange(date_from=date_from),
             series=[
                 FunnelsDataWarehouseNode(
                     id=table_name,
@@ -208,13 +214,66 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
             ],
         )
 
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             response = runner.calculate()
 
         results = response.results
         assert results[0]["count"] == 5
         assert results[1]["count"] == 1
+
+    def test_funnels_data_warehouse_all_time_empty_table_starts_at_first_event(self):
+        table, _source, _credential, _df, self.cleanUpDataWarehouse = create_data_warehouse_table_from_csv(
+            csv_path=Path(__file__).parent / "funnels_data_empty.csv",
+            table_name="test_table_empty",
+            table_columns={"uuid": "String", "user_id": "String", "created": "DateTime64(3, 'UTC')"},
+            test_bucket=TEST_BUCKET,
+            team=self.team,
+        )
+        _create_event(team=self.team, event="$pageview", distinct_id="person1", timestamp="2025-11-06T12:00:00Z")
+        flush_persons_and_events()
+        node = FunnelsDataWarehouseNode(
+            id=table.name,
+            table_name=table.name,
+            id_field="uuid",
+            aggregation_target_field="user_id",
+            timestamp_field="created",
+        )
+
+        with time_machine.travel("2025-11-07", tick=False):
+            query = FunnelsQuery(dateRange=DateRange(date_from="all"), series=[node, node])
+            response = FunnelsQueryRunner(query=query, team=self.team).calculate()
+
+        assert response.resolved_date_range is not None
+        assert response.resolved_date_range.date_from.date() == datetime(2025, 11, 6).date()
+
+    def test_funnels_data_warehouse_all_time_async_lookup_gets_async_time_limit(self):
+        table_name = self.setup_data_warehouse()
+        node = FunnelsDataWarehouseNode(
+            id=table_name,
+            table_name=table_name,
+            id_field="uuid",
+            aggregation_target_field="user_id",
+            timestamp_field="created",
+        )
+        query = FunnelsQuery(dateRange=DateRange(date_from="all"), series=[node, node])
+
+        with time_machine.travel("2025-11-07", tick=False), self.capture_select_queries() as queries:
+            FunnelsQueryRunner(query=query, team=self.team, limit_context=LimitContext.QUERY_ASYNC).calculate()
+
+        lookup = next(q for q in queries if "min(toTimeZone(" in q)
+        assert f"max_execution_time={HOGQL_INCREASED_MAX_EXECUTION_TIME}" in lookup
+
+    def test_data_warehouse_trends_keeps_recent_periods_past_1000_intervals(self):
+        table_name = self.setup_data_warehouse()
+        query = self._days_of_week_trends_query(table_name, None).model_copy(
+            update={"dateRange": DateRange(date_from="2020-01-01", date_to="2025-11-07")}
+        )
+
+        with time_machine.travel("2025-11-08", tick=False):
+            response = FunnelsQueryRunner(query=query, team=self.team, just_summarize=True).calculate()
+
+        assert sum(row["reached_from_step_count"] for row in response.results) == 6
 
     def _days_of_week_trends_query(self, table_name: str, days_of_week: list[int] | None) -> FunnelsQuery:
         node = FunnelsDataWarehouseNode(
@@ -244,7 +303,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
         # so it needs its own day-of-week coverage
         table_name = self.setup_data_warehouse()
 
-        with freeze_time("2025-11-08"):
+        with time_machine.travel("2025-11-08", tick=False):
             response = FunnelsQueryRunner(
                 query=self._days_of_week_trends_query(table_name, days_of_week),
                 team=self.team,
@@ -257,7 +316,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
     @snapshot_clickhouse_queries
     def test_funnels_data_warehouse_and_regular_nodes(self):
         table_name = self.setup_data_warehouse()
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             _create_person(
                 distinct_ids=["person1"],
                 team_id=self.team.pk,
@@ -331,7 +390,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
         # column (not cast to UUID) must not fail the UNION ALL with NO_COMMON_TYPE
         # against the events series' person_id UUID.
         table_name = self.setup_data_warehouse()
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             _create_person(
                 distinct_ids=["person1"],
                 team_id=self.team.pk,
@@ -356,7 +415,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
         # actor_id, which is a String for a mixed funnel. Exercise it to confirm
         # the stringified actor id still resolves to a person.
         table_name = self.setup_data_warehouse()
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             _create_person(
                 distinct_ids=["person1"],
                 team_id=self.team.pk,
@@ -403,7 +462,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
             ],
         )
 
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             response = runner.calculate()
 
@@ -435,7 +494,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
             ],
         )
 
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             response = runner.calculate()
 
@@ -471,7 +530,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
         assert isinstance(funnels_query.series[1], FunnelsDataWarehouseNode)  # for mypy
 
         # throws an error because of nulls in id field
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             with pytest.raises(ExposedCHQueryError) as exc_info:
                 runner.calculate()
@@ -486,7 +545,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
         funnels_query.series[0].properties = not_null_filter
         funnels_query.series[1].properties = not_null_filter
 
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             response = runner.calculate()
 
@@ -615,7 +674,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
             funnelsFilter=FunnelsFilter(funnelWindowInterval=30),
         )
 
-        with freeze_time("2024-06-30"):
+        with time_machine.travel("2024-06-30", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             response = runner.calculate()
 
@@ -654,7 +713,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
             funnelsFilter=FunnelsFilter(funnelWindowInterval=30, funnelOrderType=StepOrderValue.UNORDERED),
         )
 
-        with freeze_time("2024-06-30"):
+        with time_machine.travel("2024-06-30", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             response = runner.calculate()
 
@@ -689,7 +748,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
             funnelsFilter=FunnelsFilter(funnelOrderType=StepOrderValue.UNORDERED),
         )
 
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             runner = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True)
             response = runner.calculate()
 
@@ -718,7 +777,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
                 series=[node, node],
             )
 
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             total = FunnelsQueryRunner(query=_query(False), team=self.team, just_summarize=True).calculate()
             first_time = FunnelsQueryRunner(query=_query(True), team=self.team, just_summarize=True).calculate()
 
@@ -754,7 +813,7 @@ class TestFunnelDataWarehouse(ClickhouseTestMixin, BaseTest):
             funnelsFilter=FunnelsFilter(funnelOrderType=StepOrderValue.UNORDERED),
         )
 
-        with freeze_time("2025-11-07"):
+        with time_machine.travel("2025-11-07", tick=False):
             response = FunnelsQueryRunner(query=funnels_query, team=self.team, just_summarize=True).calculate()
 
         # Each user appears once per table, so first-time-for-user leaves the counts unchanged —

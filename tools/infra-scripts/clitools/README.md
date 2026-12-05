@@ -4,7 +4,13 @@ The primary function is to help manage and connect to PostHog toolbox pods in a 
 
 ## Installation
 
-1. Ensure you have Python 3.x installed on your system
+With [uv](https://docs.astral.sh/uv/) there is nothing to install. `uv run toolbox.py` reads the dependencies from the
+inline script metadata at the top of `toolbox.py`, installs them in an isolated environment and downloads a Python if
+needed. The PostHog flox environment already includes uv.
+
+Without uv:
+
+1. Ensure you have Python 3.10 or later installed on your system (the PostHog SDK needs it)
 2. Clone this repository or download `toolbox.py`
 3. Install dependencies (the PostHog SDK, used for anonymous usage telemetry):
 
@@ -22,7 +28,7 @@ The primary function is to help manage and connect to PostHog toolbox pods in a 
 
 - Python 3.x
 - kubectl installed and configured
-- the PostHog Python SDK (`pip install -r requirements.txt`) — telemetry is skipped gracefully if it's missing
+- the PostHog Python SDK (installed by `uv run`, or `pip install -r requirements.txt`) — telemetry is skipped gracefully if it's missing
 - a Fleet-managed kubeconfig with the standard PostHog contexts
 - Tailscale installed and connected to the PostHog tailnet — the cluster endpoints are only reachable over it.
   The CLI checks this before doing anything else and tells you how to fix it.
@@ -30,7 +36,13 @@ The primary function is to help manage and connect to PostHog toolbox pods in a 
 
 ## Usage
 
-Run the script using Python:
+Run the script with uv:
+
+```bash
+uv run toolbox.py [flags]
+```
+
+Or with Python, after installing `requirements.txt`:
 
 ```bash
 python toolbox.py [flags]
@@ -57,13 +69,17 @@ The toolbox CLI:
 
 ### Available Flags
 
-| Flag                     | Description                                      | Default |
-| ------------------------ | ------------------------------------------------ | ------- |
-| `--claim-duration HOURS` | Number of hours to claim the pod for             | 12      |
-| `--update-claim`         | Update the termination time of your existing pod | False   |
+| Flag                     | Description                                               | Default |
+| ------------------------ | --------------------------------------------------------- | ------- |
+| `--claim-duration HOURS` | Number of hours to claim the pod for                      | 12      |
+| `--update-claim`         | Update the termination time of your existing pod          | False   |
+| `--kubectl-debug`        | Enable kubectl stream debug logs for the shell connection | False   |
 
 Set `KUBE_CONTEXT` to bypass environment selection for expert workflows. The context is scoped to this process and
 must have the pod permissions required by the toolbox; the CLI never changes your global current context.
+
+Shell connections ignore the local `DEBUG` variable by default because Flox sets it for Django development.
+Use `--kubectl-debug` to enable stream debug logs explicitly. This only changes the environment of the local kubectl connection.
 
 ### Examples
 

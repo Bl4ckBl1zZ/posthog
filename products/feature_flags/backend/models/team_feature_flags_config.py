@@ -5,6 +5,8 @@ from django.db import models
 
 from posthog.models.team.extensions import register_team_extension_signal
 
+from products.feature_flags.backend.facade.enums import FlagEvaluationsMode
+
 logger = logging.getLogger(__name__)
 
 # Ceiling on a staff-granted max_feature_flags_override. The global default exists to bound the
@@ -22,6 +24,16 @@ MAX_FEATURE_FLAGS_OVERRIDE_CEILING = 20_000
 class PropertyMatchingVersion(models.IntegerChoices):
     LEGACY = 1, "Legacy"
     EXPLICIT = 2, "Explicit"
+
+
+# Settings that the flags service and local-evaluation SDKs read from the team metadata and flag
+# definitions caches, mapped to the value each takes for a team with no config row. A cache blob
+# written before a setting existed also reads as this value.
+CACHED_SETTING_DEFAULTS: dict[str, bool | int] = {
+    "minimal_flag_called_events": False,
+    "property_matching_version": PropertyMatchingVersion.LEGACY,
+    "null_counts_as_not_set": False,
+}
 
 
 class TeamFeatureFlagsConfig(models.Model):
@@ -56,6 +68,12 @@ class TeamFeatureFlagsConfig(models.Model):
         db_default=PropertyMatchingVersion.LEGACY,
     )
 
+    # When True, a property whose value is JSON null counts as not set for is_set and is_not_set.
+    # HogQL treats a null value the same way. False keeps the flags service's behavior for teams
+    # that already depend on a null value counting as set. Staff set it per team through the staff
+    # team config endpoint.
+    null_counts_as_not_set = models.BooleanField(default=False, db_default=False)
+
     # Raises or lowers this team's flag-count cap. Null means no override, falling back to the
     # global settings.MAX_FEATURE_FLAGS_PER_TEAM. Resolved by
     # products/feature_flags/backend/flag_limits.py, and read only when a flag is created.
@@ -67,6 +85,15 @@ class TeamFeatureFlagsConfig(models.Model):
         blank=True,
         default=None,
         validators=[MinValueValidator(1), MaxValueValidator(MAX_FEATURE_FLAGS_OVERRIDE_CEILING)],
+    )
+
+    # Nothing reads or writes this column. OrganizationFeatureFlagsConfig.flag_evaluations_mode holds
+    # the mode. The database default keeps older writers, and raw INSERTs that omit this column, valid
+    # during rolling deploys.
+    flag_evaluations_mode = models.SmallIntegerField(
+        choices=FlagEvaluationsMode.choices,
+        default=FlagEvaluationsMode.EVENTS.value,
+        db_default=FlagEvaluationsMode.EVENTS.value,
     )
 
     class Meta:

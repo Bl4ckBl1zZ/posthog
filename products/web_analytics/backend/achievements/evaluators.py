@@ -2,24 +2,17 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import date, timedelta
 
-from posthog.hogql import ast
-from posthog.hogql.parser import parse_select
-from posthog.hogql.property import action_to_expr
-from posthog.hogql.query import execute_hogql_query
-
 from posthog.models.team.team import Team
 from posthog.models.user import User
 
-from products.actions.backend.models.action import Action
 from products.web_analytics.backend.achievements.definitions import STREAK_ARM_WEEKLY
-from products.web_analytics.backend.hogql_queries.web_lazy_precompute_common import test_account_filter_expr
 from products.web_analytics.backend.models import WebAnalyticsInteraction, WebAnalyticsVisit
 
 
 @dataclass(frozen=True)
 class EvalContext:
     team: Team
-    user: User | None
+    user: User
     today: date
     arm: str | None
 
@@ -59,8 +52,6 @@ def _consecutive_weeks(visit_dates: set[date], today: date) -> int:
 
 
 def evaluate_streak(ctx: EvalContext) -> int:
-    if ctx.user is None:
-        return 0
     window_start = ctx.today - timedelta(days=90)
     visit_dates = set(
         WebAnalyticsVisit.objects.for_team(ctx.team.id)
@@ -75,8 +66,6 @@ def evaluate_streak(ctx: EvalContext) -> int:
 
 
 def evaluate_loyal_days(ctx: EvalContext) -> int:
-    if ctx.user is None:
-        return 0
     return (
         WebAnalyticsVisit.objects.for_team(ctx.team.id)
         .filter(user_id=ctx.user.id)
@@ -86,67 +75,7 @@ def evaluate_loyal_days(ctx: EvalContext) -> int:
     )
 
 
-def _project_environment_teams(team: Team) -> list[Team]:
-    """Every environment team of the project. Web traffic is stored per-environment (team_id), so a
-    team-scoped total must aggregate across all environments, not just the canonical team — otherwise
-    a project whose traffic lives in a child environment never progresses. N environments → N query
-    runner executions; projects rarely have more than one or two."""
-    return list(Team.objects.filter(project_id=team.project_id))
-
-
-def _test_account_filter_expr(team: Team) -> ast.Expr:
-    filters = team.test_account_filters if isinstance(team.test_account_filters, list) else []
-    return test_account_filter_expr(test_account_filters=filters, team=team)
-
-
-def evaluate_cumulative_pageviews(ctx: EvalContext) -> int:
-    total = 0
-    for team in _project_environment_teams(ctx.team):
-        query = parse_select(
-            "SELECT count() FROM events WHERE and(event IN ('$pageview', '$screen'), {test})",
-            placeholders={"test": _test_account_filter_expr(team)},
-        )
-        response = execute_hogql_query(query=query, team=team, query_type="web_achievements_pageviews")
-        if response.results:
-            total += int(response.results[0][0] or 0)
-    return total
-
-
-CONVERSIONS_LOOKBACK_DAYS = 90
-
-
-def evaluate_conversions(ctx: EvalContext) -> int:
-    actions = list(
-        Action.objects.filter(team__project_id=ctx.team.project_id, deleted=False).order_by(
-            "pinned_at", "-last_calculated_at"
-        )[:5]
-    )
-    if not actions:
-        return 0
-
-    per_action_totals = [0] * len(actions)
-    for team in _project_environment_teams(ctx.team):
-        query = parse_select(
-            "SELECT 1 FROM events WHERE and(timestamp >= now() - toIntervalDay({days}), {test})",
-            placeholders={
-                "days": ast.Constant(value=CONVERSIONS_LOOKBACK_DAYS),
-                "test": _test_account_filter_expr(team),
-            },
-        )
-        if not isinstance(query, ast.SelectQuery):
-            raise TypeError(f"evaluate_conversions: expected SelectQuery, got {type(query)}")
-        query.select = [ast.Call(name="countIf", args=[action_to_expr(action)]) for action in actions]
-        response = execute_hogql_query(query=query, team=team, query_type="web_achievements_conversions")
-        if response.results:
-            for index, value in enumerate(response.results[0]):
-                per_action_totals[index] += int(value or 0)
-
-    return max(len(actions), max(per_action_totals, default=0))
-
-
 def _interaction_count(ctx: EvalContext, kind: str) -> int:
-    if ctx.user is None:
-        return 0
     row = WebAnalyticsInteraction.objects.for_team(ctx.team.id).filter(user_id=ctx.user.id, kind=kind).first()
     return row.count if row else 0
 
@@ -162,8 +91,6 @@ def evaluate_recordings_opened(ctx: EvalContext) -> int:
 EVALUATORS: dict[str, Callable[[EvalContext], int]] = {
     "streak": evaluate_streak,
     "loyal_days": evaluate_loyal_days,
-    "cumulative_pageviews": evaluate_cumulative_pageviews,
-    "conversions": evaluate_conversions,
     "data_events": evaluate_data_events,
     "recordings_opened": evaluate_recordings_opened,
 }

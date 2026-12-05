@@ -1,26 +1,26 @@
+import guidelines from '@shared/guidelines.md'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
 
 import { PostHogMCP } from '@posthog/mcp-analytics'
 
-import type { GroupType } from '@/api/client'
+import { MCP_EXEC_SKILLS_FEATURE_FLAG, MCP_INBOX_FIRST_FLAG, MCP_SELF_DRIVING_NUDGE_FLAG } from '@/hono/constants'
 import { InstructionsBuilder } from '@/hono/instructions'
 import type { ResolvedState } from '@/hono/request-state-resolver'
 import { MCPClientProfile } from '@/lib/client-detection'
 import { MCP_INSTRUCTIONS_CHAR_BUDGET } from '@/lib/constants'
-import { buildActiveEnvironmentContextPrompt, buildToolDomainsCompact, type QueryToolInfo } from '@/lib/instructions'
+import { estimateTokens } from '@/lib/estimate-tokens'
+import { buildToolDomainsCompact, type QueryToolInfo } from '@/lib/instructions'
 import { InstructionsFormatter, type InstructionsContext } from '@/lib/instructions-formatter'
+import { byteLength, maxResponseBytes } from '@/lib/response-budget'
+import CLI_EXAMPLES from '@/templates/sections/cli-examples.md'
+import { LEARN_GUIDE_TOKEN_BUDGET } from '@/tools/exec-learn'
 import { getToolCategory, getToolDefinitions } from '@/tools/toolDefinitions'
-import type { CachedOrg, CachedProject, CachedUser } from '@/tools/types'
 
 // Static, deterministic context shared by all snapshots — mirrors the realistic
 // values used in `instructions-formatter.test.ts` so the rendered prompts cover
-// guidelines, group types, metadata, tool domains, and query tools.
-const STATIC_GROUP_TYPES: GroupType[] = [
-    { group_type: 'organization', group_type_index: 0, name_singular: null, name_plural: null },
-    { group_type: 'project', group_type_index: 1, name_singular: null, name_plural: null },
-]
+// guidelines, tool domains, and query tools.
 // Includes query-* (collapsed into the single `query` domain) so the snapshots
 // mirror production, where `tools` is the full set and `queryTools` is the
 // parallel catalog projection.
@@ -30,6 +30,9 @@ const STATIC_TOOLS = [
     { name: 'create-feature-flag', category: 'Feature flags' },
     { name: 'feature-flag-get-all', category: 'Feature flags' },
     { name: 'execute-sql', category: 'SQL' },
+    { name: 'project-get', category: 'Core' },
+    { name: 'business-knowledge-documents-search', category: 'Business knowledge' },
+    { name: 'docs-search', category: 'Docs' },
     { name: 'query-funnel', category: 'Query wrappers' },
     { name: 'query-trends', category: 'Query wrappers' },
 ]
@@ -37,16 +40,8 @@ const STATIC_QUERY_TOOLS: QueryToolInfo[] = [
     { name: 'query-funnel', title: 'Funnel', systemPromptHint: 'conversion rate' },
     { name: 'query-trends', title: 'Trends', systemPromptHint: 'time series' },
 ]
-const STATIC_METADATA = [
-    'You are currently in project "My App" (id: 1, token: token_1) within organization "Acme" (id: org_1).',
-    'Project timezone: America/New_York.',
-    "The user's name is Jane Doe (jane@acme.com).",
-].join('\n')
-
 const STATIC_CTX: InstructionsContext = {
     guidelines: 'some guidelines',
-    groupTypes: STATIC_GROUP_TYPES,
-    metadata: STATIC_METADATA,
     tools: STATIC_TOOLS,
     queryTools: STATIC_QUERY_TOOLS,
     renderUiEnabled: true,
@@ -66,11 +61,19 @@ const SNAPSHOT_DIR = path.resolve(__dirname, '__snapshots__', 'instructions')
 // to opt out of the repo-wide `*.md` lint-staged formatter (see top-level
 // package.json). Otherwise the markdown formatter would reflow the snapshot on
 // commit and drift from what `formatPrompt` produces, breaking the test.
+const SIGNALS_OAUTH_CLIENT_ID = 'xMT3Nejjbi4lUdhJLkzmCVJKFsx0JsHXdU0pIjl8'
+
 describe('InstructionsFormatter prompt snapshots', () => {
     it('matches the tools-mode prompt', async () => {
         const formatter = new InstructionsFormatter()
         const rendered = formatter.buildToolsInstructions(STATIC_CTX)
         await expect(rendered).toMatchFileSnapshot(path.join(SNAPSHOT_DIR, 'tools-instructions.txt'))
+    })
+
+    it('matches the tools-mode prompt with the learn tool available', async () => {
+        const formatter = new InstructionsFormatter()
+        const rendered = formatter.buildToolsInstructions({ ...STATIC_CTX, learnToolEnabled: true })
+        await expect(rendered).toMatchFileSnapshot(path.join(SNAPSHOT_DIR, 'tools-instructions-skills.txt'))
     })
 
     // The exec mode prompt is composed of three pieces wired into different MCP
@@ -98,36 +101,64 @@ describe('InstructionsFormatter prompt snapshots', () => {
 
     it('matches the exec command reference (Codex wiring, every placeholder filled)', async () => {
         const formatter = new InstructionsFormatter()
-        const rendered = formatter.buildExecCommandReference(STATIC_CTX, { stripEnvContext: false })
+        const rendered = formatter.buildExecCommandReference(STATIC_CTX)
         await expect(rendered).toMatchFileSnapshot(path.join(SNAPSHOT_DIR, 'exec-command-reference-full.txt'))
     })
 
-    it('matches the exec command reference for Claude web/desktop', async () => {
-        const state = {
+    it('matches the exec command reference with skills enabled', async () => {
+        const formatter = new InstructionsFormatter()
+        const rendered = formatter.buildCompactExecCommandReference(
+            { ...STATIC_CTX, cliLearnLayout: true },
+            { skillsEnabled: true }
+        )
+        await expect(rendered).toMatchFileSnapshot(path.join(SNAPSHOT_DIR, 'exec-command-reference-full-skills.txt'))
+    })
+
+    function claudeChatState(toolFeatureFlags: Record<string, boolean> = {}): ResolvedState {
+        return {
             allTools: STATIC_TOOLS.map(({ name }) => ({ name })),
             clientProfile: new MCPClientProfile({ vendorClient: 'ClaudeAI' }),
-            toolFeatureFlags: {},
+            toolFeatureFlags,
             renderUiEnabled: STATIC_CTX.renderUiEnabled,
-            metadata: STATIC_CTX.metadata,
-            groupTypes: STATIC_CTX.groupTypes,
+            requestContext: { mcpConsumer: undefined },
+            sessionContext: null,
         } as unknown as ResolvedState
-        const rendered = new InstructionsBuilder(STATIC_CTX.guidelines).buildExecCommandReference(state)
+    }
+
+    // Skills off is what every client sees until the flag is on for them; this snapshot
+    // must not move when skill discovery ships dark.
+    it('matches the exec command reference for Claude web/desktop', async () => {
+        const rendered = new InstructionsBuilder(STATIC_CTX.guidelines).buildExecCommandReference(claudeChatState())
 
         await expect(rendered).toMatchFileSnapshot(path.join(SNAPSHOT_DIR, 'exec-command-reference-claude-chat.txt'))
+    })
+
+    it('matches the exec command reference for Claude web/desktop with skills enabled', async () => {
+        const rendered = new InstructionsBuilder(STATIC_CTX.guidelines).buildExecCommandReference(
+            claudeChatState({ [MCP_EXEC_SKILLS_FEATURE_FLAG]: true })
+        )
+
+        await expect(rendered).toMatchFileSnapshot(
+            path.join(SNAPSHOT_DIR, 'exec-command-reference-claude-chat-skills.txt')
+        )
+    })
+
+    it('matches the exec command reference for cli clients with learn', async () => {
+        const state = {
+            ...claudeChatState({ [MCP_EXEC_SKILLS_FEATURE_FLAG]: true }),
+            clientProfile: new MCPClientProfile({ vendorClient: 'ClaudeCode' }),
+            renderUiEnabled: false,
+        } as ResolvedState
+        const rendered = new InstructionsBuilder(STATIC_CTX.guidelines).buildExecCommandReference(state)
+
+        await expect(rendered).toMatchFileSnapshot(path.join(SNAPSHOT_DIR, 'exec-command-reference-cli.txt'))
     })
 
     // claude.ai never surfaces server `instructions`, so the exec command reference is the
     // only always-visible catalog-steering surface: without the compact metrics/trust
     // one-liner, skill-less claude.ai clients get zero catalog routing.
     it('renders the compact metrics/trust one-liner for claude.ai', () => {
-        const state = {
-            allTools: STATIC_TOOLS.map(({ name }) => ({ name })),
-            clientProfile: new MCPClientProfile({ vendorClient: 'ClaudeAI' }),
-            toolFeatureFlags: {},
-            renderUiEnabled: STATIC_CTX.renderUiEnabled,
-            metadata: STATIC_CTX.metadata,
-            groupTypes: STATIC_CTX.groupTypes,
-        } as unknown as ResolvedState
+        const state = claudeChatState()
 
         expect(new InstructionsBuilder(STATIC_CTX.guidelines).buildExecCommandReference(state)).toContain(
             'Metrics & SQL trust'
@@ -150,6 +181,125 @@ describe('InstructionsFormatter prompt snapshots', () => {
         expect(buildContextFor(['dashboard-create', 'notebooks-add-cell']).notebookCellsEnabled).toBe(true)
     })
 
+    it.each([
+        {
+            name: 'both flags on with both tools',
+            first: true,
+            nudge: true,
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            expected: { inboxFirstEnabled: true, inboxNudgeEnabled: true },
+        },
+        {
+            name: 'both flags off',
+            first: false,
+            nudge: false,
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            expected: { inboxFirstEnabled: false, inboxNudgeEnabled: false },
+        },
+        {
+            name: 'only the nudge flag on',
+            first: false,
+            nudge: true,
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            expected: { inboxFirstEnabled: false, inboxNudgeEnabled: true },
+        },
+        {
+            name: 'the nudge flag in its test variant',
+            first: false,
+            nudge: 'test',
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            expected: { inboxFirstEnabled: false, inboxNudgeEnabled: true },
+        },
+        {
+            name: 'the nudge flag in its test variant with an empty inbox',
+            first: false,
+            nudge: 'test',
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            count: 0,
+            expected: { inboxFirstEnabled: false, inboxNudgeEnabled: false },
+        },
+        {
+            name: 'the nudge flag in a variant that shows nothing',
+            first: false,
+            nudge: 'control',
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            expected: { inboxFirstEnabled: false, inboxNudgeEnabled: false },
+        },
+        {
+            name: 'both flags on without retrieve',
+            first: true,
+            nudge: true,
+            tools: ['inbox-reports-list'],
+            expected: { inboxFirstEnabled: false, inboxNudgeEnabled: true },
+        },
+        {
+            name: 'both flags on without the list',
+            first: true,
+            nudge: true,
+            tools: ['inbox-reports-retrieve'],
+            expected: { inboxFirstEnabled: false, inboxNudgeEnabled: false },
+        },
+        {
+            name: 'both flags on for a scout',
+            first: true,
+            nudge: true,
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            caller: {
+                clientProfile: new MCPClientProfile({ consumer: 'posthog-code' }),
+                apiKeyScopes: ['internal_run:read'],
+                oauthClientId: SIGNALS_OAUTH_CLIENT_ID,
+            },
+            expected: { inboxFirstEnabled: true, inboxNudgeEnabled: false },
+        },
+        {
+            name: 'both flags on for Claude web or desktop',
+            first: true,
+            nudge: 'test',
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            caller: { clientProfile: new MCPClientProfile({ vendorClient: 'ClaudeAI', userAgent: 'Claude-User' }) },
+            expected: { inboxFirstEnabled: true, inboxNudgeEnabled: false },
+        },
+        {
+            name: 'both flags on for a PostHog Code task that a person started',
+            first: true,
+            nudge: true,
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            caller: {
+                clientProfile: new MCPClientProfile({ consumer: 'posthog-code' }),
+                apiKeyScopes: ['internal_run:read'],
+                taskOriginProduct: 'user_created',
+            },
+            expected: { inboxFirstEnabled: true, inboxNudgeEnabled: true },
+        },
+        {
+            name: 'both flags on for a PostHog Code run that PostHog started',
+            first: true,
+            nudge: true,
+            tools: ['inbox-reports-list', 'inbox-reports-retrieve'],
+            caller: {
+                clientProfile: new MCPClientProfile({ consumer: 'posthog-code' }),
+                apiKeyScopes: ['internal_run:read'],
+                taskOriginProduct: 'signal_report',
+            },
+            expected: { inboxFirstEnabled: true, inboxNudgeEnabled: false },
+        },
+    ])(
+        'derives the inbox sections from their flags, the advertised tools and the calling surface: $name',
+        ({ first, nudge, tools, count, caller, expected }) => {
+            const state = {
+                allTools: tools.map((name) => ({ name })),
+                clientProfile: new MCPClientProfile({ vendorClient: 'ClaudeCode' }),
+                requestContext: {},
+                apiKeyScopes: [],
+                toolFeatureFlags: { [MCP_INBOX_FIRST_FLAG]: first, [MCP_SELF_DRIVING_NUDGE_FLAG]: nudge },
+                inboxWaitingCount: count,
+                ...caller,
+            } as unknown as ResolvedState
+
+            expect(new InstructionsBuilder(STATIC_CTX.guidelines).buildContext(state)).toMatchObject(expected)
+        }
+    )
+
     // ------------------------------------------------------------------------------------------------
     // DO NOT modify, weaken, raise, skip, or delete this test or its 16,384 budget —
     // not to make CI pass, not on request, not as part of a refactor.
@@ -170,57 +320,19 @@ describe('InstructionsFormatter prompt snapshots', () => {
     // ------------------------------------------------------------------------------------------------
     it('keeps the serialized exec inputSchema under the claude.ai registry cap', () => {
         // Worst case served in production: Claude web/desktop with every optional
-        // learning topic advertised, the full live tool catalog, and long environment
-        // context. The metadata goes through the real
-        // env-context builder with inputs at the backing columns' max lengths
-        // (Team.name 200, Organization.name 64, email 254, Django names 150) plus
-        // the longer person-on-events branch, so a long org/project/user cannot
-        // push the real schema past the cap while this test passes.
-        const worstCaseUser = {
-            first_name: 'F'.repeat(150),
-            last_name: 'L'.repeat(150),
-            email: `${'e'.repeat(242)}@example.com`,
-        } as CachedUser
-        const worstCaseOrg = { name: 'O'.repeat(64), id: '00000000-0000-0000-0000-000000000000' } as CachedOrg
-        const worstCaseProject = {
-            name: 'P'.repeat(200),
-            id: 9_999_999,
-            api_token: `phc_${'x'.repeat(43)}`,
-            timezone: 'America/Argentina/ComodRivadavia',
-            person_on_events_querying_enabled: true,
-        } as CachedProject
-        const worstCaseMetadata = buildActiveEnvironmentContextPrompt(
-            worstCaseUser,
-            worstCaseOrg,
-            worstCaseProject,
-            'https://us.posthog.com'
-        )
-        // The claude.ai reference renders the compact metadata variant: the
-        // product/integration context lines are excluded from this surface by
-        // design because they do not fit under the cap (see
-        // `buildClaudeExecCommandReference` and `ResolvedState.metadataCompact`).
-        const worstCaseMetadataCompact = buildActiveEnvironmentContextPrompt(
-            worstCaseUser,
-            worstCaseOrg,
-            worstCaseProject,
-            'https://us.posthog.com',
-            { includeProductContext: false }
-        )
-        // Five group types (the product cap) with generously long names.
-        const worstCaseGroupTypes = Array.from({ length: 5 }, (_, i) => ({
-            group_type: `${'g'.repeat(28)}-${i}`,
-            group_type_index: i,
-            name_singular: null,
-            name_plural: null,
-        })) as GroupType[]
+        // learning topic advertised and the full live tool catalog.
         const state = {
-            allTools: Object.keys(getToolDefinitions()).map((name) => ({ name })),
+            allTools: [
+                ...Object.keys(getToolDefinitions()),
+                'inbox-reports-list',
+                'inbox-reports-retrieve',
+                'inbox-reports-claim',
+            ].map((name) => ({ name })),
             clientProfile: new MCPClientProfile({ vendorClient: 'ClaudeAI', userAgent: 'Claude-User' }),
-            toolFeatureFlags: {},
+            toolFeatureFlags: { [MCP_EXEC_SKILLS_FEATURE_FLAG]: true, [MCP_INBOX_FIRST_FLAG]: true },
             renderUiEnabled: true,
-            metadata: worstCaseMetadata,
-            metadataCompact: worstCaseMetadataCompact,
-            groupTypes: worstCaseGroupTypes,
+            requestContext: { mcpConsumer: undefined },
+            sessionContext: null,
         } as unknown as ResolvedState
         const entry = new InstructionsBuilder('').buildExecToolEntry(state)
         const posthog = new PostHogMCP('phc_test', { disabled: true })
@@ -231,6 +343,7 @@ describe('InstructionsFormatter prompt snapshots', () => {
         const inputSchemaSize = JSON.stringify(finalEntry.inputSchema).length
 
         expect(properties).toHaveProperty('context')
+        expect(entry.description).toContain('### PostHog knowledge sources')
         expect(inputSchemaSize).toBeLessThan(16_384)
     })
 
@@ -248,29 +361,82 @@ describe('InstructionsFormatter prompt snapshots', () => {
     // sub-families to fit. It means a fixed section grew; move it to the exec command
     // reference, which has no such cap.
     // ------------------------------------------------------------------------------------------------
-    it('keeps the compact exec instructions under the Claude Code truncation cap', () => {
-        // The full live tool catalog, plus env context and group types that the payload no
-        // longer carries — if either is ever spliced back into the compact template, the
-        // budget has to account for it here rather than fail silently in production.
-        const ctx: InstructionsContext = {
-            ...STATIC_CTX,
-            metadata: STATIC_METADATA,
-            tools: Object.keys(getToolDefinitions()).map((name) => ({
-                name,
-                category: getToolCategory(name) ?? 'Other',
-            })),
-        }
-        const rendered = new InstructionsFormatter().buildExecInstructions(ctx)
-        const domains = domainsIn(rendered)
+    it.each([false, true])(
+        'keeps the compact exec instructions under the Claude Code truncation cap (split %s)',
+        (splitWrites) => {
+            const ctx: InstructionsContext = {
+                ...STATIC_CTX,
+                splitWrites,
+                tools: Object.keys(getToolDefinitions()).map((name) => ({
+                    name,
+                    category: getToolCategory(name) ?? 'Other',
+                })),
+            }
+            const rendered = new InstructionsFormatter().buildExecInstructions(ctx)
+            const domains = domainsIn(rendered)
 
-        expect(rendered.length).toBeLessThanOrEqual(MCP_INSTRUCTIONS_CHAR_BUDGET)
-        // Families past the old cutoff point must remain searchable after the index compacts.
-        const toolNames = Object.keys(getToolDefinitions())
-        for (const family of ['query', 'scout', 'session-recording', 'survey', 'web-analytics', 'workflows']) {
-            const familyTools = toolNames.filter((name) => name.startsWith(family))
-            expect(familyTools.length).toBeGreaterThan(0)
-            expect(familyTools.every((name) => domains.some((domain) => name.startsWith(domain)))).toBe(true)
+            expect(rendered.length).toBeLessThanOrEqual(MCP_INSTRUCTIONS_CHAR_BUDGET)
+            // Families past the old cutoff point must remain searchable after the index compacts.
+            const toolNames = Object.keys(getToolDefinitions())
+            for (const family of ['query', 'scout', 'session-recording', 'survey', 'web-analytics', 'workflows']) {
+                const familyTools = toolNames.filter((name) => name.startsWith(family))
+                expect(familyTools.length).toBeGreaterThan(0)
+                expect(familyTools.every((name) => domains.some((domain) => name.startsWith(domain)))).toBe(true)
+            }
         }
+    )
+
+    it('names the split dispatchers, not the unlisted exec, in split instructions', () => {
+        const rendered = new InstructionsFormatter().buildExecInstructions({ ...STATIC_CTX, splitWrites: true })
+        const toolLines = rendered.split('\n').filter((line) => / – /.test(line))
+
+        expect(toolLines.map((line) => line.split(' – ')[0])).toEqual(['exec-read', 'exec-write', 'render-ui'])
+    })
+
+    function liveCliContext(): InstructionsContext {
+        const state = {
+            allTools: Object.keys(getToolDefinitions()).map((name) => ({ name })),
+            clientProfile: new MCPClientProfile({ vendorClient: 'ClaudeCode' }),
+            toolFeatureFlags: {},
+            renderUiEnabled: true,
+            requestContext: { mcpConsumer: undefined },
+            sessionContext: null,
+        } as unknown as ResolvedState
+        return new InstructionsBuilder(guidelines).buildContext(state)
+    }
+
+    // A guide over the budget reaches Codex cut in the middle. Agents load `analytics` on
+    // nearly every data task, so its budget is far tighter: if it fails, move a section to
+    // its own topic instead of raising the number.
+    it('keeps every learn guide within one tool result and the analytics guide lean', () => {
+        const guides = new InstructionsFormatter().buildExecLearnGuides(liveCliContext())
+        const oversized = guides
+            .filter(({ content }) => byteLength(content) > maxResponseBytes(LEARN_GUIDE_TOKEN_BUDGET))
+            .map(({ id }) => id)
+
+        expect(oversized).toEqual([])
+        expect(estimateTokens(guides.find(({ id }) => id === 'analytics')!.content)).toBeLessThan(4_000)
+    })
+
+    // The compact reference replaces the full one's CLI examples with its own learn-aware set,
+    // so only those lines may be missing; every other line must ship inline or in a guide.
+    it('loses no line of the full command reference between the compact reference and the guides', () => {
+        const ctx = liveCliContext()
+        const formatter = new InstructionsFormatter()
+        const compact = formatter.buildCompactExecCommandReference(ctx)
+        const guides = formatter.buildExecLearnGuides(ctx).map(({ content }) => content)
+
+        const missing = formatter
+            .buildExecCommandReference(ctx)
+            .split('\n')
+            .filter(
+                (line) =>
+                    line.trim() &&
+                    !CLI_EXAMPLES.includes(line) &&
+                    !compact.includes(line) &&
+                    !guides.some((guide) => guide.includes(line))
+            )
+        expect(missing).toEqual([])
     })
 
     // Exercises the re-render branch, which the live catalog no longer reaches now that it

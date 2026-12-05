@@ -1,9 +1,9 @@
 import { IntegrationManagerService } from '~/cdp/services/managers/integration-manager.service'
+import { PostgresIntegrationSource } from '~/cdp/services/managers/postgres-integration-source'
 import { EncryptedFields } from '~/cdp/utils/encryption-utils'
 import { GroupTypeManager } from '~/common/groups/group-type-manager'
 import { PostgresGroupRepository } from '~/common/groups/repositories/postgres-group-repository'
-import { buildGroupRepository, buildPersonRepository, createPersonHogClient } from '~/common/personhog'
-import { PostgresPersonRepository } from '~/common/persons/repositories/postgres-person-repository'
+import { buildGroupRepository, createPersonHogClient } from '~/common/personhog'
 import { QuotaLimiting } from '~/common/services/quota-limiting.service'
 import { Hub, PluginsServerConfig } from '~/types'
 
@@ -70,18 +70,6 @@ export async function createHub(config: Partial<PluginsServerConfig> = {}): Prom
 
     const postgresGroupRepository = new PostgresGroupRepository(postgres)
 
-    const postgresPersonRepository = new PostgresPersonRepository(postgres, {
-        // createHub is legacy/test-only; ingestion configures this on its own infra (see createIngestionTestInfra).
-        calculatePropertiesSize: 0,
-    })
-    const personRepository = buildPersonRepository(
-        personhogClient,
-        postgresPersonRepository,
-        serverConfig.PERSONHOG_PERSONS_ROLLOUT_PERCENTAGE,
-        serverConfig.PERSONHOG_PERSONS_ROLLOUT_TEAM_IDS,
-        clientLabel
-    )
-
     const groupRepository = buildGroupRepository(
         personhogClient,
         postgresGroupRepository,
@@ -95,7 +83,10 @@ export async function createHub(config: Partial<PluginsServerConfig> = {}): Prom
     const geoipService = new GeoIPService(serverConfig.MMDB_FILE_LOCATION)
     await geoipService.get()
     const encryptedFields = new EncryptedFields(serverConfig.ENCRYPTION_SALT_KEYS)
-    const integrationManager = new IntegrationManagerService(pubSub, postgres, encryptedFields)
+    const integrationManager = new IntegrationManagerService(
+        pubSub,
+        new PostgresIntegrationSource(postgres, encryptedFields)
+    )
     const quotaLimiting = new QuotaLimiting(posthogRedisPool, teamManager)
 
     const hub: Hub = {
@@ -106,7 +97,6 @@ export async function createHub(config: Partial<PluginsServerConfig> = {}): Prom
         groupTypeManager,
         teamManager,
         groupRepository,
-        personRepository,
         geoipService,
         encryptedFields,
         pubSub,

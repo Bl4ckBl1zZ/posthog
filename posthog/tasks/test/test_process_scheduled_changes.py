@@ -1,24 +1,52 @@
+import ast
 import json
+import inspect
+import tempfile
+import zoneinfo
+import importlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, cast
 
-from freezegun import freeze_time
+import time_machine
 from posthog.test.base import APIBaseTest, QueryMatchingTest, snapshot_postgres_queries
 from unittest.mock import patch
 
+from django.test import SimpleTestCase
+
 from parameterized import parameterized
 
+from posthog.constants import AvailableFeature
 from posthog.models import Organization
 from posthog.models.activity_logging.activity_log import ActivityLog
 from posthog.models.team import Team
-from posthog.tasks.process_scheduled_changes import process_scheduled_changes
+from posthog.tasks.process_scheduled_changes import process_scheduled_changes, resolve_schedule_timezone
 
+from products.access_control.backend.facade.contracts import PropertyAccessLevel
+from products.access_control.backend.facade.testing import create_property_access_control
+from products.cohorts.backend.models.cohort import Cohort
+from products.event_definitions.backend.facade.enums import PropertyDefinitionType, PropertyType
+from products.event_definitions.backend.facade.testing import create_property_definition
 from products.feature_flags.backend.models.feature_flag import FeatureFlag
 from products.feature_flags.backend.models.scheduled_change import ScheduledChange
 
 
 class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
-    def test_schedule_feature_flag_set_active(self) -> None:
+    @parameterized.expand(
+        [
+            ("active", True, True),
+            ("never_deactivated", None, True),
+            ("deactivated", False, False),
+        ]
+    )
+    def test_schedule_feature_flag_set_active(
+        self, _name: str, organization_is_active: bool | None, expect_applied: bool
+    ) -> None:
+        self.organization.is_active = organization_is_active
+        self.organization.save()
+
         feature_flag = FeatureFlag.objects.create(
             name="Flag 1",
             key="flag-1",
@@ -28,7 +56,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
             created_by=self.user,
         )
 
-        ScheduledChange.objects.create(
+        scheduled_change = ScheduledChange.objects.create(
             team=self.team,
             record_id=feature_flag.id,
             model_name="FeatureFlag",
@@ -39,7 +67,9 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         process_scheduled_changes()
 
         updated_flag = FeatureFlag.objects.get(key="flag-1")
-        self.assertEqual(updated_flag.active, True)
+        self.assertEqual(updated_flag.active, expect_applied)
+        scheduled_change.refresh_from_db()
+        self.assertEqual(scheduled_change.executed_at is not None, expect_applied)
 
     def test_schedule_feature_flag_add_release_condition(self) -> None:
         feature_flag = FeatureFlag.objects.create(
@@ -128,6 +158,104 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertEqual(updated_flag.filters["groups"][0], new_release_condition)
         self.assertEqual(updated_flag.filters["multivariate"]["variants"], variants)
 
+    def test_a_target_in_another_config_format_fails_without_blocking_the_batch(self) -> None:
+        v2_document = {"version": 2, "return_type": "boolean", "default_value": False, "rules": []}
+        other_format = FeatureFlag.objects.create(
+            name="other", key="other-format", active=True, filters=v2_document, team=self.team, created_by=self.user
+        )
+        v1_flag = FeatureFlag.objects.create(
+            name="v1", key="v1-flag", active=False, filters={"groups": []}, team=self.team, created_by=self.user
+        )
+        failing = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=other_format.id,
+            model_name="FeatureFlag",
+            payload={"operation": "add_release_condition", "value": {"groups": [{"properties": []}]}},
+            scheduled_at=(datetime.now(UTC) - timedelta(seconds=60)),
+        )
+        applying = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=v1_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=(datetime.now(UTC) - timedelta(seconds=30)),
+        )
+
+        process_scheduled_changes()
+
+        other_format.refresh_from_db()
+        v1_flag.refresh_from_db()
+        failing.refresh_from_db()
+        applying.refresh_from_db()
+        assert other_format.filters == v2_document
+        assert v1_flag.active is True
+        assert failing.failure_reason is not None
+        assert json.loads(failing.failure_reason)["error_type"] == "ConfigFormatError"
+        assert failing.executed_at is not None
+        assert applying.failure_reason is None
+        assert applying.executed_at is not None
+
+    @parameterized.expand(
+        [
+            ("deleted_cohort", "unrecoverable", "has been deleted"),
+            ("disabled_dependency", "recoverable", "depends on disabled flags"),
+            ("restricted_property", "unrecoverable", "don't have access to (salary)"),
+        ]
+    )
+    def test_scheduled_enable_rejected_by_the_flag_api(
+        self, rejection: str, classification: str, expected_error: str
+    ) -> None:
+        if rejection == "restricted_property":
+            self.organization.available_product_features = [
+                {"key": AvailableFeature.PROPERTY_ACCESS_CONTROL, "name": AvailableFeature.PROPERTY_ACCESS_CONTROL}
+            ]
+            self.organization.save()
+            salary = create_property_definition(
+                team_id=self.team.pk,
+                name="salary",
+                type=PropertyDefinitionType.PERSON,
+                property_type=PropertyType.String,
+            )
+            create_property_access_control(
+                team_id=self.team.pk, property_definition_id=salary.id, access_level=PropertyAccessLevel.NONE.value
+            )
+            prop = {"key": "salary", "type": "person", "value": "100000", "operator": "gt"}
+        elif rejection == "deleted_cohort":
+            cohort = Cohort.objects.create(team=self.team, name="Retired cohort", deleted=True)
+            prop = {"key": "id", "type": "cohort", "value": cohort.id}
+        else:
+            dependency = FeatureFlag.objects.create(
+                key="dependency", active=False, filters={"groups": []}, team=self.team, created_by=self.user
+            )
+            prop = {"key": str(dependency.id), "type": "flag", "value": "true", "operator": "flag_evaluates_to"}
+        feature_flag = FeatureFlag.objects.create(
+            name="Flag 1",
+            key="flag-1",
+            active=False,
+            filters={"groups": [{"properties": [prop]}]},
+            team=self.team,
+            created_by=self.user,
+        )
+        scheduled_change = ScheduledChange.objects.create(
+            team=self.team,
+            record_id=feature_flag.id,
+            model_name="FeatureFlag",
+            payload={"operation": "update_status", "value": True},
+            scheduled_at=(datetime.now(UTC) - timedelta(seconds=30)),
+            created_by=self.user,
+        )
+
+        process_scheduled_changes()
+
+        feature_flag.refresh_from_db()
+        scheduled_change.refresh_from_db()
+        assert feature_flag.active is False
+        assert (scheduled_change.executed_at is not None) is (classification == "unrecoverable")
+        assert scheduled_change.failure_reason is not None
+        failure_data = json.loads(scheduled_change.failure_reason)
+        assert failure_data["error_classification"] == classification
+        assert expected_error in failure_data["error"]
+
     def test_schedule_feature_flag_invalid_payload(self) -> None:
         feature_flag = FeatureFlag.objects.create(
             name="Flag 1",
@@ -169,7 +297,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertEqual(updated_scheduled_change.failure_count, 1)
 
     @snapshot_postgres_queries
-    @freeze_time("2023-12-21T09:00:00Z")
+    @time_machine.travel("2023-12-21T09:00:00Z", tick=False)
     def test_schedule_feature_flag_multiple_changes(self) -> None:
         feature_flag = FeatureFlag.objects.create(
             name="Flag",
@@ -341,7 +469,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertEqual(active_change["before"], False)  # type: ignore
         self.assertEqual(active_change["after"], True)  # type: ignore
 
-    @freeze_time("2023-12-21T09:00:00Z")
+    @time_machine.travel("2023-12-21T09:00:00Z", tick=False)
     def test_updated_at_field_tracks_processing_time(self) -> None:
         """Test that updated_at is automatically updated when scheduled changes are processed"""
         feature_flag = FeatureFlag.objects.create(
@@ -370,7 +498,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertEqual(original_created_at, original_updated_at)
 
         # Advance time to simulate processing delay
-        with freeze_time("2023-12-21T09:00:10Z"):
+        with time_machine.travel("2023-12-21T09:00:10Z", tick=False):
             # Process the scheduled change
             process_scheduled_changes()
 
@@ -1198,7 +1326,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         updated_flag = FeatureFlag.objects.get(key="past-test-flag")
         self.assertEqual(updated_flag.active, True)
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_recurring_schedule_computes_next_weekly_run(self) -> None:
         """Recurring weekly schedule should advance scheduled_at by 1 week, not mark as executed."""
         feature_flag = FeatureFlag.objects.create(
@@ -1231,7 +1359,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         feature_flag.refresh_from_db()
         self.assertEqual(feature_flag.active, False)
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_recurring_schedule_computes_next_daily_run(self) -> None:
         """Recurring daily schedule should advance scheduled_at by 1 day."""
         feature_flag = FeatureFlag.objects.create(
@@ -1259,7 +1387,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertIsNone(scheduled_change.executed_at)
         self.assertEqual(scheduled_change.scheduled_at, datetime(2024, 1, 16, 9, 0, tzinfo=UTC))
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_recurring_schedule_computes_next_monthly_run(self) -> None:
         """Recurring monthly schedule should advance scheduled_at by 1 month."""
         feature_flag = FeatureFlag.objects.create(
@@ -1287,7 +1415,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertIsNone(scheduled_change.executed_at)
         self.assertEqual(scheduled_change.scheduled_at, datetime(2024, 2, 15, 9, 0, tzinfo=UTC))
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_non_recurring_schedule_still_marks_executed(self) -> None:
         """Non-recurring schedules should continue to mark executed_at (existing behavior)."""
         feature_flag = FeatureFlag.objects.create(
@@ -1314,7 +1442,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         # Should be marked as executed
         self.assertIsNotNone(scheduled_change.executed_at)
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_paused_recurring_schedule_does_not_execute(self) -> None:
         """Paused recurring schedules (is_recurring=False with interval) should be skipped."""
         feature_flag = FeatureFlag.objects.create(
@@ -1346,7 +1474,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertIsNone(scheduled_change.last_executed_at)
         self.assertEqual(feature_flag.active, True)  # Unchanged
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_recurring_schedule_executes_multiple_times(self) -> None:
         """Recurring schedule should execute each time its scheduled_at is due."""
         feature_flag = FeatureFlag.objects.create(
@@ -1380,7 +1508,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         feature_flag.save()
 
         # Second execution (next day)
-        with freeze_time("2024-01-16T09:00:00Z"):
+        with time_machine.travel("2024-01-16T09:00:00Z", tick=False):
             process_scheduled_changes()
             scheduled_change.refresh_from_db()
             feature_flag.refresh_from_db()
@@ -1388,7 +1516,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
             self.assertEqual(feature_flag.active, False)
             self.assertEqual(scheduled_change.scheduled_at, datetime(2024, 1, 17, 9, 0, tzinfo=UTC))
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_recurring_schedule_computes_next_yearly_run(self) -> None:
         """Recurring yearly schedule should advance scheduled_at by 1 year."""
         feature_flag = FeatureFlag.objects.create(
@@ -1418,7 +1546,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         feature_flag.refresh_from_db()
         self.assertEqual(feature_flag.active, False)
 
-    @freeze_time("2024-02-29T09:00:00Z")
+    @time_machine.travel("2024-02-29T09:00:00Z", tick=False)
     def test_recurring_yearly_schedule_handles_leap_year(self) -> None:
         """Yearly schedule on Feb 29 should advance to Feb 28 in non-leap years."""
         feature_flag = FeatureFlag.objects.create(
@@ -1490,7 +1618,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         self.assertFalse(failure_data["will_retry"])
         self.assertEqual(failure_data["error_classification"], "unrecoverable")
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_cron_recurring_schedule_executes_and_advances(self) -> None:
         feature_flag = FeatureFlag.objects.create(
             name="Cron Flag",
@@ -1522,7 +1650,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         # Next weekday at 09:00 is Tuesday 2024-01-16
         self.assertEqual(scheduled_change.scheduled_at, datetime(2024, 1, 16, 9, 0, tzinfo=UTC))
 
-    @freeze_time("2024-01-15T09:00:00Z")
+    @time_machine.travel("2024-01-15T09:00:00Z", tick=False)
     def test_cron_recurring_schedule_paused_is_skipped(self) -> None:
         feature_flag = FeatureFlag.objects.create(
             name="Cron Paused Flag",
@@ -1548,7 +1676,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         feature_flag.refresh_from_db()
         self.assertFalse(feature_flag.active)
 
-    @freeze_time("2024-01-19T09:00:00Z")
+    @time_machine.travel("2024-01-19T09:00:00Z", tick=False)
     def test_cron_recurring_schedule_skips_missed_runs(self) -> None:
         feature_flag = FeatureFlag.objects.create(
             name="Cron Delayed Flag",
@@ -1577,7 +1705,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         # Should skip past Tue/Wed/Thu/Fri and land on Monday Jan 22
         self.assertEqual(scheduled_change.scheduled_at, datetime(2024, 1, 22, 9, 0, tzinfo=UTC))
 
-    @freeze_time("2024-01-16T09:00:00Z")
+    @time_machine.travel("2024-01-16T09:00:00Z", tick=False)
     def test_cron_recurring_schedule_respects_end_date(self) -> None:
         feature_flag = FeatureFlag.objects.create(
             name="Cron End Flag",
@@ -1649,7 +1777,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
                 datetime(2024, 1, 16, 9, 0, tzinfo=UTC),
             ),
             # Unknown / typo'd timezone falls back to UTC rather than raising and stalling
-            # the schedule. Exercises the ZoneInfoNotFoundError branch.
+            # the schedule.
             (
                 "invalid_timezone_falls_back_to_utc",
                 "2024-01-15T09:00:00Z",
@@ -1689,7 +1817,7 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
         tz: str | None,
         expected_next: datetime,
     ) -> None:
-        with freeze_time(frozen_now):
+        with time_machine.travel(frozen_now, tick=False):
             feature_flag = FeatureFlag.objects.create(
                 name=f"Flag {name}",
                 key=f"flag-{name.replace('_', '-')}",
@@ -1714,3 +1842,53 @@ class TestProcessScheduledChanges(APIBaseTest, QueryMatchingTest):
 
             scheduled_change.refresh_from_db()
             self.assertEqual(scheduled_change.scheduled_at, expected_next)
+
+
+@contextmanager
+def corrupt_system_tzdata() -> Iterator[None]:
+    """
+    Point the zoneinfo search path at a directory whose TZif files are corrupt.
+
+    A name that no file matches raises ZoneInfoNotFoundError and then falls back to the tzdata
+    package, so an empty directory does not reproduce the failure. The file has to exist and be
+    unreadable, which is what makes ZoneInfo raise ValueError.
+    """
+    original_tzpath = zoneinfo.TZPATH
+    with tempfile.TemporaryDirectory() as tzdir:
+        for name in ("UTC", "America/New_York"):
+            tzfile = Path(tzdir) / name
+            tzfile.parent.mkdir(parents=True, exist_ok=True)
+            tzfile.write_bytes(b"this is not a TZif file")
+        zoneinfo.reset_tzpath([tzdir])
+        zoneinfo.ZoneInfo.clear_cache()
+        try:
+            yield
+        finally:
+            zoneinfo.reset_tzpath(original_tzpath)
+            zoneinfo.ZoneInfo.clear_cache()
+
+
+class TestScheduledChangesWithoutReadableTzdata(SimpleTestCase):
+    @parameterized.expand([("unreadable_zone", "America/New_York"), ("unreadable_utc", "UTC")])
+    def test_corrupt_tzif_file_falls_back_to_utc(self, _name: str, tz_name: str) -> None:
+        with corrupt_system_tzdata():
+            self.assertEqual(resolve_schedule_timezone(tz_name), UTC)
+
+    def test_module_builds_no_zoneinfo_at_import_time(self) -> None:
+        # posthog/tasks/__init__.py imports this module, so a ZoneInfo built at module scope
+        # reads a TZif file while every management command is still starting up. One corrupt
+        # file then stops the process before it runs, the temporal worker included. Use
+        # datetime.UTC, which needs no tzdata file.
+        module = importlib.import_module(resolve_schedule_timezone.__module__)
+        module_scope = [
+            statement
+            for statement in ast.parse(inspect.getsource(module)).body
+            if not isinstance(statement, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef)
+        ]
+        zoneinfo_calls = [
+            node
+            for statement in module_scope
+            for node in ast.walk(statement)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "ZoneInfo"
+        ]
+        self.assertEqual(zoneinfo_calls, [])

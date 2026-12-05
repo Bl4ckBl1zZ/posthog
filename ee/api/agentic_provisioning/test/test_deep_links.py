@@ -1,11 +1,19 @@
+from urllib.parse import parse_qs, urlparse
+
 from unittest.mock import patch
 
 from django.core.cache import cache
+from django.db import router
+from django.test import override_settings
+from django.utils import timezone
 
 from parameterized import parameterized
 
+from posthog.models.oauth import OAuthAccessToken, OAuthRefreshToken, live_oauth_access_tokens, revoke_oauth_session
+from posthog.test.normal_login import GOOGLE_SSO_SETTINGS, NormalLoginRequirement, require_normal_login
+
 from ee.api.agentic_provisioning.constants import DEEP_LINK_CACHE_PREFIX
-from ee.api.agentic_provisioning.test.base import ProvisioningTestBase
+from ee.api.agentic_provisioning.test.base import ProvisioningTestBase, UnreachableCache
 
 
 class TestDeepLinks(ProvisioningTestBase):
@@ -22,6 +30,15 @@ class TestDeepLinks(ProvisioningTestBase):
         assert "url" in data
         assert "expires_at" in data
         assert "token=" in data["url"]
+
+    def test_deep_link_refused_when_an_access_rule_blocks_the_account(self):
+        token = self._get_bearer_token()
+        with patch("ee.api.agentic_provisioning.authentication.account_refused", return_value=True):
+            res = self._post_with_bearer(
+                "/api/agentic/provisioning/deep_links", data={"purpose": "dashboard"}, token=token
+            )
+        assert res.status_code == 403
+        assert res.json()["error"]["code"] == "access_blocked"
 
     def test_deep_link_url_contains_team_id(self):
         token = self._get_bearer_token()
@@ -50,6 +67,12 @@ class TestDeepLinks(ProvisioningTestBase):
         partner = success_calls[0].kwargs["partner"]
         assert partner is not None
         assert partner.name == "Test Provisioning Partner"
+
+    def test_bearer_without_a_live_connection_mints_no_link(self):
+        token = self._get_bearer_token()
+        OAuthRefreshToken.objects.filter(user=self.user, application=self.partner).update(revoked=timezone.now())
+        res = self._post_with_bearer("/api/agentic/provisioning/deep_links", data={"purpose": "dashboard"}, token=token)
+        assert res.status_code == 401
 
     def test_deep_link_missing_bearer_returns_401(self):
         res = self._post_api("/api/agentic/provisioning/deep_links", data={"purpose": "dashboard"})
@@ -127,21 +150,124 @@ class TestAgenticLogin(ProvisioningTestBase):
         # assume a verified user. Unverified scenarios opt in explicitly.
         self.user.is_email_verified = True
         self.user.save(update_fields=["is_email_verified"])
+        self._get_bearer_token()
+
+    def _link_record(self, **fields: object) -> dict[str, object]:
+        connection = OAuthRefreshToken.objects.get(user=self.user, application=self.partner, revoked__isnull=True)
+        return {
+            "application_id": str(self.partner.id),
+            "token_family": str(connection.token_family),
+            "user_id": self.user.id,
+            "team_id": self.team.id,
+            **fields,
+        }
+
+    def _mint_link(self, access_token: str) -> str:
+        res = self._post_with_bearer(
+            "/api/agentic/provisioning/deep_links", data={"purpose": "dashboard"}, token=access_token
+        )
+        self.client.logout()
+        return parse_qs(urlparse(res.json()["url"]).query)["token"][0]
 
     def _create_deep_link_token(self) -> str:
         token = "test_deep_link_token"
         cache.set(
             f"{DEEP_LINK_CACHE_PREFIX}{token}",
-            {"user_id": self.user.id, "team_id": self.team.id},
+            self._link_record(),
             timeout=600,
         )
         return token
 
-    def test_valid_token_logs_in_and_redirects_to_project(self):
+    @parameterized.expand(
+        [("without_slash", "/agentic/login"), ("with_slash", "/agentic/login/"), ("extra_slashes", "/agentic//login//")]
+    )
+    def test_valid_token_logs_in_and_redirects_to_project(self, _name: str, login_path: str) -> None:
         token = self._create_deep_link_token()
-        res = self.client.get(f"/agentic/login?token={token}")
+        res = self.client.get(f"{login_path}?token={token}")
         assert res.status_code == 302
         assert res["Location"] == f"/project/{self.team.id}"
+
+    @parameterized.expand([("HEAD",), ("OPTIONS",)])
+    def test_request_that_is_not_a_get_leaves_the_link_unspent(self, method: str) -> None:
+        token = self._create_deep_link_token()
+        self.client.generic(method, f"/agentic/login/?token={token}")
+        res = self.client.get(f"/agentic/login?token={token}")
+        assert res["Location"] == f"/project/{self.team.id}"
+
+    def test_link_from_a_disconnected_app_is_refused(self):
+        token = self._create_deep_link_token()
+        revoke_oauth_session(access_token=live_oauth_access_tokens(self.user).filter(application=self.partner).first())
+        res = self.client.get(f"/agentic/login?token={token}")
+        assert res["Location"] == "/?error=expired_or_invalid_token"
+        assert "_auth_user_id" not in self.client.session
+
+    @parameterized.expand([("reconnect", False), ("refresh", True)])
+    def test_link_logs_in_only_while_the_connection_that_minted_it_lives(self, change: str, logs_in: bool) -> None:
+        tokens = self._request_bearer_token().json()
+        link_token = self._mint_link(tokens["access_token"])
+        if change == "reconnect":
+            revoke_oauth_session(
+                access_token=live_oauth_access_tokens(self.user).filter(application=self.partner).first()
+            )
+            self._get_bearer_token()
+        else:
+            refresh = {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], **self._client_auth()}
+            assert self._post_api("/api/agentic/oauth/token", refresh).status_code == 200
+
+        res = self.client.get(f"/agentic/login?token={link_token}")
+
+        assert res["Location"] == (f"/project/{self.team.id}" if logs_in else "/?error=expired_or_invalid_token")
+        assert ("_auth_user_id" in self.client.session) is logs_in
+
+    def test_connection_without_a_token_family_mints_a_working_link(self):
+        OAuthRefreshToken.objects.filter(user=self.user, application=self.partner).update(token_family=None)
+        link_token = self._mint_link(live_oauth_access_tokens(self.user).get(application=self.partner).token)
+
+        res = self.client.get(f"/agentic/login?token={link_token}")
+
+        assert res["Location"] == f"/project/{self.team.id}"
+
+    def test_connection_check_reads_the_writer_when_token_reads_go_to_a_replica(self):
+        token = self._create_deep_link_token()
+        normal_read = router.db_for_read
+
+        def read_tokens_from_replica(model: type, **hints: object) -> str:
+            if model in {OAuthAccessToken, OAuthRefreshToken}:
+                return "unavailable_replica"
+            return normal_read(model, **hints)
+
+        with patch.object(router, "db_for_read", side_effect=read_tokens_from_replica):
+            res = self.client.get(f"/agentic/login?token={token}")
+
+        assert res["Location"] == f"/project/{self.team.id}"
+
+    def test_disconnect_after_the_link_checks_still_stops_the_login(self):
+        token = self._create_deep_link_token()
+
+        def disconnect_the_app(*_args: object, **_kwargs: object) -> bool:
+            app_token = live_oauth_access_tokens(self.user).filter(application=self.partner).first()
+            revoke_oauth_session(access_token=app_token)
+            return False
+
+        with patch("ee.api.agentic_provisioning.views.deep_links.account_refused", side_effect=disconnect_the_app):
+            res = self.client.get(f"/agentic/login?token={token}")
+        assert res["Location"] == "/?error=expired_or_invalid_token"
+        assert "_auth_user_id" not in self.client.session
+
+    def test_malformed_token_is_rejected_without_a_cache_read(self):
+        with patch("ee.api.agentic_provisioning.views.deep_links.provisioning_cache", UnreachableCache()):
+            res = self.client.get(f"/agentic/login?token={'a' * 129}")
+        assert res["Location"] == "/?error=expired_or_invalid_token"
+
+    def test_failed_link_read_keeps_the_token_out_of_the_error_report(self):
+        with (
+            patch("ee.api.agentic_provisioning.views.deep_links.provisioning_cache", UnreachableCache()),
+            patch("ee.api.agentic_provisioning.views.deep_links.capture_exception") as capture,
+        ):
+            res = self.client.get("/agentic/login?token=unspent_login_token")
+        assert res["Location"] == "/?error=service_unavailable"
+        capture.assert_called_once()
+        assert "unspent_login_token" not in str(capture.call_args)
 
     def test_valid_token_creates_session(self):
         token = self._create_deep_link_token()
@@ -175,7 +301,7 @@ class TestAgenticLogin(ProvisioningTestBase):
         token = "test_no_team_token"
         cache.set(
             f"{DEEP_LINK_CACHE_PREFIX}{token}",
-            {"user_id": self.user.id, "team_id": None},
+            self._link_record(team_id=None),
             timeout=600,
         )
         res = self.client.get(f"/agentic/login?token={token}")
@@ -186,7 +312,7 @@ class TestAgenticLogin(ProvisioningTestBase):
         token = "test_expired_token"
         cache.set(
             f"{DEEP_LINK_CACHE_PREFIX}{token}",
-            {"user_id": self.user.id, "team_id": self.team.id},
+            self._link_record(),
             timeout=0,
         )
         res = self.client.get(f"/agentic/login?token={token}")
@@ -197,7 +323,7 @@ class TestAgenticLogin(ProvisioningTestBase):
         token = "test_deleted_user_token"
         cache.set(
             f"{DEEP_LINK_CACHE_PREFIX}{token}",
-            {"user_id": 999999, "team_id": self.team.id},
+            self._link_record(user_id=999999),
             timeout=600,
         )
         res = self.client.get(f"/agentic/login?token={token}")
@@ -216,7 +342,8 @@ class TestAgenticLogin(ProvisioningTestBase):
             ("null_legacy", None),
         ]
     )
-    def test_unverified_user_redirects_to_verify_email(self, _name, verified_value):
+    @patch("ee.api.agentic_provisioning.views.deep_links.email_verification_code_verifier.send_code")
+    def test_unverified_user_redirects_to_verify_email(self, _name, verified_value, _mock_send_code):
         # Both False (new partner account) and None (legacy NULL passthrough) must be
         # blocked - deep-link login has no password challenge.
         self.user.is_email_verified = verified_value
@@ -224,7 +351,19 @@ class TestAgenticLogin(ProvisioningTestBase):
         token = self._create_deep_link_token()
         res = self.client.get(f"/agentic/login?token={token}")
         assert res.status_code == 302
-        assert res["Location"] == f"/verify_email/{self.user.uuid}"
+        assert res["Location"] == f"/verify_email/{self.user.uuid}?reason=partner_deep_link"
+
+    @patch(
+        "ee.api.agentic_provisioning.views.deep_links.email_verification_code_verifier.send_code",
+        side_effect=Exception("smtp down"),
+    )
+    def test_failed_verification_email_is_flagged_to_the_page(self, _mock_send_code):
+        self.user.is_email_verified = False
+        self.user.save(update_fields=["is_email_verified"])
+        token = self._create_deep_link_token()
+        res = self.client.get(f"/agentic/login?token={token}")
+        assert res.status_code == 302
+        assert res["Location"] == f"/verify_email/{self.user.uuid}?reason=partner_deep_link&email_sent=false"
 
     def test_unverified_user_does_not_create_session(self):
         self.user.is_email_verified = False
@@ -234,12 +373,47 @@ class TestAgenticLogin(ProvisioningTestBase):
         res = self.client.get("/api/users/@me/")
         assert res.status_code == 401
 
+    def test_blocked_account_lands_on_login_without_a_session(self):
+        token = self._create_deep_link_token()
+        with patch("ee.api.agentic_provisioning.views.deep_links.account_refused", return_value=True):
+            res = self.client.get(f"/agentic/login?token={token}")
+        assert res.status_code == 302
+        assert res["Location"] == "/login?error_code=access_blocked"
+        assert self.client.get("/api/users/@me/").status_code == 401
+
+    @parameterized.expand([(requirement,) for requirement in NormalLoginRequirement])
+    @override_settings(**GOOGLE_SSO_SETTINGS)
+    def test_user_who_needs_normal_login_lands_on_login_without_a_session(self, requirement: NormalLoginRequirement):
+        require_normal_login(self.user, self.organization, requirement)
+        token = self._create_deep_link_token()
+
+        res = self.client.get(f"/agentic/login?token={token}")
+
+        assert res.status_code == 302
+        assert res["Location"] == f"/login?next=%2Fproject%2F{self.team.id}"
+        assert "_auth_user_id" not in self.client.session
+        assert self.client.get("/api/users/@me/").status_code == 401
+
+    def test_user_who_needs_normal_login_keeps_the_destination_fragment(self):
+        require_normal_login(self.user, self.organization, NormalLoginRequirement.TOTP)
+        token = "test_fragment_path_token"
+        cache.set(
+            f"{DEEP_LINK_CACHE_PREFIX}{token}",
+            self._link_record(path=f"/project/{self.team.id}/replay#id=abc123"),
+            timeout=600,
+        )
+
+        res = self.client.get(f"/agentic/login?token={token}")
+
+        assert res.status_code == 302
+        assert res["Location"] == f"/login?next=%2Fproject%2F{self.team.id}%2Freplay#id=abc123"
+
     def test_path_token_redirects_to_path(self):
         token = "test_path_token"
         target = f"/project/{self.team.id}/replay/abc123-DEF"
         cache.set(
             f"{DEEP_LINK_CACHE_PREFIX}{token}",
-            {"user_id": self.user.id, "team_id": self.team.id, "path": target},
+            self._link_record(path=target),
             timeout=600,
         )
         res = self.client.get(f"/agentic/login?token={token}")
@@ -250,7 +424,7 @@ class TestAgenticLogin(ProvisioningTestBase):
         token = "test_unsafe_path_token"
         cache.set(
             f"{DEEP_LINK_CACHE_PREFIX}{token}",
-            {"user_id": self.user.id, "team_id": self.team.id, "path": "//evil.com"},
+            self._link_record(path="//evil.com"),
             timeout=600,
         )
         res = self.client.get(f"/agentic/login?token={token}")

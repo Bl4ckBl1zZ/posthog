@@ -1,62 +1,88 @@
 import math
+from datetime import timedelta
 from functools import cached_property
 from typing import Any, Optional, cast
 
 from django.conf import settings
 from django.db import transaction
-from django.db.models import Model
+from django.db.models import Model, QuerySet
 from django.db.models.functions import Trim
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
 
 import structlog
-from drf_spectacular.types import OpenApiTypes
-from drf_spectacular.utils import OpenApiParameter, extend_schema, extend_schema_field, extend_schema_view
+from drf_spectacular.utils import extend_schema, extend_schema_field, extend_schema_view
 from rest_framework import exceptions, request, response, serializers, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import BasePermission, IsAuthenticated
 
 from posthog.schema import ProductKey
 
+from posthog import cloud_utils
 from posthog.api import project_tags
 from posthog.api.routing import TeamAndOrgViewSetMixin
+from posthog.api.scoped_related_fields import ProjectScopedPrimaryKeyRelatedField
 from posthog.api.shared import ProjectBackwardCompatBasicSerializer
 from posthog.api.tagged_item import TaggedItemSerializerMixin
 
-# These are imported from team.py for now. They are part of the legacy /api/environments/ surface and are
+# These are imported from the team API package for now. They are part of the legacy /api/environments/ surface and are
 # expected to move project-side (or to a neutral module) in a later PR once /api/environments/ is retired —
-# project.py must NOT depend on team.py at that point. The parity *logic* (config writes, retention check,
+# project.py must NOT depend on the team API package at that point. The parity *logic* (config writes, retention check,
 # and the team-config actions) is defined locally below rather than imported, so it survives that removal.
-from posthog.api.team import (
-    TEAM_CONFIG_FIELD_ACCESS_CONTROLLED_FIELDS,
-    TEAM_CONFIG_FIELDS,
-    TEAM_CONFIG_MEMBER_FIELDS_SET,
-    EvaluationContextSuggestionRequestSerializer,
-    EvaluationContextSuggestionResponseSerializer,
-    EventIngestionRestrictionSerializer,
-    TeamCustomerAnalyticsConfigSerializer,
-    TeamFeatureFlagPolicyConfigSerializer,
-    TeamMarketingAnalyticsConfigSerializer,
-    TeamRevenueAnalyticsConfigSerializer,
-    TeamSerializer,
+from posthog.api.team import query_modifiers, session_recording_settings
+from posthog.api.team.conversations_settings import (
+    LOCKED_CONVERSATIONS_COLUMNS,
+    ConversationsSettingsField,
+    merge_conversations_settings_locked,
+    report_conversations_settings_changes,
+    validate_conversations_settings,
+)
+from posthog.api.team.integration_config import (
+    TeamLogsConfigSerializer,
     TeamTracingConfigSerializer,
-    TeamWorkflowsConfigSerializer,
-    _default_data_color_theme_id,
-    _format_serializer_errors,
-    get_or_mint_live_events_token,
-    handle_conversations_token_on_update,
     handle_experiments_config,
     handle_logs_config,
     handle_tracing_config,
-    report_conversations_settings_changes,
-    team_event_ingestion_restrictions_view,
-    validate_secret_token_generation,
+)
+from posthog.api.team.live_events import _default_data_color_theme_id, live_events_token_for_request
+from posthog.api.team.marketing_config import TeamMarketingAnalyticsConfigSerializer
+from posthog.api.team.settings_validation import (
+    _format_serializer_errors,
+    heatmaps_screenshot_secret_for_reader,
     validate_team_attrs,
+    validate_team_workflows_config,
+)
+from posthog.api.team.team_config import (
+    FEATURE_FLAG_POLICY_CONFIG_HELP_TEXT,
+    TEAM_CONFIG_FIELD_ACCESS_CONTROLLED_FIELDS,
+    TEAM_CONFIG_MEMBER_FIELDS_SET,
+    TeamCustomerAnalyticsConfigSerializer,
+    TeamFeatureFlagPolicyConfigSerializer,
+    TeamRevenueAnalyticsConfigSerializer,
+    TeamWorkflowsConfigSerializer,
+    drop_cached_workflows_config,
+)
+from posthog.api.team.team_serializer import (
+    AVAILABLE_ERROR_TRACKING_AI_FEATURES_FIELD_SCHEMA,
+    REALTIME_COHORTS_FIELD_SCHEMA,
+    EvaluationContextSuggestionRequestSerializer,
+    EvaluationContextSuggestionResponseSerializer,
+    HomeTabDashboardField,
+    TeamSerializer,
+    available_error_tracking_ai_features,
+    flag_evaluations_read_config_for,
+    hide_team_secrets_from_workload_tokens,
+    realtime_cohorts_for_request,
+)
+from posthog.api.team.viewsets import (
+    EventIngestionRestrictionSerializer,
+    team_event_ingestion_restrictions_view,
+    team_settings_as_of_view,
 )
 from posthog.api.utils import validate_authorized_url_wildcards
 from posthog.auth import SessionAuthentication
-from posthog.cloud_utils import get_cached_instance_license, is_cloud
+from posthog.caching.organization_serializer_cache import _bump_org_serializer_cache_version
+from posthog.cloud_utils import get_cached_instance_license, is_cloud, is_hobby
 from posthog.constants import AvailableFeature
 from posthog.decorators import disallow_if_impersonated
 from posthog.event_usage import report_user_action
@@ -64,16 +90,16 @@ from posthog.exceptions import Conflict
 from posthog.filters import PhraseSearchFilter
 from posthog.geoip import get_geoip_properties
 from posthog.helpers.impersonation import is_impersonated
+from posthog.ip_restrictions import enforce_ip_restrictions, get_ip_blocked_organization_ids
 from posthog.models import User
 from posthog.models.activity_logging.activity_log import (
-    ActivityLog,
     Change,
     Detail,
     dict_changes_between,
     load_activity,
     log_activity,
 )
-from posthog.models.activity_logging.activity_page import activity_page_response
+from posthog.models.activity_logging.activity_page import activity_page_response, parse_activity_page_params
 from posthog.models.group_type_mapping import cached_group_types_for_project
 from posthog.models.organization import Organization, OrganizationMembership
 from posthog.models.product_intent.product_intent import (
@@ -83,12 +109,12 @@ from posthog.models.product_intent.product_intent import (
     enqueue_product_activation_calc_debounced,
 )
 from posthog.models.project import Project
-from posthog.models.team.event_retention import should_enforce_events_retention
 from posthog.models.team.extensions import get_or_create_team_extension
 from posthog.models.team.setup_tasks import SetupTaskId
 from posthog.models.team.team import CURRENCY_CODE_CHOICES, Team
 from posthog.models.team.team_caching import set_team_in_cache
 from posthog.models.team.util import actions_that_require_current_team
+from posthog.models.uploaded_media import UploadedMedia
 from posthog.models.utils import UUIDT
 from posthog.permissions import (
     CREATE_ACTIONS,
@@ -99,17 +125,21 @@ from posthog.permissions import (
     UserCanCreateProjectPermission,
     get_authenticator_scoped_organization_ids,
     get_organization_from_view,
+    get_personal_api_key_blocked_organization_ids,
+    request_subject,
 )
-from posthog.scopes import APIScopeObjectOrNotSupported
-from posthog.session_recordings.data_retention import (
-    VALID_RETENTION_PERIODS,
-    parse_feature_to_entitlement,
-    retention_violates_entitlement,
-    validate_retention_period,
+from posthog.project_creation_limits import (
+    ORGANIZATION_PROJECT_LIMIT_MESSAGE,
+    PLAN_PROJECT_LIMIT_MESSAGE,
+    SELF_HOSTED_PROJECT_LIMIT_MESSAGE,
+    ProjectLimit,
+    organization_project_limit_reached,
 )
+from posthog.scopes.catalog import APIScopeObjectOrNotSupported
 from posthog.user_permissions import UserPermissions, UserPermissionsSerializerMixin
 from posthog.utils import get_instance_realm, get_ip_address, get_week_start_for_country_code
 
+from products.access_control.backend.facade.contracts import ObjectAccessRef
 from products.access_control.backend.facade.user_access_control import (
     get_field_access_control_map,
     resource_to_display_name,
@@ -119,27 +149,45 @@ from products.access_control.backend.presentation.access_control import (
     UserAccessControlSerializerMixin,
 )
 from products.access_control.backend.presentation.access_control_settings import AccessControlSettingsViewSetMixin
+from products.authorization.backend.facade import api as authorization
+from products.authorization.backend.facade.contracts import Resource
+from products.authorization.backend.facade.enums import Action, ResourceType
+from products.authorization.backend.presentation.querysets import filter_visible_projects
+from products.dashboards.backend.facade import api as dashboards_api
+from products.feature_flags.backend.facade.enums import FlagEvaluationsMode
+from products.feature_flags.backend.facade.flags import events_lack_new_flag_calls
+from products.feature_flags.backend.facade.replication import remove_replication_links_of_teams
 from products.feature_flags.backend.models import TeamFeatureFlagDefaultsConfig
 from products.feature_flags.backend.models.evaluation_context import (
     EvaluationContext,
     TeamDefaultEvaluationContext,
     normalize_context_name,
 )
+from products.feature_flags.backend.session_recording_links import locked_replay_gate_write
 from products.notifications.backend.facade.api import (
     NotificationData,
     NotificationType,
     TargetType,
     create_notification,
 )
+from products.session_replay.backend.facade.api import (
+    parse_feature_to_entitlement,
+    retention_violates_entitlement,
+    validate_retention_period,
+)
+from products.session_replay.backend.facade.contracts import VALID_RETENTION_PERIODS
 
 logger = structlog.get_logger(__name__)
 
-MAX_ALLOWED_PROJECTS_PER_ORG = 2000
+
+# The action that each level in a field's access rule needs, for a project and for other resources.
+_PROJECT_LEVEL_ACTIONS = {"member": Action.VIEW, "admin": Action.EDIT}
+_RESOURCE_LEVEL_ACTIONS = {"viewer": Action.VIEW, "editor": Action.EDIT, "manager": Action.MANAGE_ACCESS}
 
 
 # --- Backward-compatibility logic for the /api/projects/ surface ---
 # These mirror the behaviour of the legacy /api/environments/ (TeamViewSet/TeamSerializer) endpoints, operating
-# on a project's passthrough Team. They live here — not imported from team.py — so /api/projects/ keeps working
+# on a project's passthrough Team. They live here — not imported from the team API package — so /api/projects/ keeps working
 # after /api/environments/ is retired. Until then both surfaces intentionally carry equivalent logic; the
 # introspection test in test_team_project_parity.py guards against drift.
 def capture_team_config_diff(team: Team, key: str, before: dict, after: dict, *, context: dict) -> None:
@@ -202,6 +250,7 @@ def update_team_marketing_analytics_config(team: Team, validated_data: dict[str,
         ),
         "attribution_window_days": team.marketing_analytics_config.attribution_window_days,
         "attribution_mode": team.marketing_analytics_config.attribution_mode,
+        "filter_test_accounts": team.marketing_analytics_config.filter_test_accounts,
     }
 
     marketing_serializer = TeamMarketingAnalyticsConfigSerializer(
@@ -219,6 +268,7 @@ def update_team_marketing_analytics_config(team: Team, validated_data: dict[str,
         "sources_map": validated_data.get("sources_map", {}),
         "attribution_window_days": validated_data.get("attribution_window_days"),
         "attribution_mode": validated_data.get("attribution_mode"),
+        "filter_test_accounts": validated_data.get("filter_test_accounts"),
     }
 
     capture_team_config_diff(team, "marketing_analytics_config", old_config, new_config, context=context)
@@ -255,6 +305,7 @@ def update_team_customer_analytics_config(team: Team, validated_data: dict[str, 
 
 def update_team_workflows_config(team: Team, validated_data: dict[str, Any], *, context: dict) -> None:
     user_access_control = context.get("user_access_control")
+    drop_cached_workflows_config(team)
     old_config = {field: getattr(team.workflows_config, field) for field in TeamWorkflowsConfigSerializer.Meta.fields}
 
     serializer = TeamWorkflowsConfigSerializer(
@@ -359,66 +410,6 @@ def team_default_release_conditions_view(team: Team, request: request.Request) -
     return response.Response({"enabled": config.enabled, "default_groups": config.default_groups})
 
 
-def team_settings_as_of_view(team: Team, request: request.Request) -> response.Response:
-    """
-    Return the project settings as of the provided timestamp.
-    Query params:
-    - at: ISO8601 datetime (required)
-    - scope: optional, one or multiple keys to filter the returned settings
-    """
-    at_param = request.query_params.get("at")
-    if not at_param:
-        raise exceptions.ValidationError({"at": "Query parameter 'at' is required (ISO8601)."})
-
-    as_of = parse_datetime(at_param)
-    if as_of is None:
-        raise exceptions.ValidationError({"at": "Invalid datetime format. Use ISO8601 (e.g., 2025-11-24T12:34:56Z)."})
-    if timezone.is_naive(as_of):
-        as_of = timezone.make_aware(as_of)
-
-    settings_fields = set(TEAM_CONFIG_FIELDS)
-    snapshot: dict[str, Any] = {}
-    for field_name in settings_fields:
-        if hasattr(team, field_name):
-            snapshot[field_name] = getattr(team, field_name)
-        elif hasattr(team, f"{field_name}_id"):
-            snapshot[field_name] = getattr(team, f"{field_name}_id")
-        else:
-            snapshot[field_name] = None
-
-    logs = (
-        ActivityLog.objects.filter(team_id=team.id, scope="Team", item_id=str(team.id), created_at__gt=as_of)
-        .order_by("-created_at")
-        .only("detail", "created_at", "activity")
-    )
-
-    for log in logs.iterator():
-        detail = log.detail or {}
-        changes = detail.get("changes") or []
-        for change in changes:
-            field = change.get("field")
-            action = change.get("action")
-            before = change.get("before")
-
-            target = field[:-3] if isinstance(field, str) and field.endswith("_id") else field
-            if target not in settings_fields:
-                continue
-
-            if action == "changed":
-                snapshot[target] = before
-            elif action == "created":
-                snapshot[target] = None
-            elif action == "deleted":
-                snapshot[target] = before
-
-    scope_values = request.query_params.getlist("scope")
-    if scope_values:
-        filtered = {k: snapshot.get(k, None) for k in scope_values}
-        return response.Response(filtered)
-
-    return response.Response(snapshot)
-
-
 def team_default_evaluation_contexts_view(
     team: Team, request: request.Request, user_permissions: UserPermissions
 ) -> response.Response:
@@ -464,8 +455,9 @@ def team_default_evaluation_contexts_view(
 
             ctx, _ = EvaluationContext.objects.get_or_create(name=context_name, team=root_team)
             if ctx.hidden_from_suggestions:
-                level = user_permissions.team(team).effective_membership_level
-                if level is not None and level >= OrganizationMembership.Level.ADMIN:
+                if authorization.check(
+                    resource=Resource.project(team.pk), action=Action.EDIT, subject=request_subject(request)
+                ):
                     ctx.hidden_from_suggestions = False
                     ctx.save(update_fields=["hidden_from_suggestions"])
             default_ctx, created = TeamDefaultEvaluationContext.objects.get_or_create(
@@ -533,6 +525,8 @@ def team_evaluation_context_suggestions_view(team: Team, request: request.Reques
     context_name = normalize_context_name(context_name)
     if not context_name:
         return response.Response({"error": "context_name is required"}, status=400)
+    if len(context_name) > 255:
+        return response.Response({"error": "context_name must be at most 255 characters"}, status=400)
 
     hidden = request.method == "POST"
 
@@ -564,12 +558,27 @@ class ProjectSerializer(TaggedItemSerializerMixin, serializers.ModelSerializer):
     """
 
     tags = project_tags.tags_field()
+    logo_media_id = serializers.UUIDField(
+        read_only=True,
+        allow_null=True,
+        help_text="ID of the uploaded image shown as this project's logo. Null when the project has no logo.",
+    )
 
     class Meta:
         model = Project
         # Keep this serializer narrow; legacy Team-compatible fields live on ProjectBackwardCompatSerializer.
-        fields = ["id", "organization_id", "name", "product_description", "created_at", "is_pending_deletion", "tags"]
-        read_only_fields = ["id", "organization_id", "created_at", "is_pending_deletion"]
+        fields = [
+            "id",
+            "organization_id",
+            "name",
+            "logo_media_id",
+            "product_description",
+            "created_at",
+            "is_pending_deletion",
+            "deletion_scheduled_at",
+            "tags",
+        ]
+        read_only_fields = ["id", "organization_id", "created_at", "is_pending_deletion", "deletion_scheduled_at"]
 
 
 class ProjectBackwardCompatSerializer(
@@ -592,16 +601,44 @@ class ProjectBackwardCompatSerializer(
     product_intents = serializers.SerializerMethodField()  # Compat with TeamSerializer
     available_setup_task_ids = serializers.SerializerMethodField()  # Compat with TeamSerializer
     managed_viewsets = serializers.SerializerMethodField()  # Compat with TeamSerializer
-    events_retention_enforced = serializers.SerializerMethodField(
+    realtime_cohorts = serializers.SerializerMethodField()  # Compat with TeamSerializer
+    available_error_tracking_ai_features = serializers.SerializerMethodField()  # Compat with TeamSerializer
+    flag_evaluations_mode = serializers.SerializerMethodField(  # Compat with TeamSerializer
         help_text=(
-            "Whether events data retention is currently enforced for this team (cohort/flag gated). Read-only: "
-            "neither you nor PostHog support can turn enforcement off, and the retention window itself only "
-            "changes with your plan. Background and discussion: https://github.com/PostHog/posthog/issues/17031"
+            "Which table this project's feature flag usage data is read from. PostHog sets it for the "
+            "whole organization. 0 reads the events table. 1 and 2 read the flag_evaluations table. An "
+            "organization whose every project reads the native JSON events table reads as 2."
         )
-    )  # Compat with TeamSerializer
+    )
+    flag_calls_only_in_flag_evaluations = serializers.SerializerMethodField(  # Compat with TeamSerializer
+        help_text=(
+            "Whether this project's events table holds none of its new $feature_flag_called events, so "
+            "they can only be read from the flag_evaluations table."
+        )
+    )
     # These are @property attrs on Team, not Django model fields — declare explicitly so drf-spectacular can resolve them
     default_modifiers = serializers.DictField(read_only=True)  # Compat with TeamSerializer
     person_on_events_querying_enabled = serializers.BooleanField(read_only=True)  # Compat with TeamSerializer
+    api_host = serializers.SerializerMethodField(  # Compat with TeamSerializer
+        help_text=(
+            "Host the PostHog SDKs send events to, set as their `api_host` option. It is "
+            "`https://us.i.posthog.com` on US Cloud, `https://eu.i.posthog.com` on EU Cloud, "
+            "and the instance URL when self-hosted."
+        )
+    )
+    heatmaps_screenshot_secret = serializers.SerializerMethodField(
+        help_text=(
+            "Value this project's heatmap screenshots send as a cookie scoped to your domain, "
+            "so bot protection can allow them. Only project admins can read it; null for "
+            "everyone else and when none has been generated."
+        ),
+    )  # Compat with TeamSerializer
+    is_ai_data_processing_approved = serializers.BooleanField(
+        source="organization.is_ai_data_processing_approved",
+        read_only=True,
+        allow_null=True,
+        help_text="Whether the project's organization approved AI data processing. AI features need this approval.",
+    )
     # project_id mirrors TeamSerializer.project_id; for a Project it equals its own id (Project ↔ Team is 1:1)
     project_id = serializers.IntegerField(
         source="id", read_only=True, help_text="ID of the project this environment belongs to."
@@ -617,10 +654,40 @@ class ProjectBackwardCompatSerializer(
     marketing_analytics_config = TeamMarketingAnalyticsConfigSerializer(required=False)  # Compat with TeamSerializer
     customer_analytics_config = TeamCustomerAnalyticsConfigSerializer(required=False)  # Compat with TeamSerializer
     workflows_config = TeamWorkflowsConfigSerializer(required=False)  # Compat with TeamSerializer
-    feature_flag_policy_config = TeamFeatureFlagPolicyConfigSerializer(required=False)  # Compat with TeamSerializer
+    feature_flag_policy_config = TeamFeatureFlagPolicyConfigSerializer(  # Compat with TeamSerializer
+        required=False, help_text=FEATURE_FLAG_POLICY_CONFIG_HELP_TEXT
+    )
+    conversations_settings = ConversationsSettingsField(
+        required=False,
+        allow_null=True,
+        help_text="Settings for Conversations. Must be a JSON object or null.",
+    )
+    # Lives on the passthrough Team's extension too, not a real Team column, so it can't be merged
+    # in by ProjectBackwardCompatBasicSerializer.get_fields() like a normal model field.
+    home_tab_dashboard = HomeTabDashboardField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "ID of the dashboard shown on the product analytics Home tab. Null shows the built-in generic view."
+        ),
+    )  # Compat with TeamSerializer
+    logo_media_id = ProjectScopedPrimaryKeyRelatedField(
+        source="logo_media",
+        queryset=UploadedMedia.objects.all(),
+        pk_field=serializers.UUIDField(),
+        required=False,
+        allow_null=True,
+        error_messages={"does_not_exist": "This image was not uploaded to this project."},
+        help_text="ID of an image uploaded to this project, shown as the project's logo. Set to null to show a lettermark instead.",
+    )
     # No `default` on purpose: a default value would be auto-injected into every create payload, which trips the
     # admin-only-fields-on-creation gate in validate_team_attrs and blocks members allowed to create projects.
     base_currency = serializers.ChoiceField(choices=CURRENCY_CODE_CHOICES, required=False)  # Compat with TeamSerializer
+
+    def get_fields(self) -> dict[str, serializers.Field]:
+        if isinstance(self.instance, Project):
+            self.context["team_id"] = self.instance.team_id
+        return super().get_fields()
 
     def validate_app_urls(self, value: list[str | None] | None) -> list[str] | None:
         if value is None:
@@ -637,18 +704,23 @@ class ProjectBackwardCompatSerializer(
     def validate_conversations_settings(self, value: dict | None) -> dict | None:
         if value is None:
             return value
-        # Filter out None values from widget_domains if present
-        if "widget_domains" in value and value["widget_domains"] is not None:
-            value["widget_domains"] = [domain for domain in value["widget_domains"] if domain]
-            validate_authorized_url_wildcards(value["widget_domains"])
-        return value
+        # conversations_settings lives on the passthrough Team, not on Project, so a partial
+        # update that omits docs_source still normalizes against the saved source.
+        existing = self.instance.passthrough_team.conversations_settings if self.instance is not None else None
+        return validate_conversations_settings(
+            value,
+            existing=existing if isinstance(existing, dict) else None,
+            team_id=self.instance.passthrough_team.id if self.instance is not None else None,
+        )
 
     class Meta:
         model = Project
-        fields = (
+        fields: tuple[str, ...] = (
             "id",
             "organization",
+            "is_ai_data_processing_approved",
             "name",
+            "logo_media_id",
             "product_description",
             "tags",
             "created_at",
@@ -670,7 +742,6 @@ class ProjectBackwardCompatSerializer(
             "timezone",  # Compat with TeamSerializer
             "data_attributes",  # Compat with TeamSerializer
             "person_display_name_properties",  # Compat with TeamSerializer
-            "correlation_config",  # Compat with TeamSerializer
             "autocapture_opt_out",  # Compat with TeamSerializer
             "autocapture_exceptions_opt_in",  # Compat with TeamSerializer
             "autocapture_web_vitals_opt_in",  # Compat with TeamSerializer
@@ -695,6 +766,7 @@ class ProjectBackwardCompatSerializer(
             "access_control",  # Compat with TeamSerializer
             "week_start_day",  # Compat with TeamSerializer
             "primary_dashboard",  # Compat with TeamSerializer
+            "home_tab_dashboard",  # Compat with TeamSerializer
             "live_events_columns",  # Compat with TeamSerializer
             "recording_domains",  # Compat with TeamSerializer
             "person_on_events_querying_enabled",  # Compat with TeamSerializer
@@ -707,8 +779,7 @@ class ProjectBackwardCompatSerializer(
             "heatmaps_opt_in",  # Compat with TeamSerializer
             "product_intents",  # Compat with TeamSerializer
             "flags_persistence_default",  # Compat with TeamSerializer
-            "secret_api_token",  # Compat with TeamSerializer
-            "secret_api_token_backup",  # Compat with TeamSerializer
+            "heatmaps_screenshot_secret",  # Compat with TeamSerializer
             "receive_org_level_activity_logs",  # Compat with TeamSerializer
             "business_model",  # Compat with TeamSerializer
             "conversations_enabled",  # Compat with TeamSerializer
@@ -717,9 +788,15 @@ class ProjectBackwardCompatSerializer(
             "proactive_tasks_enabled",  # Compat with TeamSerializer
             "available_setup_task_ids",  # Compat with TeamSerializer
             "is_pending_deletion",
+            "deletion_scheduled_at",
             "project_id",  # Compat with TeamSerializer
             "user_access_level",  # Compat with TeamSerializer
             "managed_viewsets",  # Compat with TeamSerializer
+            "realtime_cohorts",  # Compat with TeamSerializer
+            "available_error_tracking_ai_features",  # Compat with TeamSerializer
+            "flag_evaluations_mode",  # Compat with TeamSerializer
+            "flag_calls_only_in_flag_evaluations",  # Compat with TeamSerializer
+            "api_host",  # Compat with TeamSerializer
             "revenue_analytics_config",  # Compat with TeamSerializer
             "marketing_analytics_config",  # Compat with TeamSerializer
             "customer_analytics_config",  # Compat with TeamSerializer
@@ -736,14 +813,13 @@ class ProjectBackwardCompatSerializer(
             "default_data_theme",  # Compat with TeamSerializer
             "onboarding_tasks",  # Compat with TeamSerializer
             "web_analytics_pre_aggregated_tables_enabled",  # Compat with TeamSerializer
-            "event_retention_months",  # Compat with TeamSerializer
-            "events_retention_enforced",  # Compat with TeamSerializer
         )
         read_only_fields = (
             "id",
             "uuid",
             "organization",
             "is_pending_deletion",
+            "deletion_scheduled_at",
             "effective_membership_level",
             "has_group_types",
             "group_types",
@@ -755,13 +831,16 @@ class ProjectBackwardCompatSerializer(
             "default_modifiers",
             "person_on_events_querying_enabled",
             "product_intents",
-            "secret_api_token",
-            "secret_api_token_backup",
+            "heatmaps_screenshot_secret",
             "available_setup_task_ids",
             "project_id",
             "user_access_level",
             "managed_viewsets",
-            "event_retention_months",
+            "realtime_cohorts",
+            "available_error_tracking_ai_features",
+            "flag_evaluations_mode",
+            "flag_calls_only_in_flag_evaluations",
+            "api_host",
         )
 
         team_passthrough_fields = {
@@ -779,7 +858,6 @@ class ProjectBackwardCompatSerializer(
             "timezone",
             "data_attributes",
             "person_display_name_properties",
-            "correlation_config",
             "autocapture_opt_out",
             "autocapture_exceptions_opt_in",
             "autocapture_web_vitals_opt_in",
@@ -804,6 +882,7 @@ class ProjectBackwardCompatSerializer(
             "access_control",
             "week_start_day",
             "primary_dashboard",
+            "home_tab_dashboard",
             "live_events_columns",
             "recording_domains",
             "person_on_events_querying_enabled",
@@ -815,8 +894,6 @@ class ProjectBackwardCompatSerializer(
             "surveys_opt_in",
             "heatmaps_opt_in",
             "flags_persistence_default",
-            "secret_api_token",
-            "secret_api_token_backup",
             "receive_org_level_activity_logs",
             "business_model",
             "conversations_enabled",
@@ -839,7 +916,6 @@ class ProjectBackwardCompatSerializer(
             "customer_analytics_config",
             "workflows_config",
             "feature_flag_policy_config",
-            "event_retention_months",
         }
 
         # help_text entries flow into the generated OpenAPI spec, frontend types, and MCP tool schemas.
@@ -883,18 +959,7 @@ class ProjectBackwardCompatSerializer(
                 "help_text": "Skip saving sessions shorter than this many milliseconds."
             },
             "session_recording_retention_period": {
-                "help_text": (
-                    "How long to retain new session recordings. One of `30d`, `90d`, `1y`, or `5y` (availability depends on plan)."
-                )
-            },
-            "event_retention_months": {
-                "help_text": (
-                    "The team's events data retention window in months (plan-derived, synced from billing). When "
-                    "retention enforcement is active for the team, queries do not return events older than this many "
-                    "months. Read-only: this value follows your plan's data retention entitlement, so neither you nor "
-                    "PostHog support can change it unless your organization is on the enterprise plan. Background and "
-                    "discussion: https://github.com/PostHog/posthog/issues/17031"
-                )
+                "help_text": "How long to keep new session recordings. Availability depends on plan."
             },
             "data_attributes": {
                 "help_text": (
@@ -934,9 +999,11 @@ class ProjectBackwardCompatSerializer(
         # Mirror TeamSerializer: fall back to the global default data theme when the color feature isn't available
         if not instance.organization.is_feature_available(AvailableFeature.DATA_COLOR_THEMES):
             representation["default_data_theme"] = _default_data_color_theme_id()
-        return representation
+        return hide_team_secrets_from_workload_tokens(representation, self.context.get("request"))
 
-    def get_user_access_level(self, obj: Model) -> Optional[str]:
+    def get_user_access_level(self, obj: Model | ObjectAccessRef) -> Optional[str]:
+        if isinstance(obj, ObjectAccessRef):
+            return super().get_user_access_level(obj)
         # The access-control system is keyed on the Team, so resolve through the passthrough Team
         return super().get_user_access_level(cast(Project, obj).passthrough_team)
 
@@ -950,9 +1017,21 @@ class ProjectBackwardCompatSerializer(
         )
         return {kind: (kind in enabled_set) for kind, _ in DataWarehouseManagedViewSetKind.choices}
 
-    @extend_schema_field(serializers.BooleanField())
-    def get_events_retention_enforced(self, obj: Project) -> bool:
-        return should_enforce_events_retention(obj.passthrough_team.id)
+    @extend_schema_field(serializers.ChoiceField(choices=FlagEvaluationsMode.choices))
+    def get_flag_evaluations_mode(self, obj: Project) -> int:
+        return flag_evaluations_read_config_for(self.context, obj.organization_id, obj.pk).mode
+
+    def get_flag_calls_only_in_flag_evaluations(self, obj: Project) -> bool:
+        read_config = flag_evaluations_read_config_for(self.context, obj.organization_id, obj.pk)
+        return events_lack_new_flag_calls(obj.passthrough_team, read_config)
+
+    @extend_schema_field(REALTIME_COHORTS_FIELD_SCHEMA)
+    def get_realtime_cohorts(self, obj: Project) -> dict[str, str | int | None]:
+        return realtime_cohorts_for_request(self.context.get("request"), obj.passthrough_team)
+
+    @extend_schema_field(AVAILABLE_ERROR_TRACKING_AI_FEATURES_FIELD_SCHEMA)
+    def get_available_error_tracking_ai_features(self, obj: Project) -> list[str]:
+        return available_error_tracking_ai_features(obj.passthrough_team)
 
     @staticmethod
     def validate_revenue_analytics_config(value):
@@ -966,9 +1045,8 @@ class ProjectBackwardCompatSerializer(
     def validate_customer_analytics_config(value):
         return TeamSerializer.validate_customer_analytics_config(value)
 
-    @staticmethod
-    def validate_workflows_config(value):
-        return TeamSerializer.validate_workflows_config(value)
+    def validate_workflows_config(self, value):
+        return validate_team_workflows_config(self.instance.passthrough_team if self.instance else None, value)
 
     @staticmethod
     def validate_feature_flag_policy_config(value):
@@ -985,10 +1063,14 @@ class ProjectBackwardCompatSerializer(
         return cached_group_types_for_project(project)
 
     def get_live_events_token(self, project: Project) -> Optional[str]:
-        team = project.passthrough_team
-        request = self.context.get("request")
-        user_id = request.user.id if request and hasattr(request, "user") and request.user.is_authenticated else None
-        return get_or_mint_live_events_token(team, user_id)
+        return live_events_token_for_request(project.passthrough_team, self.context.get("request"))
+
+    def get_api_host(self, project: Project) -> str:
+        return cloud_utils.get_api_host()
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_heatmaps_screenshot_secret(self, project: Project) -> Optional[str]:
+        return heatmaps_screenshot_secret_for_reader(project.passthrough_team, self.user_permissions)
 
     @extend_schema_field(
         {
@@ -1030,10 +1112,8 @@ class ProjectBackwardCompatSerializer(
         )
         # Trim the stored side too: names created before this validation (or via the ORM) may carry
         # surrounding whitespace and must still count as duplicates of their trimmed form.
-        duplicates = (
-            Project.objects.annotate(trimmed_name=Trim("name"))
-            .filter(organization_id=organization_id, trimmed_name__iexact=value)
-            .exclude(is_pending_deletion=True)
+        duplicates = Project.objects.annotate(trimmed_name=Trim("name")).filter(
+            organization_id=organization_id, trimmed_name__iexact=value
         )
         if self.instance is not None:
             duplicates = duplicates.exclude(pk=self.instance.pk)
@@ -1046,29 +1126,33 @@ class ProjectBackwardCompatSerializer(
     def validate_access_control(self, value) -> None:
         return TeamSerializer.validate_access_control(cast(TeamSerializer, self), value)
 
-    @staticmethod
-    def validate_session_recording_linked_flag(value) -> dict | None:
-        return TeamSerializer.validate_session_recording_linked_flag(value)
+    def validate_session_recording_linked_flag(self, value: Any) -> dict | None:
+        return session_recording_settings.validate_session_recording_linked_flag(
+            value,
+            stored=self.instance.passthrough_team.session_recording_linked_flag if self.instance is not None else None,
+            project_id=self.instance.id if self.instance is not None else None,
+            user_access_control=self.user_access_control,
+        )
 
     @staticmethod
     def validate_session_recording_network_payload_capture_config(value) -> dict | None:
-        return TeamSerializer.validate_session_recording_network_payload_capture_config(value)
+        return session_recording_settings.validate_session_recording_network_payload_capture_config(value)
 
     @staticmethod
     def validate_session_recording_masking_config(value) -> dict | None:
-        return TeamSerializer.validate_session_recording_masking_config(value)
+        return session_recording_settings.validate_session_recording_masking_config(value)
 
     @staticmethod
     def validate_session_recording_trigger_groups(value) -> dict | None:
-        return TeamSerializer.validate_session_recording_trigger_groups(value)
+        return session_recording_settings.validate_session_recording_trigger_groups(value)
 
     @staticmethod
     def validate_session_replay_config(value) -> dict | None:
-        return TeamSerializer.validate_session_replay_config(value)
+        return session_recording_settings.validate_session_replay_config(value)
 
     @staticmethod
     def validate_session_replay_ai_summary_config(value: dict | None) -> dict | None:
-        return TeamSerializer.validate_session_replay_ai_summary_config(value)
+        return session_recording_settings.validate_session_replay_ai_summary_config(value)
 
     def validate_receive_org_level_activity_logs(self, value: bool | None) -> bool | None:
         return TeamSerializer.validate_receive_org_level_activity_logs(cast(TeamSerializer, self), value)
@@ -1078,7 +1162,7 @@ class ProjectBackwardCompatSerializer(
 
     @staticmethod
     def validate_modifiers(value: dict | None) -> dict | None:
-        return TeamSerializer.validate_modifiers(value)
+        return query_modifiers.validate_modifiers(value)
 
     @staticmethod
     def validate_test_account_filters(value: object) -> list[dict[str, object]]:
@@ -1094,6 +1178,18 @@ class ProjectBackwardCompatSerializer(
     def validate(self, attrs: Any) -> Any:
         attrs = validate_team_attrs(attrs, self.context["view"], self.instance)
 
+        if "tags" in attrs:
+            project_tags.validate_group_change(
+                attrs["tags"],
+                current_groups=project_tags.group_tags(project_tags.current_names(self.instance))
+                if self.instance
+                else set(),
+                user=cast(User, self.context["request"].user),
+                organization_id=self.instance.organization_id
+                if self.instance
+                else self.context["view"].organization_id,
+            )
+
         if self.instance:
             field_mappings = get_field_access_control_map(Team)
             user_access_control = self.user_access_control
@@ -1104,15 +1200,44 @@ class ProjectBackwardCompatSerializer(
                         continue
                     resource, required_level = field_mappings[field_name]
                     if resource == "project":
-                        has_access = user_access_control.check_access_level_for_object(team, required_level)
+                        # Without the entitlement a project rule is never consulted; validate_team_attrs
+                        # gates the admin-only fields on the membership level instead.
+                        if not user_access_control.access_controls_supported:
+                            continue
+                        has_access = authorization.check(
+                            resource=Resource.project(team.pk),
+                            action=_PROJECT_LEVEL_ACTIONS[required_level],
+                            subject=request_subject(self.context["request"]),
+                        )
                     else:
-                        has_access = user_access_control.check_access_level_for_resource(resource, required_level)
+                        has_access = authorization.check(
+                            resource=Resource(type=ResourceType(resource), project_id=team.pk),
+                            action=_RESOURCE_LEVEL_ACTIONS[required_level],
+                            subject=request_subject(self.context["request"]),
+                        )
                     if not has_access:
                         display_name = resource_to_display_name(resource)
                         raise serializers.ValidationError(
                             {field_name: f"You need {required_level} access to {display_name} to modify this field."}
                         )
         return super().validate(attrs)
+
+    def save(self, **kwargs: Any) -> Project:
+        if self.instance is None or "tags" not in self.validated_data:
+            return super().save(**kwargs)
+        with transaction.atomic():
+            project = get_object_or_404(
+                Project.objects.select_for_update(),
+                pk=self.instance.pk,
+                organization_id=self.instance.organization_id,
+            )
+            project_tags.validate_group_change(
+                self.validated_data["tags"],
+                current_groups=project_tags.group_tags(project_tags.current_names(project)),
+                user=cast(User, self.context["request"].user),
+                organization_id=project.organization_id,
+            )
+            return super().save(**kwargs)
 
     def create(self, validated_data: dict[str, Any], **kwargs) -> Project:
         # Analytics config sub-objects are created with the Team's defaults and only mutated via update;
@@ -1139,6 +1264,13 @@ class ProjectBackwardCompatSerializer(
                 # but ClickHouse doesn't support Saturday as the first day of the week, so we fall back to Sunday
                 validated_data["week_start_day"] = 1 if week_start_day_for_user_ip_location == 1 else 0
 
+        if "session_recording_masking_config" in validated_data:
+            validated_data["session_recording_masking_config"] = (
+                session_recording_settings.merge_session_recording_masking_config(
+                    validated_data["session_recording_masking_config"], None
+                )
+            )
+
         team_fields: dict[str, Any] = {}
         for field_name in validated_data.copy():  # Copy to avoid iterating over a changing dict
             if field_name in self.Meta.team_passthrough_fields:
@@ -1151,6 +1283,7 @@ class ProjectBackwardCompatSerializer(
         )
 
         request.user.current_team = team
+        request.user.current_organization_id = team.organization_id
         request.user.team = request.user.current_team  # Update cached property
         request.user.save()
 
@@ -1187,9 +1320,18 @@ class ProjectBackwardCompatSerializer(
         # the passthrough loop below setattr()s everything left in validated_data onto the Project
         # or its Team. So tags come out here and are written at the end.
         tags = validated_data.pop("tags", None)
+        # The settings patch persisted under lock below must not be written again from the
+        # stale request snapshot; the token handler can add the key later, so capture the
+        # client's intent now.
+        patch_conversations_settings = "conversations_settings" in validated_data
+        # Captured before the locked block pops the keys, so the refresh/re-cache step
+        # below still knows this request touched the team row.
+        conversations_lock_applied = patch_conversations_settings or "conversations_enabled" in validated_data
 
         team = instance.passthrough_team
         team_before_update = team.__dict__.copy()
+        if "home_tab_dashboard" in validated_data:
+            team_before_update["home_tab_dashboard"] = dashboards_api.home_tab_dashboard_id(team_id=team.id)
         project_before_update = instance.__dict__.copy()
 
         # Analytics configs live on related models, not Team columns — handle them via the shared helpers
@@ -1206,6 +1348,13 @@ class ProjectBackwardCompatSerializer(
 
         if config_data := validated_data.pop("feature_flag_policy_config", None):
             update_team_feature_flag_policy_config(team, config_data, context=config_context)
+
+        # Lives on a Team extension, not a Project or Team column, so it can't flow through the
+        # generic passthrough loop below.
+        if "home_tab_dashboard" in validated_data:
+            dashboard = validated_data.pop("home_tab_dashboard")
+            home_tab_dashboard_id = dashboard.id if dashboard else None
+            dashboards_api.set_home_tab_dashboard(team_id=team.id, dashboard_id=home_tab_dashboard_id)
 
         if "session_recording_retention_period" in validated_data:
             verify_team_session_recording_retention_period(team, validated_data["session_recording_retention_period"])
@@ -1268,55 +1417,70 @@ class ProjectBackwardCompatSerializer(
                 **validated_data["session_replay_config"],
             }
 
+        if "session_recording_masking_config" in validated_data:
+            validated_data["session_recording_masking_config"] = (
+                session_recording_settings.merge_session_recording_masking_config(
+                    validated_data["session_recording_masking_config"], team.session_recording_masking_config
+                )
+            )
+
         # Merge modifiers with existing values so that updating one modifier doesn't wipe out others
-        if "modifiers" in validated_data and validated_data["modifiers"] is not None:
-            validated_data["modifiers"] = {
-                **(team.modifiers or {}),
-                **validated_data["modifiers"],
-            }
-
-        # Merge conversations_settings with existing values, unless explicitly clearing with null
-        if "conversations_settings" in validated_data and validated_data["conversations_settings"] is not None:
-            existing_settings = team.conversations_settings or {}
-            new_settings = validated_data["conversations_settings"]
-            validated_data["conversations_settings"] = {**existing_settings, **new_settings}
-
-        validated_data = handle_conversations_token_on_update(
-            validated_data, team.conversations_enabled, team.conversations_settings
-        )
+        if "modifiers" in validated_data:
+            validated_data["modifiers"] = query_modifiers.merge_modifiers(validated_data["modifiers"], team.modifiers)
 
         # Persist only the fields this request changes. A full-row save() writes back every
         # column from this request's snapshot of the team, so two concurrent PATCHes clobber
         # each other — e.g. an `onboarding_tasks` PATCH racing the onboarding-completion PATCH
         # erased `has_completed_onboarding_for` and reverted `completed_snippet_onboarding`,
         # bouncing freshly onboarded users back into onboarding.
-        updated_team_fields = []
-        updated_project_fields = []
-        for attr, value in validated_data.items():
-            if attr not in self.Meta.team_passthrough_fields:
-                # This attr is a Project field
-                setattr(instance, attr, value)
-                updated_project_fields.append(attr)
-            else:
-                # This attr is actually on the Project's passthrough Team
-                setattr(team, attr, value)
-                updated_team_fields.append(attr)
+        with locked_replay_gate_write(
+            team,
+            validated_data,
+            self.user_access_control,
+            can_read_flags=session_recording_settings.can_read_feature_flags(self.context.get("request")),
+        ):
+            updated_team_fields = []
+            updated_project_fields = []
+            for attr, value in validated_data.items():
+                if attr in LOCKED_CONVERSATIONS_COLUMNS:
+                    continue
+                if attr not in self.Meta.team_passthrough_fields:
+                    # This attr is a Project field
+                    setattr(instance, attr, value)
+                    updated_project_fields.append(attr)
+                else:
+                    # This attr is actually on the Project's passthrough Team
+                    setattr(team, attr, value)
+                    updated_team_fields.append(attr)
 
-        if "name" in validated_data:
-            # Keep Team.name mirroring Project.name: surfaces like the organization's teams
-            # list and the app context still read the name off the Team row
-            team.name = validated_data["name"]
-            updated_team_fields.append("name")
+            if "name" in validated_data:
+                # Keep Team.name mirroring Project.name: surfaces like the organization's teams
+                # list and the app context still read the name off the Team row
+                team.name = validated_data["name"]
+                updated_team_fields.append("name")
 
+            # Merge conversations_settings under a lock; a null clear still keeps the managed keys.
+            if conversations_lock_applied:
+                locked_conversations = merge_conversations_settings_locked(
+                    team, validated_data, patch_conversations_settings, updated_team_fields
+                )
+                # The locked re-read is newer than the snapshot, so a concurrent write is not logged as this user's.
+                team_before_update["conversations_settings"] = locked_conversations["conversations_settings"]
+                team_before_update["conversations_enabled"] = locked_conversations["conversations_enabled"]
+            elif updated_team_fields:
+                # auto_now fields only refresh when included in update_fields
+                team.save(update_fields=[*updated_team_fields, "updated_at"])
+        # Saved outside the replay gate lock. The tagged path in `save()` locks the Project row
+        # and then the Team row. A Project write under the Team lock would take the two locks in
+        # the opposite order, so two concurrent requests could deadlock.
         if updated_project_fields:
             instance.save(update_fields=updated_project_fields)
-        if updated_team_fields:
-            # auto_now fields only refresh when included in update_fields
-            team.save(update_fields=[*updated_team_fields, "updated_at"])
         # Snapshot before the cache refresh below so the audit diff only reflects this
         # request's writes, not fields a concurrent request changed.
         team_after_update = team.__dict__.copy()
-        if updated_team_fields:
+        if "home_tab_dashboard" in team_before_update:
+            team_after_update["home_tab_dashboard"] = home_tab_dashboard_id
+        if updated_team_fields or conversations_lock_applied:
             # The in-memory team may hold stale values for fields a concurrent request
             # changed, and the post-save receiver has already cached that snapshot. Reload
             # and re-cache so the team cache reflects the merged row.
@@ -1361,6 +1525,7 @@ class ProjectBackwardCompatSerializer(
         report_conversations_settings_changes(
             cast(User, self.context["request"].user),
             team_before_update.get("conversations_settings"),
+            team_after_update.get("conversations_settings"),
             team,
         )
 
@@ -1371,8 +1536,21 @@ class ProjectBackwardCompatSerializer(
         return instance
 
 
+class ProjectCreateRequestSerializer(ProjectBackwardCompatSerializer):
+    def get_fields(self) -> dict[str, serializers.Field]:
+        return {name: field for name, field in super().get_fields().items() if not field.read_only}
+
+    class Meta(ProjectBackwardCompatSerializer.Meta):
+        fields = tuple(
+            field
+            for field in ProjectBackwardCompatSerializer.Meta.fields
+            if field not in ("home_tab_dashboard", "logo_media_id")
+        )
+
+
 @extend_schema(extensions={"x-product": "core"})
 @extend_schema_view(
+    create=extend_schema(request=ProjectCreateRequestSerializer, responses=ProjectBackwardCompatSerializer),
     list=extend_schema(
         parameters=project_tags.LIST_FILTER_PARAMETERS,
     ),
@@ -1415,8 +1593,9 @@ class ProjectViewSet(
 
     def safely_get_queryset(self, queryset):
         # IMPORTANT: This is actually what ensures that a user cannot read/update a project for which they don't have permission
-        visible_teams_ids = UserPermissions(cast(User, self.request.user)).team_ids_visible_for_user
-        queryset = queryset.filter(id__in=visible_teams_ids)
+        queryset = filter_visible_projects(queryset, subject=request_subject(self.request))
+        if self.action == "list":
+            queryset = queryset.exclude(organization_id__in=get_ip_blocked_organization_ids(self.request))
         if scoped_organizations := get_authenticator_scoped_organization_ids(self.request.successful_authenticator):
             queryset = queryset.filter(organization_id__in=scoped_organizations)
         queryset = project_tags.filter_queryset(queryset, self.request.query_params)
@@ -1445,27 +1624,35 @@ class ProjectViewSet(
         tags_before = project_tags.current_names(project) if "tags" in serializer.initial_data else None
         super().perform_update(serializer)
         if tags_before is not None:
+            tags_after = project_tags.current_names(project)
             project_tags.report_change(
                 user=cast(User, self.request.user),
                 project=project,
                 tags_before=tags_before,
-                tags_after=project_tags.current_names(project),
+                tags_after=tags_after,
             )
+            if tags_before != tags_after:
+                transaction.on_commit(lambda: _bump_org_serializer_cache_version(str(project.organization_id)))
 
     def _notify_org_admins_of_member_project_creation(self, project: Project) -> None:
         """When a member (below admin) creates a project, notify org admins/owners in-app. Best-effort."""
         try:
             user = cast(User, self.request.user)
-            membership = OrganizationMembership.objects.filter(
-                user=user, organization_id=project.organization_id
-            ).first()
-            if membership is None or membership.level >= OrganizationMembership.Level.ADMIN:
+            organization = project.organization
+            resource, subject = Resource.organization(organization.id), request_subject(self.request)
+            if not authorization.check(resource=resource, action=Action.VIEW, subject=subject) or authorization.check(
+                resource=resource, action=Action.EDIT, subject=subject
+            ):
                 return
 
-            admin_user_ids = OrganizationMembership.objects.filter(
-                organization_id=project.organization_id,
-                level__gte=OrganizationMembership.Level.ADMIN,
-            ).values_list("user_id", flat=True)
+            admin_user_ids = (
+                OrganizationMembership.objects.with_effective_level()
+                .filter(
+                    organization_id=project.organization_id,
+                    resolved_level__gte=OrganizationMembership.Level.ADMIN,
+                )
+                .values_list("user_id", flat=True)
+            )
 
             creator = user.first_name or user.email
             for admin_user_id in admin_user_ids:
@@ -1561,10 +1748,11 @@ class ProjectViewSet(
         return project
 
     # :KLUDGE: Exposed for compatibility reasons for permission classes.
-    @property
-    def team(self):
-        project = self.get_object()
-        return project.teams.get(id=project.id)
+    @cached_property
+    def team(self) -> Team:
+        if self.lookup_field not in self.kwargs:
+            raise KeyError(self.lookup_field)
+        return self.get_object().passthrough_team
 
     def perform_destroy(self, project: Project):
         from ee.billing.billing_manager import BillingManager
@@ -1576,7 +1764,7 @@ class ProjectViewSet(
                 "Project deletion is temporarily disabled during database migration. Please try again later."
             )
 
-        if project.is_pending_deletion:
+        if project.is_deletion_pending():
             raise exceptions.ValidationError("This project is already being deleted.")
 
         # Block deletion of the last project in an org with an active subscription (cloud only).
@@ -1585,7 +1773,8 @@ class ProjectViewSet(
         license = get_cached_instance_license()
         try:
             has_active_subscription = (
-                settings.EE_AVAILABLE
+                is_last_project
+                and settings.EE_AVAILABLE
                 and is_cloud()
                 and license
                 and BillingManager(license).get_billing(project.organization).get("has_active_subscription")
@@ -1622,20 +1811,40 @@ class ProjectViewSet(
             if warehouse_block_reason:
                 raise exceptions.ValidationError(warehouse_block_reason)
 
-        # Mark as pending deletion so the UI locks this project out until the async task removes it.
+        from posthog.temporal.delete_teams.dispatch import project_deletion_delay, start_delete_project_data_workflow
+
+        deletion_delay = project_deletion_delay(project)
+        deletion_scheduled_at = timezone.now() + (deletion_delay or timedelta())
+        claimed_project = Project.objects.filter(pk=project.pk, is_pending_deletion=False).update(
+            is_pending_deletion=True,
+            deletion_scheduled_at=deletion_scheduled_at,
+        )
+        if not claimed_project:
+            raise exceptions.ValidationError("This project is already being deleted.")
         project.is_pending_deletion = True
-        project.save(update_fields=["is_pending_deletion"])
+        project.deletion_scheduled_at = deletion_scheduled_at
 
         # Hand off all deletion work (bulky postgres, batch exports, project/team records,
         # ClickHouse, email) to the durable Temporal workflow.
-        from posthog.temporal.delete_teams.dispatch import start_delete_project_data_workflow
 
-        start_delete_project_data_workflow(
-            team_ids=team_ids,
-            project_id=project_id,
-            user_id=user.id,
-            project_name=project_name,
-        )
+        try:
+            start_delete_project_data_workflow(
+                team_ids=team_ids,
+                project_id=project_id,
+                user_id=user.id,
+                project_name=project_name,
+                start_delay=(
+                    max(deletion_scheduled_at - timezone.now(), timedelta()) if deletion_delay is not None else None
+                ),
+            )
+        except Exception:
+            Project.objects.filter(pk=project.pk, deletion_scheduled_at=deletion_scheduled_at).update(
+                is_pending_deletion=False,
+                deletion_scheduled_at=None,
+            )
+            project.is_pending_deletion = False
+            project.deletion_scheduled_at = None
+            raise
 
         for team in teams:
             log_activity(
@@ -1667,6 +1876,95 @@ class ProjectViewSet(
             request=self.request,
         )
 
+    @extend_schema(
+        description="Cancel a scheduled project deletion and restore access to the project.",
+        request=None,
+        responses={200: ProjectSerializer},
+    )
+    # nosemgrep: api-path-underscore -- shipped public API path, a rename breaks clients
+    @action(
+        methods=["POST"],
+        detail=True,
+        url_path="cancel-deletion",
+        permission_classes=[TeamMemberLightManagementPermission],
+    )
+    def cancel_deletion(self, request: request.Request, id: str, **kwargs) -> response.Response:
+        project = cast(Project, self.get_object())
+        if not authorization.check(
+            resource=Resource.project(project.passthrough_team.pk), action=Action.EDIT, subject=request_subject(request)
+        ):
+            raise exceptions.PermissionDenied("You don't have sufficient permissions in the project.")
+        now = timezone.now()
+        if not project.is_deletion_pending():
+            raise exceptions.ValidationError("This project is not pending deletion.")
+        if not project.can_cancel_deletion(at=now):
+            raise exceptions.ValidationError("This project deletion has already started.")
+
+        deletion_scheduled_at = project.deletion_scheduled_at
+        cancellation_claimed_at = now
+        claimed_cancellation = Project.objects.filter(
+            pk=project.pk,
+            is_pending_deletion=True,
+            deletion_scheduled_at=deletion_scheduled_at,
+            deletion_scheduled_at__gt=now,
+        ).update(deletion_scheduled_at=cancellation_claimed_at)
+        if not claimed_cancellation:
+            raise exceptions.ValidationError(
+                "This project deletion can no longer be canceled. Refresh the page to see its current status."
+            )
+
+        from posthog.temporal.delete_teams.dispatch import cancel_delete_project_data_workflow
+
+        try:
+            cancel_delete_project_data_workflow(project_id=project.pk)
+        except Exception:
+            Project.objects.filter(
+                pk=project.pk,
+                is_pending_deletion=True,
+                deletion_scheduled_at=cancellation_claimed_at,
+            ).update(deletion_scheduled_at=deletion_scheduled_at)
+            logger.exception("Failed to cancel the project deletion workflow", project_id=project.pk)
+            raise exceptions.ValidationError("Project deletion could not be canceled. Please try again.")
+
+        cleared_cancellation = Project.objects.filter(
+            pk=project.pk,
+            is_pending_deletion=True,
+            deletion_scheduled_at=cancellation_claimed_at,
+        ).update(is_pending_deletion=False, deletion_scheduled_at=None)
+        if not cleared_cancellation:
+            raise exceptions.ValidationError(
+                "This project deletion can no longer be canceled. Refresh the page to see its current status."
+            )
+
+        project.is_pending_deletion = False
+        project.deletion_scheduled_at = None
+
+        user = cast(User, request.user)
+        was_impersonated = is_impersonated(request)
+        for team in project.teams.only("id", "name"):
+            log_activity(
+                organization_id=cast(UUIDT, project.organization_id),
+                team_id=team.pk,
+                user=user,
+                was_impersonated=was_impersonated,
+                scope="Team",
+                item_id=team.pk,
+                activity="restored",
+                detail=Detail(name=str(team.name)),
+            )
+        log_activity(
+            organization_id=cast(UUIDT, project.organization_id),
+            team_id=project.pk,
+            user=user,
+            was_impersonated=was_impersonated,
+            scope="Project",
+            item_id=project.pk,
+            activity="restored",
+            detail=Detail(name=str(project.name)),
+        )
+
+        return response.Response(ProjectSerializer(project, context=self.get_serializer_context()).data)
+
     @action(
         methods=["PATCH"],
         detail=True,
@@ -1680,29 +1978,16 @@ class ProjectViewSet(
         )
         return response.Response(ProjectBackwardCompatSerializer(project, context=self.get_serializer_context()).data)
 
+    @extend_schema(request=None, responses=ProjectBackwardCompatSerializer)
     @action(
         methods=["PATCH"],
         detail=True,
         # Only ADMIN or higher users are allowed to access this project
         permission_classes=[TeamMemberStrictManagementPermission],
     )
-    def rotate_secret_token(self, request: request.Request, id: str, **kwargs) -> response.Response:
+    def rotate_heatmaps_screenshot_secret(self, request: request.Request, id: str, **kwargs) -> response.Response:
         project = self.get_object()
-        validate_secret_token_generation(project.passthrough_team, cast(User, request.user))
-        project.passthrough_team.rotate_secret_token_and_save(
-            user=request.user, is_impersonated_session=is_impersonated(request)
-        )
-        return response.Response(ProjectBackwardCompatSerializer(project, context=self.get_serializer_context()).data)
-
-    @action(
-        methods=["PATCH"],
-        detail=True,
-        # Only ADMIN or higher users are allowed to access this project
-        permission_classes=[TeamMemberStrictManagementPermission],
-    )
-    def delete_secret_token_backup(self, request: request.Request, id: str, **kwargs) -> response.Response:
-        project = self.get_object()
-        project.passthrough_team.delete_secret_token_backup_and_save(
+        project.passthrough_team.rotate_heatmaps_screenshot_secret_and_save(
             user=request.user, is_impersonated_session=is_impersonated(request)
         )
         return response.Response(ProjectBackwardCompatSerializer(project, context=self.get_serializer_context()).data)
@@ -1728,6 +2013,18 @@ class ProjectViewSet(
         project = self.get_object()
         return response.Response({"is_generating_demo_data": project.passthrough_team.get_is_generating_demo_data()})
 
+    @extend_schema(
+        methods=["GET"],
+        request=None,
+        responses={200: TeamLogsConfigSerializer},
+        extensions={"x-product": "logs"},
+    )
+    @extend_schema(
+        methods=["PATCH"],
+        request=TeamLogsConfigSerializer,
+        responses={200: TeamLogsConfigSerializer},
+        extensions={"x-product": "logs"},
+    )
     @action(
         methods=["GET", "PATCH"],
         detail=True,
@@ -1771,8 +2068,7 @@ class ProjectViewSet(
     @action(methods=["GET"], detail=True)
     def activity(self, request: request.Request, **kwargs):
         # TODO: This is currently the same as in TeamViewSet - we should rework for the Project scope
-        limit = int(request.query_params.get("limit", "10"))
-        page = int(request.query_params.get("page", "1"))
+        page_params = parse_activity_page_params(request)
 
         project = self.get_object()
 
@@ -1780,10 +2076,11 @@ class ProjectViewSet(
             scope="Team",
             team_id=project.pk,
             item_ids=[str(project.pk)],
-            limit=limit,
-            page=page,
+            limit=page_params.limit,
+            page=page_params.page,
+            user=request.user,
         )
-        return activity_page_response(activity_page, limit, page, request)
+        return activity_page_response(activity_page, page_params.limit, page_params.page, request)
 
     # The following actions mirror TeamViewSet, operating on the project's passthrough Team. They delegate to
     # the shared team_*_view helpers so /api/projects/ and /api/environments/ cannot drift apart.
@@ -1826,15 +2123,7 @@ class ProjectViewSet(
     )
     @extend_schema(
         methods=["DELETE"],
-        parameters=[
-            OpenApiParameter(
-                name="context_name",
-                type=OpenApiTypes.STR,
-                location=OpenApiParameter.QUERY,
-                required=True,
-                description="Name of the evaluation context to restore to suggestions.",
-            )
-        ],
+        parameters=[EvaluationContextSuggestionRequestSerializer],
         responses={200: EvaluationContextSuggestionResponseSerializer},
         extensions={"x-product": "feature_flags"},
     )
@@ -1955,62 +2244,116 @@ class ProjectViewSet(
         user = cast(User, request.user)
 
         target_organization_id = request.data.get("organization_id")
-        current_organization = project.organization
 
-        try:
-            target_organization = Organization.objects.get(pk=target_organization_id)
-            current_organization_membership = OrganizationMembership.objects.get(
-                user=user, organization=current_organization
-            )
-            target_organization_membership = OrganizationMembership.objects.get(
-                user=user, organization=target_organization
-            )
+        with transaction.atomic():
+            # Lock the project row so concurrent moves serialize: each request re-reads the
+            # organization and teams only after the previous move has committed, so snapshots
+            # never go stale and no departure is recorded twice.
+            try:
+                project = Project.objects.select_for_update().get(pk=project.pk)
+            except Project.DoesNotExist:
+                raise exceptions.NotFound("Project not found.")
 
-            if (
-                current_organization_membership.level < OrganizationMembership.Level.ADMIN
-                or target_organization_membership.level < OrganizationMembership.Level.ADMIN
+            current_organization = project.organization
+
+            try:
+                target_organization = Organization.objects.get(pk=target_organization_id)
+            except Organization.DoesNotExist:
+                raise exceptions.ValidationError("You must be a member of the target organization to move a project.")
+            subject = request_subject(request)
+            resources = [
+                Resource.organization(organization.id) for organization in (current_organization, target_organization)
+            ]
+            if not all(
+                authorization.check(resource=resource, action=Action.VIEW, subject=subject) for resource in resources
+            ):
+                raise exceptions.ValidationError("You must be a member of the target organization to move a project.")
+            if not all(
+                authorization.check(resource=resource, action=Action.EDIT, subject=subject) for resource in resources
             ):
                 raise exceptions.ValidationError(
                     "You must be an admin of both the source and target organizations to move a project."
                 )
 
-        except (OrganizationMembership.DoesNotExist, Organization.DoesNotExist):
-            raise exceptions.ValidationError("You must be a member of the target organization to move a project.")
+            # Compare resolved UUIDs: target_organization_id comes off the request body as a string, so
+            # comparing it to the UUID organization_id never matches and would let a same-org request through.
+            if project.organization_id == target_organization.id:
+                raise exceptions.ValidationError("Project is already in the target organization.")
 
-        if project.organization_id == target_organization_id:
-            raise exceptions.ValidationError("Project is already in the target organization.")
+            enforce_ip_restrictions(
+                request, user, request.successful_authenticator, organization_id=str(target_organization.id)
+            )
+            teams = list(project.teams.all())
+            was_impersonated = is_impersonated(request)
+            # Links require both projects in one organization, so the move ends the replication.
+            remove_replication_links_of_teams([team.pk for team in teams], user=user, was_impersonated=was_impersonated)
+            project_change = Change(
+                type="Project",
+                action="changed",
+                field="organization_id",
+                before=str(current_organization.id),
+                after=str(target_organization.id),
+            )
 
-        teams = list(project.teams.all())
+            # The cache invalidation receiver reads organization_id from the saved row, which already
+            # points at the target organization. Without this bump the source organization keeps
+            # listing the project until its cached project list expires. Register it before the saves,
+            # because Django skips the remaining commit hooks when an earlier one raises.
+            source_organization_id = str(current_organization.id)
+            transaction.on_commit(lambda: _bump_org_serializer_cache_version(source_organization_id))
 
-        with transaction.atomic():
-            project.organization_id = target_organization_id
+            project.organization_id = target_organization.id
             project.save()
 
             log_activity(
                 organization_id=cast(UUIDT, target_organization_id),
                 team_id=project.pk,
                 user=user,
-                was_impersonated=is_impersonated(request),
+                was_impersonated=was_impersonated,
                 scope="Project",
                 item_id=project.pk,
                 activity="updated",
-                detail=Detail(
-                    name="moved to another organization",
-                    changes=[
-                        Change(
-                            type="Project",
-                            action="changed",
-                            field="organization_id",
-                            before=str(current_organization.id),
-                            after=str(target_organization.id),
-                        )
-                    ],
-                ),
+                detail=Detail(name="moved to another organization", changes=[project_change]),
+            )
+
+            # Record departure for the losing organization. Its members can no longer reach this
+            # project, so an org-scoped audit entry is their only readable record.
+            log_activity(
+                organization_id=current_organization.id,
+                team_id=None,
+                user=user,
+                was_impersonated=was_impersonated,
+                scope="Project",
+                item_id=project.pk,
+                activity="updated",
+                detail=Detail(name=str(project.name), changes=[project_change]),
             )
 
             for team in teams:
-                team.organization_id = target_organization_id
+                team.organization_id = target_organization.id
                 team.save()
+
+                log_activity(
+                    organization_id=current_organization.id,
+                    team_id=None,
+                    user=user,
+                    was_impersonated=was_impersonated,
+                    scope="Team",
+                    item_id=team.pk,
+                    activity="updated",
+                    detail=Detail(
+                        name=str(team.name),
+                        changes=[
+                            Change(
+                                type="Team",
+                                action="changed",
+                                field="organization_id",
+                                before=str(current_organization.id),
+                                after=str(target_organization.id),
+                            )
+                        ],
+                    ),
+                )
 
             self._reconcile_current_project_of_affected_users(teams, target_organization)
 
@@ -2063,13 +2406,45 @@ class RootProjectViewSet(ProjectViewSet):
     # in the URL - hence this is hidden from the API docs, but used in the app
     hide_api_docs = True
 
+    def safely_get_queryset(self, queryset: QuerySet) -> QuerySet:
+        queryset = super().safely_get_queryset(queryset)
+        if self.action == "list":
+            if blocked_org_ids := get_personal_api_key_blocked_organization_ids(self.request):
+                queryset = queryset.exclude(organization_id__in=blocked_org_ids)
+        return queryset
+
+    @cached_property
+    def _detail_project(self) -> Project:
+        queryset = self.filter_queryset(self.get_queryset())
+        return super().safely_get_object(queryset)
+
+    def safely_get_object(self, queryset: QuerySet) -> Project:
+        if self.lookup_field in self.kwargs:
+            return self._detail_project
+        return super().safely_get_object(queryset)
+
+    # Root routes carry no organization_id, so TeamAndOrgViewSetMixin would fall back to user.current_organization.
+    @cached_property
+    def organization(self) -> Organization:
+        if self.lookup_field in self.kwargs:
+            return self._detail_project.organization
+        if self.action == "create":
+            return super().organization
+        raise AttributeError("Not valid for non-detail routes.")
+
+    @cached_property
+    def organization_id(self) -> str:
+        if self.lookup_field in self.kwargs:
+            return str(self._detail_project.organization_id)
+        return super().organization_id
+
 
 class PremiumMultiProjectPermission(BasePermission):
     """Require user to have all necessary premium features on their plan for create access to the endpoint."""
 
-    message = "You have reached the maximum limit of allowed projects for your current plan. Upgrade your plan to be able to create and manage more projects."
+    message = PLAN_PROJECT_LIMIT_MESSAGE
 
-    def has_permission(self, request: request.Request, view) -> bool:
+    def has_permission(self, request: request.Request, view: Any) -> bool:
         if view.action not in CREATE_ACTIONS:
             return True
 
@@ -2083,26 +2458,16 @@ class PremiumMultiProjectPermission(BasePermission):
             if organization.teams.filter(is_demo=True).exists():
                 return False
 
-        current_non_demo_project_count = organization.teams.exclude(is_demo=True).distinct("project_id").count()
-        projects_feature = organization.get_available_feature(AvailableFeature.ORGANIZATIONS_PROJECTS)
+        reached_limit = organization_project_limit_reached(organization)
+        if reached_limit is None:
+            return True
 
-        if projects_feature:
-            allowed_project_count = projects_feature.get("limit")
-            # If allowed_project_count is None then the user is allowed unlimited projects
-            if allowed_project_count is None:
-                # We have a hard limit of MAX_ALLOWED_PROJECTS_PER_ORG projects per organization
-                # We don't want to block updates if a customer is already over the max allowed
-                if current_non_demo_project_count >= MAX_ALLOWED_PROJECTS_PER_ORG and view.action == "create":
-                    self.message = f"You have reached the maximum limit of {MAX_ALLOWED_PROJECTS_PER_ORG} projects per organization. Contact support if you'd like access to more projects."
-                    return False
+        if reached_limit == ProjectLimit.ORGANIZATION_MAXIMUM:
+            # We don't want to block updates if a customer is already over the max allowed
+            if view.action != "create":
                 return True
-            # Check current limit against allowed limit
-            if current_non_demo_project_count >= allowed_project_count:
-                return False
-        else:
-            # If the org doesn't have the feature, they can only have one non-demo project
-            if current_non_demo_project_count >= 1:
-                return False
+            self.message = ORGANIZATION_PROJECT_LIMIT_MESSAGE
+        elif is_hobby() and not organization.get_available_feature(AvailableFeature.ORGANIZATIONS_PROJECTS):
+            self.message = SELF_HOSTED_PROJECT_LIMIT_MESSAGE
 
-        # in any other case, we're good to go
-        return True
+        return False

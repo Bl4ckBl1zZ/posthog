@@ -1,9 +1,11 @@
 import time
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 from functools import cached_property
-from typing import Generic, Optional, TypeVar
+from typing import Generic, Optional, Protocol, TypeVar, cast
+
+from django.utils import timezone as django_timezone
 
 import structlog
 import posthoganalytics
@@ -13,6 +15,7 @@ from posthog.schema import (
     ConversionGoalFilter2,
     ConversionGoalFilter3,
     DateRange,
+    GenericCachedQueryResponse,
     InfinityValue,
     MarketingAnalyticsConstants,
     MarketingAnalyticsDrillDownLevel,
@@ -26,19 +29,24 @@ from posthog.hogql.database.database import Database
 from posthog.hogql.database.schema.channel_type import ChannelTypeExprs, create_channel_type_expr
 from posthog.hogql.modifiers import create_default_modifiers_for_team
 
+from posthog.dataclasses import frozen
 from posthog.event_usage import groups
 from posthog.hogql_queries.query_runner import AnalyticsQueryResponseProtocol, AnalyticsQueryRunner
 from posthog.hogql_queries.utils.query_compare_to_date_range import QueryCompareToDateRange
 from posthog.hogql_queries.utils.query_date_range import QueryDateRange
 from posthog.hogql_queries.utils.query_previous_period_date_range import QueryPreviousPeriodDateRange
-from posthog.models.team.team import DEFAULT_CURRENCY, Team
+from posthog.hogql_queries.utils.timestamp_utils import get_earliest_timestamp_unfiltered
+from posthog.models.team.team import DEFAULT_CURRENCY
 
 from products.analytics_platform.backend.lazy_computation.lazy_computation_executor import (
     LazyComputationTable,
     TtlSchedule,
     parse_ttl_schedule,
 )
-from products.analytics_platform.backend.lazy_computation.stale_policy import is_background_warming_request
+from products.analytics_platform.backend.lazy_computation.stale_policy import (
+    is_background_warming_request,
+    is_forced_refresh_request,
+)
 from products.marketing_analytics.backend.hogql_queries.constants import (
     CAC_COLUMN_SUFFIX,
     CHANNEL_SESSIONS_CTE_NAME,
@@ -50,17 +58,22 @@ from products.marketing_analytics.backend.hogql_queries.constants import (
 )
 from products.marketing_analytics.backend.hogql_queries.marketing_lazy_precompute import (
     BACKGROUND_WARMING_TRIGGERS,
+    costs_latest_day_computed_at,
+    handle_not_ready,
     handle_stale_served,
+    is_on_demand_revalidation,
     marketing_ensure_precomputed,
 )
 from products.warehouse_sources.backend.facade.hogql import get_view_or_table_by_name
 
+from .access_control import MarketingAnalyticsAccessMixin
 from .adapters.base import MarketingSourceAdapter, QueryContext
 from .adapters.factory import MarketingSourceFactory
 from .conversion_goal_processor import ConversionGoalProcessor, goal_sums_a_property
 from .conversion_goals_aggregator import ConversionGoalsAggregator
+from .errors import MarketingPrecomputeNotReady
 from .marketing_analytics_config import MarketingAnalyticsConfig
-from .utils import build_source_normalization_expr, convert_team_conversion_goals_to_objects
+from .utils import build_source_normalization_expr, convert_team_conversion_goals_to_objects, test_account_conditions
 
 
 @dataclass(frozen=True)
@@ -79,6 +92,19 @@ logger = structlog.get_logger(__name__)
 
 ResponseType = TypeVar("ResponseType", bound=AnalyticsQueryResponseProtocol)
 
+
+class PrecomputeMetadataResponse(Protocol):
+    """The precompute-serving fields the conversion-goal responses carry.
+
+    Only the table and aggregated responses declare them; retention and session-breakdown responses
+    don't, and pydantic rejects unknown attributes.
+    """
+
+    precomputeNotReady: Optional[bool]
+    dataComputedAt: Optional[str]
+    latestDayComputedAt: Optional[str]
+
+
 # Discriminator column tagging each row in the compare UNION ALL with its period.
 COMPARE_PERIOD_FIELD = "_period"
 COMPARE_PERIOD_CURRENT = "current"
@@ -93,13 +119,18 @@ COSTS_PRECOMPUTE_TTL_SECONDS = {"0d": 6 * 60 * 60, "1d": 24 * 60 * 60, "default"
 # Cap for a cost window that materialized zero rows. Short enough that a source which was mid-sync
 # heals the same day, long enough that a genuinely empty window isn't re-scanned on every read.
 # This bounds recomputation, not what a reader sees: the read path serves stale within
-# STALE_WHILE_REVALIDATE_SECONDS, so a $0 window can still be handed back for up to the sum of both.
+# PRECOMPUTE_ONLY_MAX_STALE_SECONDS, so a $0 window can still be handed back for up to the sum of both.
 COSTS_EMPTY_RESULT_TTL_SECONDS = 6 * 60 * 60  # 6 hours
 
 # How far back the cap above applies, measured from the window's end. A warehouse sync that is going
 # to deliver a window does so within days; past that, empty means empty, and re-capping forever would
 # turn the 7-day band into a 6-hourly rescan of history that will never change.
 COSTS_EMPTY_RESULT_MAX_AGE_SECONDS = 14 * 24 * 60 * 60  # 14 days
+
+# How far back a finished warehouse sync makes cost jobs stale, measured from the window's end. Ad
+# platforms keep revising a day's spend for a couple of days after it ends, while a sync re-reads
+# weeks of history that no longer changes. Older windows keep their band TTL.
+COSTS_SYNC_INVALIDATION_MAX_AGE_SECONDS = 3 * 24 * 60 * 60  # 3 days
 
 # One day per job. `split_ranges_by_ttl` otherwise merges every window sharing a TTL band into a
 # single job, so the whole `default` band (everything older than yesterday) becomes one job — and
@@ -111,9 +142,20 @@ COSTS_EMPTY_RESULT_MAX_AGE_SECONDS = 14 * 24 * 60 * 60  # 14 days
 COSTS_PRECOMPUTE_MAX_WINDOW_DAYS = 1
 
 
-def costs_precompute_ttl_schedule(team: Team) -> TtlSchedule:
+@frozen
+class _CostDaysSplit:
+    precomputed: QueryDateRange | None
+    live: QueryDateRange | None
+
+
+def costs_precompute_ttl_schedule(source_synced_at: datetime | None) -> TtlSchedule:
     """The freshness contract for native cost materialization. Both the read path and the Dagster
     warmer build their schedule here so the two can't drift.
+
+    `source_synced_at` is `MarketingSourceAdapter.cost_data_synced_at()` for the source being
+    materialized. A recent job built before that sync did not read its rows, so it is stale however
+    young it is. The bands still age every older window, every job built after the sync, and every
+    source that reports no sync time.
 
     Costs are materialized from data warehouse tables, which lag: a window computed while its source
     was mid-sync — or paused by a billing limit — writes no rows and looks like a successful compute.
@@ -123,10 +165,14 @@ def costs_precompute_ttl_schedule(team: Team) -> TtlSchedule:
     """
     return parse_ttl_schedule(
         COSTS_PRECOMPUTE_TTL_SECONDS,
-        team.timezone,
+        # Cost windows are UTC days. A band cut at a team's local midnight puts the current UTC day in
+        # the 1d band for part of every day in any other timezone, which freezes it with a partial day.
+        "UTC",
         max_window_days=COSTS_PRECOMPUTE_MAX_WINDOW_DAYS,
         empty_result_ttl_seconds=COSTS_EMPTY_RESULT_TTL_SECONDS,
         empty_result_max_age_seconds=COSTS_EMPTY_RESULT_MAX_AGE_SECONDS,
+        source_changed_at=source_synced_at,
+        source_change_max_age_seconds=COSTS_SYNC_INVALIDATION_MAX_AGE_SECONDS,
     )
 
 
@@ -157,7 +203,9 @@ def _session_start_day(expr: ast.Expr) -> ast.Expr:
     return ast.Call(name="toStartOfDay", args=[expr])
 
 
-class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC, Generic[ResponseType]):
+class MarketingAnalyticsBaseQueryRunner(
+    MarketingAnalyticsAccessMixin, AnalyticsQueryRunner[ResponseType], ABC, Generic[ResponseType]
+):
     """Base class for marketing analytics query runners with shared functionality."""
 
     def __init__(self, *args, **kwargs):
@@ -173,21 +221,57 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         self._costs_precompute_used: bool = False
         self._costs_sources_materialized: int = 0
         self._costs_grain: Optional[str] = None
+        # Why the cost read did or did not use the precompute, so a team stuck on the live union shows the cause.
+        self._costs_precompute_outcome: Optional[str] = None
+        # Without this, a rollout where every query falls back to the live path looks identical to
+        # one that works.
+        self._live_session_resolution_used: bool = False
+        self._live_session_resolution_eligible: bool | None = None
         # Set when any read-path ensure (costs, touchpoints, conversions) was served from
         # expired-within-grace rows rather than rebuilt inline. Reset on each to_query.
         self._precompute_stale: bool = False
+        # Oldest precompute `computed_at` across the read's datasets, collected while building the query.
+        # Returned as `dataComputedAt`. None when nothing precomputed was read.
+        self._precompute_computed_at: Optional[datetime] = None
+        # Oldest `computed_at` among the windows that hold the latest day of the current period, across every
+        # precomputed dataset. Unknown when any served dataset could not tell.
+        self._latest_day_computed_at: Optional[datetime] = None
+        self._latest_day_unknown: bool = False
 
     def calculate(self) -> ResponseType:
         start = time.perf_counter()
         try:
-            response = self._calculate()
+            try:
+                response = self._calculate()
+            except MarketingPrecomputeNotReady as not_ready:
+                # A precomputable goal has no warm window: serve an explicit not-ready response rather than
+                # scan events live. Enqueue a one-off background warm so a cold team outside the rolling warm
+                # set is served on its next visit; the UI shows a "computing" state meanwhile.
+                handle_not_ready(team=self.team, query=not_ready.query or self.query)
+                self._capture_query_event("marketing analytics query not ready", start, error=not_ready)
+                return self._build_not_ready_response()
             if self.limit_context == LimitContext.EXPORT:
                 strip_infinity_sentinels(response)
+            if "precomputeNotReady" in getattr(type(response), "model_fields", {}):
+                precompute_metadata = cast(PrecomputeMetadataResponse, response)
+                precompute_metadata.precomputeNotReady = False
+                precompute_metadata.dataComputedAt = (
+                    self._precompute_computed_at.isoformat() if self._precompute_computed_at else None
+                )
+                precompute_metadata.latestDayComputedAt = (
+                    self._latest_day_computed_at.isoformat()
+                    if self._latest_day_computed_at and not self._latest_day_unknown
+                    else None
+                )
             self._capture_query_event("marketing analytics query performed", start)
             return response
         except Exception as e:
             self._capture_query_event("marketing analytics query failed", start, error=e)
             raise
+
+    def _is_transient_result(self, cached: GenericCachedQueryResponse) -> bool:
+        # Served as fresh, a not-ready entry keeps the "computing" state on screen after the background warm lands.
+        return bool(getattr(cached, "precomputeNotReady", False))
 
     def _capture_query_event(self, event: str, start: float, error: Optional[BaseException] = None) -> None:
         try:
@@ -221,6 +305,8 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                 "costs_precompute_used": self._costs_precompute_used,
                 "costs_sources_materialized": self._costs_sources_materialized,
                 "costs_grain": self._costs_grain,
+                "costs_precompute_outcome": self._costs_precompute_outcome,
+                "live_session_resolution_used": self._live_session_resolution_used,
             }
             if error is None:
                 props["timings"] = [{"k": t.k, "t": t.t} for t in self.timings.to_list()]
@@ -237,12 +323,22 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
             logger.exception("Failed to capture marketing analytics telemetry event", event_name=event)
 
     @cached_property
-    def query_date_range(self):
+    def _all_time_start(self) -> Optional[datetime]:
+        # Cost rows are dated at midnight, so "All time" starts at the first event's day rather than
+        # its timestamp, or every cost reader drops that first day.
+        if self.query.dateRange is None or self.query.dateRange.date_from != "all":
+            return None
+        earliest = get_earliest_timestamp_unfiltered(self.team).astimezone(self.team.timezone_info)
+        return earliest.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    @cached_property
+    def query_date_range(self) -> QueryDateRange:
         return QueryDateRange(
             date_range=self.query.dateRange,
             team=self.team,
             interval=None,
             now=datetime.now(),
+            earliest_timestamp_fallback=self._all_time_start,
         )
 
     @cached_property
@@ -339,6 +435,19 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         Returns None if any source isn't ready → caller falls back to the live S3 adapter union.
         """
         grain = self._cost_materialization_grain()
+        # Only a refresher takes the sync time. A user read cannot rebuild costs, and the revalidation
+        # a stale read enqueues does not build them either, so there a sync would only spend that budget.
+        is_refresher = is_background_warming_request(BACKGROUND_WARMING_TRIGGERS)
+        live_range: QueryDateRange | None = None
+        if is_forced_refresh_request() and not is_refresher:
+            # A user read cannot rebuild the days a sync may still revise, so a forced refresh reads
+            # them live and keeps every older day on the precompute.
+            split = self._split_off_revisable_cost_days(date_range)
+            if split.precomputed is None:
+                self._costs_precompute_outcome = "fallback_forced_refresh"
+                return None
+            date_range = split.precomputed
+            live_range = split.live
         # Adapters at the materialization grain (not the drill-down level, which may be SOURCE/CHANNEL).
         mat_context = QueryContext(
             date_range=date_range,
@@ -350,15 +459,17 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         mat_factory = MarketingSourceFactory(context=mat_context)
         with self.timings.measure("ma_precompute_adapters"):
             mat_adapters = mat_factory.get_valid_adapters(mat_factory.create_adapters())
-        # NonIntegratedConversionsTableQuery has no integrationFilter field — getattr keeps the
-        # precompute path working for it instead of raising AttributeError and falling back to S3.
+        # Not every query on this base declares integrationFilter — getattr keeps the precompute
+        # path working for those instead of raising AttributeError and falling back to S3.
         integration_filter = getattr(self.query, "integrationFilter", None)
         if integration_filter and integration_filter.integrationSourceIds:
             selected_ids = integration_filter.integrationSourceIds
             mat_adapters = [a for a in mat_adapters if a.get_source_id() in selected_ids]
-        mat_adapters = [a for a in mat_adapters if a.supports_level(grain)]
+        materialization_queries = mat_factory.build_materialization_queries(mat_adapters, grain)
+        mat_adapters = [a for a in mat_adapters if str(a.get_source_id()) in materialization_queries]
         grain_value = str(grain.value)
         if not mat_adapters:
+            self._costs_precompute_outcome = "fallback_no_materializable_sources"
             logger.info(
                 "marketing_costs_precompute",
                 outcome="fallback_no_materializable_sources",
@@ -368,14 +479,13 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
             )
             return None
 
-        ttl_seconds = costs_precompute_ttl_schedule(self.team)
         # Per source: read the native table when it materializes, otherwise keep that one source on the
         # live S3 union. A single unmaterializable/syncing source must not force every source back to S3.
         materialized_source_ids: list = []
         s3_fallback_adapters: list[MarketingSourceAdapter] = []
         for adapter in mat_adapters:
             with self.timings.measure("ma_precompute_build_mat_query"):
-                insert_query = adapter.build_materialization_query(adapter.get_source_id())
+                insert_query = materialization_queries[str(adapter.get_source_id())]
             if insert_query is None:
                 logger.info(
                     "marketing_costs_precompute",
@@ -392,7 +502,7 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                     insert_query=insert_query,
                     time_range_start=date_range.date_from(),
                     time_range_end=date_range.date_to(),
-                    ttl_seconds=ttl_seconds,
+                    ttl_seconds=costs_precompute_ttl_schedule(adapter.cost_data_synced_at() if is_refresher else None),
                     table=LazyComputationTable.MARKETING_COSTS_PREAGGREGATED,
                 )
             if result.stale:
@@ -407,12 +517,19 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                 )
                 s3_fallback_adapters.append(adapter)
                 continue
+            # This source's cost rows are on screen, so their age bounds the response's freshness too.
+            self.note_precompute_computed_at(result.computed_at)
+            if live_range is None:
+                self.note_latest_day_computed_at(
+                    costs_latest_day_computed_at(result.served_windows, date_range.date_to().date())
+                )
             # The ensure_precomputed call above materialized this source. We read by source, not by
             # result.job_ids, because the `marketing_costs_precomputed` view already collapses each cell to its latest job.
             materialized_source_ids.append(adapter.get_source_id())
 
         if not materialized_source_ids:
             # Nothing materialized — let the caller read every source live, as before.
+            self._costs_precompute_outcome = "fallback_no_jobs"
             logger.info(
                 "marketing_costs_precompute",
                 outcome="fallback_no_jobs",
@@ -428,10 +545,20 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         # Sources that couldn't materialize stay on the live S3 union so the dashboard stays complete.
         if s3_fallback_adapters:
             cost_sources.append(mat_factory.build_union_query_ast(s3_fallback_adapters))
+        if live_range is not None:
+            live_factory = MarketingSourceFactory(context=replace(mat_context, date_range=live_range))
+            mat_source_ids = {adapter.get_source_id() for adapter in mat_adapters}
+            live_adapters = [
+                adapter
+                for adapter in live_factory.get_valid_adapters(live_factory.create_adapters())
+                if adapter.get_source_id() in mat_source_ids
+            ]
+            cost_sources.append(live_factory.build_union_query_ast(live_adapters))
 
         self._costs_precompute_used = True
         self._costs_sources_materialized = len(mat_adapters) - len(s3_fallback_adapters)
         self._costs_grain = grain_value
+        self._costs_precompute_outcome = "used"
         logger.info(
             "marketing_costs_precompute",
             outcome="used",
@@ -445,6 +572,30 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         if len(cost_sources) == 1:
             return cost_sources[0]
         return ast.SelectSetQuery.create_from_queries(cost_sources, set_operator="UNION ALL")
+
+    def _split_off_revisable_cost_days(self, date_range: QueryDateRange) -> _CostDaysSplit:
+        # The boundary is a calendar day, and both the native read and the adapters compare a cost date's
+        # midnight against the range bounds in the team's timezone, so the boundary day lands on one side only.
+        first_revisable_day = (
+            django_timezone.now() - timedelta(seconds=COSTS_SYNC_INVALIDATION_MAX_AGE_SECONDS)
+        ).date()
+        if date_range.date_to().date() < first_revisable_day:
+            return _CostDaysSplit(precomputed=date_range, live=None)
+        if date_range.date_from().date() >= first_revisable_day:
+            return _CostDaysSplit(precomputed=None, live=date_range)
+
+        def sub_range(date_from: str, date_to: str) -> QueryDateRange:
+            return QueryDateRange(
+                date_range=DateRange(date_from=date_from, date_to=date_to),
+                team=self.team,
+                interval=None,
+                now=django_timezone.now(),
+            )
+
+        return _CostDaysSplit(
+            precomputed=sub_range(date_range.date_from_str, (first_revisable_day - timedelta(days=1)).isoformat()),
+            live=sub_range(first_revisable_day.isoformat(), date_range.date_to_str),
+        )
 
     def _costs_native_read_query(
         self, source_ids: list, grain: MarketingAnalyticsDrillDownLevel, date_range: QueryDateRange
@@ -883,9 +1034,27 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                     # Goals are built in parallel and HogQLTimings is not thread safe, so hand each
                     # processor its own clone. Merged back in _build_complete_query_ast once joined.
                     timings=self.timings.clone_for_subquery(index),
+                    filter_test_accounts=self.filter_test_accounts,
                 )
                 processors.append(processor)
         return processors
+
+    @property
+    def filter_test_accounts(self) -> bool:
+        """The query decides, and the project's setting answers when it says nothing.
+
+        The setting is also what the Dagster warmer reads. A read that fell back to a different value
+        would ask for a job the warmer never builds, and pay the materialization inline.
+        """
+        requested = getattr(self.query, "filterTestAccounts", None)
+        if requested is None:
+            return self.team.marketing_analytics_config.filter_test_accounts
+        return bool(requested)
+
+    def _test_account_conditions(self) -> list[ast.Expr]:
+        """Applied at every `events` scan, never at a warehouse one. Test-account filters are written
+        against event and person properties, which a cost table does not have."""
+        return test_account_conditions(self.team, self.filter_test_accounts)
 
     def _get_where_conditions(
         self,
@@ -934,7 +1103,7 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         return conditions
 
     @cached_property
-    def query_compare_to_date_range(self):
+    def query_compare_to_date_range(self) -> Optional[QueryDateRange]:
         """Get the compare date range if compare filter is enabled"""
         if self.query.compareFilter is not None:
             if isinstance(self.query.compareFilter.compare_to, str):
@@ -944,6 +1113,7 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                     interval=None,
                     now=datetime.now(),
                     compare_to=self.query.compareFilter.compare_to,
+                    earliest_timestamp_fallback=self._all_time_start,
                 )
             elif self.query.compareFilter.compare:
                 return QueryPreviousPeriodDateRange(
@@ -951,15 +1121,18 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                     team=self.team,
                     interval=None,
                     now=datetime.now(),
+                    earliest_timestamp_fallback=self._all_time_start,
                 )
         return None
 
     def _create_previous_period_date_range(self) -> QueryDateRange:
         """Create the date range for the previous period comparison"""
+        compare_range = self.query_compare_to_date_range
+        assert compare_range is not None
         return QueryDateRange(
             date_range=DateRange(
-                date_from=self.query_compare_to_date_range.date_from().isoformat(),
-                date_to=self.query_compare_to_date_range.date_to().isoformat(),
+                date_from=compare_range.date_from().isoformat(),
+                date_to=compare_range.date_to().isoformat(),
             ),
             team=self.team,
             interval=None,
@@ -1081,6 +1254,9 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                 self.timings.timings.update(processor.timings.timings)
                 if processor.precompute_stale:
                     self._precompute_stale = True
+                self.note_precompute_computed_at(processor.precompute_computed_at)
+                if processor.precompute_served:
+                    self.note_latest_day_computed_at(processor.precompute_latest_day_computed_at)
 
             if unified_cte:
                 ctes[UNIFIED_CONVERSION_GOALS_CTE_ALIAS] = unified_cte
@@ -1141,12 +1317,44 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         if level is not None:
             self.config.drill_down_level = level
 
+    def note_precompute_computed_at(self, computed_at: Optional[datetime]) -> None:
+        """Fold one served precompute's `computed_at` into the read's freshness.
+
+        The oldest across every dataset the response displays — costs, each conversion goal, and the
+        previous period when comparing — bounds how old the numbers on screen can be. Taking anything
+        newer would understate how old the data can be.
+        """
+        if computed_at is None:
+            return
+        if self._precompute_computed_at is None or computed_at < self._precompute_computed_at:
+            self._precompute_computed_at = computed_at
+
+    def note_latest_day_computed_at(self, computed_at: Optional[datetime]) -> None:
+        if computed_at is None:
+            self._latest_day_unknown = True
+        elif self._latest_day_computed_at is None or computed_at < self._latest_day_computed_at:
+            self._latest_day_computed_at = computed_at
+
     def to_query(self) -> ast.SelectQuery:
+        try:
+            return self._build_query()
+        except MarketingPrecomputeNotReady as not_ready:
+            # Stamp the query this runner was building, so the read path warms the window that actually
+            # missed. A compare read builds the previous period through a second runner whose date range
+            # is shifted, and the first stamp wins because the raise unwinds straight out of that runner.
+            if not_ready.query is None:
+                not_ready.query = self.query
+            raise
+
+    def _build_query(self) -> ast.SelectQuery:
         """Generate the HogQL query using the new adapter architecture"""
         with self.timings.measure("marketing_analytics_base_query"):
             # Reset per build. Any read-path ensure served from expired-within-grace rows flips this, and
             # the read schedules exactly one background revalidation once the query is built.
             self._precompute_stale = False
+            self._precompute_computed_at = None
+            self._latest_day_computed_at = None
+            self._latest_day_unknown = False
 
             # Apply drill-down level from query to config
             self._apply_drill_down_level()
@@ -1160,12 +1368,13 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
             # Build the cost source. When cost precompute is enabled, read the native materialized table
             # (no S3); fall back to the live S3 adapter union if not enabled or jobs aren't ready.
             union_subquery: ast.SelectQuery | ast.SelectSetQuery | None = None
-            if self.config.costs_precomputation_enabled:
+            if self.config.costs_precomputation_enabled and not is_on_demand_revalidation():
                 with self.timings.measure("ma_build_costs_precompute"):
                     try:
                         union_subquery = self._build_costs_from_precompute(self.query_date_range)
                     except Exception:
                         logger.exception("cost_precompute_failed", team_id=self.team.pk)
+                        self._costs_precompute_outcome = "failed"
                         union_subquery = None
             if union_subquery is None:
                 # Only the S3 fallback consumes the live adapters. When precompute serves the query
@@ -1223,6 +1432,7 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
                     date_field="events.timestamp",
                     use_date_not_datetime=False,
                 )
+                where_conditions.extend(self._test_account_conditions())
 
                 # Add conversion goal specific conditions
                 if processor.goal.kind == "EventsNode":
@@ -1305,11 +1515,13 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
         matched on. Each runner passes the keys appropriate to its query shape.
         """
         column_aliases = [col.alias if isinstance(col, ast.Alias) else str(col) for col in select_columns]
+        # The GROUP BY reads the keys from the union, so the union must select them even when the user hides them.
+        union_aliases = [*column_aliases, *(key for key in key_columns if key not in column_aliases)]
 
         def _labeled_period(period: str, period_query: ast.SelectQuery) -> ast.SelectQuery:
             select: list[ast.Expr] = [
                 ast.Alias(alias=COMPARE_PERIOD_FIELD, expr=ast.Constant(value=period)),
-                *(ast.Field(chain=[alias]) for alias in column_aliases),
+                *(ast.Field(chain=[alias]) for alias in union_aliases),
             ]
             return ast.SelectQuery(
                 select=select,
@@ -1381,3 +1593,11 @@ class MarketingAnalyticsBaseQueryRunner(AnalyticsQueryRunner[ResponseType], ABC,
     def _calculate(self) -> ResponseType:
         """Execute the query and return results"""
         pass
+
+    def _build_not_ready_response(self) -> ResponseType:
+        """Empty typed response with `precomputeNotReady=True`, for when a goal's window is not warmed.
+
+        Only runners that build conversion-goal CTEs (table, aggregated) can raise
+        `MarketingPrecomputeNotReady`, so only they override this. Others never reach it.
+        """
+        raise NotImplementedError(f"{type(self).__name__} cannot serve a not-ready response")

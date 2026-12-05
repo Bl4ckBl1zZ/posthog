@@ -2,13 +2,22 @@
 //! (`POST /internal/batch_flag_evaluation`), which backs flag-driven static cohort
 //! generation.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
 use anyhow::Result;
 use reqwest::StatusCode;
+use rstest::rstest;
 use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::net::{TcpListener, TcpStream};
+use url::Url;
 use uuid::Uuid;
 
 pub mod common;
 use crate::common::ServerHandle;
+use feature_flags::cohorts::cohort_models::CohortType;
 use feature_flags::config::{Config, DEFAULT_TEST_CONFIG};
 use feature_flags::flags::flag_matching_utils::calculate_hash;
 use feature_flags::flags::flag_models::FeatureFlagRow;
@@ -205,6 +214,35 @@ async fn test_inactive_flag_rejected() -> Result<()> {
 }
 
 #[tokio::test]
+async fn test_unsupported_config_format_rejected() -> Result<()> {
+    let context = TestContext::new(None).await;
+    let team = context.insert_new_team(None).await?;
+    let server = ServerHandle::for_config(batch_eval_config()).await;
+
+    for version in [json!(2), json!(3), json!("1")] {
+        for active in [true, false] {
+            let key = format!("unsupported-{version}-{active}");
+            let mut row = flag_row(
+                team.id,
+                &key,
+                json!({"version": version, "aggregation_group_type_index": 1}),
+            );
+            row.active = active;
+            context.insert_flag(team.id, Some(row)).await?;
+
+            let res =
+                send_batch_request(&server, Some(INTERNAL_TOKEN), &batch_body(team.id, &key, 0))
+                    .await;
+            assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+            let json_response = res.json::<Value>().await?;
+            assert_eq!(json_response["error"], "unsupported_config_format");
+        }
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn test_group_aggregated_flag_rejected() -> Result<()> {
     // The Django caller returns [] for group-aggregated flags without calling us;
     // this guard is defensive.
@@ -286,8 +324,29 @@ async fn test_version_mismatch_returns_conflict_with_actual_version() -> Result<
     Ok(())
 }
 
+#[rstest]
+#[case::property_matching_version(
+    "expected_property_matching_version",
+    json!(2),
+    "property_matching_version_conflict",
+    "actual_property_matching_version",
+    json!(1)
+)]
+#[case::null_counts_as_not_set(
+    "expected_null_counts_as_not_set",
+    json!(true),
+    "null_counts_as_not_set_conflict",
+    "actual_null_counts_as_not_set",
+    json!(false)
+)]
 #[tokio::test]
-async fn test_property_matching_version_mismatch_returns_conflict() -> Result<()> {
+async fn test_pinned_matching_semantics_mismatch_returns_conflict(
+    #[case] pin: &str,
+    #[case] pinned_value: Value,
+    #[case] error: &str,
+    #[case] actual_key: &str,
+    #[case] actual_value: Value,
+) -> Result<()> {
     let context = TestContext::new(None).await;
     let team = context.insert_new_team(None).await?;
     let server = ServerHandle::for_config(batch_eval_config()).await;
@@ -297,19 +356,19 @@ async fn test_property_matching_version_mismatch_returns_conflict() -> Result<()
             team.id,
             Some(flag_row(
                 team.id,
-                "matching-version-flag",
+                "pinned-semantics-flag",
                 json!({"groups": [{"rollout_percentage": 100}]}),
             )),
         )
         .await?;
 
-    let mut body = batch_body(team.id, "matching-version-flag", 0);
-    body["expected_property_matching_version"] = json!(2);
+    let mut body = batch_body(team.id, "pinned-semantics-flag", 0);
+    body[pin] = pinned_value;
     let res = send_batch_request(&server, Some(INTERNAL_TOKEN), &body).await;
     assert_eq!(res.status(), StatusCode::CONFLICT);
     let json_response = res.json::<Value>().await?;
-    assert_eq!(json_response["error"], "property_matching_version_conflict");
-    assert_eq!(json_response["actual_property_matching_version"], json!(1));
+    assert_eq!(json_response["error"], error);
+    assert_eq!(json_response[actual_key], actual_value);
 
     Ok(())
 }
@@ -395,6 +454,127 @@ async fn test_team_property_matching_version_selects_live_and_batch_semantics() 
         .await?;
     assert_eq!(explicit_response["property_matching_version"], json!(2));
     assert!(matched_uuids(&explicit_response).is_empty());
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_team_null_counts_as_not_set_selects_live_and_batch_semantics() -> Result<()> {
+    let context = TestContext::new(None).await;
+    let team = context.insert_new_team(None).await?;
+    let server = ServerHandle::for_config(batch_eval_config()).await;
+
+    context
+        .insert_flag(
+            team.id,
+            Some(flag_row(
+                team.id,
+                "plan-is-set-flag",
+                json!({
+                    "groups": [{
+                        "properties": [{
+                            "key": "plan",
+                            "value": "is_set",
+                            "type": "person",
+                            "operator": "is_set"
+                        }],
+                        "rollout_percentage": 100
+                    }]
+                }),
+            )),
+        )
+        .await?;
+    let null_distinct_id = "plan-is-null";
+    context
+        .insert_person(
+            team.id,
+            null_distinct_id.to_string(),
+            Some(json!({"plan": null})),
+        )
+        .await?;
+    let null_person_uuid = context
+        .get_person_uuid_by_distinct_id(team.id, null_distinct_id)
+        .await?;
+    let set_distinct_id = "plan-is-pro";
+    context
+        .insert_person(
+            team.id,
+            set_distinct_id.to_string(),
+            Some(json!({"plan": "pro"})),
+        )
+        .await?;
+    let set_person_uuid = context
+        .get_person_uuid_by_distinct_id(team.id, set_distinct_id)
+        .await?;
+
+    let live_enabled_for_null_person =
+        |response: Value| response["flags"]["plan-is-set-flag"]["enabled"].clone();
+
+    let live_off = server
+        .send_flags_request(
+            json!({"token": team.api_token, "distinct_id": null_distinct_id}).to_string(),
+            Some("2"),
+            None,
+        )
+        .await;
+    assert_eq!(live_off.status(), StatusCode::OK);
+    assert_eq!(
+        live_enabled_for_null_person(live_off.json::<Value>().await?),
+        json!(true)
+    );
+    let mut off_body = batch_body(team.id, "plan-is-set-flag", 0);
+    off_body["expected_null_counts_as_not_set"] = json!(false);
+    let batch_off = send_batch_request(&server, Some(INTERNAL_TOKEN), &off_body)
+        .await
+        .json::<Value>()
+        .await?;
+    assert_eq!(batch_off["null_counts_as_not_set"], json!(false));
+    let mut expected_off = vec![null_person_uuid, set_person_uuid];
+    expected_off.sort();
+    assert_eq!(matched_uuids(&batch_off), expected_off);
+
+    let mut conn = context.get_non_persons_connection().await?;
+    sqlx::query(
+        "INSERT INTO feature_flags_teamfeatureflagsconfig \
+         (team_id, minimal_flag_called_events, property_matching_version, null_counts_as_not_set) \
+         VALUES ($1, false, 1, true)",
+    )
+    .bind(team.id)
+    .execute(&mut *conn)
+    .await?;
+
+    let live_on = server
+        .send_flags_request(
+            json!({"token": team.api_token, "distinct_id": null_distinct_id}).to_string(),
+            Some("2"),
+            None,
+        )
+        .await;
+    assert_eq!(live_on.status(), StatusCode::OK);
+    assert_eq!(
+        live_enabled_for_null_person(live_on.json::<Value>().await?),
+        json!(false)
+    );
+    let mut on_body = batch_body(team.id, "plan-is-set-flag", 0);
+    on_body["expected_null_counts_as_not_set"] = json!(true);
+    let batch_on = send_batch_request(&server, Some(INTERNAL_TOKEN), &on_body)
+        .await
+        .json::<Value>()
+        .await?;
+    assert_eq!(batch_on["null_counts_as_not_set"], json!(true));
+    assert_eq!(matched_uuids(&batch_on), vec![set_person_uuid]);
+
+    let unpinned = send_batch_request(
+        &server,
+        Some(INTERNAL_TOKEN),
+        &batch_body(team.id, "plan-is-set-flag", 0),
+    )
+    .await;
+    assert_eq!(unpinned.status(), StatusCode::OK);
+    assert_eq!(
+        matched_uuids(&unpinned.json::<Value>().await?),
+        vec![set_person_uuid]
+    );
 
     Ok(())
 }
@@ -716,9 +896,8 @@ async fn test_person_with_no_distinct_ids_is_skipped() -> Result<()> {
     let mut conn = context.get_persons_connection().await?;
     sqlx::query(
         r#"INSERT INTO posthog_person
-           (created_at, properties, properties_last_updated_at, properties_last_operation,
-            team_id, is_user_id, is_identified, uuid, version)
-           VALUES ('2023-04-05', '{}', '{}', '{}', $1, NULL, true, $2, 0)"#,
+           (created_at, properties, team_id, is_user_id, is_identified, uuid, version)
+           VALUES ('2023-04-05', '{}', $1, NULL, true, $2, 0)"#,
     )
     .bind(team.id)
     .bind(orphan_uuid)
@@ -913,6 +1092,123 @@ async fn test_experience_continuity_overrides_read_but_never_written() -> Result
     Ok(())
 }
 
+/// Returns a persons database URL that goes through a proxy. The proxy forwards traffic until a
+/// client sends bytes that contain `needle`. From then on it sends nothing more to Postgres on any
+/// connection and keeps every socket open. Postgres never receives the frozen query. Its statement
+/// timeout therefore cannot end the query. A database that has stopped answering behaves the same
+/// way.
+async fn persons_db_url_frozen_by_query_containing(needle: &'static [u8]) -> Result<String> {
+    let mut url = Url::parse(&DEFAULT_TEST_CONFIG.persons_read_database_url)?;
+    let upstream = format!(
+        "{}:{}",
+        url.host_str().expect("the persons database URL has a host"),
+        url.port().unwrap_or(5432)
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let proxy_port = listener.local_addr()?.port();
+    let frozen = Arc::new(AtomicBool::new(false));
+
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            let upstream = upstream.clone();
+            let frozen = frozen.clone();
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(&upstream).await else {
+                    return;
+                };
+                let (client_reader, mut client_writer) = client.into_split();
+                let (mut server_reader, server_writer) = server.into_split();
+                tokio::spawn(async move {
+                    tokio::io::copy(&mut server_reader, &mut client_writer).await
+                });
+                forward_to_postgres_until_frozen(client_reader, server_writer, &frozen, needle)
+                    .await;
+            });
+        }
+    });
+
+    url.set_host(Some("127.0.0.1"))?;
+    url.set_port(Some(proxy_port))
+        .expect("a postgres URL accepts a port");
+    // The proxy matches `needle` in plaintext, so the connection must not use TLS.
+    url.query_pairs_mut().append_pair("sslmode", "disable");
+    Ok(url.to_string())
+}
+
+async fn forward_to_postgres_until_frozen(
+    mut from: OwnedReadHalf,
+    mut to: OwnedWriteHalf,
+    frozen: &AtomicBool,
+    needle: &[u8],
+) {
+    let mut buf = vec![0; 16 * 1024];
+    // Keeps the end of the previous read so that a needle split across two reads still matches.
+    let mut window = Vec::new();
+    loop {
+        let n = match from.read(&mut buf).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => n,
+        };
+        window.extend_from_slice(&buf[..n]);
+        if window.windows(needle.len()).any(|w| w == needle) {
+            frozen.store(true, Ordering::SeqCst);
+        }
+        window.drain(..window.len().saturating_sub(needle.len() - 1));
+        if frozen.load(Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        if to.write_all(&buf[..n]).await.is_err() {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_unanswered_persons_query_fails_the_person_at_the_deadline() -> Result<()> {
+    let context = TestContext::new(None).await;
+    let team = context.insert_new_team(None).await?;
+
+    // A continuity flag at 100% rollout skips the hash key override lookup. This flag uses 50% so
+    // that the lookup runs.
+    let flag_key = "continuity-flag";
+    let mut flag = flag_row(
+        team.id,
+        flag_key,
+        json!({"groups": [{"rollout_percentage": 50}]}),
+    );
+    flag.ensure_experience_continuity = Some(true);
+    context.insert_flag(team.id, Some(flag)).await?;
+    context
+        .insert_person(team.id, "unanswered_user".to_string(), Some(json!({})))
+        .await?;
+
+    let mut config = batch_eval_config();
+    // Only the per-person evaluation reads the override table. The page scan runs before it
+    // through the same proxy and gets its answer.
+    config.persons_read_database_url =
+        persons_db_url_frozen_by_query_containing(b"posthog_featureflaghashkeyoverride").await?;
+    config.persons_db_deadline_ms = 200;
+    // Without the deadline, the page does not finish before this timeout. The endpoint then
+    // returns 503.
+    config.batch_flag_eval_timeout_ms = 30_000;
+    let server = ServerHandle::for_config(config).await;
+
+    let res = send_batch_request(
+        &server,
+        Some(INTERNAL_TOKEN),
+        &batch_body(team.id, flag_key, 0),
+    )
+    .await;
+    let status = res.status();
+    let body = res.text().await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let json_response: Value = serde_json::from_str(&body)?;
+    assert_eq!(json_response["errors_count"], json!(1));
+    assert_eq!(json_response["matched_person_uuids"], json!([]));
+
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_static_and_dynamic_cohort_conditions() -> Result<()> {
     // Port of test_creating_static_cohort_with_cohort_flag_adds_cohort_props_as_default_too,
@@ -1004,6 +1300,86 @@ async fn test_static_and_dynamic_cohort_conditions() -> Result<()> {
 
     assert_eq!(matched_uuids(&json_response), expected);
     assert_eq!(json_response["errors_count"], json!(0));
+
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_realtime_cohort_condition_reads_membership_for_a_serving_team() -> Result<()> {
+    let context = TestContext::new(None).await;
+    let team = context.insert_new_team(None).await?;
+    let server = ServerHandle::for_config(batch_eval_config()).await;
+
+    let cohort = context
+        .insert_cohort_with_type_and_condition_type(
+            team.id,
+            None,
+            json!({"properties": {"type": "OR", "values": [{
+                "type": "OR",
+                "values": [{"key": "plan", "value": "enterprise", "type": "person"}],
+            }]}}),
+            false,
+            Some(CohortType::Realtime),
+            None,
+            Some(chrono::Utc::now()),
+            Some(json!({"behavioral": true})),
+            None,
+        )
+        .await?;
+    context
+        .insert_flag(
+            team.id,
+            Some(flag_row(
+                team.id,
+                "realtime-cohort-flag",
+                json!({
+                    "groups": [{
+                        "properties": [{"key": "id", "value": cohort.id, "type": "cohort"}],
+                        "rollout_percentage": 100,
+                    }],
+                }),
+            )),
+        )
+        .await?;
+
+    // The person fails the cohort's person filter, so only their `cohort_membership` row can match them.
+    context
+        .insert_person(
+            team.id,
+            "realtime_member".to_string(),
+            Some(json!({"plan": "free"})),
+        )
+        .await?;
+    let member = context
+        .get_person_uuid_by_distinct_id(team.id, "realtime_member")
+        .await?;
+    context
+        .insert_cohort_membership(team.id, cohort.id, member, true)
+        .await?;
+
+    let mut conn = context.get_non_persons_connection().await?;
+    sqlx::query(
+        "INSERT INTO cohort_realtime_team_access \
+         (team_id, level, purpose, save_triggers_backfill, processing_since, changed_at) \
+         VALUES ($1, 'serving', 'pilot', false, now(), now())",
+    )
+    .bind(team.id)
+    .execute(&mut *conn)
+    .await?;
+    let res = send_batch_request(
+        &server,
+        Some(INTERNAL_TOKEN),
+        &batch_body(team.id, "realtime-cohort-flag", 0),
+    )
+    .await;
+    // Delete before asserting, so a failed assertion leaves no row behind.
+    sqlx::query("DELETE FROM cohort_realtime_team_access WHERE team_id = $1")
+        .bind(team.id)
+        .execute(&mut *conn)
+        .await?;
+
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(matched_uuids(&res.json::<Value>().await?), vec![member]);
 
     Ok(())
 }

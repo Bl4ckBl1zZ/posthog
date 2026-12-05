@@ -2,40 +2,51 @@ import { useActions, useValues } from 'kea'
 import { router } from 'kea-router'
 import { useEffect, useRef } from 'react'
 
-import { IconArrowLeft, IconCheckCircle, IconHide, IconPullRequest } from '@posthog/icons'
+import { IconArrowLeft, IconCheckCircle } from '@posthog/icons'
 import { LemonButton, LemonSkeleton, Link, Tooltip } from '@posthog/lemon-ui'
 
-import { KeyboardShortcut } from 'lib/components/KeyboardShortcut/KeyboardShortcut'
 import { TZLabel } from 'lib/components/TZLabel'
 import { HotkeyInterface, useKeyboardHotkeys } from 'lib/hooks/useKeyboardHotkeys'
+import { useKeyHeld } from 'lib/hooks/useKeyHeld'
+import { KeyboardShortcut } from 'lib/lemon-ui/KeyboardShortcut/KeyboardShortcut'
 import { LemonMarkdown } from 'lib/lemon-ui/LemonMarkdown'
 import { cn } from 'lib/utils/css-classes'
+import { isMac } from 'lib/utils/dom'
 import { urls } from 'scenes/urls'
+import { userLogic } from 'scenes/userLogic'
 
 import { captureInboxPanelViewed } from '../../inboxAnalytics'
 import { inboxTriageLogic } from '../../logics/inboxTriageLogic'
 import { SignalReport } from '../../types'
+import { claimKeyIntent, reportOwnerKind } from '../../utils/reportFacts'
 import {
     deriveHeadline,
     displayConventionalCommitTitle,
     parseConventionalCommitTitle,
 } from '../../utils/reportPresentation'
+import { useSelfDrivingQuillUi } from '../../utils/selfDrivingQuillUi'
 import { SignalReportPriorityBadge } from '../badges/SignalReportPriorityBadge'
 import { ConventionalCommitScopeTag, InboxCardSourceMeta } from '../cards/ReportCard'
+import { ImplementButton } from '../detail/ImplementButton'
+import { DismissOrUnassignButton } from './DismissOrUnassignButton'
+import { QuillInboxTriageView } from './QuillInboxTriageView'
 
 /**
  * Wrap a hotkey so it stays quiet while a dialog (the archive form) is up. The hotkey listener sits
  * on `window`, and a modal's buttons are not inputs, so without this pressing the archive key on the
  * archive dialog's own button would stack a second dialog.
  */
-function outsideDialogs(action: () => void): HotkeyInterface['action'] {
+function outsideDialogs(action: (event: KeyboardEvent) => void): HotkeyInterface['action'] {
     return (event) => {
         if ((event.target as Element | null)?.closest?.('.LemonModal')) {
             return
         }
-        action()
+        action(event)
     }
 }
+
+const IS_MAC = isMac()
+const COMMAND_KEY = IS_MAC ? 'Meta' : 'Control'
 
 export type TriageEnterIntent = 'passthrough' | 'open' | 'toggle'
 
@@ -44,7 +55,8 @@ export type TriageEnterIntent = 'passthrough' | 'open' | 'toggle'
  * Command/Ctrl+Enter opens the report from anywhere in the view — even when a just-clicked control
  * still holds focus — so the modifier is checked before the plain-button guard. A focused link keeps
  * its own Enter (activate it, or open in a new tab with the modifier), a key inside a dialog belongs
- * to the dialog, and plain Enter on a focused button activates it rather than toggling the card.
+ * to the dialog, and plain Enter on a focused button, or an element with the button role, activates it
+ * rather than toggling the card.
  */
 export function triageEnterIntent(target: HTMLElement | null, hasModifier: boolean): TriageEnterIntent {
     if (target?.closest('a, .LemonModal')) {
@@ -53,7 +65,7 @@ export function triageEnterIntent(target: HTMLElement | null, hasModifier: boole
     if (hasModifier) {
         return 'open'
     }
-    if (target?.closest('button')) {
+    if (target?.closest('button, [role="button"]')) {
         return 'passthrough'
     }
     return 'toggle'
@@ -94,10 +106,12 @@ function HintBarItem({ shortcut, label }: { shortcut: JSX.Element; label: string
     )
 }
 
-function TriageCard({ report, expanded }: { report: SignalReport; expanded: boolean }): JSX.Element {
-    const { canCreatePr, isCreatingPr, aiConsentDisabledReason, currentReportUrl } = useValues(inboxTriageLogic)
-    const { dismissCurrent, resolveCurrent, createPrForCurrent, openCurrent, toggleExpanded } =
-        useActions(inboxTriageLogic)
+export function TriageCard({ report, expanded }: { report: SignalReport; expanded: boolean }): JSX.Element {
+    const { canCreatePr, currentReportUrl, implementationDisabledReason } = useValues(inboxTriageLogic)
+    const { resolveCurrent, openCurrent, toggleExpanded } = useActions(inboxTriageLogic)
+    // Read above the article keyed by report, so a key still held after Unassign me survives the
+    // move to the next report.
+    const commandKeyHeld = useKeyHeld(COMMAND_KEY)
 
     const conventionalTitle = parseConventionalCommitTitle(report.title)
     const title = displayConventionalCommitTitle(report.title, 'Untitled report')
@@ -198,30 +212,13 @@ function TriageCard({ report, expanded }: { report: SignalReport; expanded: bool
                 >
                     Resolve
                 </LemonButton>
-                <LemonButton
-                    type="secondary"
-                    size="small"
-                    icon={<IconHide />}
-                    onClick={dismissCurrent}
-                    sideIcon={<KeyboardShortcut a />}
-                    // pinned: data-attr predates the Archive → Dismiss rename; dashboards read it.
-                    data-attr="inbox-triage-archive"
-                >
-                    Dismiss
-                </LemonButton>
+                <DismissOrUnassignButton commandKeyHeld={commandKeyHeld} />
                 {canCreatePr && (
-                    <LemonButton
-                        type="primary"
-                        size="small"
-                        icon={<IconPullRequest />}
-                        onClick={createPrForCurrent}
-                        loading={isCreatingPr}
-                        disabledReason={aiConsentDisabledReason ?? undefined}
-                        sideIcon={<KeyboardShortcut c />}
-                        data-attr="inbox-triage-create-pr"
-                    >
-                        Create PR
-                    </LemonButton>
+                    <ImplementButton
+                        report={report}
+                        surface="triage_mode"
+                        implementationDisabledReason={implementationDisabledReason}
+                    />
                 )}
                 <div className="flex-1" />
                 <LemonButton
@@ -253,6 +250,8 @@ function TriageCard({ report, expanded }: { report: SignalReport; expanded: bool
  * bottom lists them.
  */
 export function InboxTriageView(): JSX.Element {
+    const quillUi = useSelfDrivingQuillUi()
+    const { user } = useValues(userLogic)
     const {
         reports,
         isLoaded,
@@ -270,10 +269,16 @@ export function InboxTriageView(): JSX.Element {
         setExpanded,
         dismissCurrent,
         resolveCurrent,
+        unassignCurrent,
+        claimCurrent,
+        unclaimCurrent,
         createPrForCurrent,
         openCurrent,
         ensureLoaded,
     } = useActions(inboxTriageLogic)
+
+    const ownerKind = currentReport ? reportOwnerKind(currentReport, user?.uuid ?? null) : 'none'
+    const isClaimedByMe = ownerKind === 'me' || ownerKind === 'my-agent'
 
     useKeyboardHotkeys(
         {
@@ -299,6 +304,29 @@ export function InboxTriageView(): JSX.Element {
             e: { action: outsideDialogs(() => toggleExpanded()) },
             o: { action: outsideDialogs(() => openCurrent()) },
             a: { action: outsideDialogs(() => dismissCurrent()) },
+            u: {
+                action: outsideDialogs((event) => {
+                    const intent = claimKeyIntent(event, IS_MAC, {
+                        canClaim: quillUi,
+                        canUnclaim: !quillUi || isClaimedByMe,
+                    })
+                    if (!intent) {
+                        return
+                    }
+                    // The chord replaces the browser's own ⌘U / Ctrl+U (view page source) in triage.
+                    event.preventDefault()
+                    if (intent === 'claim') {
+                        claimCurrent()
+                    } else if (quillUi) {
+                        unclaimCurrent()
+                    } else {
+                        unassignCurrent()
+                    }
+                }),
+                willHandleEvent: true,
+            },
+            // The Quill view frees the command chord for the claim, so removing yourself gets its own key.
+            x: { action: outsideDialogs(() => unassignCurrent()), disabled: !quillUi },
             r: { action: outsideDialogs(() => resolveCurrent()) },
             c: { action: outsideDialogs(() => createPrForCurrent()) },
             escape: {
@@ -319,6 +347,11 @@ export function InboxTriageView(): JSX.Element {
             setExpanded,
             dismissCurrent,
             resolveCurrent,
+            unassignCurrent,
+            claimCurrent,
+            unclaimCurrent,
+            isClaimedByMe,
+            quillUi,
             createPrForCurrent,
             openCurrent,
         ]
@@ -333,6 +366,10 @@ export function InboxTriageView(): JSX.Element {
             captureInboxPanelViewed({ panel: 'triage', itemCount: reports.length })
         }
     }, [isLoaded, reports.length])
+
+    if (quillUi) {
+        return <QuillInboxTriageView />
+    }
 
     return (
         // The card is centered in whatever height the scene gives; the 70vh floor keeps it centered

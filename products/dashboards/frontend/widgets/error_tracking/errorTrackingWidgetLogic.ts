@@ -1,6 +1,7 @@
 import { MakeLogicType, connect, kea, key, listeners, path, props } from 'kea'
 
 import { issueActionsLogic } from 'products/error_tracking/frontend/components/IssueActions/issueActionsLogic'
+import type { ResolvedUntilEnumApi } from 'products/error_tracking/frontend/generated/api.schemas'
 
 import type {
     ErrorTrackingIssueAssignee,
@@ -20,9 +21,11 @@ const ISSUE_METADATA_MUTATIONS = new Set(['updateIssueStatus', 'updateIssueAssig
 export interface errorTrackingWidgetLogicActions {
     mutationFailure: (
         mutationName: string,
-        error: unknown
+        error: unknown,
+        issueId?: string | undefined
     ) => {
         error: unknown
+        issueId: string | undefined
         mutationName: string
     } // issueActionsLogic
     updateIssueAssignee: (
@@ -34,9 +37,11 @@ export interface errorTrackingWidgetLogicActions {
     } // issueActionsLogic
     updateIssueStatus: (
         id: string,
-        status: ErrorTrackingIssueStatus
+        status: ErrorTrackingIssueStatus,
+        resolvedUntil?: ResolvedUntilEnumApi | undefined
     ) => {
         id: string
+        resolvedUntil: ResolvedUntilEnumApi | undefined
         status: ErrorTrackingIssueStatus
     } // issueActionsLogic
 }

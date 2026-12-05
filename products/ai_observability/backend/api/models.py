@@ -39,7 +39,9 @@ class LLMProviderModelsSummarySerializer(serializers.Serializer):
     requires_provider_key = serializers.BooleanField(
         help_text=(
             "True when this provider's models can only be listed by passing `key_id` for one of the team's provider "
-            "keys. PostHog funds no models for it, so `model_count` is 0 until a key is supplied."
+            "keys, so `model_count` is 0 until a key is supplied. False means PostHog funds some of the provider's "
+            "models in the playground. LLM-judge evaluations always run on one of the team's own provider keys, "
+            "whatever this value is."
         )
     )
 
@@ -64,8 +66,8 @@ class LLMModelsListResponseSerializer(serializers.Serializer):
 class LLMModelsViewSet(TeamAndOrgViewSetMixin, viewsets.ViewSet):
     """List available models, for one provider or for every supported provider."""
 
-    # Shared by the evaluations, taggers, and playground model pickers, so it sits on the
-    # product-wide llm_analytics resource rather than any one of their resources.
+    # Shared by the evaluations and playground model pickers, so it sits on the
+    # product-wide llm_analytics resource rather than either one's resource.
     scope_object = "llm_analytics"
     serializer_class = _FallbackSerializer
     permission_classes = [IsAuthenticated, AccessControlPermission]

@@ -1,11 +1,26 @@
+import random
 from datetime import timedelta
 from typing import Any, Optional
 
+from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from posthog.exceptions_capture import capture_exception
+from posthog.temporal.common.errors import NonReportableError
 
 from products.tasks.backend.facade.compute_quota import ComputeBillingLimitExceeded
+
+SANDBOX_RATE_LIMIT_BASE_DELAY_SECONDS = 45
+SANDBOX_RATE_LIMIT_MAX_DELAY_SECONDS = 300
+TEMPORAL_TIMEOUT_ERROR_TYPES = frozenset({"start_to_close", "schedule_to_start", "schedule_to_close", "heartbeat"})
+
+
+def sandbox_rate_limit_retry_delay(attempt: int) -> float:
+    ceiling = min(
+        SANDBOX_RATE_LIMIT_BASE_DELAY_SECONDS * 2 ** max(attempt - 1, 0),
+        SANDBOX_RATE_LIMIT_MAX_DELAY_SECONDS,
+    )
+    return random.uniform(ceiling / 2, ceiling)
 
 
 class ProcessTaskError(ApplicationError):
@@ -40,6 +55,18 @@ class ProcessTaskTransientError(ProcessTaskError):
         super().__init__(message, context, cause, non_retryable=False, **kwargs)
 
 
+def is_transient_failure_error_type(error_type: str | None) -> bool:
+    if error_type in TEMPORAL_TIMEOUT_ERROR_TYPES:
+        return True
+    pending = [ProcessTaskTransientError]
+    while pending:
+        error_class = pending.pop()
+        if error_class.__name__ == error_type:
+            return True
+        pending.extend(error_class.__subclasses__())
+    return False
+
+
 class TaskNotFoundError(ProcessTaskFatalError):
     pass
 
@@ -57,6 +84,19 @@ class TaskRunNotReadyError(ProcessTaskTransientError):
     def __init__(self, message: str, context: dict[str, Any]):
         # Bypass ProcessTaskTransientError.__init__ to pass cause=None, which skips the
         # capture_exception() call in ProcessTaskError — avoiding error-tracking noise.
+        ProcessTaskError.__init__(self, message, context, None, non_retryable=False)
+
+
+class TaskRunEnrollmentUnavailableError(ProcessTaskTransientError):
+    """A run that already had Git egress reads no longer satisfies enrollment.
+
+    Raised when the stored run state requires Git egress but the worker no longer selects
+    it: the enrollment config is missing, the flag is off, or the cohort excludes the run.
+    Unlike TaskRunNotReadyError, the run exists and a configuration change or flag rollback
+    is actionable, so the activity interceptor must report it to error tracking.
+    """
+
+    def __init__(self, message: str, context: dict[str, Any]) -> None:
         ProcessTaskError.__init__(self, message, context, None, non_retryable=False)
 
 
@@ -86,8 +126,17 @@ class GitHubRateLimitedError(ProcessTaskTransientError):
         )
 
 
+class GitHubTokenRetryError(ProcessTaskTransientError, NonReportableError):
+    pass
+
+
 class TaskInvalidStateError(ProcessTaskFatalError):
     pass
+
+
+class OrganizationExecutionError(ProcessTaskError):
+    def __init__(self, message: str, team_id: int, reason: str) -> None:
+        super().__init__(message, {"team_id": team_id, "reason": reason}, None, capture=False, non_retryable=True)
 
 
 class SandboxProvisionError(ProcessTaskTransientError):
@@ -98,17 +147,33 @@ class SandboxProvisionError(ProcessTaskTransientError):
 
 class ComputeBillingLimitError(ProcessTaskError, ComputeBillingLimitExceeded):
     def __init__(self, context: dict[str, Any], reason: str = "posthog_code_billing_limit_exceeded"):
-        from products.tasks.backend.logic.services.compute_quota import ORGANIZATION_DEACTIVATED_DENIAL_CODE
+        from products.tasks.backend.logic.services.compute_quota import (
+            AI_CREDITS_DENIAL_CODE,
+            ORGANIZATION_DEACTIVATED_DENIAL_CODE,
+        )
 
         self.reason = reason
-        message = (
-            "Your organization has been deactivated."
-            if reason == ORGANIZATION_DEACTIVATED_DENIAL_CODE
-            else "Your organization reached its PostHog Desktop usage limit."
-        )
+        if reason == ORGANIZATION_DEACTIVATED_DENIAL_CODE:
+            message = "Your organization has been deactivated."
+        elif reason == AI_CREDITS_DENIAL_CODE:
+            message = "Your organization reached its PostHog AI usage limit."
+        else:
+            message = "Your organization reached its PostHog Desktop usage limit."
         super().__init__(
             message,
             {**context, "reason": reason},
+            None,
+            capture=False,
+            non_retryable=True,
+        )
+
+
+class ActiveSessionCapError(ProcessTaskError):
+    def __init__(self, context: dict[str, Any], scope: str, message: str):
+        self.scope = scope
+        super().__init__(
+            message,
+            {**context, "scope": scope},
             None,
             capture=False,
             non_retryable=True,
@@ -129,6 +194,59 @@ class SandboxExecutionError(ProcessTaskTransientError):
     """Error during sandbox command execution."""
 
     pass
+
+
+class ResumeSnapshotCredentialScrubError(ProcessTaskError):
+    """The restored filesystem could not be made safe to reuse."""
+
+    def __init__(self, run_id: str, sandbox_id: str):
+        super().__init__(
+            "Failed to clear credentials from restored sandbox snapshot",
+            {"run_id": run_id, "sandbox_id": sandbox_id},
+            None,
+            capture=False,
+            non_retryable=True,
+        )
+
+
+class SandboxControlPlaneError(SandboxExecutionError):
+    """The sandbox control plane refused or failed a call, before the sandbox itself saw it.
+
+    The fault belongs to the control plane, not to the run, so these stay retryable and are
+    never captured to error tracking. Capturing one mints an issue nobody can act on, and a
+    fresh one per provider message: the cause is constructed rather than raised, so every
+    occurrence carries its own synthesized traceback and none of them group.
+    """
+
+    def __init__(self, message: str, context: dict[str, Any], retry_delay: Optional[timedelta] = None):
+        ProcessTaskError.__init__(
+            self,
+            message,
+            context,
+            None,
+            capture=False,
+            non_retryable=False,
+            next_retry_delay=retry_delay,
+        )
+
+
+class SandboxRateLimitedError(SandboxControlPlaneError):
+    """The egress proxy in front of the sandbox control plane shed the call.
+
+    Backs off past the limit window so the retry lands after it rather than inside it.
+    """
+
+    def __init__(self, message: str, context: dict[str, Any]):
+        attempt = activity.info().attempt if activity.in_activity() else 1
+        super().__init__(message, context, retry_delay=timedelta(seconds=sandbox_rate_limit_retry_delay(attempt)))
+
+
+class SandboxControlPlaneUnavailableError(SandboxControlPlaneError):
+    """The sandbox control plane answered a call with a gateway status (5xx).
+
+    The activity's own retry policy is the right backoff here. Unlike a rate limit there is
+    no window to wait out, so this does not set a delay of its own.
+    """
 
 
 class SandboxMissingRepositoryError(ProcessTaskFatalError):
@@ -157,18 +275,6 @@ class SandboxTimeoutError(ProcessTaskTransientError):
 
 class SandboxCleanupError(ProcessTaskTransientError):
     """Error during sandbox cleanup/destruction."""
-
-    pass
-
-
-class SnapshotNotFoundError(ProcessTaskTransientError):
-    """Snapshot does not exist."""
-
-    pass
-
-
-class SnapshotNotReadyError(ProcessTaskTransientError):
-    """Snapshot exists but is not ready for use."""
 
     pass
 
@@ -207,6 +313,11 @@ class RepositoryCloneError(ProcessTaskTransientError):
     pass
 
 
+class RepositoryAccessError(ProcessTaskFatalError, NonReportableError):
+    def __init__(self, message: str, context: dict[str, Any]):
+        ProcessTaskError.__init__(self, message, context, None, capture=False, non_retryable=True)
+
+
 class RetryableRepositorySetupError(ProcessTaskTransientError):
     """Failed to setup repository (install dependencies, etc)."""
 
@@ -225,7 +336,7 @@ class GitHubAuthenticationError(ProcessTaskFatalError):
     pass
 
 
-class CredentialUnavailableError(ProcessTaskFatalError):
+class CredentialUnavailableError(ProcessTaskFatalError, NonReportableError):
     """A sandbox credential can never be resolved again for this run — the backing
     integration row was deleted mid-run or the user must re-authorize.
 
@@ -237,10 +348,12 @@ class CredentialUnavailableError(ProcessTaskFatalError):
         ProcessTaskError.__init__(self, message, context, cause, capture=False, non_retryable=True)
 
 
-class PersonalAPIKeyError(ProcessTaskTransientError):
-    """Failed to create or inject personal API key."""
+class GatewayTokenUnavailableError(ProcessTaskFatalError, NonReportableError):
+    """No Go token for a run, for a reason a retry won't change. Expected customer
+    state, so not captured."""
 
-    pass
+    def __init__(self, message: str, context: dict[str, Any]):
+        ProcessTaskError.__init__(self, message, context, None, capture=False, non_retryable=True)
 
 
 class OAuthTokenError(ProcessTaskTransientError):

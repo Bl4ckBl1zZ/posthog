@@ -1,32 +1,50 @@
 import re
 import uuid
+import dataclasses
+from collections.abc import Callable
 from typing import Any, cast
 
 from django.conf import settings
+from django.db.models import QuerySet
+from django.db.models.manager import BaseManager
 
-import boto3
-import posthoganalytics
-from drf_spectacular.utils import OpenApiResponse, extend_schema, extend_schema_field
-from rest_framework import filters, parsers, request, response, serializers, status, viewsets
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    OpenApiResponse,
+    extend_schema,
+    extend_schema_field,
+    extend_schema_view,
+)
+from rest_framework import exceptions, filters, parsers, request, response, serializers, status, viewsets
 
 from posthog.schema import DatabaseSerializedFieldType
 
 from posthog.hogql.context import HogQLContext
-from posthog.hogql.database.database import Database, SerializedField, get_data_warehouse_table_name, serialize_fields
+from posthog.hogql.database.database import (
+    MODELS_NAMESPACE_TABLE_ERROR,
+    Database,
+    SerializedField,
+    get_data_warehouse_table_name,
+    is_reserved_models_name,
+    serialize_fields,
+)
 
 from posthog.api.routing import TeamAndOrgViewSetMixin
 from posthog.api.shared import UserBasicSerializer
 from posthog.api.utils import action
 from posthog.event_usage import EventSource, get_event_source, is_wizard_self_driving_program
 from posthog.exceptions_capture import capture_exception
-from posthog.models import Team
 from posthog.models.user import User
+from posthog.permissions import is_service_auth
 
+from products.access_control.backend.facade.api import InvalidObjectAccessControlError, object_has_access_rules
 from products.access_control.backend.presentation.access_control import (
     AccessControlViewSetMixin,
     UserAccessControlSerializerMixin,
 )
 from products.data_warehouse.backend.facade.api import get_s3_client
+from products.data_warehouse.backend.presentation.table_activity import log_table_activity, snapshot_table
 from products.warehouse_sources.backend.facade.api import (
     FILE_FORMAT_READ_HINTS,
     FILE_FORMAT_TO_TABLE_FORMAT,
@@ -34,7 +52,29 @@ from products.warehouse_sources.backend.facade.api import (
     SUPPORTED_FILE_FORMATS,
     build_file_upload_s3_path,
     build_file_upload_url_pattern,
+    copy_access_rules_to_history_table,
+    denied_table_ids,
     hosted_upload_s3_path,
+    pending_source_ids_for_tables,
+    registered_history_table_for,
+)
+from products.warehouse_sources.backend.facade.contracts import (
+    FileUploadSourceError,
+    HistoryAccessRulesNotAllowedError,
+    NoHistoryTableError,
+    UnreadableUploadError,
+    UploadedFileRef,
+)
+from products.warehouse_sources.backend.facade.file_upload_sources import (
+    can_replace_file,
+    create_file_upload_source,
+    discard_unused_upload,
+    has_file_upload_source,
+    hosted_upload_in_use,
+    is_safe_upload_filename,
+    read_upload_in_place,
+    replace_file_upload,
+    sanitize_upload_filename,
 )
 from products.warehouse_sources.backend.facade.hogql import (
     CLICKHOUSE_HOGQL_MAPPING,
@@ -49,10 +89,10 @@ from products.warehouse_sources.backend.facade.models import (
 from products.warehouse_sources.backend.facade.tasks import validate_data_warehouse_table_columns
 from products.warehouse_sources.backend.facade.types import (
     DataWarehouseTableCreatedVia,
-    DataWarehouseTableFormat,
     ExternalDataSourceAccessMethod,
+    UploadedFileFormat,
 )
-from products.warehouse_sources.backend.presentation.views.external_data_source import (
+from products.warehouse_sources.backend.presentation.views.external_data_source.source_setup import (
     SimpleExternalDataSourceSerializers,
 )
 
@@ -65,7 +105,7 @@ MAX_UPLOAD_REQUEST_BODY_BYTES = MAX_FILE_UPLOAD_SIZE_BYTES + 1024 * 1024
 
 # Which request surface each transport attributes a table to. The PostHog apps and the headless
 # agents share `self_driving`, matching how the source path collapses them. Agent transports that
-# wrap MCP but aren't separately tracked (the CLI, Slack, Max) land on `mcp` alongside plain MCP
+# wrap MCP but aren't separately tracked (the CLI, Slack, Max, WebMCP) land on `mcp` alongside plain MCP
 # clients, and anything without a surface of its own is a plain API caller.
 _EVENT_SOURCE_TO_CREATED_VIA = {
     EventSource.WEB: DataWarehouseTableCreatedVia.WEB,
@@ -77,7 +117,14 @@ _EVENT_SOURCE_TO_CREATED_VIA = {
     EventSource.SLACK: DataWarehouseTableCreatedVia.MCP,
     EventSource.CLI: DataWarehouseTableCreatedVia.MCP,
     EventSource.POSTHOG_AI: DataWarehouseTableCreatedVia.MCP,
+    EventSource.WEBMCP: DataWarehouseTableCreatedVia.MCP,
 }
+
+
+SELF_MANAGED_CREATE_BLOCKED_MESSAGE = (
+    "PostHog no longer links tables that read your bucket directly. "
+    "Add an Amazon S3, Google Cloud Storage, Azure Blob or Cloudflare R2 source instead."
+)
 
 
 def resolve_created_via(request: request.Request) -> str:
@@ -96,6 +143,49 @@ def resolve_created_via(request: request.Request) -> str:
     if created_via == DataWarehouseTableCreatedVia.WIZARD and is_wizard_self_driving_program(request):
         return DataWarehouseTableCreatedVia.SELF_DRIVING
     return created_via
+
+
+def _file_read_error_message(file_format: str) -> str:
+    hint = FILE_FORMAT_READ_HINTS.get(file_format, "")
+    return f"Couldn't read the columns from your file. {hint}".strip()
+
+
+def _missing_upload_response(team_id: int, upload: UploadedFileRef) -> response.Response | None:
+    """A 400 when the upload isn't in the team's folder, so no table points at a file that fails every query."""
+    try:
+        if get_s3_client().exists(build_file_upload_s3_path(team_id, upload.upload_id, upload.filename)):
+            return None
+    except Exception as e:
+        capture_exception(e)
+        return response.Response(
+            status=status.HTTP_400_BAD_REQUEST,
+            data={"message": "Could not verify the uploaded file. Please try uploading it again."},
+        )
+    return response.Response(
+        status=status.HTTP_400_BAD_REQUEST,
+        data={"message": "Uploaded file not found. Please upload the file again."},
+    )
+
+
+def _store_upload(team_id: int, file: Any, safe_filename: str) -> str | None:
+    """Write a received file to a new upload in the team's folder. Returns its upload id, or None on failure."""
+    upload_id = str(uuid.uuid4())
+    try:
+        with get_s3_client().open(build_file_upload_s3_path(team_id, upload_id, safe_filename), "wb") as destination:
+            for chunk in file.chunks():
+                destination.write(chunk)
+    except Exception as e:
+        capture_exception(e)
+        return None
+    return upload_id
+
+
+def _unreadable_upload_response(file_format: str) -> response.Response:
+    # The raw read failure is opaque to users, so they get format-specific guidance on what to check.
+    return response.Response(
+        status=status.HTTP_400_BAD_REQUEST,
+        data={"message": _file_read_error_message(file_format)},
+    )
 
 
 def _delete_hosted_upload_file(table: DataWarehouseTable) -> None:
@@ -119,6 +209,9 @@ def _delete_hosted_upload_file(table: DataWarehouseTable) -> None:
         .exclude(pk=table.pk)
         .exists()
     ):
+        return
+    # A file upload source can read the same file, and it deletes the file itself when it is deleted.
+    if hosted_upload_in_use(table.team_id, table.url_pattern, exclude_table_id=table.pk):
         return
     try:
         get_s3_client().rm(path)
@@ -150,6 +243,22 @@ class CredentialSerializer(serializers.ModelSerializer):
         }
 
 
+class TableListSerializer(serializers.ListSerializer):
+    """Resolves the pending source of every table in the page with one query."""
+
+    def to_representation(self, data):
+        tables = list(data.all() if isinstance(data, BaseManager) else data)
+        unsourced = [table for table in tables if table.external_data_source_id is None]
+        if unsourced:
+            team_ids = {table.team_id for table in unsourced}
+            cache = self.context.setdefault("pending_source_ids", {})
+            for team_id in team_ids:
+                ids = [table.id for table in unsourced if table.team_id == team_id]
+                found = pending_source_ids_for_tables(team_id, ids)
+                cache.update({table_id: found.get(table_id) for table_id in ids})
+        return super().to_representation(tables)
+
+
 class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSerializer):
     created_by = UserBasicSerializer(read_only=True)
     credential = CredentialSerializer()
@@ -161,6 +270,10 @@ class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSeriali
     )
     external_data_source = SimpleExternalDataSourceSerializers(read_only=True)
     external_schema = serializers.SerializerMethodField(read_only=True)
+    pending_source_id = serializers.SerializerMethodField(
+        read_only=True,
+        help_text="The managed source that will import this self-managed table on its first sync, if one is linked.",
+    )
     options = serializers.DictField(
         required=False,
         default=dict,
@@ -197,9 +310,11 @@ class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSeriali
             "columns",
             "external_data_source",
             "external_schema",
+            "pending_source_id",
             "options",
             "user_access_level",
         ]
+        list_serializer_class = TableListSerializer
         read_only_fields = [
             "id",
             "created_by",
@@ -209,6 +324,7 @@ class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSeriali
             "columns",
             "external_data_source",
             "external_schema",
+            "pending_source_id",
             "user_access_level",
         ]
         extra_kwargs = {
@@ -229,6 +345,12 @@ class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSeriali
             },
             "deleted": {"help_text": "Whether the table is soft-deleted and hidden from queries."},
         }
+
+    def to_representation(self, instance: DataWarehouseTable) -> dict[str, Any]:
+        data = super().to_representation(instance)
+        if instance.team_credential is None:
+            data["credential"] = None
+        return data
 
     @extend_schema_field(serializers.CharField())
     def get_hogql_name(self, table: DataWarehouseTable) -> str:
@@ -273,67 +395,48 @@ class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSeriali
             for field in serializes_fields
         ]
 
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
+    def get_pending_source_id(self, table: DataWarehouseTable) -> uuid.UUID | None:
+        if table.external_data_source_id is not None:
+            return None
+        cache = self.context.get("pending_source_ids")
+        if cache is not None and table.id in cache:
+            return cache[table.id]
+        return pending_source_ids_for_tables(table.team_id, [table.id]).get(table.id)
+
     @extend_schema_field(serializers.DictField(allow_null=True))
     def get_external_schema(self, instance: DataWarehouseTable):
         from products.warehouse_sources.backend.presentation.views.external_data_schema import (
             SimpleExternalDataSchemaSerializer,
         )
 
-        return SimpleExternalDataSchemaSerializer(instance.externaldataschema_set.first(), read_only=True).data or None
+        schema = min(instance.externaldataschema_set.all(), key=lambda schema: schema.pk, default=None)
+        if schema is None:
+            # `Serializer(None).data` is not falsy: DRF falls back to `get_initial()`, which returns a
+            # dict of the serializer's writable fields. Trusting `or None` emitted an id-less schema
+            # object for every unsynced table, which callers read as "this table has a schema".
+            return None
+        return SimpleExternalDataSchemaSerializer(schema, read_only=True).data
 
-    def create(self, validated_data):
-        team_id = self.context["team_id"]
-
-        validated_data["team_id"] = team_id
-        validated_data["created_by"] = cast(User, self.context["request"].user)
-        validated_data["created_via"] = resolve_created_via(self.context["request"])
-        credential = validated_data.get("credential")
-
-        if not credential:
-            raise serializers.ValidationError("Credentials are required")
-
-        access_key: str | None = credential.get("access_key")
-        access_secret: str | None = credential.get("access_secret")
-
-        # CRITICAL: users MUST provide an access key and secret, otherwise we'll fall back to using the EC2 node's internal role.
-        # this would allow an external user to then access one of PostHog's internal S3 buckets
-        if not access_key or not access_secret:
-            raise serializers.ValidationError("Access key and secret are required")
-        if len(access_key.strip()) == 0 or len(access_secret.strip()) == 0:
-            raise serializers.ValidationError("Access key and secret can't be blank")
-
-        validated_data["credential"] = DataWarehouseCredential.objects.create(
-            team_id=team_id,
-            access_key=access_key,
-            access_secret=access_secret,
+    def validate_url_pattern(self, url_pattern: str) -> str:
+        # A credential-less table reads from PostHog's own storage by design - PostHog built the URL
+        # when the file was uploaded. Editing anything else about such a table resubmits that URL
+        # unchanged, so checking it against the owned-bucket rule below would reject every edit with
+        # an instruction the user can't follow.
+        keeps_posthog_built_url = (
+            self.instance is not None
+            and self.instance.credential_id is None
+            and url_pattern == self.instance.url_pattern
         )
-        table = DataWarehouseTable(**validated_data)
-        if table._is_csv_format() and table.csv_allow_double_quotes is not None:
-            try:
-                table._validate_csv_double_quotes_setting()
-            except Exception as err:
-                raise serializers.ValidationError(str(err))
-        try:
-            table.columns = table.get_columns()
-        except Exception as err:
-            raise serializers.ValidationError(str(err))
-        try:
-            table.save()
-        except Exception as err:
-            raise serializers.ValidationError(str(err))
+        if keeps_posthog_built_url:
+            return url_pattern
 
-        validate_data_warehouse_table_columns.delay(self.context["team_id"], str(table.id))
-
-        return table
-
-    def validate_url_pattern(self, url_pattern):
         is_valid, error_message = validate_warehouse_table_url_pattern(url_pattern)
         if not is_valid:
             raise serializers.ValidationError(error_message)
 
         # A table with no credential is read with the ClickHouse node's own role rather than a key
-        # the team supplied, so the URL is only trustworthy because PostHog built it. `create`
-        # refuses that combination outright, and an update has to hold the same line.
+        # the team supplied, so the URL is only trustworthy because PostHog built it.
         if (
             self.instance is not None
             and self.instance.credential_id is None
@@ -341,7 +444,8 @@ class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSeriali
         ):
             raise serializers.ValidationError(
                 "PostHog manages where this table reads from, so its URL can't be changed. "
-                "To read from your own bucket, add it as a self-managed source with an access key and secret."
+                "To read from your own bucket, add a managed Amazon S3, Google Cloud Storage, "
+                "Azure Blob, or Cloudflare R2 source."
             )
 
         return url_pattern
@@ -352,6 +456,15 @@ class TableSerializer(UserAccessControlSerializerMixin, serializers.ModelSeriali
         return options
 
     def validate_name(self, name):
+        if self.instance and self.instance.name == name:
+            return name
+        is_direct = (
+            self.instance is not None
+            and self.instance.external_data_source_id is not None
+            and self.instance.external_data_source.access_method == ExternalDataSourceAccessMethod.DIRECT
+        )
+        if is_reserved_models_name(name) and not is_direct:
+            raise serializers.ValidationError(MODELS_NAMESPACE_TABLE_ERROR)
         if not self.instance or self.instance.name != name:
             # has_table covers system/posthog tables and warehouse objects the requesting user can see;
             # it's user-filtered, so also resolve the name team-wide using get_view_or_table_by_name.
@@ -417,6 +530,26 @@ class SimpleTableSerializer(UserAccessControlSerializerMixin, serializers.ModelS
         ]
 
 
+class HistoryTableRefSerializer(serializers.Serializer):
+    id = serializers.UUIDField(help_text="ID of the history table.")
+    name = serializers.CharField(help_text="Name the history table is queried by in HogQL.")
+    user_can_manage_access = serializers.BooleanField(
+        help_text="Whether you can change who can access the history table."
+    )
+
+
+class TableHistoryTableSerializer(serializers.Serializer):
+    main_table_has_copyable_rules = serializers.BooleanField(
+        help_text="Whether this table has access rules of its own that you can manage, so there are rules to copy "
+        "to its history table.",
+    )
+    history_table = HistoryTableRefSerializer(
+        allow_null=True,
+        help_text="The table's history table, which keeps every past version of its rows. `null` when the table "
+        "has none or you can't view it.",
+    )
+
+
 class FileUploadResponseSerializer(serializers.Serializer):
     upload_id = serializers.UUIDField(
         help_text="Id of the stored upload. Pass it to create_from_upload to build the table."
@@ -426,12 +559,39 @@ class FileUploadResponseSerializer(serializers.Serializer):
     size_bytes = serializers.IntegerField(help_text="Size of the stored file in bytes.")
 
 
-class CreateTableFromUploadSerializer(serializers.Serializer):
+class UploadOptionsSerializer(serializers.Serializer):
+    notebook_cell = serializers.RegexField(
+        r"^[A-Za-z0-9_-]{1,12}/[^\x00-\x1f\x7f]{1,128}$",
+        required=False,
+        help_text="Notebook short ID and cell ID separated by a slash. On create, associates the new table with "
+        "that cell. On replace, requires the table to have been created for that cell.",
+    )
+    file_format = serializers.ChoiceField(
+        choices=UploadedFileFormat.choices, help_text="How the uploaded file is read: 'csv', 'json', or 'parquet'."
+    )
+
+
+@extend_schema_field(OpenApiTypes.BINARY)
+class BinaryUploadField(serializers.FileField):
+    pass
+
+
+class InlineUploadSerializer(UploadOptionsSerializer):
+    file = BinaryUploadField()
+
+
+class UploadedFileSerializer(UploadOptionsSerializer):
     upload_id = serializers.UUIDField(help_text="Id returned by upload_file for the stored file.")
     filename = serializers.CharField(help_text="Sanitized filename returned by upload_file.")
-    file_format = serializers.ChoiceField(
-        choices=SUPPORTED_FILE_FORMATS, help_text="How the uploaded file is read: 'csv', 'json', or 'parquet'."
-    )
+
+    def validate_filename(self, filename: str) -> str:
+        # upload_file only ever returns a safe name, so anything else did not come from it.
+        if not is_safe_upload_filename(filename):
+            raise serializers.ValidationError("Use the filename that upload_file returned.")
+        return filename
+
+
+class CreateTableFromUploadSerializer(UploadedFileSerializer):
     table_name = serializers.CharField(help_text="Name the resulting table is queried by in HogQL.")
 
     def validate_table_name(self, table_name: str) -> str:
@@ -439,9 +599,34 @@ class CreateTableFromUploadSerializer(serializers.Serializer):
             raise serializers.ValidationError(
                 "Table names must start with a letter or underscore and contain only alphanumeric characters or underscores."
             )
+        if is_reserved_models_name(table_name):
+            raise serializers.ValidationError(MODELS_NAMESPACE_TABLE_ERROR)
         return table_name
 
 
+class CreateTableFromFileSerializer(InlineUploadSerializer):
+    table_name = serializers.CharField(help_text="Name the resulting table is queried by in HogQL.")
+
+
+INCLUDE_TABLE_COLUMNS = OpenApiParameter(
+    "include_columns", bool, description="Include table columns. Disable for lightweight table lookups.", default=True
+)
+
+
+@extend_schema_view(
+    retrieve=extend_schema(parameters=[INCLUDE_TABLE_COLUMNS]),
+    list=extend_schema(
+        parameters=[
+            INCLUDE_TABLE_COLUMNS,
+            OpenApiParameter(
+                "pending_source",
+                bool,
+                description="Only return self-managed tables that a managed source will import on its first sync.",
+                default=False,
+            ),
+        ]
+    ),
+)
 class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.ModelViewSet):
     """
     Create, Read, Update and Delete Warehouse Tables.
@@ -466,13 +651,34 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
         return context
 
     def safely_get_queryset(self, queryset):
-        return (
+        queryset = (
             queryset.filter(team_id=self.team_id)
             .exclude(deleted=True)
             .exclude(external_data_source__access_method=ExternalDataSourceAccessMethod.DIRECT)
             .prefetch_related("created_by", "externaldataschema_set")
             .order_by(self.ordering)
         )
+        if self.action == "list" and self.request.query_params.get("pending_source", "").lower() == "true":
+            queryset = queryset.filter(id__in=list(pending_source_ids_for_tables(self.team_id))).select_related(
+                "credential"
+            )
+        return queryset
+
+    def _filter_queryset_by_access_level(self, queryset: QuerySet) -> QuerySet:
+        queryset = super()._filter_queryset_by_access_level(queryset)
+        if self.action != "list" or is_service_auth(self.request):
+            return queryset
+        # Without resource access the generic filter already keeps only explicit grants and the
+        # reader's own tables, and a rule on a source cannot override either.
+        if not self.user_access_control.has_resource_access("warehouse_table"):
+            return queryset
+        # The generic filter reads rules on tables only. A table also resolves through its source,
+        # so a rule that denies the source must hide its tables from the list too.
+        return queryset.exclude(id__in=denied_table_ids(self.team_id, self.user_access_control))
+
+    def create(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
+        # Uploads go through `create_from_upload` and the file upload source, never this endpoint.
+        raise serializers.ValidationError(SELF_MANAGED_CREATE_BLOCKED_MESSAGE)
 
     def destroy(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
         instance: DataWarehouseTable = self.get_object()
@@ -481,8 +687,16 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
             return response.Response(
                 status=status.HTTP_400_BAD_REQUEST, data={"message": "Can't delete a sourced table"}
             )
+        # Before its first sync, a table made from an upload has no source of its own yet, but its
+        # source still imports it. Deleting only the table would leave that source writing to it.
+        if has_file_upload_source(self.team_id, instance.pk):
+            return response.Response(
+                status=status.HTTP_400_BAD_REQUEST,
+                data={"message": "This table is imported from an uploaded file. Delete its source to delete it."},
+            )
 
         instance.soft_delete()
+        log_table_activity(instance, "deleted")
         _delete_hosted_upload_file(instance)
 
         return response.Response(status=status.HTTP_204_NO_CONTENT)
@@ -490,9 +704,19 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
     def perform_update(self, serializer):
         instance = serializer.instance
         validated_data = serializer.validated_data
+        before = snapshot_table(instance)
 
         credential_data = validated_data.pop("credential", None)
         if credential_data:
+            if instance.credential_id is None:
+                raise serializers.ValidationError(
+                    {"credential": "This table reads from PostHog's own storage, so it has no credential to change."}
+                )
+            credential = instance.team_credential
+            if credential is None:
+                raise serializers.ValidationError(
+                    {"credential": "This table's credential can't be changed. Contact support to fix this table."}
+                )
             access_key = credential_data.get("access_key")
             access_secret = credential_data.get("access_secret")
 
@@ -501,7 +725,6 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
             if access_secret is not None and len(access_secret.strip()) == 0:
                 raise serializers.ValidationError("Access secret can't be blank")
 
-            credential = instance.credential
             if access_key is not None:
                 credential.access_key = access_key
             if access_secret is not None:
@@ -509,8 +732,13 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
             credential.save()
 
         old_csv_allow_double_quotes = instance.csv_allow_double_quotes
+        was_history_table = instance.is_history_table
+        had_ph_history_naming = instance.has_ph_history_naming
         for attr, value in validated_data.items():
             setattr(instance, attr, value)
+        # The sync owns these markers, and an `options` edit through this API must not drop them.
+        if was_history_table:
+            instance.mark_as_history_table(ph_naming=had_ph_history_naming)
 
         if (
             instance._is_csv_format()
@@ -526,6 +754,7 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
             instance.save()
         except Exception as err:
             raise serializers.ValidationError(str(err))
+        log_table_activity(instance, "updated", before=before, credential_changed=bool(credential_data))
 
     @action(methods=["POST"], detail=True)
     def update_schema(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
@@ -540,6 +769,7 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
                 status=status.HTTP_400_BAD_REQUEST, data={"message": "The table must be a manually linked table"}
             )
 
+        before = snapshot_table(table)
         columns = table.columns or {}
         column_keys = list(columns.keys())
         for key in updates.keys():
@@ -575,24 +805,84 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
 
         table.columns = columns
         table.save()
+        log_table_activity(table, "updated", before=before)
 
         return response.Response(status=status.HTTP_200_OK)
+
+    @extend_schema(
+        request=None,
+        responses={200: TableHistoryTableSerializer},
+        summary="Get the table's history table",
+        description=(
+            "The history table of a table that keeps the past versions of its rows. The history table is a "
+            "table of its own, so access rules set on this table don't apply to it."
+        ),
+    )
+    @action(methods=["GET"], detail=True, required_scopes=["warehouse_table:read"])
+    def history_table(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
+        table: DataWarehouseTable = self.get_object()
+        history_table = registered_history_table_for(
+            team_id=self.team_id, table_id=table.id, user_access_control=self.user_access_control
+        )
+        payload = {
+            "history_table": dataclasses.asdict(history_table) if history_table is not None else None,
+            "main_table_has_copyable_rules": self.user_access_control.check_can_modify_access_levels_for_object(table)
+            and object_has_access_rules(team_id=self.team_id, resource="warehouse_table", resource_id=str(table.id)),
+        }
+        return response.Response(TableHistoryTableSerializer(payload).data)
+
+    @extend_schema(
+        request=None,
+        responses={200: TableHistoryTableSerializer},
+        summary="Copy the table's access rules to its history table",
+        description=(
+            "Replace the access rules of the table's history table with the table's own rules. Requires the "
+            "right to manage access to both tables."
+        ),
+    )
+    @action(methods=["POST"], detail=True, required_scopes=["access_control:write"])
+    def copy_access_rules_to_history_table(
+        self, request: request.Request, *args: Any, **kwargs: Any
+    ) -> response.Response:
+        table: DataWarehouseTable = self.get_object()
+        try:
+            history_table = copy_access_rules_to_history_table(
+                team_id=self.team_id,
+                table_id=table.id,
+                user_id=cast(User, request.user).id,
+                user_access_control=self.user_access_control,
+            )
+        except NoHistoryTableError as e:
+            raise exceptions.NotFound(str(e))
+        except HistoryAccessRulesNotAllowedError as e:
+            raise exceptions.PermissionDenied(str(e))
+        except InvalidObjectAccessControlError as e:
+            raise serializers.ValidationError(str(e))
+        payload = {
+            "history_table": dataclasses.asdict(history_table),
+            "main_table_has_copyable_rules": object_has_access_rules(
+                team_id=self.team_id, resource="warehouse_table", resource_id=str(table.id)
+            ),
+        }
+        return response.Response(TableHistoryTableSerializer(payload).data)
 
     @extend_schema(
         request=None,
         responses={200: OpenApiResponse(description="Schema refreshed from the table's underlying source")},
         summary="Refresh table schema from source",
         description=(
-            "Re-introspect a self-managed (manually linked) warehouse table's schema from its underlying "
+            "Re-introspect an existing direct-read warehouse table's schema from its underlying "
             "source files and overwrite its stored column list. Use when the source schema has evolved "
             "(e.g. new columns in the underlying Delta/Parquet/CSV files) but queries still can't see the "
             "new columns, because PostHog serves a cached column snapshot until the table is refreshed. "
-            "Not for tables managed by an external data source sync — those refresh on their own schedule."
+            "This applies only to existing direct-read tables. New direct-read tables cannot be created. "
+            "Tables managed by an external data source sync refresh on their own schedule."
         ),
     )
     @action(methods=["POST"], detail=True, required_scopes=["warehouse_table:write"])
     def refresh_schema(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
         table: DataWarehouseTable = self.get_object()
+        before = snapshot_table(table)
 
         # get_columns surfaces read failures as a plain Exception carrying a user-facing message.
         # Without this it reaches the handler as a 500, the same way TableSerializer.create avoids.
@@ -601,6 +891,7 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
         except Exception as err:
             raise serializers.ValidationError(str(err))
         table.save()
+        log_table_activity(table, "updated", before=before)
 
         return response.Response(status=status.HTTP_200_OK)
 
@@ -620,7 +911,7 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
             }
         },
         responses={201: FileUploadResponseSerializer},
-        summary="Upload a file for a new self-managed warehouse table",
+        summary="Upload a file for a new warehouse table and FileUpload source",
     )
     @action(
         methods=["POST"],
@@ -629,12 +920,21 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
         parser_classes=[parsers.MultiPartParser, parsers.FormParser],
     )
     def upload_file(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
-        """Store an uploaded file in object storage so a self-managed table can be created from it.
+        """Store an uploaded file for a new warehouse table and FileUpload source.
 
-        Uploading is a separate first step from `create_from_upload` so the create call stays JSON-only:
-        this returns an `upload_id` the caller passes back to build the table. The file is written under
-        a team-scoped prefix, so a table can only ever read back its own team's uploads.
+        Returns an upload ID for a subsequent create or replacement.
         """
+        upload = self._receive_upload(request)
+        if isinstance(upload, response.Response):
+            return upload
+        return response.Response(
+            status=status.HTTP_201_CREATED,
+            data=FileUploadResponseSerializer(
+                {**dataclasses.asdict(upload), "size_bytes": request.FILES["file"].size}
+            ).data,
+        )
+
+    def _receive_upload(self, request: request.Request) -> UploadedFileRef | response.Response:
         if not settings.DATAWAREHOUSE_BUCKET:
             return response.Response(
                 status=status.HTTP_400_BAD_REQUEST,
@@ -653,7 +953,8 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
                 status=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 data={
                     "message": f"Upload exceeds the maximum of {MAX_FILE_UPLOAD_SIZE_BYTES // (1024 * 1024)}MB. "
-                    "For larger files, connect the bucket they live in as a self-managed source instead."
+                    "For larger files, connect the bucket with a managed Amazon S3, Google Cloud Storage, "
+                    "Azure Blob, or Cloudflare R2 source."
                 },
             )
 
@@ -682,55 +983,75 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
                 status=status.HTTP_400_BAD_REQUEST,
                 data={
                     "message": f"File size exceeds the maximum of {MAX_FILE_UPLOAD_SIZE_BYTES // (1024 * 1024)}MB. "
-                    "For larger files, connect the bucket they live in as a self-managed source instead."
+                    "For larger files, connect the bucket with a managed Amazon S3, Google Cloud Storage, "
+                    "Azure Blob, or Cloudflare R2 source."
                 },
             )
 
         # Django strips path separators via os.path.basename in UploadedFile._set_name; restricting
         # further to safe characters is defense-in-depth for the S3 key.
-        safe_filename = re.sub(r"[^a-zA-Z0-9._-]", "_", file.name or "")
-        if not safe_filename or safe_filename.startswith("."):
+        safe_filename = sanitize_upload_filename(file.name or "")
+        if safe_filename is None:
             return response.Response(status=status.HTTP_400_BAD_REQUEST, data={"message": "Invalid filename"})
 
-        upload_id = uuid.uuid4()
-        path = build_file_upload_s3_path(self.team_id, str(upload_id), safe_filename)
-
-        try:
-            s3 = get_s3_client()
-            with s3.open(path, "wb") as destination:
-                for chunk in file.chunks():
-                    destination.write(chunk)
-        except Exception as e:
-            capture_exception(e)
+        upload_id = _store_upload(self.team_id, file, safe_filename)
+        if upload_id is None:
             return response.Response(status=status.HTTP_400_BAD_REQUEST, data={"message": "Failed to upload file"})
 
-        return response.Response(
-            status=status.HTTP_201_CREATED,
-            data=FileUploadResponseSerializer(
-                {
-                    "upload_id": upload_id,
-                    "filename": safe_filename,
-                    "file_format": file_format,
-                    "size_bytes": file.size,
-                }
-            ).data,
-        )
+        return UploadedFileRef(upload_id=upload_id, filename=safe_filename, file_format=file_format)
+
+    def _save_with_upload(
+        self, request: request.Request, save: Callable[[dict[str, Any]], response.Response]
+    ) -> response.Response:
+        upload = self._receive_upload(request)
+        if isinstance(upload, response.Response):
+            return upload
+        fields: dict[str, Any] = {
+            key: request.data[key] for key in ("table_name", "notebook_cell") if key in request.data
+        }
+        saved = False
+        try:
+            result = save({**fields, **dataclasses.asdict(upload)})
+            saved = status.is_success(result.status_code)
+            return result
+        finally:
+            if not saved:
+                # A failed sync can already have adopted this request's file.
+                try:
+                    discard_unused_upload(self.team_id, upload)
+                except Exception as error:
+                    capture_exception(error)
 
     @extend_schema(
         request=CreateTableFromUploadSerializer,
         responses={201: TableSerializer},
-        summary="Create a self-managed warehouse table from an uploaded file",
+        summary="Create a warehouse table and FileUpload source from an uploaded file",
     )
     @action(methods=["POST"], detail=False, required_scopes=["warehouse_table:write"])
     def create_from_upload(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
-        """Turn a previously uploaded file into a self-managed warehouse table.
+        """Turn a previously uploaded file into a warehouse table with a FileUpload source.
 
         The file already sits in PostHog's own bucket (see `upload_file`), so the table points straight
-        at it and is read in place — no import pipeline and no recurring sync, the same shape as a linked
-        S3/GCS bucket. The read location is always derived from the caller's own team, so a client-supplied
+        at it for the initial direct read. The source imports it on its first sync. The read location
+        is always derived from the caller's own team, so a client-supplied
         `upload_id` can only resolve inside that team's folder, and the table carries no credential (reads
         fall back to the node role, never a user-supplied key).
         """
+        return self._create_table_from_upload(request.data)
+
+    @extend_schema(request={"multipart/form-data": CreateTableFromFileSerializer}, responses={201: TableSerializer})
+    @action(
+        methods=["POST"],
+        detail=False,
+        required_scopes=["warehouse_table:write"],
+        parser_classes=[parsers.MultiPartParser],
+    )
+    def create_from_file(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
+        """Create a warehouse table from the file in this request."""
+        return self._save_with_upload(request, self._create_table_from_upload)
+
+    def _create_table_from_upload(self, data: dict[str, Any]) -> response.Response:
+        request = self.request
         # Both settings back the table: the bucket resolves the S3 read path, the domain builds the
         # queryable url_pattern. Missing either would create a table whose every query fails.
         if not settings.DATAWAREHOUSE_BUCKET or not settings.DATAWAREHOUSE_BUCKET_DOMAIN:
@@ -739,7 +1060,7 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
                 data={"message": "Object storage must be available to create a table from a file."},
             )
 
-        serializer = CreateTableFromUploadSerializer(data=request.data)
+        serializer = CreateTableFromUploadSerializer(data=data)
         serializer.is_valid(raise_exception=True)
         upload_id = str(serializer.validated_data["upload_id"])
         filename = serializer.validated_data["filename"]
@@ -755,20 +1076,16 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
                 data={"message": "A table or view with this name already exists. Choose a different name."},
             )
 
-        # Confirm the object is actually there before creating a table that would fail every query.
-        upload_path = build_file_upload_s3_path(self.team_id, upload_id, filename)
+        upload = UploadedFileRef(upload_id=upload_id, filename=filename, file_format=file_format)
+        missing = _missing_upload_response(self.team_id, upload)
+        if missing is not None:
+            return missing
         try:
-            if not get_s3_client().exists(upload_path):
-                return response.Response(
-                    status=status.HTTP_400_BAD_REQUEST,
-                    data={"message": "Uploaded file not found. Please upload the file again."},
-                )
-        except Exception as e:
-            capture_exception(e)
-            return response.Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data={"message": "Could not verify the uploaded file. Please try uploading it again."},
-            )
+            read_settings = read_upload_in_place(self.team_id, table_name, upload)
+        except UnreadableUploadError:
+            return _unreadable_upload_response(file_format)
+        except FileUploadSourceError as e:
+            return response.Response(status=status.HTTP_400_BAD_REQUEST, data={"message": str(e)})
 
         table = DataWarehouseTable(
             team_id=self.team_id,
@@ -777,20 +1094,20 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
             url_pattern=build_file_upload_url_pattern(self.team_id, upload_id, filename),
             created_by=request.user if isinstance(request.user, User) else None,
             created_via=resolve_created_via(request),
+            columns=dict(read_settings.columns),
+            options=(
+                {"csv_allow_double_quotes": read_settings.allow_double_quotes}
+                if read_settings.allow_double_quotes is not None
+                else {}
+            ),
         )
-        try:
-            table.columns = table.get_columns()
-        except Exception as err:
-            # The raw column-detection failure is a ClickHouse error that's opaque to users, so keep it
-            # in error tracking and hand back plain, format-specific guidance on what to check instead.
-            capture_exception(err)
-            hint = FILE_FORMAT_READ_HINTS.get(file_format, "")
-            message = f"Couldn't read the columns from your file. {hint}".strip()
-            return response.Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data={"message": message},
-            )
+
         table.save()
+        log_table_activity(table, "created")
+        # The table reads the file in place until the source's first sync imports it.
+        create_file_upload_source(
+            self.team_id, table.pk, upload, read_settings, notebook_cell=serializer.validated_data.get("notebook_cell")
+        )
 
         validate_data_warehouse_table_columns.delay(self.team_id, str(table.id))
 
@@ -799,129 +1116,85 @@ class TableViewSet(TeamAndOrgViewSetMixin, AccessControlViewSetMixin, viewsets.M
             data=TableSerializer(table, context=self.get_serializer_context()).data,
         )
 
+    @extend_schema(
+        request=UploadedFileSerializer,
+        responses={202: TableSerializer},
+        summary="Replace the file of a table made from an uploaded file",
+        description=(
+            "Point a table made from an uploaded file at a new upload, then import it with one full "
+            "refresh. Upload the new file with upload_file first. The table keeps its id and its name, "
+            "and its rows are replaced when the sync finishes. The old file is deleted only after that "
+            "sync succeeds. The sync bills its rows like any other import."
+        ),
+    )
+    @action(methods=["POST"], detail=True, required_scopes=["warehouse_table:write"])
+    def replace_file(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
+        table: DataWarehouseTable = self.get_object()
+        return self._replace_table_from_upload(table, request.data)
+
+    @extend_schema(request={"multipart/form-data": InlineUploadSerializer}, responses={202: TableSerializer})
     @action(
         methods=["POST"],
-        detail=False,
+        detail=True,
         required_scopes=["warehouse_table:write"],
-        parser_classes=[parsers.MultiPartParser, parsers.FormParser],
+        parser_classes=[parsers.MultiPartParser],
     )
-    def file(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
-        team = Team.objects.get(id=self.team_id)
-        is_warehouse_api_enabled = posthoganalytics.feature_enabled(
-            "warehouse-api",
-            str(team.organization_id),
-            groups={"organization": str(team.organization_id)},
-            group_properties={"organization": {"id": str(team.organization_id)}},
+    def replace_with_file(self, request: request.Request, *args: Any, **kwargs: Any) -> response.Response:
+        """Replace the rows of a file-upload table with the file in this request."""
+        table: DataWarehouseTable = self.get_object()
+        return self._save_with_upload(request, lambda data: self._replace_table_from_upload(table, data))
+
+    def _replace_table_from_upload(self, table: DataWarehouseTable, data: dict[str, Any]) -> response.Response:
+        if not settings.DATAWAREHOUSE_BUCKET or not settings.DATAWAREHOUSE_BUCKET_DOMAIN:
+            return response.Response(
+                status=status.HTTP_400_BAD_REQUEST,
+                data={"message": "Object storage must be available to replace a table's file."},
+            )
+
+        serializer = UploadedFileSerializer(data=data)
+        serializer.is_valid(raise_exception=True)
+
+        if not can_replace_file(self.team_id, table.pk):
+            return response.Response(
+                status=status.HTTP_400_BAD_REQUEST,
+                data={"message": "Only a table made from an uploaded file can have its file replaced."},
+            )
+
+        upload = UploadedFileRef(
+            upload_id=str(serializer.validated_data["upload_id"]),
+            filename=serializer.validated_data["filename"],
+            file_format=serializer.validated_data["file_format"],
+        )
+        missing = _missing_upload_response(self.team_id, upload)
+        if missing is not None:
+            return missing
+        return self._replace_file_with_upload(
+            table, upload, status.HTTP_202_ACCEPTED, notebook_cell=serializer.validated_data.get("notebook_cell")
         )
 
-        if not is_warehouse_api_enabled:
-            return response.Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data={"message": "Warehouse API is not enabled for this organization"},
-            )
-
-        if "file" not in request.FILES:
-            return response.Response(status=status.HTTP_400_BAD_REQUEST, data={"message": "No file provided"})
-
-        file = request.FILES["file"]
-
-        # Sanitize filename — Django strips path separators via os.path.basename
-        # in UploadedFile._set_name, but we further restrict to safe characters
-        # as defense-in-depth for the S3 key and url_pattern.
-        safe_filename = re.sub(r"[^a-zA-Z0-9._-]", "_", file.name)
-        if not safe_filename or safe_filename.startswith("."):
-            return response.Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data={"message": "Invalid filename"},
-            )
-
-        table_name = request.data.get("name", safe_filename)
-        file_format = request.data.get("format", "CSVWithNames")
-
-        # Validate format against allowed choices
-        valid_formats = {c[0] for c in DataWarehouseTableFormat.choices}
-        if file_format not in valid_formats:
-            return response.Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data={"message": f"Invalid format. Must be one of: {', '.join(sorted(valid_formats))}"},
-            )
-
-        # Validate table name format
-        if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", table_name):
-            return response.Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data={
-                    "message": "Table names must start with a letter or underscore and contain only alphanumeric characters or underscores."
-                },
-            )
-
-        # Validate table name
-        team_id = self.team_id
-        table = None
-        table_query = DataWarehouseTable.objects.exclude(deleted=True).filter(team_id=team_id, name=table_name)
-        if table_query.exists():
-            table = table_query.first()
-
-        if file.size > 52428800:  # 50MB in bytes
-            return response.Response(
-                status=status.HTTP_400_BAD_REQUEST,
-                data={"message": f"File size exceeds maximum allowed size of 50MB"},
-            )
-
-        # Create the table record
+    def _replace_file_with_upload(
+        self,
+        table: DataWarehouseTable,
+        upload: UploadedFileRef,
+        success_status: int,
+        *,
+        notebook_cell: str | None = None,
+    ) -> response.Response:
+        # Read the new file in place first, so a file the import can't read never replaces a working one.
         try:
-            # Create the table if it doesn't exist, otherwise use existing one
-            if table is None:
-                created_by = request.user if isinstance(request.user, User) else None
-                table = DataWarehouseTable.objects.create(
-                    team_id=team_id,
-                    name=table_name,
-                    format=file_format,
-                    created_by=created_by,
-                    created_via=resolve_created_via(request),
-                )
+            read_settings = read_upload_in_place(self.team_id, table.name, upload)
+        except UnreadableUploadError:
+            return _unreadable_upload_response(upload.file_format)
+        except FileUploadSourceError as e:
+            return response.Response(status=status.HTTP_400_BAD_REQUEST, data={"message": str(e)})
 
-            # Generate URL pattern and store file in object storage
-            if settings.DATAWAREHOUSE_BUCKET:
-                if settings.USE_LOCAL_SETUP:
-                    s3 = boto3.client(
-                        "s3",
-                        aws_access_key_id=settings.DATAWAREHOUSE_LOCAL_ACCESS_KEY,
-                        aws_secret_access_key=settings.DATAWAREHOUSE_LOCAL_ACCESS_SECRET,
-                        endpoint_url=settings.OBJECT_STORAGE_ENDPOINT,
-                    )
-                else:
-                    s3 = boto3.client("s3")
+        try:
+            replace_file_upload(self.team_id, table.pk, upload, read_settings, notebook_cell=notebook_cell)
+        except FileUploadSourceError as e:
+            return response.Response(status=status.HTTP_400_BAD_REQUEST, data={"message": str(e)})
 
-                s3.upload_fileobj(file, settings.DATAWAREHOUSE_BUCKET, f"managed/team_{team_id}/{safe_filename}")
-
-                # Set the URL pattern for the table
-                table.url_pattern = (
-                    f"https://{settings.DATAWAREHOUSE_BUCKET_DOMAIN}/managed/team_{team_id}/{safe_filename}"
-                )
-                table.format = file_format
-
-                # Try to determine columns from the file
-                table.columns = table.get_columns()
-                # team_id comes from routing and safe_filename is sanitized (no path separators), so
-                # the URL above is always scoped to this team's own managed/ prefix, never taken
-                # verbatim from request input the way the PATCH endpoint's url_pattern field is.
-                table.save(internally_computed_url_pattern=True)
-
-                # Validate columns in background
-                validate_data_warehouse_table_columns.delay(team_id, str(table.id))
-
-                return response.Response(
-                    status=status.HTTP_201_CREATED,
-                    data=TableSerializer(table, context=self.get_serializer_context()).data,
-                )
-            else:
-                if table is not None and table.credential is None:
-                    table.delete()
-                return response.Response(
-                    status=status.HTTP_400_BAD_REQUEST,
-                    data={"message": "Object storage must be available to upload files."},
-                )
-        except Exception as e:
-            capture_exception(e)
-            return response.Response(status=status.HTTP_400_BAD_REQUEST, data={"message": "Failed to upload file"})
+        table.refresh_from_db()
+        return response.Response(
+            status=success_status,
+            data=TableSerializer(table, context=self.get_serializer_context()).data,
+        )

@@ -17,6 +17,7 @@ from posthog.permissions import posthog_feature_flag_enabled
 
 from products.context_layer.backend import store
 from products.context_layer.backend.dreams import (
+    DREAM_AI_STAGE,
     ActiveDreamRun,
     DreamFileDiff,
     DreamNotFoundError,
@@ -39,11 +40,19 @@ from products.context_layer.backend.pages import (
     get_health_report,
     get_page,
     get_tree,
+    is_run_content_path,
     page_frontmatter_channel_id,
     proposed_channel_page_path,
     resolve_channel_page,
     resolve_page_channel,
+    slack_channel_page_path,
     write_page,
+)
+from products.context_layer.backend.proposals import (
+    WikiPageProposalDTO,
+    apply_page_proposal,
+    create_page_proposal,
+    list_page_proposals,
 )
 from products.context_layer.backend.store import (
     DREAM_BRANCH_RE,
@@ -72,6 +81,12 @@ MOUNT_PATH_ENV_VAR = "POSTHOG_CONTEXT_LAYER_PATH"
 COMMITS_PATH_ENV_VAR = "POSTHOG_CONTEXT_LAYER_COMMITS_PATH"
 
 __all__ = [
+    "DREAM_AI_STAGE",
+    "WikiPageProposalDTO",
+    "apply_page_proposal",
+    "create_page_proposal",
+    "is_run_content_path",
+    "list_page_proposals",
     "COMMITS_PATH_ENV_VAR",
     "DREAM_BRANCH_RE",
     "CONTEXT_LAYER_FEATURE_FLAG",
@@ -116,6 +131,7 @@ __all__ = [
     "resolve_channel_page",
     "resolve_page_channel",
     "sandbox_environment_variables",
+    "slack_channel_page_path",
     "write_page",
 ]
 
@@ -124,7 +140,7 @@ __all__ = [
 class ContextLayerMount:
     """Everything a provisioner needs to clone the wiki into a sandbox."""
 
-    bundle_url: str
+    bundle: bytes
     head_sha: str
 
 
@@ -152,11 +168,8 @@ def sandbox_environment_variables(organization_id: uuid.UUID | str, team_id: int
 
 
 def get_sandbox_mount(organization_id: uuid.UUID | str) -> ContextLayerMount | None:
-    """A short-lived bundle URL for cloning the wiki into a sandbox, or None
-    when the organization has no wiki. The presign is minted here, at clone
-    time, so the sandbox never holds storage credentials."""
     try:
-        export = store.get_bundle_export(organization_id)
+        bundle = store.read_bundle(organization_id)
     except store.ContextLayerStoreError:
         return None
-    return ContextLayerMount(bundle_url=export.url, head_sha=export.head_sha)
+    return ContextLayerMount(bundle=bundle.content, head_sha=bundle.head_sha)

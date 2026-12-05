@@ -6,8 +6,10 @@ from django.db.models import Exists, OuterRef, Q, QuerySet
 import orjson
 
 from posthog.event_usage import report_user_action
-from posthog.models import EventDefinition, EventSchema, SchemaPropertyGroupProperty
 from posthog.taxonomy.taxonomy import CORE_EVENTS
+
+from products.event_definitions.backend.models import EventDefinition, EventSchema, SchemaPropertyGroupProperty
+from products.event_definitions.backend.models.property_definition import effective_project_id_expr
 
 
 class EventDefinitionGenerator(ABC):
@@ -39,6 +41,12 @@ class EventDefinitionGenerator(ABC):
         """
         pass
 
+    def hash_inputs(self) -> dict[str, str]:
+        """
+        Extra inputs to the schema hash, for a generator whose output depends on more than its version.
+        """
+        return {}
+
     def calculate_schema_hash(
         self,
         event_definitions: QuerySet[EventDefinition],
@@ -62,6 +70,7 @@ class EventDefinitionGenerator(ABC):
         hash_input = {
             "version": self.generator_version(),
             "schemas": schema_data,
+            **self.hash_inputs(),
         }
 
         return hashlib.sha256(orjson.dumps(hash_input, option=orjson.OPT_SORT_KEYS)).hexdigest()[:32]
@@ -96,10 +105,11 @@ class EventDefinitionGenerator(ABC):
         has_schema = Exists(EventSchema.objects.filter(event_definition=OuterRef("pk")))
 
         event_definitions = (
-            EventDefinition.objects.filter(team__project_id=project_id)
+            EventDefinition.objects.alias(effective_project_id=effective_project_id_expr())
+            .filter(effective_project_id=project_id)
             .filter(
                 Q(name__in=CORE_EVENTS)  # Core PostHog events from the taxonomy
-                | Q(enterpriseeventdefinition__verified=True)  # Any verified event
+                | Q(metadata__verified=True)  # Any verified event
                 | (
                     ~Q(name__startswith="$") & has_schema  # Custom events with a schema
                 )

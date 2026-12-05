@@ -2,13 +2,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockFetch = vi.hoisted(() => vi.fn());
 
-vi.mock("@posthog/agent/posthog-api", () => ({
-  getLlmGatewayUrl: vi.fn(() => "https://gateway.example.com"),
-}));
-
 vi.stubGlobal("fetch", mockFetch);
 
+import { configureCustomCloud } from "@posthog/shared";
+import { Container } from "inversify";
+import { NO_PROJECT_GATEWAY_ERROR } from "../auth-proxy/gateway-proxy";
+import { AUTH_PROXY_SERVICE } from "../auth-proxy/identifiers";
+import { MCP_PROXY_SERVICE } from "../mcp-proxy/identifiers";
 import { AgentAuthAdapter } from "./auth-adapter";
+import { AGENT_AUTH, AGENT_LOGGER } from "./identifiers";
 
 const baseCredentials = {
   apiHost: "https://app.posthog.com",
@@ -84,13 +86,127 @@ describe("AgentAuthAdapter", () => {
       deps.authProxy as never,
       deps.mcpProxy as never,
       deps.loggerFactory as never,
+      {
+        getRoute: vi.fn().mockResolvedValue({
+          mode: "blocked",
+          reason: "x",
+          detail: "x",
+          status: 503,
+        }),
+        remint: vi.fn(),
+        fallBack: vi.fn(),
+      } as never,
     );
+  });
+
+  it("refuses to resolve without a gateway credential source", () => {
+    const container = new Container();
+    container.bind(AGENT_AUTH).toConstantValue(deps.authService);
+    container.bind(AUTH_PROXY_SERVICE).toConstantValue(deps.authProxy);
+    container.bind(MCP_PROXY_SERVICE).toConstantValue(deps.mcpProxy);
+    container.bind(AGENT_LOGGER).toConstantValue(deps.loggerFactory);
+    container.bind(AgentAuthAdapter).toSelf();
+
+    expect(() => container.get(AgentAuthAdapter)).toThrow();
   });
 
   afterEach(() => {
     vi.restoreAllMocks();
-    delete process.env.POSTHOG_API_KEY;
-    delete process.env.POSTHOG_AUTH_HEADER;
+  });
+
+  describe("ensureGatewayProxy", () => {
+    function withSource(getRoute: ReturnType<typeof vi.fn>) {
+      const authProxy = {
+        start: vi.fn().mockResolvedValue("http://127.0.0.1:9999/forward"),
+        startGatewaySession: vi
+          .fn()
+          .mockResolvedValue("http://127.0.0.1:9999/session"),
+      };
+      const source = { getRoute, remint: vi.fn(), fallBack: vi.fn() };
+      const withGo = new AgentAuthAdapter(
+        deps.authService as never,
+        authProxy as never,
+        deps.mcpProxy as never,
+        deps.loggerFactory as never,
+        source as never,
+      );
+      return { withGo, authProxy };
+    }
+
+    it("gives a blocked org a session target that answers the usage limit", async () => {
+      const { withGo, authProxy } = withSource(
+        vi.fn().mockResolvedValue({
+          mode: "blocked",
+          reason: "credit_bucket_exhausted",
+          detail: "limit",
+        }),
+      );
+
+      const result = await withGo.ensureGatewayProxy(1);
+
+      expect(result.proxyUrl).toBe("http://127.0.0.1:9999/session");
+      expect(authProxy.startGatewaySession).toHaveBeenCalled();
+      expect(authProxy.start).not.toHaveBeenCalled();
+    });
+
+    it("uses a Go session target when the project has a session token", async () => {
+      const getRoute = vi
+        .fn()
+        .mockResolvedValue({ mode: "go", token: "phe_x" });
+      const { withGo, authProxy } = withSource(getRoute);
+
+      const result = await withGo.ensureGatewayProxy(1);
+
+      expect(getRoute).toHaveBeenCalledWith(1, { awaitRecheck: true });
+      expect(result).toEqual({ proxyUrl: "http://127.0.0.1:9999/session" });
+      expect(authProxy.startGatewaySession).toHaveBeenCalledWith({
+        projectId: 1,
+        headers: undefined,
+      });
+    });
+
+    it("lets a caller skip waiting on a due re-check", async () => {
+      const getRoute = vi
+        .fn()
+        .mockResolvedValue({ mode: "go", token: "phe_x" });
+      const { withGo } = withSource(getRoute);
+
+      await withGo.ensureGatewayProxy(1, {
+        awaitRecheck: false,
+      });
+
+      expect(getRoute).toHaveBeenCalledWith(1, { awaitRecheck: false });
+    });
+
+    it.each([
+      [
+        "a refused route",
+        vi.fn().mockResolvedValue({
+          mode: "blocked",
+          reason: "not_rolled_out",
+          detail: "unavailable",
+          status: 403,
+        }),
+      ],
+      ["a failing source", vi.fn().mockRejectedValue(new Error("boom"))],
+    ])("keeps a session target on %s", async (_label, getRoute) => {
+      const { withGo, authProxy } = withSource(getRoute);
+
+      const result = await withGo.ensureGatewayProxy(1);
+
+      expect(result).toEqual({ proxyUrl: "http://127.0.0.1:9999/session" });
+      expect(authProxy.start).not.toHaveBeenCalled();
+    });
+
+    it("refuses without a project before starting any proxy", async () => {
+      const { withGo, authProxy } = withSource(vi.fn());
+
+      await expect(withGo.ensureGatewayProxy(null)).rejects.toThrow(
+        NO_PROJECT_GATEWAY_ERROR,
+      );
+      expect(authProxy.start).not.toHaveBeenCalled();
+      expect(authProxy.startGatewaySession).not.toHaveBeenCalled();
+    });
   });
 
   describe("getCurrentCredentials", () => {
@@ -129,6 +245,64 @@ describe("AgentAuthAdapter", () => {
         }),
       ]),
     );
+  });
+
+  it.each(["https://app.dev.posthog.dev", "https://app.dev.posthog.dev."])(
+    "routes %s to the dev PostHog MCP",
+    async (apiHost) => {
+      await adapter.buildMcpServers({ ...baseCredentials, apiHost });
+
+      expect(deps.mcpProxy.register).toHaveBeenCalledWith(
+        "posthog",
+        "https://mcp.dev.posthog.dev/mcp",
+      );
+    },
+  );
+
+  it("gives a custom instance no PostHog MCP server", async () => {
+    configureCustomCloud({
+      url: "https://posthog.example.com",
+      oauthClientId: "client-id",
+    });
+    try {
+      const { servers } = await adapter.buildMcpServers({
+        ...baseCredentials,
+        apiHost: "https://posthog.example.com",
+      });
+
+      expect(deps.mcpProxy.register).not.toHaveBeenCalledWith(
+        "posthog",
+        expect.anything(),
+      );
+      expect(
+        servers.find((server) => server.name === "posthog"),
+      ).toBeUndefined();
+    } finally {
+      configureCustomCloud(null);
+    }
+  });
+
+  it("gives a loopback custom instance no default MCP port either", async () => {
+    configureCustomCloud({
+      url: "http://localhost:8020",
+      oauthClientId: "client-id",
+    });
+    try {
+      const { servers } = await adapter.buildMcpServers({
+        ...baseCredentials,
+        apiHost: "http://localhost:8020",
+      });
+
+      expect(deps.mcpProxy.register).not.toHaveBeenCalledWith(
+        "posthog",
+        "http://localhost:8787/mcp",
+      );
+      expect(
+        servers.find((server) => server.name === "posthog"),
+      ).toBeUndefined();
+    } finally {
+      configureCustomCloud(null);
+    }
   });
 
   it("identifies as the posthog-code consumer so the MCP server emits UI-app metadata", async () => {
@@ -357,41 +531,34 @@ describe("AgentAuthAdapter", () => {
     expect(configuration.policies).toEqual([]);
   });
 
-  it("configures environment using the gateway proxy and current token", async () => {
+  it("configures environment using the current token", async () => {
     const pathBefore = process.env.PATH;
 
     await adapter.configureProcessEnv({
       credentials: baseCredentials,
-      proxyUrl: "http://127.0.0.1:9999",
       claudeCliPath: "/mock/claude-cli.js",
     });
 
-    expect(process.env.POSTHOG_API_KEY).toBe("test-access-token");
-    expect(process.env.POSTHOG_AUTH_HEADER).toBe("Bearer test-access-token");
-    expect(process.env.LLM_GATEWAY_URL).toBe("http://127.0.0.1:9999");
     expect(process.env.CLAUDE_CODE_EXECUTABLE).toBe("/mock/claude-cli.js");
     expect(process.env.POSTHOG_PROJECT_ID).toBe("1");
     // The node-shim era prepended a shim dir here; PATH must stay untouched.
     expect(process.env.PATH).toBe(pathBefore);
   });
 
-  it("does not export impersonated credentials to the process environment", async () => {
-    process.env.POSTHOG_API_KEY = "stale-token";
-    process.env.POSTHOG_AUTH_HEADER = "Bearer stale-token";
-    deps.authService.getState.mockReturnValue({
-      currentProjectId: 1,
-      sessionType: "impersonated",
-    });
+  it.each([
+    { sessionType: "impersonated" as const, expected: null },
+    { sessionType: "persistent" as const, expected: "test-access-token" },
+  ])(
+    "returns $expected as the publish token for $sessionType sessions",
+    async ({ sessionType, expected }) => {
+      deps.authService.getState.mockReturnValue({
+        currentProjectId: 1,
+        sessionType,
+      });
 
-    await adapter.configureProcessEnv({
-      credentials: baseCredentials,
-      proxyUrl: "http://127.0.0.1:9999",
-      claudeCliPath: "/mock/claude-cli.js",
-    });
-
-    expect(process.env.POSTHOG_API_KEY).toBeUndefined();
-    expect(process.env.POSTHOG_AUTH_HEADER).toBeUndefined();
-  });
+      await expect(adapter.gatewayPublishToken()).resolves.toBe(expected);
+    },
+  );
 
   it.each([
     { rtkEnabled: false, expected: "0" },
@@ -406,7 +573,6 @@ describe("AgentAuthAdapter", () => {
 
       await adapter.configureProcessEnv({
         credentials: baseCredentials,
-        proxyUrl: "http://127.0.0.1:9999",
         claudeCliPath: "/mock/claude-cli.js",
         rtkEnabled,
       });

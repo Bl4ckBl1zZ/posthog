@@ -1,1 +1,1 @@
-0004_alter_messagesuppression_source
+0024_message_template_click_tracking_enabled

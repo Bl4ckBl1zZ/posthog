@@ -51,15 +51,42 @@ describe('generate-app-url', () => {
         expect(result.url).toBe('https://us.posthog.com/project/354703/events/evt_1/2026-06-01T15%3A48%3A00Z')
     })
 
+    it.each([
+        ['/error_tracking/{id}', { id: 'issue-1' }, '/error-tracking/issue-1'],
+        ['/error-tracking/{id}', { id: 'issue-1' }, '/error-tracking/issue-1'],
+        ['/error_tracking/fingerprint/{fingerprint}', { fingerprint: 'fp' }, '/error-tracking/fingerprint/fp'],
+        ['/error_tracking', {}, '/error-tracking'],
+        ['/feature_flags/{id}', { id: '42' }, '/feature-flags/42'],
+        ['/feature-flags/{id}', { id: '42' }, '/feature-flags/42'],
+        ['/feature_flags', {}, '/feature-flags'],
+        [
+            '/ai-evals/evaluations/offline/experiments?tab=datasets',
+            {},
+            '/ai-evals/evaluations/offline/experiments?tab=datasets',
+        ],
+        ['/ai-evals/evaluations/offline/experiments', {}, '/ai-evals/evaluations/offline/experiments'],
+        [
+            '/ai-evals/evaluations/offline/datasets/{id}',
+            { id: 'example-dataset' },
+            '/ai-evals/evaluations/offline/datasets/example-dataset',
+        ],
+    ])('builds the canonical app link for the template %s', async (url, params, path) => {
+        const result = await generateAppUrlHandler(ctx, { url, params })
+        expect(result.url).toBe(`https://us.posthog.com/project/354703${path}`)
+    })
+
     it('uses the bare host (no project prefix) for global-scope pages', async () => {
         const result = await generateAppUrlHandler(ctx, { url: '/instance/status', params: {} })
         expect(result.url).toBe('https://us.posthog.com/instance/status')
     })
 
-    it('throws on an unknown url template', async () => {
-        await expect(generateAppUrlHandler(ctx, { url: '/definitely/not/a/template', params: {} })).rejects.toThrow(
-            /Unknown url "\/definitely\/not\/a\/template"/
-        )
+    it('rejects an unknown url template as agent input', async () => {
+        await expect(
+            generateAppUrlHandler(ctx, { url: '/definitely/not/a/template', params: {} })
+        ).rejects.toMatchObject({
+            errorType: 'validation',
+            message: expect.stringMatching(/Unknown url "\/definitely\/not\/a\/template"/),
+        })
     })
 
     it('throws when a required param is missing', async () => {

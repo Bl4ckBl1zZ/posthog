@@ -7,32 +7,35 @@ import {
     IconBrackets,
     IconDatabase,
     IconDocument,
-    IconEndpoints,
-    IconFolder,
+    IconGraph,
     IconPlug,
     IconPlus,
     IconRefresh,
     IconWarning,
 } from '@posthog/icons'
-import { LemonMenuItem } from '@posthog/lemon-ui'
-import { Spinner } from '@posthog/lemon-ui'
+import { LemonMenuItem, LemonSkeleton, Spinner, lemonToast } from '@posthog/lemon-ui'
 
 import api from 'lib/api'
+import { ApiError, isAccessDeniedError, readableErrorMessage } from 'lib/api-error'
 import { TreeItem } from 'lib/components/DatabaseTableTree/DatabaseTableTree'
 import { FEATURE_FLAGS } from 'lib/constants'
 import { LemonTreeRef, TreeDataItem } from 'lib/lemon-ui/LemonTree/LemonTree'
 import { FeatureFlagsSet, featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import { uuid } from 'lib/utils/dom'
 import { createFuse, IFuseOptions } from 'lib/utils/fuseSearch'
+import { escapeDottedHogQLIdentifier, escapeRawPropertyAsHogQLIdentifier } from 'lib/utils/hogql'
 import { newInternalTab } from 'lib/utils/newInternalTab'
-import { TableFieldsStatus, databaseTableListLogic } from 'scenes/data-management/database/databaseTableListLogic'
-import { POSTHOG_WAREHOUSE } from 'scenes/data-warehouse/editor/connectionSelectorLogic'
+import {
+    MANAGED_TRINO_SCHEMA_SCOPE,
+    TableFieldsStatus,
+    databaseTableListLogic,
+} from 'scenes/data-management/database/databaseTableListLogic'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 import { userLogic } from 'scenes/userLogic'
 
 import { propertyDefinitionsList } from '~/generated/core/api'
-import type { EnterprisePropertyDefinitionApi, PropertyDefinitionsListType } from '~/generated/core/api.schemas'
+import type { EnterprisePropertyDefinitionApi } from '~/generated/core/api.schemas'
 import {
     DatabaseSchemaDataWarehouseTable,
     DatabaseSchemaEndpointTable,
@@ -40,27 +43,95 @@ import {
     DatabaseSchemaManagedViewTable,
     DatabaseSchemaTable,
 } from '~/queries/schema/schema-general'
-import { escapeDottedHogQLIdentifier, escapeRawPropertyAsHogQLIdentifier } from '~/queries/utils'
 import {
-    DataWarehouseSavedQuery,
     DataWarehouseSavedQueryDraft,
     DataWarehouseSavedQueryFolder,
     DataWarehouseViewLink,
     QueryTabState,
 } from '~/types'
+import type { DataWarehouseSavedQuery } from '~/types'
 
+import { HOGQL_METRIC_DEFINITION_KIND } from 'products/data_catalog/frontend/common'
+import type { DataCatalogMetricApi } from 'products/data_catalog/frontend/generated/api.schemas'
+import { metricsLogic } from 'products/data_catalog/frontend/metricsLogic'
+import {
+    warehouseSavedQueriesRenameCreate,
+    warehouseSavedQueriesRenamePlanCreate,
+} from 'products/data_warehouse/frontend/generated/api'
+import type { SavedQueryRenamePlanApi } from 'products/data_warehouse/frontend/generated/api.schemas'
 import { SourceIcon, mapUrlToProvider } from 'products/data_warehouse/frontend/shared/components/SourceIcon'
-import { joinsLogic } from 'products/data_warehouse/frontend/shared/logics/joinsLogic'
-import { sourceManagementLogic } from 'products/data_warehouse/frontend/shared/logics/sourceManagementLogic'
+import {
+    TABLE_CATEGORY_LIMIT,
+    groupDirectConnectionTableNodesBySchema,
+    limitTableTreeCategories,
+} from 'products/data_warehouse/frontend/shared/connectionTableTree'
+import {
+    createVirtualTableField,
+    resolveFieldTraverserTarget,
+} from 'products/data_warehouse/frontend/shared/fieldTraversal'
+import {
+    clearMaterializationStatusSearchTokens,
+    databaseSearchNeedsFieldHydration,
+    filterMaterializedViewsByStatus,
+    MaterializationStatusFilter,
+    parseDatabaseSearch,
+    toggleMaterializationStatusSearchToken,
+} from 'products/data_warehouse/frontend/shared/filterMaterializedViewsByStatus'
+import {
+    connectionSelectorLogic,
+    POSTHOG_WAREHOUSE,
+} from 'products/data_warehouse/frontend/shared/logics/connectionSelectorLogic'
+import { joinsDataLogic } from 'products/data_warehouse/frontend/shared/logics/joinsDataLogic'
+import { viewLinkLogic } from 'products/data_warehouse/frontend/shared/logics/viewLinkLogic'
+import {
+    getSidebarPropertyDefinitionTarget,
+    SidebarPropertyDefinitionTarget,
+} from 'products/data_warehouse/frontend/shared/propertyDefinitionTarget'
+import { viewEngine } from 'products/data_warehouse/frontend/shared/viewEngine'
+import type { ExternalDataSourceConnectionOptionApi } from 'products/warehouse_sources/frontend/generated/api.schemas'
 
-import type { PaginatedResponse } from '../../../../lib/api'
 import type { DatabaseSchemaViewTable } from '../../../../queries/schema/schema-general'
-import type { ExternalDataSource, UserType } from '../../../../types'
-import { dataWarehouseViewsLogic } from '../../saved_queries/dataWarehouseViewsLogic'
-import { viewLinkLogic } from '../../viewLinkLogic'
+import type { UserType } from '../../../../types'
+import {
+    DataWarehouseSavedQueryDownstreamReferenceState,
+    DataWarehouseSavedQuerySummary,
+    dataWarehouseViewsLogic,
+} from '../../saved_queries/dataWarehouseViewsLogic'
+import type { DataWarehouseSavedQueryUpdate } from '../../saved_queries/dataWarehouseViewsLogic'
+import { validateSavedQueryName } from '../../saved_queries/savedQueryNameValidation'
 import { draftsLogic } from '../draftsLogic'
+import { MaterializedEndpointIcon, MaterializedViewIcon } from './MaterializedViewIcon'
 
 export type EditorSidebarTreeRef = React.RefObject<LemonTreeRef> | null
+
+export interface RenameViewState {
+    id: string
+    originalName: string
+    name: string
+    nameError?: string
+    submitError?: string
+    isSaving: boolean
+    /** Set when the rename changes models that read this view, so the user reviews it before confirming. */
+    plan?: SavedQueryRenamePlanApi
+}
+
+function getRenameViewNameError(error: unknown): string | undefined {
+    if (!(error instanceof ApiError)) {
+        return undefined
+    }
+
+    const fieldErrors: unknown[] = Array.isArray(error.data?.errors) ? error.data.errors : []
+    const nameError = fieldErrors.find(
+        (fieldError): fieldError is { attr: string; detail: string } =>
+            typeof fieldError === 'object' &&
+            fieldError !== null &&
+            'attr' in fieldError &&
+            fieldError.attr === 'name' &&
+            'detail' in fieldError &&
+            typeof fieldError.detail === 'string'
+    )
+    return nameError?.detail ?? (error.attr === 'name' && error.detail ? error.detail : undefined)
+}
 
 export interface FuseSearchMatch {
     // kea-typegen has a problem importing Fuse itself, so we have to duplicate this type
@@ -73,32 +144,32 @@ const isLazyNodeId = (id: string): boolean => {
 }
 
 const isDataWarehouseTable = (
-    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery
+    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary
 ): table is DatabaseSchemaDataWarehouseTable => {
     return 'type' in table && table.type === 'data_warehouse'
 }
 
 const isPostHogTable = (
-    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery
+    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary
 ): table is DatabaseSchemaTable => {
     return 'type' in table && table.type === 'posthog'
 }
 
 const isSystemTable = (
-    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery
+    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary
 ): table is DatabaseSchemaTable => {
     return 'type' in table && table.type === 'system'
 }
 
 const isViewTable = (
-    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery
-): table is DataWarehouseSavedQuery => {
-    // Use status as it's unique to DataWarehouseSavedQuery and always included in API responses
+    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary
+): table is DataWarehouseSavedQuerySummary => {
+    // Use status as it's unique to DataWarehouseSavedQuerySummary and always included in API responses
     return 'status' in table
 }
 
 const isManagedViewTable = (
-    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery
+    table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary
 ): table is DatabaseSchemaManagedViewTable => {
     return 'type' in table && table.type === 'managed_view'
 }
@@ -108,7 +179,7 @@ export const isJoined = (field: DatabaseSchemaField): boolean => {
 }
 
 const getSavedQuerySchemaTable = (
-    view: DataWarehouseSavedQuery,
+    view: DataWarehouseSavedQuerySummary,
     allTablesMap: Record<string, DatabaseSchemaTable>
 ): DatabaseSchemaTable | undefined => {
     const lookupKey = normalizeTableLookupKey(view.name)
@@ -134,7 +205,7 @@ const FUSE_OPTIONS: IFuseOptions<any> = {
 const posthogTablesFuse = createFuse<DatabaseSchemaTable>([], FUSE_OPTIONS)
 const systemTablesFuse = createFuse<DatabaseSchemaTable>([], FUSE_OPTIONS)
 const dataWarehouseTablesFuse = createFuse<DatabaseSchemaDataWarehouseTable>([], FUSE_OPTIONS)
-const savedQueriesFuse = createFuse<DataWarehouseSavedQuery>([], FUSE_OPTIONS)
+const savedQueriesFuse = createFuse<DataWarehouseSavedQuerySummary>([], FUSE_OPTIONS)
 const savedQueryFoldersFuse = createFuse<DataWarehouseSavedQueryFolder>([], FUSE_OPTIONS)
 const managedViewsFuse = createFuse<DatabaseSchemaManagedViewTable>([], FUSE_OPTIONS)
 const draftsFuse = createFuse<DataWarehouseSavedQueryDraft>([], FUSE_OPTIONS)
@@ -194,11 +265,6 @@ const getTableFieldsState = (
     return 'pending'
 }
 
-export type SidebarPropertyDefinitionTarget = {
-    type: PropertyDefinitionsListType
-    groupTypeIndex?: number
-}
-
 export type SidebarPropertyDefinitionList = {
     activeRequestId: string | null
     count: number
@@ -210,49 +276,11 @@ export type SidebarPropertyDefinitionList = {
 
 const PROPERTY_DEFINITIONS_PAGE_SIZE = 25
 
-export const getSidebarPropertyDefinitionTarget = (
-    tableName: string,
-    columnPath: string,
-    field: DatabaseSchemaField
-): SidebarPropertyDefinitionTarget | null => {
-    if (field.type !== 'json') {
-        return null
-    }
-
-    const pathSegments = columnPath.split('.')
-    const fieldName = pathSegments.at(-1)
-    if (fieldName !== 'properties' && fieldName !== 'person_properties') {
-        return null
-    }
-
-    if (fieldName === 'person_properties') {
-        return { type: 'person' }
-    }
-
-    const groupPathSegment = pathSegments.find((segment) => /^(?:group|goe)_[0-4]$/.test(segment))
-    if (groupPathSegment) {
-        return { type: 'group', groupTypeIndex: Number(groupPathSegment.at(-1)) }
-    }
-
-    if (
-        ['persons', 'raw_persons'].includes(tableName) ||
-        pathSegments.some((segment) => ['person', 'pdi', 'poe'].includes(segment))
-    ) {
-        return { type: 'person' }
-    }
-
-    if (['ai_events', 'events'].includes(tableName) && columnPath === 'properties') {
-        return { type: 'event' }
-    }
-
-    return null
-}
-
 export type SearchTreeSourceContext = {
     allPosthogTables: DatabaseSchemaTable[]
     systemTables: DatabaseSchemaTable[]
     dataWarehouseTables: DatabaseSchemaDataWarehouseTable[]
-    dataWarehouseSavedQueries: DataWarehouseSavedQuery[]
+    dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[]
     dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[]
     managedViews: DatabaseSchemaManagedViewTable[]
     allTablesMap: Record<string, DatabaseSchemaTable>
@@ -262,11 +290,12 @@ export type SearchTreeMatches = {
     relevantPosthogTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][]
     relevantSystemTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][]
     relevantDataWarehouseTables: [DatabaseSchemaDataWarehouseTable, FuseSearchMatch[] | null][]
-    relevantSavedQueries: [DataWarehouseSavedQuery, FuseSearchMatch[] | null][]
+    relevantSavedQueries: [DataWarehouseSavedQuerySummary, FuseSearchMatch[] | null][]
     relevantSavedQueryFolders: [DataWarehouseSavedQueryFolder, FuseSearchMatch[] | null][]
     relevantManagedViews: [DatabaseSchemaManagedViewTable, FuseSearchMatch[] | null][]
     relevantDrafts: [DataWarehouseSavedQueryDraft, FuseSearchMatch[] | null][]
     relevantEndpointTables: [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][]
+    relevantMetrics: [DataCatalogMetricApi, FuseSearchMatch[] | null][]
 }
 
 export type TreeDataContext = {
@@ -274,10 +303,11 @@ export type TreeDataContext = {
     posthogTables: DatabaseSchemaTable[]
     systemTables: DatabaseSchemaTable[]
     dataWarehouseTables: DatabaseSchemaDataWarehouseTable[]
-    dataWarehouseSavedQueries: DataWarehouseSavedQuery[]
+    dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[]
     dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[]
     managedViews: DatabaseSchemaManagedViewTable[]
     latestEndpointTables: DatabaseSchemaEndpointTable[]
+    hogqlMetrics: DataCatalogMetricApi[]
     allTablesMap: Record<string, DatabaseSchemaTable>
 }
 
@@ -315,13 +345,16 @@ const getHydrationTableNamesForNode = (node: TreeDataItem): string[] => {
         return []
     }
     if ((record.type === 'table' || record.type === 'endpoint') && record.table?.name) {
-        return [record.table.name]
+        return [record.table.type === 'posthog' ? record.table.id : record.table.name]
     }
-    if ((record.type === 'lazy-table' || record.type === 'field-traverser') && record.referencedTable) {
+    if (
+        (record.type === 'lazy-table' || record.type === 'view-table' || record.type === 'field-traverser') &&
+        record.referencedTable
+    ) {
         const name = normalizeTableLookupKey(record.referencedTable)
         return name ? [name] : []
     }
-    if (record.type === 'managed-view' && record.view?.name) {
+    if ((record.type === 'view' || record.type === 'managed-view') && record.view?.name) {
         return [record.view.name]
     }
     return []
@@ -417,16 +450,7 @@ const createPropertyDefinitionChildren = (
     loadPropertyDefinitions: FieldTraversalOptions['loadPropertyDefinitions']
 ): TreeDataItem[] => {
     if (!propertyDefinitionList) {
-        return [
-            {
-                id: `${isSearch ? 'search-' : ''}property-${tableName}-${columnPath}-placeholder/`,
-                name: 'Loading...',
-                displayName: <>Loading...</>,
-                icon: <Spinner />,
-                disableSelect: true,
-                type: 'loading-indicator',
-            },
-        ]
+        return createSkeletonNodes(`${isSearch ? 'search-' : ''}property-${tableName}-${columnPath}-placeholder`)
     }
 
     const propertyNodes: TreeDataItem[] = propertyDefinitionList.definitions.map((propertyDefinition) => {
@@ -459,14 +483,9 @@ const createPropertyDefinitionChildren = (
     })
 
     if (propertyDefinitionList.loading) {
-        propertyNodes.push({
-            id: `${isSearch ? 'search-' : ''}property-${tableName}-${columnPath}-loading/`,
-            name: 'Loading...',
-            displayName: <>Loading...</>,
-            icon: <Spinner />,
-            disableSelect: true,
-            type: 'loading-indicator',
-        })
+        propertyNodes.push(
+            ...createSkeletonNodes(`${isSearch ? 'search-' : ''}property-${tableName}-${columnPath}-loading`, 1)
+        )
     } else if (propertyDefinitionList.error) {
         propertyNodes.push(
             {
@@ -546,136 +565,39 @@ const createPropertyDefinitionFieldNode = (
     }
 }
 
-const createVirtualTableField = (
-    fieldName: string,
-    parentField: DatabaseSchemaField,
-    tableLookup?: TableLookup
-): DatabaseSchemaField => {
-    const referencedTable = parentField.table ? tableLookup?.[parentField.table] : undefined
-    const referencedField = referencedTable?.fields?.[fieldName]
+// Widths vary so a stack of skeleton rows reads as a few distinct entries rather than repeated bars.
+const SKELETON_NAME_WIDTHS = ['w-24', 'w-32', 'w-20']
 
-    if (referencedField) {
-        return referencedField
-    }
+const createSkeletonNodes = (
+    idPrefix: string,
+    count = SKELETON_NAME_WIDTHS.length,
+    record?: TreeDataItem['record']
+): TreeDataItem[] =>
+    Array.from(
+        { length: count },
+        (_, index): TreeDataItem => ({
+            id: `${idPrefix}-${index}/`,
+            name: 'Loading...',
+            displayName: (
+                <LemonSkeleton
+                    className={`inline-block h-3 align-middle ${SKELETON_NAME_WIDTHS[index % SKELETON_NAME_WIDTHS.length]}`}
+                />
+            ),
+            icon: (
+                <span className="flex">
+                    <LemonSkeleton className="size-4" />
+                </span>
+            ),
+            disableSelect: true,
+            type: 'loading-indicator',
+            record,
+        })
+    )
 
-    return {
-        name: fieldName,
-        hogql_value: fieldName,
-        type: 'unknown',
-        schema_valid: true,
-    }
-}
-
-const formatTraversalChain = (chain?: (string | number)[]): string | null => {
-    if (!chain || chain.length === 0) {
-        return null
-    }
-
-    return chain.map((segment) => String(segment)).join('.')
-}
-
-const resolveFieldTraverserTarget = (
-    tableName: string,
-    field: DatabaseSchemaField,
-    tableLookup?: TableLookup,
-    visitedChains: Set<string> = new Set()
-): DatabaseSchemaField | null => {
-    if (!field.chain || !tableLookup) {
-        return null
-    }
-
-    const baseTable = tableLookup[tableName]
-    if (!baseTable) {
-        return null
-    }
-
-    let currentTable: TableLookupEntry | null = baseTable
-    let currentField: DatabaseSchemaField | null = null
-    let index = 0
-
-    while (index < field.chain.length) {
-        const segment: string | number = field.chain[index]
-        const segmentKey = String(segment)
-
-        if (segmentKey === '..') {
-            return null
-        }
-
-        if (!currentField) {
-            const nextField: DatabaseSchemaField | undefined = currentTable?.fields?.[segmentKey]
-            if (!nextField) {
-                return null
-            }
-            currentField = nextField
-            index += 1
-            continue
-        }
-
-        if (currentField.type === 'lazy_table') {
-            currentTable = currentField.table ? (tableLookup[currentField.table] ?? null) : null
-            currentField = null
-            continue
-        }
-
-        if (currentField.type === 'virtual_table') {
-            if (!currentField.fields?.includes(segmentKey)) {
-                return null
-            }
-            currentField = createVirtualTableField(segmentKey, currentField, tableLookup)
-            index += 1
-            continue
-        }
-
-        if (currentField.type === 'field_traverser' && currentField.chain) {
-            const chainKey = formatTraversalChain(currentField.chain)
-            if (!chainKey || visitedChains.has(chainKey)) {
-                return null
-            }
-            visitedChains.add(chainKey)
-            currentField = resolveFieldTraverserTarget(tableName, currentField, tableLookup, visitedChains)
-            if (!currentField) {
-                return null
-            }
-            continue
-        }
-
-        return null
-    }
-
-    if (currentField?.type === 'field_traverser') {
-        return resolveFieldTraverserTarget(tableName, currentField, tableLookup, visitedChains) ?? currentField
-    }
-
-    return currentField
-}
-
-const createLazyTablePlaceholderNode = (lazyNodeId: string): TreeDataItem => {
-    return {
-        id: `${lazyNodeId}-placeholder/`,
-        name: 'Loading...',
-        displayName: <>Loading...</>,
-        icon: <Spinner />,
-        disableSelect: true,
-        type: 'loading-indicator',
-    }
-}
-
-// Placeholder shown while a table's fields are being lazy loaded. `pendingTableName` marks the
+// Skeleton column rows shown while a table's fields are being lazy loaded. `pendingTableName` marks the
 // table to hydrate; the tree subscription collects these for every visible placeholder.
-const createPendingFieldsNode = (nodeId: string, pendingTableName: string): TreeDataItem => {
-    return {
-        id: `${nodeId}-fields-pending/`,
-        name: 'Loading...',
-        displayName: <>Loading...</>,
-        icon: <Spinner />,
-        disableSelect: true,
-        type: 'loading-indicator',
-        record: {
-            type: 'pending-fields',
-            pendingTableName,
-        },
-    }
-}
+const createPendingFieldsNodes = (nodeId: string, pendingTableName: string): TreeDataItem[] =>
+    createSkeletonNodes(`${nodeId}-fields-pending`, undefined, { type: 'pending-fields', pendingTableName })
 
 const createFieldsErrorNode = (nodeId: string): TreeDataItem => {
     return {
@@ -692,11 +614,11 @@ const createFieldsErrorNode = (nodeId: string): TreeDataItem => {
 }
 
 // A failed schema load must not look like an empty project: say it failed and offer the retry.
-const createSchemaErrorNodes = (prefix: string, onRetry: () => void): TreeDataItem[] => [
+const createLoadErrorNodes = (prefix: string, message: string, onRetry: () => void): TreeDataItem[] => [
     {
         id: `${prefix}-error/`,
-        name: "Couldn't load your schema",
-        displayName: <span className="text-danger">Couldn't load your schema</span>,
+        name: message,
+        displayName: <span className="text-danger">{message}</span>,
         icon: <IconWarning className="text-danger" />,
         disableSelect: true,
         type: 'node',
@@ -715,6 +637,9 @@ const createSchemaErrorNodes = (prefix: string, onRetry: () => void): TreeDataIt
         },
     },
 ]
+
+const createSchemaErrorNodes = (prefix: string, onRetry: () => void): TreeDataItem[] =>
+    createLoadErrorNodes(prefix, "Couldn't load your schema", onRetry)
 
 const createDirectConnectionEmptyNodes = (connectionId: string): TreeDataItem[] => [
     {
@@ -843,7 +768,7 @@ const createExpandedLazyTableChildren = (
     if (referencedTable) {
         const state = getTableFieldsState(referencedTable.name, referencedTable.fields, options?.hydration)
         if (state === 'pending') {
-            return [createPendingFieldsNode(lazyNodeId, referencedTable.name)]
+            return createPendingFieldsNodes(lazyNodeId, referencedTable.name)
         }
         if (state === 'error') {
             return [createFieldsErrorNode(lazyNodeId)]
@@ -858,6 +783,7 @@ const createExpandedLazyTableChildren = (
 }
 
 const createViewTableChildren = (
+    nodeId: string,
     tableName: string,
     field: DatabaseSchemaField,
     isSearch: boolean,
@@ -869,6 +795,16 @@ const createViewTableChildren = (
     const referencedTable = field.table
         ? (tableLookup?.[field.table] ?? (normalizedTableName ? tableLookup?.[normalizedTableName] : undefined))
         : undefined
+
+    if (referencedTable) {
+        const state = getTableFieldsState(referencedTable.name, referencedTable.fields, options?.hydration)
+        if (state === 'pending') {
+            return createPendingFieldsNodes(nodeId, referencedTable.name)
+        }
+        if (state === 'error') {
+            return [createFieldsErrorNode(nodeId)]
+        }
+    }
 
     if (!referencedTable) {
         if (!field.fields) {
@@ -952,7 +888,7 @@ const createTraversedLazyTableNode = (
               tableLookup,
               options
           )
-        : [createLazyTablePlaceholderNode(lazyNodeId)]
+        : createSkeletonNodes(`${lazyNodeId}-placeholder`)
 
     return {
         id: lazyNodeId,
@@ -1118,10 +1054,19 @@ const createFieldNode = (
     }
 
     if (field.type === 'view' || field.type === 'materialized_view') {
-        const children = createViewTableChildren(tableName, field, isSearch, columnPath, tableLookup, nextOptions)
+        const nodeId = `${isSearch ? 'search-' : ''}view-table-${tableName}-${columnPath}`
+        const children = createViewTableChildren(
+            nodeId,
+            tableName,
+            field,
+            isSearch,
+            columnPath,
+            tableLookup,
+            nextOptions
+        )
 
         return {
-            id: `${isSearch ? 'search-' : ''}view-table-${tableName}-${columnPath}`,
+            id: nodeId,
             name: field.name,
             type: 'node',
             record: {
@@ -1148,7 +1093,7 @@ const createFieldNode = (
                   tableLookup,
                   nextOptions
               )
-            : [createLazyTablePlaceholderNode(lazyNodeId)]
+            : createSkeletonNodes(`${lazyNodeId}-placeholder`)
 
         return {
             id: lazyNodeId,
@@ -1167,10 +1112,10 @@ const createFieldNode = (
     return createColumnNode(tableName, field, columnPath, isSearch)
 }
 
-const createSavedQueryLookupEntry = (view: DataWarehouseSavedQuery): TableLookupEntry => {
+const createSavedQueryLookupEntry = (view: DataWarehouseSavedQuerySummary): TableLookupEntry => {
     return {
         name: view.name,
-        fields: Object.fromEntries(view.columns.map((column) => [column.name, column])),
+        fields: {},
     }
 }
 
@@ -1185,13 +1130,19 @@ const createTableLookup = ({
     posthogTables: DatabaseSchemaTable[]
     systemTables: DatabaseSchemaTable[]
     dataWarehouseTables: DatabaseSchemaDataWarehouseTable[]
-    dataWarehouseSavedQueries: DataWarehouseSavedQuery[]
+    dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[]
     managedViews: DatabaseSchemaManagedViewTable[]
     savedQuerySchemaTables?: Record<string, DatabaseSchemaTable>
 }): TableLookup => {
     return Object.fromEntries(
         [
-            ...posthogTables.map((table) => [table.name, { name: table.name, fields: table.fields }]),
+            ...posthogTables.flatMap((table) => {
+                const entry = { name: table.name, fields: table.fields }
+                return [
+                    [table.name, entry],
+                    [table.name.startsWith('posthog.') ? table.name : `posthog.${table.name}`, entry],
+                ]
+            }),
             ...systemTables.map((table) => [table.name, { name: table.name, fields: table.fields }]),
             ...dataWarehouseTables.map((table) => [table.name, { name: table.name, fields: table.fields }]),
             ...dataWarehouseSavedQueries.map((view) => {
@@ -1217,11 +1168,12 @@ const createTableNode = (
 ): TreeDataItem => {
     const tableId = `${isSearch ? 'search-' : ''}table-${table.name}`
     const tableChildren: TreeDataItem[] = []
+    const schemaTableName = table.type === 'posthog' ? table.id : table.name
 
     if ('fields' in table) {
-        const fieldsState = getTableFieldsState(table.name, table.fields, options?.hydration)
+        const fieldsState = getTableFieldsState(schemaTableName, table.fields, options?.hydration)
         if (fieldsState === 'pending') {
-            tableChildren.push(createPendingFieldsNode(tableId, table.name))
+            tableChildren.push(...createPendingFieldsNodes(tableId, schemaTableName))
         } else if (fieldsState === 'error') {
             tableChildren.push(createFieldsErrorNode(tableId))
         } else {
@@ -1245,7 +1197,7 @@ const createTableNode = (
         id: tableId,
         name: table.name,
         type: 'node',
-        icon: <IconDatabase />,
+        icon: table.type === 'materialized_view' ? <MaterializedViewIcon /> : <IconDatabase />,
         record: {
             type: 'table',
             table: table,
@@ -1270,6 +1222,24 @@ const createDraftNode = (
             id: draft.id,
             type: 'draft',
             draft: draft,
+            ...(matches && { searchMatches: matches }),
+        },
+    }
+}
+
+const createMetricNode = (
+    metric: DataCatalogMetricApi,
+    matches: FuseSearchMatch[] | null = null,
+    isSearch = false
+): TreeDataItem => {
+    return {
+        id: `${isSearch ? 'search-' : ''}metric-${metric.id}`,
+        name: metric.name,
+        type: 'node',
+        icon: <IconGraph />,
+        record: {
+            type: 'metric',
+            metric,
             ...(matches && { searchMatches: matches }),
         },
     }
@@ -1308,7 +1278,7 @@ const createViewFolderNode = (
 }
 
 const createViewNode = (
-    view: DataWarehouseSavedQuery,
+    view: DataWarehouseSavedQuerySummary,
     matches: FuseSearchMatch[] | null = null,
     isSearch = false,
     tableLookup?: TableLookup,
@@ -1323,21 +1293,26 @@ const createViewNode = (
     const isMaterializedView = view.is_materialized === true
     const isManagedViewsetView = view.managed_viewset_kind !== null
     const isManagedView = 'type' in view && view.type === 'managed_view'
-    const viewFields =
-        schemaTable && Object.keys(schemaTable.fields).length > 0 ? Object.values(schemaTable.fields) : view.columns
-
-    sortFieldsWithPrimary(view.name, viewFields)
-        .filter((column) => !shouldHideField(column))
-        .forEach((column: DatabaseSchemaField) => {
-            viewChildren.push(
-                createFieldNode(view.name, column, isSearch, column.name, tableLookup, {
-                    expandedLazyNodeIds: options?.expandedLazyNodeIds,
-                    hydration: options?.hydration,
-                })
-            )
-        })
-
     const viewId = `${isSearch ? 'search-' : ''}view-${view.id}`
+    const fields = schemaTable?.fields ?? createSavedQueryLookupEntry(view).fields
+    const fieldsState = getTableFieldsState(view.name, fields, options?.hydration)
+
+    if (fieldsState === 'pending') {
+        viewChildren.push(...createPendingFieldsNodes(viewId, view.name))
+    } else if (fieldsState === 'error') {
+        viewChildren.push(createFieldsErrorNode(viewId))
+    } else {
+        sortFieldsWithPrimary(view.name, Object.values(fields))
+            .filter((column) => !shouldHideField(column))
+            .forEach((column: DatabaseSchemaField) => {
+                viewChildren.push(
+                    createFieldNode(view.name, column, isSearch, column.name, tableLookup, {
+                        expandedLazyNodeIds: options?.expandedLazyNodeIds,
+                        hydration: options?.hydration,
+                    })
+                )
+            })
+    }
 
     return {
         id: viewId,
@@ -1347,8 +1322,10 @@ const createViewNode = (
             <Spinner />
         ) : isManagedViewsetView ? (
             <IconBolt />
-        ) : isManagedView || isMaterializedView ? (
+        ) : isManagedView ? (
             <IconDatabase />
+        ) : isMaterializedView ? (
+            <MaterializedViewIcon />
         ) : (
             <IconDocument />
         ),
@@ -1378,7 +1355,7 @@ const createManagedViewNode = (
 
     const fieldsState = getTableFieldsState(managedView.name, managedView.fields, options?.hydration)
     if (fieldsState === 'pending') {
-        viewChildren.push(createPendingFieldsNode(managedViewId, managedView.name))
+        viewChildren.push(...createPendingFieldsNodes(managedViewId, managedView.name))
     } else if (fieldsState === 'error') {
         viewChildren.push(createFieldsErrorNode(managedViewId))
     } else {
@@ -1419,7 +1396,7 @@ const createEndpointNode = (
     const children: TreeDataItem[] = []
     const fieldsState = getTableFieldsState(endpointTable.name, endpointTable.fields, options?.hydration)
     if (fieldsState === 'pending') {
-        children.push(createPendingFieldsNode(endpointNodeId, endpointTable.name))
+        children.push(...createPendingFieldsNodes(endpointNodeId, endpointTable.name))
     } else if (fieldsState === 'error') {
         children.push(createFieldsErrorNode(endpointNodeId))
     } else {
@@ -1441,7 +1418,7 @@ const createEndpointNode = (
         id: endpointNodeId,
         name: displayName,
         type: 'node',
-        icon: <IconEndpoints />,
+        icon: <MaterializedEndpointIcon />,
         record: {
             type: 'endpoint',
             table: endpointTable,
@@ -1504,7 +1481,9 @@ const createSourceFolderNode = (
                                   ? (tables[0] as DatabaseSchemaDataWarehouseTable).url_pattern
                                   : (matches[0][0] as DatabaseSchemaDataWarehouseTable).url_pattern) ?? ''
                           )
-                        : sourceType
+                        : sourceType === 'Popular'
+                          ? 'PostHog'
+                          : sourceType
                 }
                 size="xsmall"
                 disableTooltip
@@ -1520,7 +1499,7 @@ const createSourceFolderNode = (
 }
 
 const createTopLevelFolderNode = (
-    type: 'sources' | 'views' | 'managed-views' | 'drafts',
+    type: 'sources' | 'views' | 'managed-views' | 'drafts' | 'metrics',
     children: TreeDataItem[],
     isSearch = false,
     icon?: JSX.Element
@@ -1576,7 +1555,9 @@ const createTopLevelFolderNode = (
                   ? 'Views'
                   : type === 'drafts'
                     ? 'Drafts'
-                    : 'Managed Views',
+                    : type === 'metrics'
+                      ? 'Metrics'
+                      : 'Managed Views',
         type: 'node',
         icon: icon,
         record: {
@@ -1586,98 +1567,63 @@ const createTopLevelFolderNode = (
     }
 }
 
-const flattenViewNodes = (nodes: TreeDataItem[], flattenedViews: TreeDataItem[]): void => {
+const isSavedViewNode = (node: TreeDataItem): boolean => node.record?.type === 'view' && !!node.record?.view
+
+// Each saved view is listed only under the engine that runs it.
+const isSavedViewInScope = (node: TreeDataItem, connectionId: string | null): boolean => {
+    const engine = viewEngine(node.record?.view)
+    if (connectionId === MANAGED_TRINO_SCHEMA_SCOPE) {
+        return engine.target === 'managed_trino'
+    }
+    if (shouldUseDirectConnectionTree(connectionId)) {
+        return engine.target === 'connection' && engine.connection_id === connectionId
+    }
+    return engine.target === 'clickhouse'
+}
+
+const withoutViewsFromOtherEngines = (nodes: TreeDataItem[]): TreeDataItem[] =>
+    nodes.flatMap((node): TreeDataItem[] => {
+        if (isSavedViewNode(node) && !isSavedViewInScope(node, null)) {
+            return []
+        }
+        if (!node.children?.length) {
+            return [node]
+        }
+        const children = withoutViewsFromOtherEngines(node.children)
+        if (children.length > 0) {
+            return [{ ...node, children }]
+        }
+        // A folder or search section that held only views from other engines goes away.
+        // The browsing Views section stays, with the same placeholder an empty section gets.
+        if (node.record?.type === 'views' && !node.id.startsWith('search-')) {
+            return [
+                {
+                    ...node,
+                    children: [
+                        {
+                            id: 'views-folder-empty/',
+                            name: 'Empty folder',
+                            type: 'empty-folder',
+                            record: { type: 'empty-folder' },
+                        },
+                    ],
+                },
+            ]
+        }
+        return []
+    })
+
+const flattenViewNodes = (nodes: TreeDataItem[], flattenedViews: TreeDataItem[], connectionId: string): void => {
     nodes.forEach((node) => {
-        if (node.record?.type === 'view-table') {
+        if (node.record?.type === 'view-table' || (isSavedViewNode(node) && isSavedViewInScope(node, connectionId))) {
             flattenedViews.push(node)
             return
         }
 
         if (node.record?.type === 'folder' && node.record?.folderType === 'view-folder') {
-            flattenViewNodes(node.children ?? [], flattenedViews)
+            flattenViewNodes(node.children ?? [], flattenedViews, connectionId)
         }
     })
-}
-
-const getDirectConnectionSchemaName = (tableNode: TreeDataItem, defaultSchemaName?: string | null): string | null => {
-    const tableName =
-        tableNode.record?.type === 'table' ? (tableNode.record.table?.name ?? tableNode.name) : tableNode.name
-    const dotIndex = tableName.indexOf('.')
-
-    if (dotIndex > 0) {
-        return tableName.slice(0, dotIndex)
-    }
-
-    if (defaultSchemaName && defaultSchemaName.trim()) {
-        return defaultSchemaName.trim()
-    }
-
-    return null
-}
-
-const getDirectConnectionDisplayTableName = (tableNode: TreeDataItem): string => {
-    const tableName =
-        tableNode.record?.type === 'table' ? (tableNode.record.table?.name ?? tableNode.name) : tableNode.name
-    const dotIndex = tableName.indexOf('.')
-
-    return dotIndex > 0 ? tableName.slice(dotIndex + 1) : tableName
-}
-
-export const groupDirectConnectionTableNodesBySchema = (
-    tableNodes: TreeDataItem[],
-    isSearch: boolean,
-    defaultSchemaName?: string | null
-): TreeDataItem[] => {
-    const tablesBySchema = new Map<string, TreeDataItem[]>()
-    const ungroupedTables: TreeDataItem[] = []
-
-    tableNodes.forEach((tableNode) => {
-        const schemaName = getDirectConnectionSchemaName(tableNode, defaultSchemaName)
-
-        if (!schemaName) {
-            ungroupedTables.push(tableNode)
-            return
-        }
-
-        const currentNodes = tablesBySchema.get(schemaName) ?? []
-        currentNodes.push({
-            ...tableNode,
-            displayName: getDirectConnectionDisplayTableName(tableNode),
-        })
-        tablesBySchema.set(schemaName, currentNodes)
-    })
-
-    const schemaFolders = Array.from(tablesBySchema.entries())
-        .sort(([leftSchema], [rightSchema]) => leftSchema.localeCompare(rightSchema))
-        .map(([schemaName, schemaTables]) => ({
-            id: `${isSearch ? 'search-' : ''}schema-${schemaName}`,
-            name: schemaName,
-            type: 'node' as const,
-            icon: <IconFolder />,
-            record: {
-                type: 'source-folder',
-                sourceType: schemaName,
-            },
-            children: [...schemaTables].sort((leftTable, rightTable) => leftTable.name.localeCompare(rightTable.name)),
-        }))
-
-    if (ungroupedTables.length > 0) {
-        schemaFolders.push({
-            id: `${isSearch ? 'search-' : ''}schema-ungrouped`,
-            name: defaultSchemaName?.trim() || 'Tables',
-            type: 'node',
-            icon: <IconFolder />,
-            record: {
-                type: 'source-folder',
-                sourceType: defaultSchemaName?.trim() || 'Tables',
-            },
-            children: [...ungroupedTables].sort((leftTable, rightTable) =>
-                leftTable.name.localeCompare(rightTable.name)
-            ),
-        })
-    }
-
-    return schemaFolders
 }
 
 export const getDefaultExpandedRootIds = (connectionId: string | null, displayedTreeData: TreeDataItem[]): string[] => {
@@ -1847,10 +1793,12 @@ const getFolderIdFromDropTarget = (items: TreeDataItem[], dropTargetId: string |
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface queryDatabaseLogicValues {
-    dataWarehouseSavedQueries: DataWarehouseSavedQuery[] // dataWarehouseViewsLogic
+    connectionOptions: ExternalDataSourceConnectionOptionApi[] | null // connectionSelectorLogic
+    dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[] // dataWarehouseViewsLogic
     dataWarehouseSavedQueriesLoading: boolean // dataWarehouseViewsLogic
+    dataWarehouseSavedQueryDownstreamReferences: Record<string, DataWarehouseSavedQueryDownstreamReferenceState> // dataWarehouseViewsLogic
     dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[] // dataWarehouseViewsLogic
-    dataWarehouseSavedQueryMapById: Record<string, DataWarehouseSavedQuery> // dataWarehouseViewsLogic
+    dataWarehouseSavedQueryMapById: Record<string, DataWarehouseSavedQuerySummary> // dataWarehouseViewsLogic
     materializingViewIds: string[] // dataWarehouseViewsLogic
     allPosthogTables: DatabaseSchemaTable[] // databaseTableListLogic
     allTablesMap: Record<string, DatabaseSchemaTable> // databaseTableListLogic
@@ -1863,7 +1811,6 @@ export interface queryDatabaseLogicValues {
     latestEndpointTables: DatabaseSchemaEndpointTable[] // databaseTableListLogic
     managedViews: DatabaseSchemaManagedViewTable[] // databaseTableListLogic
     posthogTables: DatabaseSchemaTable[] // databaseTableListLogic
-    posthogTablesMap: Record<string, DatabaseSchemaTable> // databaseTableListLogic
     systemTables: DatabaseSchemaTable[] // databaseTableListLogic
     systemTablesMap: Record<string, DatabaseSchemaTable> // databaseTableListLogic
     tableFieldsStatus: TableFieldsStatus // databaseTableListLogic
@@ -1872,10 +1819,12 @@ export interface queryDatabaseLogicValues {
     draftsResponseLoading: boolean // draftsLogic
     hasMoreDrafts: boolean // draftsLogic
     featureFlags: FeatureFlagsSet // featureFlagLogic
-    joins: DataWarehouseViewLink[] // joinsLogic
-    joinsLoading: boolean // joinsLogic
-    dataWarehouseSources: PaginatedResponse<ExternalDataSource> | null // sourceManagementLogic
+    joins: DataWarehouseViewLink[] // joinsDataLogic
+    joinsLoading: boolean // joinsDataLogic
+    allMetrics: DataCatalogMetricApi[] // metricsLogic
+    metricsLoading: boolean // metricsLogic
     currentProjectId: number | string // teamLogic
+    currentTeamIdStrict: number | string // teamLogic
     user: UserType | null // userLogic
     activeDraggedViewId: string | null
     activeExpandedFolderIds: string[]
@@ -1883,7 +1832,7 @@ export interface queryDatabaseLogicValues {
     displayedTreeData: TreeDataItem[]
     editingDraftId: string | null
     editingPropertyDefinition: EnterprisePropertyDefinitionApi | null
-    effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuery[]
+    effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[]
     expandedFolders: string[]
     expandedFoldersByConnection: Record<string, string[]>
     expandedItemIds: string[]
@@ -1891,7 +1840,10 @@ export interface queryDatabaseLogicValues {
     hasNonPosthogSources: boolean
     highlightViewsSectionDrop: boolean
     highlightedDropFolderId: string | null
+    hogqlMetrics: DataCatalogMetricApi[]
     joinsByFieldName: Record<string, DataWarehouseViewLink>
+    materializationStatusFilters: MaterializationStatusFilter[]
+    metricsLoadFailed: boolean
     pendingViewFolderOverrides: Record<string, string | null>
     propertyDefinitionLists: Record<string, SidebarPropertyDefinitionList>
     queryTabState: QueryTabState | null
@@ -1900,68 +1852,54 @@ export interface queryDatabaseLogicValues {
     relevantDrafts: [DataWarehouseSavedQueryDraft, FuseSearchMatch[] | null][]
     relevantEndpointTables: [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][]
     relevantManagedViews: [DatabaseSchemaManagedViewTable, FuseSearchMatch[] | null][]
+    relevantMetrics: [DataCatalogMetricApi, FuseSearchMatch[] | null][]
     relevantPosthogTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][]
-    relevantSavedQueries: [DataWarehouseSavedQuery, FuseSearchMatch[] | null][]
+    relevantSavedQueries: [DataWarehouseSavedQuerySummary, FuseSearchMatch[] | null][]
     relevantSavedQueryFolders: [DataWarehouseSavedQueryFolder, FuseSearchMatch[] | null][]
     relevantSystemTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][]
+    renameView: RenameViewState | null
     searchTerm: string
+    searchText: string
     searchTreeData: TreeDataItem[]
     searchTreeMatches: SearchTreeMatches
     searchTreeSourceContext: SearchTreeSourceContext
-    selectedDirectSource:
-        | {
-              job_inputs?: Record<string, any>
-          }
-        | undefined
-    selectedSchema: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery | null
+    selectedDirectSource: ExternalDataSourceConnectionOptionApi | undefined
+    selectedSchema: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary | null
+    shownTableFoldersByConnection: Record<string, string[]>
     sidebarOverlayTreeItems: TreeItem[]
+    sidebarPosthogTables: DatabaseSchemaTable[]
     syncMoreNoticeDismissed: boolean
     tableToLocate: string | null
     treeData: TreeDataItem[]
     treeDataContext: TreeDataContext
     treeRef: EditorSidebarTreeRef
+    visibleTreeData: TreeDataItem[]
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface queryDatabaseLogicActions {
     createDataWarehouseSavedQuerySuccess: (
-        dataWarehouseSavedQueries: DataWarehouseSavedQuery[],
+        dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
         payload?:
             | (Partial<DataWarehouseSavedQuery> & {
-                  dag_id?: string
+                  deferCreatedToast?: boolean
                   folder_id?: string | null
                   types: string[][]
               })
             | undefined
     ) => {
-        dataWarehouseSavedQueries: DataWarehouseSavedQuery[]
+        dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[]
         payload?: Partial<DataWarehouseSavedQuery> & {
-            dag_id?: string
+            deferCreatedToast?: boolean
             folder_id?: string | null
             types: string[][]
         }
     } // dataWarehouseViewsLogic
-    updateDataWarehouseSavedQuery: (
-        view: Partial<DataWarehouseSavedQuery> & {
-            edited_history_id?: string
-            folder_id?: string | null
-            id: string
-            lifecycle?: string
-            shouldRematerialize?: boolean
-            soft_update?: boolean
-            sync_frequency?: string
-            types?: string[][]
-        }
-    ) => Partial<DataWarehouseSavedQuery> & {
-        edited_history_id?: string
-        folder_id?: string | null
-        id: string
-        lifecycle?: string
-        shouldRematerialize?: boolean
-        soft_update?: boolean
-        sync_frequency?: string
-        types?: string[][]
+    loadDataWarehouseSavedQueries: () => any // dataWarehouseViewsLogic
+    loadDataWarehouseSavedQueryDownstreamReferences: (viewId: string) => {
+        viewId: string
     } // dataWarehouseViewsLogic
+    updateDataWarehouseSavedQuery: (view: DataWarehouseSavedQueryUpdate) => DataWarehouseSavedQueryUpdate // dataWarehouseViewsLogic
     updateDataWarehouseSavedQueryFailure: (
         error: string,
         errorObject?: any
@@ -1970,31 +1908,11 @@ export interface queryDatabaseLogicActions {
         errorObject?: any
     } // dataWarehouseViewsLogic
     updateDataWarehouseSavedQuerySuccess: (
-        dataWarehouseSavedQueries: DataWarehouseSavedQuery[],
-        payload?:
-            | (Partial<DataWarehouseSavedQuery> & {
-                  edited_history_id?: string
-                  folder_id?: string | null
-                  id: string
-                  lifecycle?: string
-                  shouldRematerialize?: boolean
-                  soft_update?: boolean
-                  sync_frequency?: string
-                  types?: string[][]
-              })
-            | undefined
+        dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
+        payload?: DataWarehouseSavedQueryUpdate | undefined
     ) => {
-        dataWarehouseSavedQueries: DataWarehouseSavedQuery[]
-        payload?: Partial<DataWarehouseSavedQuery> & {
-            edited_history_id?: string
-            folder_id?: string | null
-            id: string
-            lifecycle?: string
-            shouldRematerialize?: boolean
-            soft_update?: boolean
-            sync_frequency?: string
-            types?: string[][]
-        }
+        dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[]
+        payload?: DataWarehouseSavedQueryUpdate
     } // dataWarehouseViewsLogic
     ensureAllTableFields: () => {
         value: true
@@ -2016,7 +1934,23 @@ export interface queryDatabaseLogicActions {
     } // draftsLogic
     deleteJoin: (join: DataWarehouseViewLink) => {
         join: DataWarehouseViewLink
-    } // sourceManagementLogic
+    } // joinsDataLogic
+    loadJoins: () => any // joinsDataLogic
+    loadMetrics: () => any // metricsLogic
+    loadMetricsFailure: (
+        error: string,
+        errorObject?: any
+    ) => {
+        error: string
+        errorObject?: any
+    } // metricsLogic
+    loadMetricsSuccess: (
+        allMetrics: DataCatalogMetricApi[],
+        payload?: any
+    ) => {
+        allMetrics: DataCatalogMetricApi[]
+        payload?: any
+    } // metricsLogic
     toggleEditJoinModal: (join: DataWarehouseViewLink) => {
         join: DataWarehouseViewLink
     } // viewLinkLogic
@@ -2024,6 +1958,9 @@ export interface queryDatabaseLogicActions {
         value: true
     } // viewLinkLogic
     clearDraggedViewState: () => {
+        value: true
+    }
+    clearMaterializationStatusFilters: () => {
         value: true
     }
     clearPendingViewFolderOverride: (viewId: string) => {
@@ -2039,6 +1976,9 @@ export interface queryDatabaseLogicActions {
         value: true
     }
     closePropertyDefinitionEditor: () => {
+        value: true
+    }
+    closeRenameView: () => {
         value: true
     }
     deleteUnsavedQuery: (record: Record<string, any>) => {
@@ -2144,11 +2084,17 @@ export interface queryDatabaseLogicActions {
     openPropertyDefinitionEditor: (propertyDefinition: EnterprisePropertyDefinitionApi) => {
         propertyDefinition: EnterprisePropertyDefinitionApi
     }
+    openRenameView: (view: { id: string; name: string }) => {
+        view: {
+            id: string
+            name: string
+        }
+    }
     openUnsavedQuery: (record: Record<string, any>) => {
         record: Record<string, any>
     }
-    selectSchema: (schema: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery) => {
-        schema: DatabaseSchemaTable | DataWarehouseSavedQuery
+    selectSchema: (schema: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary) => {
+        schema: DatabaseSchemaTable | DataWarehouseSavedQuerySummary
     }
     selectSourceTable: (tableName: string) => {
         tableName: string
@@ -2189,6 +2135,21 @@ export interface queryDatabaseLogicActions {
         search: string
         target: SidebarPropertyDefinitionTarget
     }
+    setRenameViewName: (name: string) => {
+        name: string
+    }
+    setRenameViewNameError: (error: string | undefined) => {
+        error: string | undefined
+    }
+    setRenameViewPlan: (plan: SavedQueryRenamePlanApi) => {
+        plan: SavedQueryRenamePlanApi
+    }
+    setRenameViewSaving: (isSaving: boolean) => {
+        isSaving: boolean
+    }
+    setRenameViewSubmitError: (error: string | undefined) => {
+        error: string | undefined
+    }
     setSearchTerm: (searchTerm: string) => {
         searchTerm: string
     }
@@ -2198,8 +2159,18 @@ export interface queryDatabaseLogicActions {
     setTreeRef: (ref: EditorSidebarTreeRef | null) => {
         ref: EditorSidebarTreeRef
     }
+    showAllTables: (
+        folderId: string,
+        connectionId: string | null
+    ) => {
+        connectionId: string | null
+        folderId: string
+    }
     startDraggingView: (viewId: string) => {
         viewId: string
+    }
+    submitRenameView: () => {
+        value: true
     }
     toggleFolderOpen: (
         folderId: string,
@@ -2207,6 +2178,9 @@ export interface queryDatabaseLogicActions {
     ) => {
         folderId: string
         isExpanded: boolean
+    }
+    toggleMaterializationStatusFilter: (status: MaterializationStatusFilter) => {
+        status: 'Completed' | 'Failed' | 'Running'
     }
     updateDraggedViewDropTarget: (dropTargetId: string | null) => {
         dropTargetId: string | null
@@ -2219,56 +2193,63 @@ export interface queryDatabaseLogicActions {
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface queryDatabaseLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
+        searchText: (searchTerm: string, connectionId: string | null) => string
+        materializationStatusFilters: (searchTerm: string, connectionId: string | null) => MaterializationStatusFilter[]
         hasNonPosthogSources: (dataWarehouseTables: DatabaseSchemaDataWarehouseTable[]) => boolean
-        relevantPosthogTables: (
+        sidebarPosthogTables: (
             posthogTables: DatabaseSchemaTable[],
-            searchTerm: string
+            allPosthogTables: DatabaseSchemaTable[]
+        ) => DatabaseSchemaTable[]
+        relevantPosthogTables: (
+            sidebarPosthogTables: DatabaseSchemaTable[],
+            searchText: string
         ) => [DatabaseSchemaTable, FuseSearchMatch[] | null][]
         relevantSystemTables: (
             systemTables: DatabaseSchemaTable[],
-            searchTerm: string
+            searchText: string
         ) => [DatabaseSchemaTable, FuseSearchMatch[] | null][]
         relevantDataWarehouseTables: (
             dataWarehouseTables: DatabaseSchemaDataWarehouseTable[],
-            searchTerm: string
+            searchText: string
         ) => [DatabaseSchemaDataWarehouseTable, FuseSearchMatch[] | null][]
         relevantSavedQueries: (
-            effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuery[],
-            searchTerm: string
-        ) => [DataWarehouseSavedQuery, FuseSearchMatch[] | null][]
+            effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
+            searchText: string
+        ) => [DataWarehouseSavedQuerySummary, FuseSearchMatch[] | null][]
         relevantSavedQueryFolders: (
             dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[],
-            searchTerm: string
+            searchText: string
         ) => [DataWarehouseSavedQueryFolder, FuseSearchMatch[] | null][]
         effectiveDataWarehouseSavedQueries: (
-            dataWarehouseSavedQueries: DataWarehouseSavedQuery[],
+            dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
             pendingViewFolderOverrides: Record<string, string | null>
-        ) => DataWarehouseSavedQuery[]
+        ) => DataWarehouseSavedQuerySummary[]
         relevantManagedViews: (
             managedViews: DatabaseSchemaManagedViewTable[],
-            searchTerm: string
+            searchText: string
         ) => [DatabaseSchemaManagedViewTable, FuseSearchMatch[] | null][]
         relevantDrafts: (
             drafts: DataWarehouseSavedQueryDraft[],
-            searchTerm: string
+            searchText: string
         ) => [DataWarehouseSavedQueryDraft, FuseSearchMatch[] | null][]
         relevantEndpointTables: (
             latestEndpointTables: DatabaseSchemaEndpointTable[],
-            searchTerm: string
+            searchText: string
         ) => [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][]
+        hogqlMetrics: (allMetrics: DataCatalogMetricApi[]) => DataCatalogMetricApi[]
+        relevantMetrics: (
+            hogqlMetrics: DataCatalogMetricApi[],
+            searchText: string
+        ) => [DataCatalogMetricApi, FuseSearchMatch[] | null][]
         selectedDirectSource: (
-            dataWarehouseSources: PaginatedResponse<ExternalDataSource> | null,
+            connectionOptions: ExternalDataSourceConnectionOptionApi[] | null,
             connectionId: string | null
-        ) =>
-            | {
-                  job_inputs?: Record<string, any>
-              }
-            | undefined
+        ) => ExternalDataSourceConnectionOptionApi | undefined
         searchTreeSourceContext: (
             allPosthogTables: DatabaseSchemaTable[],
             systemTables: DatabaseSchemaTable[],
             dataWarehouseTables: DatabaseSchemaDataWarehouseTable[],
-            effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuery[],
+            effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
             dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[],
             managedViews: DatabaseSchemaManagedViewTable[],
             allTablesMap: Record<string, DatabaseSchemaTable>
@@ -2277,16 +2258,17 @@ export interface queryDatabaseLogicMeta {
             relevantPosthogTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][],
             relevantSystemTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][],
             relevantDataWarehouseTables: [DatabaseSchemaDataWarehouseTable, FuseSearchMatch[] | null][],
-            relevantSavedQueries: [DataWarehouseSavedQuery, FuseSearchMatch[] | null][],
+            relevantSavedQueries: [DataWarehouseSavedQuerySummary, FuseSearchMatch[] | null][],
             relevantSavedQueryFolders: [DataWarehouseSavedQueryFolder, FuseSearchMatch[] | null][],
             relevantManagedViews: [DatabaseSchemaManagedViewTable, FuseSearchMatch[] | null][],
             relevantDrafts: [DataWarehouseSavedQueryDraft, FuseSearchMatch[] | null][],
-            relevantEndpointTables: [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][]
+            relevantEndpointTables: [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][],
+            relevantMetrics: [DataCatalogMetricApi, FuseSearchMatch[] | null][]
         ) => SearchTreeMatches
         searchTreeData: (
             searchTreeSourceContext: SearchTreeSourceContext,
             searchTreeMatches: SearchTreeMatches,
-            searchTerm: string,
+            searchText: string,
             featureFlags: FeatureFlagsSet,
             expandedSearchFolders: string[],
             materializingViewIds: string[],
@@ -2294,13 +2276,14 @@ export interface queryDatabaseLogicMeta {
         ) => TreeDataItem[]
         treeDataContext: (
             allPosthogTables: DatabaseSchemaTable[],
-            posthogTables: DatabaseSchemaTable[],
+            sidebarPosthogTables: DatabaseSchemaTable[],
             systemTables: DatabaseSchemaTable[],
             dataWarehouseTables: DatabaseSchemaDataWarehouseTable[],
-            effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuery[],
+            effectiveDataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
             dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[],
             managedViews: DatabaseSchemaManagedViewTable[],
             latestEndpointTables: DatabaseSchemaEndpointTable[],
+            hogqlMetrics: DataCatalogMetricApi[],
             allTablesMap: Record<string, DatabaseSchemaTable>
         ) => TreeDataContext
         treeData: (
@@ -2317,24 +2300,29 @@ export interface queryDatabaseLogicMeta {
             materializingViewIds: string[],
             propertyDefinitionLists: Record<string, SidebarPropertyDefinitionList>,
             databaseFieldsComplete: boolean,
-            tableFieldsStatus: TableFieldsStatus
+            tableFieldsStatus: TableFieldsStatus,
+            metricsLoadFailed: boolean,
+            metricsLoading: boolean
         ) => TreeDataItem[]
         displayedTreeData: (
-            searchTerm: string,
+            searchText: string,
             searchTreeData: TreeDataItem[],
             treeData: TreeDataItem[],
             connectionId: string | null,
-            selectedDirectSource:
-                | {
-                      job_inputs?: Record<string, any>
-                  }
-                | undefined,
+            selectedDirectSource: ExternalDataSourceConnectionOptionApi | undefined,
             databaseLoading: boolean,
             databaseLoadError: string | null,
-            allTablesMap: Record<string, DatabaseSchemaTable>
+            allTablesMap: Record<string, DatabaseSchemaTable>,
+            materializationStatusFilters: ('Completed' | 'Failed' | 'Running')[]
+        ) => TreeDataItem[]
+        visibleTreeData: (
+            displayedTreeData: TreeDataItem[],
+            searchText: string,
+            shownTableFoldersByConnection: Record<string, string[]>,
+            connectionId: string | null
         ) => TreeDataItem[]
         activeExpandedFolderIds: (
-            searchTerm: string,
+            searchText: string,
             expandedSearchFolders: string[],
             expandedFolders: string[]
         ) => string[]
@@ -2346,16 +2334,16 @@ export interface queryDatabaseLogicMeta {
         expandedItemIds: (activeExpandedFolderIds: string[], defaultExpandedRootIds: string[]) => string[]
         joinsByFieldName: (joins: DataWarehouseViewLink[]) => Record<string, DataWarehouseViewLink>
         sidebarOverlayTreeItems: (
-            selectedSchema: DatabaseSchemaTable | DataWarehouseSavedQuery | null,
-            posthogTablesMap: Record<string, DatabaseSchemaTable>,
+            selectedSchema: DatabaseSchemaTable | DataWarehouseSavedQuerySummary | null,
             systemTablesMap: Record<string, DatabaseSchemaTable>,
             dataWarehouseTablesMap: Record<string, DatabaseSchemaDataWarehouseTable | DatabaseSchemaViewTable>,
-            dataWarehouseSavedQueryMapById: Record<string, DataWarehouseSavedQuery>,
+            dataWarehouseSavedQueryMapById: Record<string, DataWarehouseSavedQuerySummary>,
             viewsMapById: Record<
                 string,
                 DatabaseSchemaEndpointTable | DatabaseSchemaManagedViewTable | DatabaseSchemaViewTable
             >,
-            joinsByFieldName: Record<string, DataWarehouseViewLink>
+            joinsByFieldName: Record<string, DataWarehouseViewLink>,
+            allTablesMap: Record<string, DatabaseSchemaTable>
         ) => TreeItem[]
     }
 }
@@ -2370,14 +2358,19 @@ export type queryDatabaseLogicType = MakeLogicType<
 export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
     path(['scenes', 'data-warehouse', 'editor', 'queryDatabaseLogic']),
     actions({
-        selectSchema: (schema: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery) => ({
+        selectSchema: (
+            schema: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary
+        ) => ({
             schema,
         }),
         setExpandedFolders: (folderIds: string[], connectionId?: string | null) => ({ folderIds, connectionId }),
         setExpandedSearchFolders: (folderIds: string[]) => ({ folderIds }),
+        showAllTables: (folderId: string, connectionId: string | null) => ({ folderId, connectionId }),
         toggleFolderOpen: (folderId: string, isExpanded: boolean) => ({ folderId, isExpanded }),
         setTreeRef: (ref: EditorSidebarTreeRef | null) => ({ ref }),
         setSearchTerm: (searchTerm: string) => ({ searchTerm }),
+        toggleMaterializationStatusFilter: (status: MaterializationStatusFilter) => ({ status }),
+        clearMaterializationStatusFilters: true,
         setPropertyDefinitionSearch: (
             propertyFieldKey: string,
             target: SidebarPropertyDefinitionTarget,
@@ -2424,17 +2417,24 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         moveDraggedViewToDropTarget: (viewId: string, dropTargetId: string | null) => ({ viewId, dropTargetId }),
         openUnsavedQuery: (record: Record<string, any>) => ({ record }),
         deleteUnsavedQuery: (record: Record<string, any>) => ({ record }),
+        openRenameView: (view: { id: string; name: string }) => ({ view }),
+        closeRenameView: true,
+        setRenameViewName: (name: string) => ({ name }),
+        setRenameViewNameError: (error: string | undefined) => ({ error }),
+        setRenameViewSubmitError: (error: string | undefined) => ({ error }),
+        setRenameViewPlan: (plan: SavedQueryRenamePlanApi) => ({ plan }),
+        setRenameViewSaving: (isSaving: boolean) => ({ isSaving }),
+        submitRenameView: true,
     }),
     connect(() => ({
         values: [
-            joinsLogic,
+            joinsDataLogic,
             ['joins', 'joinsLoading'],
             databaseTableListLogic,
             [
                 'allPosthogTables',
                 'posthogTables',
                 'dataWarehouseTables',
-                'posthogTablesMap',
                 'dataWarehouseTablesMap',
                 'viewsMapById',
                 'managedViews',
@@ -2448,44 +2448,68 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 'databaseFieldsComplete',
                 'tableFieldsStatus',
             ],
+            metricsLogic,
+            ['allMetrics', 'splitTablesLoading as metricsLoading'],
             dataWarehouseViewsLogic,
             [
                 'dataWarehouseSavedQueries',
                 'dataWarehouseSavedQueryFolders',
                 'dataWarehouseSavedQueryMapById',
+                'dataWarehouseSavedQueryDownstreamReferences',
                 'dataWarehouseSavedQueriesLoading',
                 'materializingViewIds',
             ],
             draftsLogic,
             ['drafts', 'draftsResponseLoading', 'hasMoreDrafts'],
-            sourceManagementLogic,
-            ['dataWarehouseSources'],
+            connectionSelectorLogic,
+            ['connectionOptions'],
             featureFlagLogic,
             ['featureFlags'],
             teamLogic,
-            ['currentProjectId'],
+            ['currentProjectId', 'currentTeamIdStrict'],
             userLogic,
             ['user'],
         ],
         actions: [
             viewLinkLogic,
             ['toggleEditJoinModal', 'toggleJoinTableModal'],
-            sourceManagementLogic,
-            ['deleteJoin'],
+            joinsDataLogic,
+            ['deleteJoin', 'loadJoins'],
             dataWarehouseViewsLogic,
             [
                 'createDataWarehouseSavedQuerySuccess',
                 'updateDataWarehouseSavedQuerySuccess',
                 'updateDataWarehouseSavedQueryFailure',
                 'updateDataWarehouseSavedQuery',
+                'loadDataWarehouseSavedQueryDownstreamReferences',
+                'loadDataWarehouseSavedQueries',
             ],
             draftsLogic,
             ['loadDrafts', 'renameDraft', 'loadMoreDrafts'],
             databaseTableListLogic,
             ['refreshDatabaseSchema', 'hydrateTableFields', 'ensureAllTableFields'],
+            metricsLogic,
+            ['loadMetrics', 'loadMetricsSuccess', 'loadMetricsFailure'],
         ],
     })),
     reducers({
+        shownTableFoldersByConnection: [
+            {} as Record<string, string[]>,
+            {
+                showAllTables: (state, { folderId, connectionId }) => {
+                    const key = getExpandedFoldersConnectionKey(connectionId)
+                    return { ...state, [key]: Array.from(new Set([...(state[key] ?? []), folderId])) }
+                },
+            },
+        ],
+        metricsLoadFailed: [
+            false,
+            {
+                loadMetrics: () => false,
+                loadMetricsSuccess: () => false,
+                loadMetricsFailure: (_, { errorObject }) => !isAccessDeniedError(errorObject ?? {}),
+            },
+        ],
         editingDraftId: [
             null as string | null,
             {
@@ -2500,8 +2524,33 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 updatePropertyDefinition: () => null,
             },
         ],
+        renameView: [
+            null as RenameViewState | null,
+            {
+                openRenameView: (_, { view }) => ({
+                    id: view.id,
+                    originalName: view.name,
+                    name: view.name,
+                    isSaving: false,
+                }),
+                closeRenameView: () => null,
+                setRenameViewName: (state, { name }) =>
+                    state
+                        ? {
+                              ...state,
+                              name,
+                              nameError: name.trim() ? validateSavedQueryName(name.trim()) : undefined,
+                              plan: undefined,
+                          }
+                        : state,
+                setRenameViewNameError: (state, { error }) => (state ? { ...state, nameError: error } : state),
+                setRenameViewSubmitError: (state, { error }) => (state ? { ...state, submitError: error } : state),
+                setRenameViewSaving: (state, { isSaving }) => (state ? { ...state, isSaving } : state),
+                setRenameViewPlan: (state, { plan }) => (state ? { ...state, plan } : state),
+            },
+        ],
         selectedSchema: [
-            null as DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery | null,
+            null as DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuerySummary | null,
             {
                 selectSchema: (_, { schema }) => schema,
             },
@@ -2521,6 +2570,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 'sources',
                 'views',
                 'managed-views',
+                'search-Popular',
                 'search-posthog',
                 'search-system',
                 'search-datawarehouse',
@@ -2550,6 +2600,10 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
             {
                 setSearchTerm: (_, { searchTerm }) => searchTerm,
                 clearSearch: () => '',
+                toggleMaterializationStatusFilter: (searchTerm, { status }) =>
+                    toggleMaterializationStatusSearchToken(searchTerm, status),
+                clearMaterializationStatusFilters: (searchTerm) => clearMaterializationStatusSearchTokens(searchTerm),
+                locateTable: (searchTerm) => clearMaterializationStatusSearchTokens(searchTerm),
             },
         ],
         propertyDefinitionLists: [
@@ -2695,6 +2749,85 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         ],
     }),
     listeners(({ actions, values }) => ({
+        openRenameView: ({ view }) => {
+            actions.loadDataWarehouseSavedQueryDownstreamReferences(view.id)
+        },
+        submitRenameView: async () => {
+            const view = values.renameView
+            if (
+                !view ||
+                view.isSaving ||
+                (values.dataWarehouseSavedQueryDownstreamReferences[view.id]?.loading ?? true)
+            ) {
+                return
+            }
+
+            const name = view.name.trim()
+            const validationError = validateSavedQueryName(name)
+            if (validationError) {
+                actions.setRenameViewNameError(validationError)
+                return
+            }
+            if (
+                name !== view.originalName &&
+                (values.dataWarehouseSavedQueries.some((savedView) => savedView.name === name) ||
+                    values.dataWarehouseTables.some((table) => table.name === name))
+            ) {
+                actions.setRenameViewNameError(
+                    'A table or view with this name already exists. Choose a different name.'
+                )
+                return
+            }
+            if (name === view.originalName) {
+                actions.closeRenameView()
+                return
+            }
+
+            actions.setRenameViewNameError(undefined)
+            actions.setRenameViewSubmitError(undefined)
+            actions.setRenameViewSaving(true)
+            // Saved queries belong to the environment, which can differ from its project.
+            const environmentId = String(values.currentTeamIdStrict)
+            try {
+                const plan =
+                    view.plan ?? (await warehouseSavedQueriesRenamePlanCreate(environmentId, view.id, { name }))
+                if (!view.plan && (plan.dependents.length > 0 || plan.blocked.length > 0 || plan.joins.length > 0)) {
+                    actions.setRenameViewPlan(plan)
+                    return
+                }
+                await warehouseSavedQueriesRenameCreate(environmentId, view.id, { name, plan_token: plan.plan_token })
+                actions.loadDataWarehouseSavedQueries()
+                actions.loadJoins()
+                actions.refreshDatabaseSchema()
+                lemonToast.success('View renamed')
+                actions.closeRenameView()
+            } catch (caught) {
+                let error = caught
+                if (error instanceof ApiError && error.status === 409) {
+                    try {
+                        actions.setRenameViewPlan(
+                            await warehouseSavedQueriesRenamePlanCreate(environmentId, view.id, { name })
+                        )
+                        actions.setRenameViewSubmitError(
+                            'The views that reference this one changed. Review the new changes, then rename again.'
+                        )
+                        return
+                    } catch (planError) {
+                        error = planError
+                    }
+                }
+                const nameError = getRenameViewNameError(error)
+                if (nameError) {
+                    actions.setRenameViewNameError(nameError)
+                } else {
+                    actions.setRenameViewSubmitError(
+                        readableErrorMessage(error) ?? 'Could not rename the view. Try again.'
+                    )
+                }
+            } finally {
+                actions.setRenameViewSaving(false)
+            }
+        },
         createDataWarehouseSavedQuerySuccess: ({ payload }) => {
             if (payload?.folder_id) {
                 const folderNodeId = `view-folder-${payload.folder_id}`
@@ -2770,6 +2903,13 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
             }
 
             const tableId = path[path.length - 1].id
+            if (!findTreeItemById(values.visibleTreeData, tableId)) {
+                path.forEach((item) => {
+                    if (item.record?.type === 'source-folder') {
+                        actions.showAllTables(item.id, values.connectionId)
+                    }
+                })
+            }
             actions.setExpandedFolders(
                 Array.from(new Set([...values.expandedFolders, ...path.map((item) => item.id)])),
                 values.connectionId
@@ -2785,6 +2925,14 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         }
 
         return {
+            showAllTables: ({ folderId }) => {
+                const firstRevealedTable = findTreeItemById(values.displayedTreeData, folderId)?.children?.[
+                    TABLE_CATEGORY_LIMIT
+                ]
+                if (firstRevealedTable) {
+                    values.treeRef?.current?.focusItem(firstRevealedTable.id)
+                }
+            },
             locateTable: ({ tableName }) => {
                 revealLocatedTable(tableName)
             },
@@ -2840,77 +2988,101 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         ],
     })),
     selectors(({ actions, cache }) => ({
+        searchText: [
+            (s) => [s.searchTerm, s.connectionId],
+            (searchTerm: string, connectionId: string | null): string =>
+                shouldUseDirectConnectionTree(connectionId) ? searchTerm : parseDatabaseSearch(searchTerm).searchText,
+        ],
+        materializationStatusFilters: [
+            (s) => [s.searchTerm, s.connectionId],
+            (searchTerm: string, connectionId: string | null): MaterializationStatusFilter[] =>
+                shouldUseDirectConnectionTree(connectionId)
+                    ? []
+                    : parseDatabaseSearch(searchTerm).materializationStatusFilters,
+        ],
         hasNonPosthogSources: [
             (s) => [s.dataWarehouseTables],
             (dataWarehouseTables: DatabaseSchemaDataWarehouseTable[]): boolean => {
                 return dataWarehouseTables.length > 0
             },
         ],
+        sidebarPosthogTables: [
+            (s) => [s.posthogTables, s.allPosthogTables],
+            (popularTables: DatabaseSchemaTable[], allPosthogTables: DatabaseSchemaTable[]): DatabaseSchemaTable[] => [
+                ...[...popularTables].sort((a, b) => a.name.localeCompare(b.name)),
+                ...allPosthogTables
+                    .map((table) => ({
+                        ...table,
+                        name: table.name.startsWith('posthog.') ? table.name : `posthog.${table.name}`,
+                    }))
+                    .sort((a, b) => a.name.localeCompare(b.name)),
+            ],
+        ],
         relevantPosthogTables: [
-            (s) => [s.posthogTables, s.searchTerm],
+            (s) => [s.sidebarPosthogTables, s.searchText],
             (
                 posthogTables: DatabaseSchemaTable[],
-                searchTerm: string
+                searchText: string
             ): [DatabaseSchemaTable, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                if (searchText) {
                     return posthogTablesFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return posthogTables.map((table) => [table, null])
             },
         ],
         relevantSystemTables: [
-            (s) => [s.systemTables, s.searchTerm],
+            (s) => [s.systemTables, s.searchText],
             (
                 systemTables: DatabaseSchemaTable[],
-                searchTerm: string
+                searchText: string
             ): [DatabaseSchemaTable, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                if (searchText) {
                     return systemTablesFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return systemTables.map((table) => [table, null])
             },
         ],
         relevantDataWarehouseTables: [
-            (s) => [s.dataWarehouseTables, s.searchTerm],
+            (s) => [s.dataWarehouseTables, s.searchText],
             (
                 dataWarehouseTables: DatabaseSchemaDataWarehouseTable[],
-                searchTerm: string
+                searchText: string
             ): [DatabaseSchemaDataWarehouseTable, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                if (searchText) {
                     return dataWarehouseTablesFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return dataWarehouseTables.map((table) => [table, null])
             },
         ],
         relevantSavedQueries: [
-            (s) => [s.effectiveDataWarehouseSavedQueries, s.searchTerm],
+            (s) => [s.effectiveDataWarehouseSavedQueries, s.searchText],
             (
-                dataWarehouseSavedQueries: DataWarehouseSavedQuery[],
-                searchTerm: string
-            ): [DataWarehouseSavedQuery, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
+                searchText: string
+            ): [DataWarehouseSavedQuerySummary, FuseSearchMatch[] | null][] => {
+                if (searchText) {
                     return savedQueriesFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return (dataWarehouseSavedQueries ?? []).map((query) => [query, null])
             },
         ],
         relevantSavedQueryFolders: [
-            (s) => [s.dataWarehouseSavedQueryFolders, s.searchTerm],
+            (s) => [s.dataWarehouseSavedQueryFolders, s.searchText],
             (
                 dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[],
-                searchTerm: string
+                searchText: string
             ): [DataWarehouseSavedQueryFolder, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                if (searchText) {
                     return savedQueryFoldersFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return (dataWarehouseSavedQueryFolders ?? []).map((folder) => [folder, null])
@@ -2919,9 +3091,9 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         effectiveDataWarehouseSavedQueries: [
             (s) => [s.dataWarehouseSavedQueries, s.pendingViewFolderOverrides],
             (
-                dataWarehouseSavedQueries: DataWarehouseSavedQuery[],
+                dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
                 pendingViewFolderOverrides: Record<string, string | null>
-            ): DataWarehouseSavedQuery[] =>
+            ): DataWarehouseSavedQuerySummary[] =>
                 (dataWarehouseSavedQueries ?? []).map((savedQuery) =>
                     Object.prototype.hasOwnProperty.call(pendingViewFolderOverrides, savedQuery.id)
                         ? {
@@ -2932,54 +3104,75 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 ),
         ],
         relevantManagedViews: [
-            (s) => [s.managedViews, s.searchTerm],
+            (s) => [s.managedViews, s.searchText],
             (
                 managedViews: DatabaseSchemaManagedViewTable[],
-                searchTerm: string
+                searchText: string
             ): [DatabaseSchemaManagedViewTable, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                if (searchText) {
                     return managedViewsFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return managedViews.map((view) => [view, null])
             },
         ],
         relevantDrafts: [
-            (s) => [s.drafts, s.searchTerm],
+            (s) => [s.drafts, s.searchText],
             (
                 drafts: DataWarehouseSavedQueryDraft[],
-                searchTerm: string
+                searchText: string
             ): [DataWarehouseSavedQueryDraft, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                if (searchText) {
                     return draftsFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return drafts.map((draft) => [draft, null])
             },
         ],
         relevantEndpointTables: [
-            (s) => [s.latestEndpointTables, s.searchTerm],
+            (s) => [s.latestEndpointTables, s.searchText],
             (
                 latestEndpointTables: DatabaseSchemaEndpointTable[],
-                searchTerm: string
+                searchText: string
             ): [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][] => {
-                if (searchTerm) {
+                if (searchText) {
                     return endpointsFuse
-                        .search(searchTerm)
+                        .search(searchText)
                         .map((result) => [result.item, result.matches as FuseSearchMatch[]])
                 }
                 return latestEndpointTables.map((table) => [table, null])
             },
         ],
-        selectedDirectSource: [
-            (s) => [s.dataWarehouseSources, s.connectionId],
+        hogqlMetrics: [
+            (s) => [s.allMetrics],
+            (allMetrics: DataCatalogMetricApi[]): DataCatalogMetricApi[] =>
+                allMetrics
+                    .filter((metric) => metric.definition_kind === HOGQL_METRIC_DEFINITION_KIND)
+                    .sort((a, b) => a.name.localeCompare(b.name)),
+        ],
+        relevantMetrics: [
+            (s) => [s.hogqlMetrics, s.searchText],
             (
-                dataWarehouseSources: null | import('lib/api').PaginatedResponse<import('~/types').ExternalDataSource>,
+                hogqlMetrics: DataCatalogMetricApi[],
+                searchText: string
+            ): [DataCatalogMetricApi, FuseSearchMatch[] | null][] => {
+                if (searchText) {
+                    return createFuse<DataCatalogMetricApi>(hogqlMetrics, FUSE_OPTIONS)
+                        .search(searchText)
+                        .map((result) => [result.item, result.matches as FuseSearchMatch[]])
+                }
+                return hogqlMetrics.map((metric) => [metric, null])
+            },
+        ],
+        selectedDirectSource: [
+            (s) => [s.connectionOptions, s.connectionId],
+            (
+                connectionOptions: ExternalDataSourceConnectionOptionApi[] | null,
                 connectionId: string | null
-            ): { job_inputs?: Record<string, any> } | undefined => {
-                return dataWarehouseSources?.results.find((source) => source.id === connectionId)
+            ): ExternalDataSourceConnectionOptionApi | undefined => {
+                return connectionOptions?.find((source) => source.id === connectionId)
             },
         ],
         searchTreeSourceContext: [
@@ -2996,7 +3189,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 allPosthogTables: DatabaseSchemaTable[],
                 systemTables: DatabaseSchemaTable[],
                 dataWarehouseTables: DatabaseSchemaDataWarehouseTable[],
-                dataWarehouseSavedQueries: DataWarehouseSavedQuery[],
+                dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
                 dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[],
                 managedViews: DatabaseSchemaManagedViewTable[],
                 allTablesMap: Record<string, DatabaseSchemaTable>
@@ -3020,16 +3213,18 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 s.relevantManagedViews,
                 s.relevantDrafts,
                 s.relevantEndpointTables,
+                s.relevantMetrics,
             ],
             (
                 relevantPosthogTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][],
                 relevantSystemTables: [DatabaseSchemaTable, FuseSearchMatch[] | null][],
                 relevantDataWarehouseTables: [DatabaseSchemaDataWarehouseTable, FuseSearchMatch[] | null][],
-                relevantSavedQueries: [DataWarehouseSavedQuery, FuseSearchMatch[] | null][],
+                relevantSavedQueries: [DataWarehouseSavedQuerySummary, FuseSearchMatch[] | null][],
                 relevantSavedQueryFolders: [DataWarehouseSavedQueryFolder, FuseSearchMatch[] | null][],
                 relevantManagedViews: [DatabaseSchemaManagedViewTable, FuseSearchMatch[] | null][],
                 relevantDrafts: [DataWarehouseSavedQueryDraft, FuseSearchMatch[] | null][],
-                relevantEndpointTables: [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][]
+                relevantEndpointTables: [DatabaseSchemaEndpointTable, FuseSearchMatch[] | null][],
+                relevantMetrics: [DataCatalogMetricApi, FuseSearchMatch[] | null][]
             ): SearchTreeMatches => ({
                 relevantPosthogTables,
                 relevantSystemTables,
@@ -3039,13 +3234,14 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 relevantManagedViews,
                 relevantDrafts,
                 relevantEndpointTables,
+                relevantMetrics,
             }),
         ],
         searchTreeData: [
             (s) => [
                 s.searchTreeSourceContext,
                 s.searchTreeMatches,
-                s.searchTerm,
+                s.searchText,
                 s.featureFlags,
                 s.expandedSearchFolders,
                 s.materializingViewIds,
@@ -3054,13 +3250,13 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
             (
                 searchTreeSourceContext: SearchTreeSourceContext,
                 searchTreeMatches: SearchTreeMatches,
-                searchTerm: string,
+                searchText: string,
                 featureFlags: FeatureFlagsSet,
                 expandedSearchFolders: string[],
                 materializingViewIds: string[],
                 propertyDefinitionLists: Record<string, SidebarPropertyDefinitionList>
             ): TreeDataItem[] => {
-                if (!searchTerm) {
+                if (!searchText) {
                     return []
                 }
 
@@ -3082,6 +3278,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     relevantManagedViews,
                     relevantDrafts,
                     relevantEndpointTables,
+                    relevantMetrics,
                 } = searchTreeMatches
 
                 const tableLookup = createTableLookup({
@@ -3101,19 +3298,22 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     loadPropertyDefinitions: actions.loadPropertyDefinitions,
                 }
 
-                // Add PostHog tables
-                if (relevantPosthogTables.length > 0) {
-                    expandedIds.push('search-posthog')
-                    sourcesChildren.push(
-                        createSourceFolderNode(
-                            'PostHog',
+                for (const category of ['Popular', 'PostHog']) {
+                    const matches = relevantPosthogTables.filter(([table]) =>
+                        category === 'PostHog' ? table.name.startsWith('posthog.') : !table.name.startsWith('posthog.')
+                    )
+                    if (matches.length > 0) {
+                        const folder = createSourceFolderNode(
+                            category,
                             [],
-                            relevantPosthogTables,
+                            matches,
                             true,
                             tableLookup,
                             tableNodeOptions
                         )
-                    )
+                        expandedIds.push(folder.id)
+                        sourcesChildren.push(folder)
+                    }
                 }
 
                 // Add System tables
@@ -3221,6 +3421,14 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     searchResults.push(createTopLevelFolderNode('views', viewsChildren, true))
                 }
 
+                const metricsChildren = relevantMetrics.map(([metric, matches]) =>
+                    createMetricNode(metric, matches, true)
+                )
+                if (metricsChildren.length > 0) {
+                    expandedIds.push('search-metrics')
+                    searchResults.push(createTopLevelFolderNode('metrics', metricsChildren, true))
+                }
+
                 if (managedViewsChildren.length > 0 && !featureFlags[FEATURE_FLAGS.MANAGED_VIEWSETS]) {
                     expandedIds.push('search-managed-views')
                     searchResults.push(createTopLevelFolderNode('managed-views', managedViewsChildren, true))
@@ -3237,8 +3445,8 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 const expandedIdSet = new Set(expandedSearchFolders)
                 const missingRequiredExpansion = expandedIds.some((id) => !expandedIdSet.has(id))
 
-                if (missingRequiredExpansion && cache.lastAutoExpandedSearchTerm !== searchTerm) {
-                    cache.lastAutoExpandedSearchTerm = searchTerm
+                if (missingRequiredExpansion && cache.lastAutoExpandedSearchTerm !== searchText) {
+                    cache.lastAutoExpandedSearchTerm = searchText
                     // Auto-expand only parent folders, not the matching nodes themselves.
                     setTimeout(() => {
                         actions.setExpandedSearchFolders(
@@ -3253,13 +3461,14 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         treeDataContext: [
             (s) => [
                 s.allPosthogTables,
-                s.posthogTables,
+                s.sidebarPosthogTables,
                 s.systemTables,
                 s.dataWarehouseTables,
                 s.effectiveDataWarehouseSavedQueries,
                 s.dataWarehouseSavedQueryFolders,
                 s.managedViews,
                 s.latestEndpointTables,
+                s.hogqlMetrics,
                 s.allTablesMap,
             ],
             (
@@ -3267,10 +3476,11 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 posthogTables: DatabaseSchemaTable[],
                 systemTables: DatabaseSchemaTable[],
                 dataWarehouseTables: DatabaseSchemaDataWarehouseTable[],
-                dataWarehouseSavedQueries: DataWarehouseSavedQuery[],
+                dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[],
                 dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[],
                 managedViews: DatabaseSchemaManagedViewTable[],
                 latestEndpointTables: DatabaseSchemaEndpointTable[],
+                hogqlMetrics: DataCatalogMetricApi[],
                 allTablesMap: Record<string, DatabaseSchemaTable>
             ): TreeDataContext => ({
                 allPosthogTables,
@@ -3281,6 +3491,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 dataWarehouseSavedQueryFolders,
                 managedViews,
                 latestEndpointTables,
+                hogqlMetrics,
                 allTablesMap,
             }),
         ],
@@ -3300,6 +3511,8 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 s.propertyDefinitionLists,
                 s.databaseFieldsComplete,
                 s.tableFieldsStatus,
+                s.metricsLoadFailed,
+                s.metricsLoading,
             ],
             (
                 treeDataContext: TreeDataContext,
@@ -3315,7 +3528,9 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 materializingViewIds: string[],
                 propertyDefinitionLists: Record<string, SidebarPropertyDefinitionList>,
                 databaseFieldsComplete: boolean,
-                tableFieldsStatus: TableFieldsStatus
+                tableFieldsStatus: TableFieldsStatus,
+                metricsLoadFailed: boolean,
+                metricsLoading: boolean
             ): TreeDataItem[] => {
                 const {
                     allPosthogTables,
@@ -3326,6 +3541,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     dataWarehouseSavedQueryFolders,
                     managedViews,
                     latestEndpointTables,
+                    hogqlMetrics,
                     allTablesMap,
                 } = treeDataContext
                 const sourcesChildren: TreeDataItem[] = []
@@ -3351,20 +3567,19 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 if (schemaFailedWithNoTables) {
                     sourcesChildren.push(...createSchemaErrorNodes('sources', () => actions.refreshDatabaseSchema()))
                 } else if (databaseLoading && posthogTables.length === 0 && dataWarehouseTables.length === 0) {
-                    sourcesChildren.push({
-                        id: 'sources-loading/',
-                        name: 'Loading...',
-                        displayName: <>Loading...</>,
-                        icon: <Spinner />,
-                        disableSelect: true,
-                        type: 'loading-indicator',
-                    })
+                    sourcesChildren.push(...createSkeletonNodes('sources-loading'))
                 } else {
-                    // Add PostHog tables
-                    if (posthogTables.length > 0) {
-                        sourcesChildren.push(
-                            createSourceFolderNode('PostHog', posthogTables, [], false, tableLookup, tableNodeOptions)
+                    for (const category of ['Popular', 'PostHog']) {
+                        const tables = posthogTables.filter((table) =>
+                            category === 'PostHog'
+                                ? table.name.startsWith('posthog.')
+                                : !table.name.startsWith('posthog.')
                         )
+                        if (tables.length > 0) {
+                            sourcesChildren.push(
+                                createSourceFolderNode(category, tables, [], false, tableLookup, tableNodeOptions)
+                            )
+                        }
                     }
 
                     // Add System tables
@@ -3406,23 +3621,8 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     dataWarehouseSavedQueries.length === 0 &&
                     managedViews.length === 0
                 ) {
-                    viewsChildren.push({
-                        id: 'views-loading/',
-                        name: 'Loading...',
-                        displayName: <>Loading...</>,
-                        icon: <Spinner />,
-                        disableSelect: true,
-                        type: 'loading-indicator',
-                    })
-
-                    managedViewsChildren.push({
-                        id: 'managed-views-loading/',
-                        name: 'Loading...',
-                        displayName: <>Loading...</>,
-                        icon: <Spinner />,
-                        disableSelect: true,
-                        type: 'loading-indicator',
-                    })
+                    viewsChildren.push(...createSkeletonNodes('views-loading'))
+                    managedViewsChildren.push(...createSkeletonNodes('managed-views-loading'))
                 } else {
                     const viewChildrenByFolderId = new Map<string, TreeDataItem[]>()
                     const materializingViewIdSet = new Set(materializingViewIds)
@@ -3500,32 +3700,24 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     }
                 }
 
+                const metricsChildren = metricsLoadFailed
+                    ? createLoadErrorNodes('metrics', "Couldn't load metrics", () => actions.loadMetrics())
+                    : metricsLoading && hogqlMetrics.length === 0
+                      ? createSkeletonNodes('metrics-loading')
+                      : hogqlMetrics.map((metric) => createMetricNode(metric))
+
                 const draftsChildren: TreeDataItem[] = []
 
                 if (featureFlags[FEATURE_FLAGS.EDITOR_DRAFTS]) {
                     if (draftsResponseLoading && drafts.length === 0) {
-                        draftsChildren.push({
-                            id: 'drafts-loading/',
-                            name: 'Loading...',
-                            displayName: <>Loading...</>,
-                            icon: <Spinner />,
-                            disableSelect: true,
-                            type: 'loading-indicator',
-                        })
+                        draftsChildren.push(...createSkeletonNodes('drafts-loading'))
                     } else {
                         drafts.forEach((draft) => {
                             draftsChildren.push(createDraftNode(draft))
                         })
 
                         if (drafts.length > 0 && draftsResponseLoading) {
-                            draftsChildren.push({
-                                id: 'drafts-loading/',
-                                name: 'Loading...',
-                                displayName: <>Loading...</>,
-                                icon: <Spinner />,
-                                disableSelect: true,
-                                type: 'loading-indicator',
-                            })
+                            draftsChildren.push(...createSkeletonNodes('drafts-loading', 1))
                         } else if (hasMoreDrafts) {
                             draftsChildren.push({
                                 id: 'drafts-load-more/',
@@ -3560,15 +3752,16 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                           ]
                         : []),
                     createTopLevelFolderNode('views', viewsChildren),
-                    ...(featureFlags[FEATURE_FLAGS.MANAGED_VIEWSETS]
-                        ? []
-                        : [createTopLevelFolderNode('managed-views', managedViewsChildren)]),
+                    ...(metricsChildren.length > 0 ? [createTopLevelFolderNode('metrics', metricsChildren)] : []),
+                    ...(managedViewsChildren.length > 0 && !featureFlags[FEATURE_FLAGS.MANAGED_VIEWSETS]
+                        ? [createTopLevelFolderNode('managed-views', managedViewsChildren)]
+                        : []),
                 ]
             },
         ],
         displayedTreeData: [
             (s) => [
-                s.searchTerm,
+                s.searchText,
                 s.searchTreeData,
                 s.treeData,
                 s.connectionId,
@@ -3576,30 +3769,32 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 s.databaseLoading,
                 s.databaseLoadError,
                 s.allTablesMap,
+                s.materializationStatusFilters,
             ],
             (
-                searchTerm: string,
+                searchText: string,
                 searchTreeData: TreeDataItem[],
                 treeData: TreeDataItem[],
                 connectionId: string | null,
-                selectedDirectSource: { job_inputs?: Record<string, any> } | undefined,
+                selectedDirectSource: ExternalDataSourceConnectionOptionApi | undefined,
                 databaseLoading: boolean,
                 databaseLoadError: string | null,
-                allTablesMap: Record<string, DatabaseSchemaTable>
+                allTablesMap: Record<string, DatabaseSchemaTable>,
+                materializationStatusFilters: MaterializationStatusFilter[]
             ): TreeDataItem[] => {
-                const sourceData = searchTerm ? searchTreeData : treeData
+                const sourceData = searchText ? searchTreeData : treeData
 
                 if (!shouldUseDirectConnectionTree(connectionId)) {
-                    return sourceData
+                    return filterMaterializedViewsByStatus(
+                        withoutViewsFromOtherEngines(sourceData),
+                        materializationStatusFilters
+                    )
                 }
 
                 const flattenedTables: TreeDataItem[] = []
                 const flattenedViews: TreeDataItem[] = []
-                const additionalItems: TreeDataItem[] = []
                 const defaultSchemaName =
-                    typeof selectedDirectSource?.job_inputs?.schema === 'string'
-                        ? selectedDirectSource.job_inputs.schema
-                        : null
+                    typeof selectedDirectSource?.schema_name === 'string' ? selectedDirectSource.schema_name : null
 
                 sourceData.forEach((item) => {
                     if (item.record?.type === 'sources') {
@@ -3618,34 +3813,20 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     if (item.record?.type === 'views') {
                         // In direct-connection mode, hide saved-query and managed view sections,
                         // and only keep DB-backed view nodes if they are present in schema.
-                        flattenViewNodes(item.children ?? [], flattenedViews)
+                        flattenViewNodes(item.children ?? [], flattenedViews, connectionId)
                         return
                     }
 
                     if (item.record?.type === 'managed-views') {
                         return
                     }
-
-                    additionalItems.push(item)
                 })
 
-                const hasLoadedTables = Object.keys(allTablesMap).length > 0
-                if (!databaseLoading && databaseLoadError) {
-                    return [
-                        ...createSchemaErrorNodes('direct-connection', () => actions.refreshDatabaseSchema()),
-                        ...additionalItems,
-                    ]
-                }
-                if (!databaseLoading && !hasLoadedTables) {
-                    return [...createDirectConnectionEmptyNodes(connectionId), ...additionalItems]
-                }
-
-                return [
-                    ...groupDirectConnectionTableNodesBySchema(flattenedTables, !!searchTerm, defaultSchemaName),
-                    ...(flattenedViews.length > 0
+                const viewsSection: TreeDataItem[] =
+                    flattenedViews.length > 0
                         ? [
                               {
-                                  id: searchTerm ? 'search-views' : 'views',
+                                  id: searchText ? 'search-views' : 'views',
                                   name: 'Views',
                                   type: 'node' as const,
                                   icon: <IconDatabase />,
@@ -3653,15 +3834,52 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                                   children: flattenedViews,
                               },
                           ]
-                        : []),
-                    ...additionalItems,
+                        : []
+
+                // Saved views come from the saved-query list, so they stay reachable when the schema fails.
+                // Views from the schema itself may be stale after a failed refresh, so they are not shown.
+                const savedViews = flattenedViews.filter(isSavedViewNode)
+                const hasLoadedTables = Object.keys(allTablesMap).length > 0
+                if (!databaseLoading && databaseLoadError) {
+                    return [
+                        ...createSchemaErrorNodes('direct-connection', () => actions.refreshDatabaseSchema()),
+                        ...(savedViews.length > 0 ? [{ ...viewsSection[0], children: savedViews }] : []),
+                    ]
+                }
+                if (!databaseLoading && !hasLoadedTables) {
+                    const emptyNodes = createDirectConnectionEmptyNodes(connectionId)
+                    return [
+                        ...(connectionId === MANAGED_TRINO_SCHEMA_SCOPE ? emptyNodes.slice(0, 1) : emptyNodes),
+                        ...viewsSection,
+                    ]
+                }
+
+                return [
+                    ...groupDirectConnectionTableNodesBySchema(flattenedTables, !!searchText, defaultSchemaName),
+                    ...viewsSection,
                 ]
             },
         ],
+        visibleTreeData: [
+            (s) => [s.displayedTreeData, s.searchText, s.shownTableFoldersByConnection, s.connectionId],
+            (
+                displayedTreeData: TreeDataItem[],
+                searchText: string,
+                shownTableFoldersByConnection: Record<string, string[]>,
+                connectionId: string | null
+            ): TreeDataItem[] =>
+                searchText
+                    ? displayedTreeData
+                    : limitTableTreeCategories(
+                          displayedTreeData,
+                          shownTableFoldersByConnection[getExpandedFoldersConnectionKey(connectionId)] ?? [],
+                          (folderId) => actions.showAllTables(folderId, connectionId)
+                      ),
+        ],
         activeExpandedFolderIds: [
-            (s) => [s.searchTerm, s.expandedSearchFolders, s.expandedFolders],
-            (searchTerm: string, expandedSearchFolders: string[], expandedFolders: string[]): string[] => {
-                return searchTerm ? expandedSearchFolders : expandedFolders
+            (s) => [s.searchText, s.expandedSearchFolders, s.expandedFolders],
+            (searchText: string, expandedSearchFolders: string[], expandedFolders: string[]): string[] => {
+                return searchText ? expandedSearchFolders : expandedFolders
             },
         ],
         expandedFolders: [
@@ -3702,37 +3920,44 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         sidebarOverlayTreeItems: [
             (s) => [
                 s.selectedSchema,
-                s.posthogTablesMap,
                 s.systemTablesMap,
                 s.dataWarehouseTablesMap,
                 s.dataWarehouseSavedQueryMapById,
                 s.viewsMapById,
                 s.joinsByFieldName,
+                s.allTablesMap,
             ],
             (
-                selectedSchema: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery | null,
-                posthogTablesMap: Record<string, DatabaseSchemaTable>,
+                selectedSchema:
+                    | DatabaseSchemaDataWarehouseTable
+                    | DatabaseSchemaTable
+                    | DataWarehouseSavedQuerySummary
+                    | null,
                 systemTablesMap: Record<string, DatabaseSchemaTable>,
                 dataWarehouseTablesMap: Record<
                     string,
                     DatabaseSchemaDataWarehouseTable | import('~/queries/schema/schema-general').DatabaseSchemaViewTable
                 >,
-                dataWarehouseSavedQueryMapById: Record<string, DataWarehouseSavedQuery>,
+                dataWarehouseSavedQueryMapById: Record<string, DataWarehouseSavedQuerySummary>,
                 viewsMapById: Record<
                     string,
                     | DatabaseSchemaEndpointTable
                     | DatabaseSchemaManagedViewTable
                     | import('~/queries/schema/schema-general').DatabaseSchemaViewTable
                 >,
-                joinsByFieldName: Record<string, DataWarehouseViewLink>
+                joinsByFieldName: Record<string, DataWarehouseViewLink>,
+                allTablesMap: Record<string, DatabaseSchemaTable>
             ): TreeItem[] => {
                 if (selectedSchema === null) {
                     return []
                 }
-                let table: DatabaseSchemaDataWarehouseTable | DatabaseSchemaTable | DataWarehouseSavedQuery | null =
-                    null
+                let table:
+                    | DatabaseSchemaDataWarehouseTable
+                    | DatabaseSchemaTable
+                    | DataWarehouseSavedQuerySummary
+                    | null = null
                 if (isPostHogTable(selectedSchema)) {
-                    table = posthogTablesMap[selectedSchema.name]
+                    table = allTablesMap[selectedSchema.id]
                 } else if (isSystemTable(selectedSchema)) {
                     table = systemTablesMap[selectedSchema.name]
                 } else if (isDataWarehouseTable(selectedSchema)) {
@@ -3740,7 +3965,9 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 } else if (isManagedViewTable(selectedSchema)) {
                     table = viewsMapById[selectedSchema.id]
                 } else if (isViewTable(selectedSchema)) {
-                    table = dataWarehouseSavedQueryMapById[selectedSchema.id]
+                    table =
+                        getSavedQuerySchemaTable(selectedSchema, allTablesMap) ??
+                        dataWarehouseSavedQueryMapById[selectedSchema.id]
                 }
 
                 if (table == null) {
@@ -3778,22 +4005,13 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                         }))
                 }
 
-                if ('columns' in table && table !== null) {
-                    return sortFieldsWithPrimary(table.name, Object.values(table.columns))
-                        .filter((column) => !shouldHideField(column))
-                        .map((column) => ({
-                            name: column.name,
-                            type: column.type,
-                            menuItems: menuItems(column, table?.name ?? ''), // table cant be null, but the typechecker is confused
-                        }))
-                }
                 return []
             },
         ],
     })),
     listeners(({ actions, values }) => ({
         toggleFolderOpen: ({ folderId, isExpanded }) => {
-            const expandedFolders = values.searchTerm ? values.expandedSearchFolders : values.expandedFolders
+            const expandedFolders = values.searchText ? values.expandedSearchFolders : values.expandedFolders
 
             if (!isExpanded) {
                 const request = getUnloadedPropertyDefinitionRequest(
@@ -3807,7 +4025,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
             }
 
             if (isExpanded) {
-                if (values.searchTerm) {
+                if (values.searchText) {
                     actions.setExpandedSearchFolders(expandedFolders.filter((f) => f !== folderId))
                 } else {
                     actions.setExpandedFolders(
@@ -3816,7 +4034,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                     )
                 }
             } else {
-                if (values.searchTerm) {
+                if (values.searchText) {
                     actions.setExpandedSearchFolders([...expandedFolders, folderId])
                 } else {
                     actions.setExpandedFolders([...expandedFolders, folderId], values.connectionId)
@@ -3835,12 +4053,16 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         selectSchema: ({ schema }) => {
             // The sidebar overlay lists the selected table's columns, so make sure they're loaded.
             if (schema && 'name' in schema && schema.name) {
-                actions.hydrateTableFields([schema.name])
+                actions.hydrateTableFields([isPostHogTable(schema) ? schema.id : schema.name])
             }
         },
         setSearchTerm: ({ searchTerm }) => {
             // Search matches on column names too, which a lazy-loaded schema doesn't have yet.
-            if (searchTerm) {
+            if (
+                shouldUseDirectConnectionTree(values.connectionId)
+                    ? Boolean(searchTerm.trim())
+                    : databaseSearchNeedsFieldHydration(searchTerm)
+            ) {
                 actions.ensureAllTableFields()
             }
         },
@@ -3875,7 +4097,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
             // Hydrate fields for every visible "Loading..." placeholder. Covers expansion restored from
             // persisted state and nodes that were expanded before the shallow schema arrived; the
             // hydrate action itself dedupes tables that are already loading or settled.
-            const expanded = new Set(values.searchTerm ? values.expandedSearchFolders : values.expandedFolders)
+            const expanded = new Set(values.searchText ? values.expandedSearchFolders : values.expandedFolders)
             const pendingTableNames = new Set<string>()
             const collect = (nodes: TreeDataItem[]): void => {
                 for (const node of nodes) {
@@ -3894,7 +4116,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 actions.hydrateTableFields(Array.from(pendingTableNames))
             }
 
-            if (values.searchTerm || !shouldUseDirectConnectionTree(values.connectionId)) {
+            if (values.searchText || !shouldUseDirectConnectionTree(values.connectionId)) {
                 return
             }
 
@@ -3910,7 +4132,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
                 values.connectionId
             )
         },
-        posthogTables: (posthogTables: DatabaseSchemaTable[]) => {
+        sidebarPosthogTables: (posthogTables: DatabaseSchemaTable[]) => {
             posthogTablesFuse.setCollection(posthogTables)
         },
         systemTables: (systemTables: DatabaseSchemaTable[]) => {
@@ -3919,7 +4141,7 @@ export const queryDatabaseLogic = kea<queryDatabaseLogicType>([
         dataWarehouseTables: (dataWarehouseTables: DatabaseSchemaDataWarehouseTable[]) => {
             dataWarehouseTablesFuse.setCollection(dataWarehouseTables)
         },
-        dataWarehouseSavedQueries: (dataWarehouseSavedQueries: DataWarehouseSavedQuery[]) => {
+        dataWarehouseSavedQueries: (dataWarehouseSavedQueries: DataWarehouseSavedQuerySummary[]) => {
             savedQueriesFuse.setCollection(dataWarehouseSavedQueries)
         },
         dataWarehouseSavedQueryFolders: (dataWarehouseSavedQueryFolders: DataWarehouseSavedQueryFolder[]) => {

@@ -2,8 +2,10 @@ import { useValues } from 'kea'
 
 import { IconGraph, IconLineGraph, IconTrending } from '@posthog/icons'
 import { LemonSegmentedButtonOption } from '@posthog/lemon-ui'
+import { Tooltip as QuillTooltip, TooltipContent, TooltipTrigger } from '@posthog/quill'
 
 import { getColorVar } from 'lib/colors'
+import { useFeatureFlag } from 'lib/hooks/useFeatureFlag'
 import { IconAreaChart, IconTrendingDown, IconTrendingFlat } from 'lib/lemon-ui/icons'
 import { Tooltip } from 'lib/lemon-ui/Tooltip/Tooltip'
 import { DEFAULT_CURRENCY, getCurrencySymbol } from 'lib/utils/currency'
@@ -15,12 +17,20 @@ import { teamLogic } from 'scenes/teamLogic'
 import { InfinityValue, MarketingAnalyticsItem, WebAnalyticsItemKind } from '~/queries/schema/schema-general'
 import { ChartDisplayType } from '~/types'
 
+import { withEmptyUtmLabel } from './components/CampaignMapping/mappingUtils'
+
 // Simple mapping for the display mode options and their icons
 export const DISPLAY_MODE_OPTIONS: LemonSegmentedButtonOption<ChartDisplayType>[] = [
     { value: ChartDisplayType.ActionsLineGraph, icon: <IconLineGraph /> },
     { value: ChartDisplayType.ActionsAreaGraph, icon: <IconAreaChart /> },
     { value: ChartDisplayType.ActionsBar, icon: <IconGraph /> },
 ]
+
+export const MARKETING_CHART_TYPE_LABELS: Partial<Record<ChartDisplayType, string>> = {
+    [ChartDisplayType.ActionsLineGraph]: 'Line chart',
+    [ChartDisplayType.ActionsAreaGraph]: 'Area chart',
+    [ChartDisplayType.ActionsBar]: 'Bar chart',
+}
 
 const formatMarketingItem = (
     value: number | string | undefined,
@@ -184,27 +194,54 @@ const getChangeBackgroundColor = (
     return isGood ? 'var(--color-bg-fill-success-highlight)' : 'var(--color-bg-fill-error-highlight)'
 }
 
+const CellTooltip = ({
+    quill,
+    title,
+    className,
+    children,
+}: {
+    quill: boolean
+    title: React.ReactNode
+    className: string
+    children: JSX.Element
+}): JSX.Element =>
+    quill ? (
+        <QuillTooltip>
+            <TooltipTrigger delay={300} render={children} />
+            <TooltipContent>
+                <span>{title}</span>
+            </TooltipContent>
+        </QuillTooltip>
+    ) : (
+        <Tooltip title={title} delayMs={300} className={className}>
+            {children}
+        </Tooltip>
+    )
+
 // Internal component that handles the actual rendering
 const MarketingAnalyticsCellInternal = ({
     value: item,
     style,
+    onClick,
 }: {
     value: MarketingAnalyticsItem
     style?: React.CSSProperties
+    onClick?: () => void
 }): JSX.Element | null => {
     const { baseCurrency } = useValues(teamLogic)
+    const todayRailNav = useFeatureFlag('TODAY_RAIL_NAV')
 
     // Handle different no-data scenarios
     if (!item || (item.value == null && item.previous == null)) {
         return (
-            <Tooltip title={getNoDataTooltip(item)} delayMs={300} className="cursor-default">
+            <CellTooltip quill={todayRailNav} title={getNoDataTooltip(item)} className="cursor-default">
                 <div
                     className="flex items-center justify-start min-w-0 cursor-default text-muted w-full hover:bg-warning-highlight h-full"
                     style={{ padding: '0.5rem', ...style }}
                 >
                     <span className="overflow-hidden text-ellipsis whitespace-nowrap">-</span>
                 </div>
-            </Tooltip>
+            </CellTooltip>
         )
     }
 
@@ -214,7 +251,7 @@ const MarketingAnalyticsCellInternal = ({
             currency: baseCurrency,
         })
         return (
-            <Tooltip title={getNoDataTooltip(item)} delayMs={300} className="cursor-default">
+            <CellTooltip quill={todayRailNav} title={getNoDataTooltip(item)} className="cursor-default">
                 <div
                     className="flex flex-wrap items-center min-w-0 cursor-default text-muted w-full hover:bg-warning-highlight h-full"
                     style={{ padding: '0.5rem', ...style }}
@@ -227,7 +264,7 @@ const MarketingAnalyticsCellInternal = ({
                         Previous period
                     </div>
                 </div>
-            </Tooltip>
+            </CellTooltip>
         )
     }
 
@@ -256,13 +293,31 @@ const MarketingAnalyticsCellInternal = ({
 
     const bgColor = getChangeBackgroundColor(item.changeFromPreviousPct, item.isIncreaseBad)
 
+    const Cell = onClick ? 'button' : 'div'
+
     return (
-        <Tooltip title={tooltip} delayMs={300} className="cursor-default">
-            <div
-                className="flex flex-wrap items-center min-w-0 cursor-default w-full hover:bg-warning-highlight h-full"
+        <CellTooltip
+            quill={todayRailNav}
+            title={
+                onClick ? (
+                    <>
+                        {tooltip}
+                        <br />
+                        Click to view people
+                    </>
+                ) : (
+                    tooltip
+                )
+            }
+            className={onClick ? 'cursor-pointer' : 'cursor-default'}
+        >
+            <Cell
+                type={onClick ? 'button' : undefined}
+                onClick={onClick}
+                data-attr={onClick ? 'marketing-analytics-view-conversions' : undefined}
+                className={`flex flex-wrap items-center min-w-0 w-full text-left font-normal hover:bg-warning-highlight h-full p-2 ${onClick ? 'cursor-pointer' : 'cursor-default'}`}
                 style={{
                     backgroundColor: bgColor,
-                    padding: '0.5rem',
                     ...style,
                 }}
             >
@@ -278,8 +333,8 @@ const MarketingAnalyticsCellInternal = ({
                         {changePercFormatted}
                     </div>
                 )}
-            </div>
-        </Tooltip>
+            </Cell>
+        </CellTooltip>
     )
 }
 
@@ -287,14 +342,22 @@ const MarketingAnalyticsCellInternal = ({
 export const MarketingAnalyticsCell = ({
     value,
     style,
+    onClick,
 }: {
     value: unknown
     style?: React.CSSProperties
+    onClick?: () => void
 }): JSX.Element | null => {
     // Type guard to ensure we have a MarketingAnalyticsItem
     if (typeof value !== 'object' || value === null || !('key' in value)) {
         return <span>-</span>
     }
 
-    return <MarketingAnalyticsCellInternal value={value as MarketingAnalyticsItem} style={style} />
+    return (
+        <MarketingAnalyticsCellInternal
+            value={withEmptyUtmLabel(value as MarketingAnalyticsItem)}
+            style={style}
+            onClick={onClick}
+        />
+    )
 }

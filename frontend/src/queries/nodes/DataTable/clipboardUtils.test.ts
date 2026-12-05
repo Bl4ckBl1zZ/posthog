@@ -14,6 +14,7 @@ import {
     flattenObject,
     getCsvTableData,
     getJsonTableData,
+    projectExportRows,
 } from './clipboardUtils'
 import { DataTableRow } from './dataTableLogic'
 
@@ -23,12 +24,15 @@ jest.mock('@posthog/lemon-ui', () => ({
         error: jest.fn(),
     },
 }))
-jest.mock('papaparse', () => ({
-    unparse: jest.fn((data: unknown[][], options: { delimiter?: string } = {}) => {
-        const delimiter = options.delimiter || ','
-        return data.map((row: unknown[]) => row.join(delimiter)).join('\n')
-    }),
-}))
+jest.mock('papaparse', () => {
+    const actualPapa = jest.requireActual('papaparse')
+    return {
+        ...actualPapa,
+        unparse: jest.fn((data: unknown[][], options: Record<string, unknown> = {}) =>
+            actualPapa.unparse(data, { ...options, newline: '\n' })
+        ),
+    }
+})
 
 const mockCopyToClipboard = copyToClipboard as jest.MockedFunction<typeof copyToClipboard>
 const mockLemonToastError = lemonToast.error as jest.MockedFunction<typeof lemonToast.error>
@@ -147,6 +151,19 @@ describe('clipboardUtils', () => {
             expect(result[1][1]).toBe('john@example.com') // asDisplay returns email (person display property)
         })
 
+        it('handles ActorsQuery with a person display name column', () => {
+            const columns = ['person_display_name -- Person', 'properties.email -- Email']
+            const query = createMockQuery(NodeKind.ActorsQuery, { select: columns })
+            const rows: DataTableRow[] = [
+                { result: [{ display_name: 'Ana', id: 'uuid-1', distinct_id: 'ana' }, 'ana@example.com'] },
+            ]
+
+            expect(getCsvTableData(rows, columns, query)).toEqual([
+                ['Person', 'Email'],
+                ['Ana', 'ana@example.com'],
+            ])
+        })
+
         it('handles PersonsNode with nested properties', () => {
             const query = createMockQuery(NodeKind.PersonsNode)
             const columns = ['email', 'properties']
@@ -183,6 +200,31 @@ describe('clipboardUtils', () => {
             expect(result[1]).toContain('click')
             expect(result[1]).toContain('submit')
             expect(result[1]).toContain('form')
+        })
+
+        it.each([
+            {
+                name: 'keeps the query column order and puts flattened sub-columns after their parent',
+                columns: ['b', 'obj', 'a'],
+                rows: [{ result: ['b1', { z: 1, y: 2 }, 'a1'] }, { result: ['b2', { x: 3 }, 'a2'] }],
+                expected: [
+                    ['b', 'obj.z', 'obj.y', 'obj.x', 'a'],
+                    ['b1', 1, 2, '', 'a1'],
+                    ['b2', '', '', 3, 'a2'],
+                ],
+            },
+            {
+                name: 'keeps every value when two columns have the same name',
+                columns: ['id', 'id'],
+                rows: [{ result: [1, 2] }],
+                expected: [
+                    ['id', 'id'],
+                    [1, 2],
+                ],
+            },
+        ])('$name', ({ columns, rows, expected }) => {
+            const query = createMockQuery(NodeKind.HogQLQuery, { query: 'SELECT 1' })
+            expect(getCsvTableData(rows, columns, query)).toEqual(expected)
         })
 
         it('returns empty array for unsupported query types', () => {
@@ -267,8 +309,50 @@ describe('clipboardUtils', () => {
             const rows: DataTableRow[] = [{ result: ['pageview'] }]
 
             copyTableToCsv(rows, columns, query)
+            copyTableToCsv(rows, columns, query, false)
 
-            expect(mockCopyToClipboard).toHaveBeenCalledWith('event\npageview', 'table')
+            expect(mockCopyToClipboard).toHaveBeenNthCalledWith(1, 'event\npageview', 'table')
+            expect(mockCopyToClipboard).toHaveBeenNthCalledWith(2, 'pageview', 'table')
+        })
+
+        describe.each([
+            ['CSV', copyTableToCsv, ','],
+            ['TSV', copyTableToExcel, '\t'],
+        ] as const)('%s formula prefixes', (_format, copyTable, delimiter) => {
+            it.each([NodeKind.HogQLQuery, NodeKind.EventsQuery] as const)('copies %s cells as text', (sourceKind) => {
+                const query = createMockQuery(sourceKind)
+                // A pasted tab or line break would start a new cell, so each becomes a space or is dropped.
+                const cases = [
+                    ['=1+1', "'=1+1"],
+                    ['+2', "'+2"],
+                    ['-2', "'-2"],
+                    ['@name', "'@name"],
+                    ['\tvalue', 'value'],
+                    ['\rvalue', 'value'],
+                    ['=1+1\n', "'=1+1 "],
+                    ['=1+1\r', "'=1+1 "],
+                    ['text\n=1+1', 'text =1+1'],
+                    ['=1+1\u2028', "'=1+1\u2028"],
+                    ['=1+1\u2029', "'=1+1\u2029"],
+                ] as const
+                const rows: DataTableRow[] = cases.flatMap(([value]) => [
+                    { result: [value] },
+                    { result: [[value]] },
+                    { result: [[[value], 'other']] },
+                ])
+                rows.push({ result: [['plain', 'text']] }, { result: [-2] }, { result: [null] })
+
+                copyTable(rows, ['=column\nname'], query)
+
+                const copied = mockCopyToClipboard.mock.calls[0][0] as string
+                expect(Papa.parse(copied, { delimiter }).data).toEqual([
+                    ["'=column name"],
+                    ...cases.flatMap(([, expected]) => [[expected], [expected], [`${expected},other`]]),
+                    ['plain,text'],
+                    ['-2'],
+                    [''],
+                ])
+            })
         })
 
         it('shows error on copy failure', () => {
@@ -323,7 +407,7 @@ describe('clipboardUtils', () => {
                 ['pageview', '2023-01-01T00:00:00Z', 'user123'],
                 ['click', '2023-01-01T00:01:00Z', 'user456'],
             ]
-            expect(mockPapaUnparse).toHaveBeenCalledWith(expectedData, { delimiter: '\t' })
+            expect(mockPapaUnparse).toHaveBeenCalledWith(expectedData, expect.objectContaining({ delimiter: '\t' }))
 
             const expectedOutput =
                 'event\ttimestamp\tuser_id\npageview\t2023-01-01T00:00:00Z\tuser123\nclick\t2023-01-01T00:01:00Z\tuser456'
@@ -356,7 +440,6 @@ describe('clipboardUtils', () => {
     describe('copyTableToMarkdown', () => {
         it('copies a padded markdown table to clipboard', () => {
             const query = createMockQuery(NodeKind.HogQLQuery, { query: 'SELECT * FROM events' })
-            // getCsvTableData sorts columns alphabetically: age, city, name
             const columns = ['name', 'age', 'city']
             const rows: DataTableRow[] = [
                 { result: ['Alice', 30, 'New York'] },
@@ -366,10 +449,10 @@ describe('clipboardUtils', () => {
             copyTableToMarkdown(rows, columns, query)
 
             const expected = [
-                '| age | city          | name  |',
-                '| --- | ------------- | ----- |',
-                '| 30  | New York      | Alice |',
-                '| 25  | San Francisco | Bob   |',
+                '| name  | age | city          |',
+                '| ----- | --- | ------------- |',
+                '| Alice | 30  | New York      |',
+                '| Bob   | 25  | San Francisco |',
             ].join('\n')
             expect(mockCopyToClipboard).toHaveBeenCalledWith(expected, 'table')
         })
@@ -449,5 +532,14 @@ describe('clipboardUtils', () => {
             // Restore original
             JSON.stringify = originalStringify
         })
+    })
+})
+
+describe('projectExportRows', () => {
+    it('preserves answer and outcome columns while excluding internal row metadata', () => {
+        const rows = [{ result: [{ properties: { internal: true } }, 'Useful examples', 'dismissed', 'event-id'] }]
+        expect(projectExportRows(rows, ['response', 'answer', 'status', 'actions'], ['answer', 'status'])).toEqual([
+            { result: ['Useful examples', 'dismissed'] },
+        ])
     })
 })

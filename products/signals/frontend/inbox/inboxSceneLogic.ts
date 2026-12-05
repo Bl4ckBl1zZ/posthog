@@ -6,40 +6,55 @@ import type { CaptureOptions } from 'posthog-js'
 
 import { lemonToast } from '@posthog/lemon-ui'
 
-import api from 'lib/api'
+import api, { ApiConfig } from 'lib/api'
 import { ApiError } from 'lib/api-error'
+import { FEATURE_FLAGS } from 'lib/constants'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import type { FeatureFlagsSet } from 'lib/logic/featureFlagLogic'
-import { removeProjectIdIfPresent } from 'lib/utils/kea-router'
-import { reconcileById } from 'lib/utils/objects'
+import { getCurrentTeamIdOrNone } from 'lib/utils/getAppContext'
+import { objectsEqual, reconcileById } from 'lib/utils/objects'
 import { sceneConfigurations } from 'scenes/scenes'
 import { Scene } from 'scenes/sceneTypes'
 import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 import { userLogic } from 'scenes/userLogic'
 
+import { TodayAutomateRecent } from '~/layout/today/todayAutomateRecents'
+import { isTodayHomePaneEnabled } from '~/layout/today/todayPaneFlags'
+import { TODAY_RECENT_KEY } from '~/layout/today/todayRecents'
+import { TodayRailPane, todayShellLogic } from '~/layout/today/todayShellLogic'
 import { Breadcrumb } from '~/types'
 import type { UserType } from '~/types'
 
 import { OriginProduct, Task, TaskRunStatus } from 'products/posthog_ai/frontend/types/taskTypes'
-import { signalsReportsViewedCreate } from 'products/signals/frontend/generated/api'
+import {
+    signalsReportsRefreshMetricsCreate,
+    signalsReportsViewedCreate,
+    signalsScoutRunsList,
+} from 'products/signals/frontend/generated/api'
+import type { SignalScoutConfigApi as SignalScoutConfig } from 'products/signals/frontend/generated/api.schemas'
+import type { SignalReportMetricSnapshotsApi } from 'products/signals/frontend/generated/api.schemas'
 
 import {
     captureInboxReportClosed,
     captureInboxReportOpened,
+    captureInboxReportRead,
+    setInboxServedRanker,
     captureInboxReportScrolled,
     InboxReportCloseMethod,
+    InboxReportLinkSource,
     InboxReportOpenMethod,
+    parseInboxReportLinkSource,
 } from './inboxAnalytics'
+import { inboxBulkActionsLogic } from './logics/inboxBulkActionsLogic'
 import { inboxFiltersLogic } from './logics/inboxFiltersLogic'
 import { INBOX_REPORT_SECTION_LIST_PARAMS, reportListLogic } from './logics/reportListLogic'
 import type { ScoutCreateInitialValues } from './logics/scoutCreateModalLogic'
+import { scoutFleetLogic } from './logics/scoutFleetLogic'
 import { scratchpadLogic } from './logics/scratchpadLogic'
 import { signalSourcesLogic } from './signalSourcesLogic'
 import {
-    INBOX_LEGACY_TAB_KEYS,
     INBOX_REPORT_SECTION_KEYS,
-    INBOX_STAFF_ONLY_TAB_KEYS,
     INBOX_TAB_KEYS,
     InboxReportSectionKey,
     InboxTabKey,
@@ -48,9 +63,11 @@ import {
     SignalScoutRunStatus,
     SignalScoutRunSummary,
 } from './types'
-import { mergeReportRows, selectedFlatListSections } from './utils/flatReportList'
-import { isInboxRedesignEnabled } from './utils/inboxRedesign'
-import { inboxTabRedirectPath } from './utils/inboxReportUrls'
+import { mountedInboxListRows } from './utils/inboxListRows'
+import { inboxBackPath, inboxRedirectHashParams, inboxTabRedirectPath } from './utils/inboxReportUrls'
+import { keepFieldsWrittenDuringFetch } from './utils/reportFreshness'
+import { isReportMetricsEnabled, mergeReportMetricSnapshots, reportNeedsMetricRefresh } from './utils/reportMetrics'
+import { scoutDisplayName } from './utils/scoutRunsWindow'
 import { decodeScoutCreateTemplate } from './utils/scoutTemplateDeepLink'
 
 // Newest-first scout runs to pull for the Runs panel. The scout-runs endpoint caps at 100 server-side.
@@ -112,6 +129,7 @@ export function mergeSignalRuns(scoutRuns: SignalScoutRunSummary[], signalTasks:
             (run): SignalRun => ({
                 task_id: run.task_id,
                 kind: 'scout',
+                total_spend: run.total_spend,
                 title: run.skill_name,
                 status: run.status,
                 report_id: null,
@@ -136,14 +154,52 @@ export function mergeSignalRuns(scoutRuns: SignalScoutRunSummary[], signalTasks:
     )
 }
 
-/** Whether a URL segment is one of the current layout's page tabs. */
-function isInboxTabKey(value: string | undefined, redesign: boolean): value is InboxTabKey {
-    const tabKeys = (redesign ? INBOX_TAB_KEYS : INBOX_LEGACY_TAB_KEYS) as string[]
-    return value !== undefined && tabKeys.includes(value)
+/**
+ * Which pane of the scout detail page is open. One tab bar holds every pane, so one pane shows at a time.
+ *
+ * `null` means nobody has chosen: the page picks Reports when the scout has any, else Runs.
+ */
+export const SCOUT_DETAIL_TABS = ['reports', 'runs', 'trials', 'signals', 'instructions', 'told', 'learned'] as const
+export type ScoutDetailTab = (typeof SCOUT_DETAIL_TABS)[number]
+
+function asScoutDetailTab(value: string | undefined): ScoutDetailTab | null {
+    return value !== undefined && (SCOUT_DETAIL_TABS as readonly string[]).includes(value)
+        ? (value as ScoutDetailTab)
+        : null
 }
 
-function isStaffOnlyTab(tab: string | undefined): boolean {
-    return tab !== undefined && (INBOX_STAFF_ONLY_TAB_KEYS as string[]).includes(tab)
+/** The pane a scout URL's path states on its own: a finding is addressed within Signals. */
+function panePathImplies(findingId: string | null): ScoutDetailTab | null {
+    return findingId ? 'signals' : null
+}
+
+/** The pane a scout URL opens: the one its `tab` names, or the one its path implies. */
+function scoutUrlPane(tab: ScoutDetailTab | null, findingId: string | null): ScoutDetailTab | null {
+    return tab ?? panePathImplies(findingId)
+}
+
+/**
+ * The search params a scout-page navigation should carry: whatever is on the URL now, with `tab`
+ * set to the open pane, or dropped when the path already states that pane. A bare scout URL states
+ * the default pane and a finding URL states Signals, so both stay clean, and every other pane is
+ * named in the URL so it survives a reload.
+ */
+function scoutTabSearchParams(pane: ScoutDetailTab | null, findingId: string | null): Record<string, any> {
+    // `file` names a file in the Instructions pane, so it means nothing on any other pane.
+    const { tab: _ignored, file, ...rest } = router.values.searchParams
+    const kept = pane === 'instructions' && file !== undefined ? { ...rest, file } : rest
+    return pane && pane !== panePathImplies(findingId) ? { ...kept, tab: pane } : kept
+}
+
+/** The bundled file a scout URL opens in the Instructions pane. kea-router JSON-decodes values, so a numeric name arrives as a number. */
+function scoutUrlInstructionsFile(searchParams: Record<string, any>): string | null {
+    const file = searchParams.file
+    return file === undefined || file === null || file === '' ? null : String(file)
+}
+
+/** Whether a URL segment is one of the inbox's page tabs. */
+function isInboxTabKey(value: string | undefined): value is InboxTabKey {
+    return value !== undefined && (INBOX_TAB_KEYS as string[]).includes(value)
 }
 
 /**
@@ -161,13 +217,59 @@ function clearScratchpadSearch(): void {
     }
 }
 
-function findLoadedReport(id: string): SignalReport | null {
-    for (const sectionKey of Object.keys(INBOX_REPORT_SECTION_LIST_PARAMS) as InboxReportSectionKey[]) {
+// `open_method` reads `deeplink` only when this visit never saw an inbox list URL. Session storage
+// is the right scope: it survives a reload and is copied into a tab opened from a link.
+const INBOX_LIST_VISITED_STORAGE_KEY_PREFIX = 'posthog.inbox.listVisited'
+
+/**
+ * Per project, because switching project is a same-tab page load that keeps session storage, and a
+ * list seen in one project says nothing about a report link in another. The project comes from the
+ * server-rendered app context rather than `teamLogic`, because the marker is read from a route
+ * handler on a cold load, before the team request answers.
+ */
+function inboxListVisitedStorageKey(): string {
+    return `${INBOX_LIST_VISITED_STORAGE_KEY_PREFIX}.${getCurrentTeamIdOrNone() ?? 'none'}`
+}
+
+function markInboxListVisited(): void {
+    try {
+        window.sessionStorage.setItem(inboxListVisitedStorageKey(), '1')
+    } catch {
+        return
+    }
+}
+
+function hasVisitedInboxList(): boolean {
+    try {
+        return window.sessionStorage.getItem(inboxListVisitedStorageKey()) === '1'
+    } catch {
+        return false
+    }
+}
+
+// Not `source`: the inbox filters own that param for the product filter.
+function hasLinkParams(searchParams: Record<string, any>): boolean {
+    return searchParams.link_source !== undefined || searchParams.link_action !== undefined
+}
+
+function withoutLinkParams(searchParams: Record<string, any>): Record<string, any> {
+    const { link_source: _linkSource, link_action: _linkAction, ...rest } = searchParams
+    return rest
+}
+
+function mountedReportLists(): ReturnType<typeof reportListLogic.build>[] {
+    return (Object.keys(INBOX_REPORT_SECTION_LIST_PARAMS) as InboxReportSectionKey[]).flatMap((sectionKey) => {
         const mounted = reportListLogic.findMounted({
             sectionKey,
             listParams: INBOX_REPORT_SECTION_LIST_PARAMS[sectionKey],
         })
-        const found = mounted?.values.reports.find((r: SignalReport) => r.id === id)
+        return mounted ? [mounted] : []
+    })
+}
+
+function findLoadedReport(id: string): SignalReport | null {
+    for (const mounted of mountedReportLists()) {
+        const found = mounted.values.reports.find((r: SignalReport) => r.id === id)
         if (found) {
             return found
         }
@@ -177,62 +279,150 @@ function findLoadedReport(id: string): SignalReport | null {
 
 /**
  * Position (1-based) and size of the report's list, for `Inbox report opened` and `Inbox report
- * scrolled`. Under the flat Reports list (`flatList`) the rank is rebuilt with the same selection,
- * dedupe, and ordering the list rendered with, so these outcome events join to the impressions
- * recorded at the same rank. With the redesign flag off each tab is its own list, so the rank is
- * the position within the report's own state. Null when the report isn't in a rendered list (e.g.
- * a cold deep-link).
+ * scrolled`. The rank is rebuilt with the same selection, dedupe, grouping, and ordering the flat Reports list
+ * rendered with, so these outcome events join to the impressions recorded at the same rank. Null
+ * when the report isn't in a rendered list (e.g. a cold deep-link).
  */
-function findReportRank(
-    id: string,
-    flatList: boolean
-): {
+function findReportRank(id: string): {
     rank: number | null
     listSize: number | null
     section: InboxReportSectionKey | null
+    rankerId: string | null
+    personalTier: string | null
+    personalReasonShown: boolean
 } {
-    if (flatList) {
-        const filterValues = inboxFiltersLogic.findMounted()?.values
-        if (!filterValues) {
-            return { rank: null, listSize: null, section: null }
-        }
-        const isStaff = userLogic.findMounted()?.values.user?.is_staff ?? false
-        const reportsBySection = Object.fromEntries(
-            INBOX_REPORT_SECTION_KEYS.map((sectionKey) => [
-                sectionKey,
-                reportListLogic.findMounted({
-                    sectionKey,
-                    listParams: INBOX_REPORT_SECTION_LIST_PARAMS[sectionKey],
-                })?.values.reports ?? [],
-            ])
-        ) as Record<InboxReportSectionKey, SignalReport[]>
-        const rows = mergeReportRows(
-            reportsBySection,
-            selectedFlatListSections(filterValues.visibleStateFilter, isStaff),
-            filterValues.sortField,
-            filterValues.sortDirection
-        )
-        const idx = rows.findIndex((row) => row.report.id === id)
-        if (idx >= 0) {
-            return { rank: idx + 1, listSize: rows.length, section: rows[idx].sectionKey }
-        }
-        return { rank: null, listSize: null, section: null }
+    const notFound = {
+        rank: null,
+        listSize: null,
+        section: null,
+        rankerId: null,
+        personalTier: null,
+        personalReasonShown: false,
     }
-    for (const sectionKey of Object.keys(INBOX_REPORT_SECTION_LIST_PARAMS) as InboxReportSectionKey[]) {
-        const mounted = reportListLogic.findMounted({
+    const rows = mountedInboxListRows()?.rows
+    if (!rows) {
+        return notFound
+    }
+    const idx = rows.findIndex((row) => row.report.id === id)
+    if (idx >= 0) {
+        const sectionKey = rows[idx].sectionKey
+        const sectionValues = reportListLogic.findMounted({
             sectionKey,
             listParams: INBOX_REPORT_SECTION_LIST_PARAMS[sectionKey],
-        })
-        const reports = mounted?.values.reports
-        if (!reports) {
-            continue
-        }
-        const idx = reports.findIndex((r: SignalReport) => r.id === id)
-        if (idx >= 0) {
-            return { rank: idx + 1, listSize: reports.length, section: sectionKey }
+        })?.values
+        // The opened report can come from the detail endpoint, which has no personal fields, so they
+        // come from the list row the person saw.
+        const personalSort = sectionValues?.loadedRanker === 'personal'
+        return {
+            rank: idx + 1,
+            listSize: rows.length,
+            section: sectionKey,
+            rankerId: sectionValues?.loadedRanker ?? null,
+            personalTier: personalSort ? (rows[idx].report.personal_tier ?? null) : null,
+            personalReasonShown: personalSort && !!rows[idx].report.personal_reason,
         }
     }
-    return { rank: null, listSize: null, section: null }
+    return notFound
+}
+
+// One list answered, with rows or with a failure, and none is still fetching. Until then, a missing
+// rank means "not loaded yet". This mirrors the rule the impression side settles on, so an open and
+// the impression it joins to describe the same list.
+function reportListsSettled(): boolean {
+    const mounted = INBOX_REPORT_SECTION_KEYS.map((sectionKey) =>
+        reportListLogic.findMounted({ sectionKey, listParams: INBOX_REPORT_SECTION_LIST_PARAMS[sectionKey] })
+    ).filter((logic) => !!logic)
+    return (
+        mounted.some((logic) => logic.values.isLoaded || logic.values.reportsLoadFailed) &&
+        mounted.every((logic) => !logic.values.reportsResponseLoading)
+    )
+}
+
+const OPEN_RANK_WAIT_MS = 5000
+const OPEN_RANK_POLL_MS = 250
+/** Visible time an open report needs, after a scroll, to count as read for `Inbox report read`. */
+export const REPORT_READ_ACTIVE_MS = 8000
+
+// A cold load answers the report fetch long before the lists, so a rank read at open time is null
+// and the row joins to no impression. Wait for the lists, then send whatever the lookup gives.
+function captureOpenWhenRanked(
+    cache: Record<string, any>,
+    tracking: InboxOpenTracking,
+    openMethod: InboxReportOpenMethod,
+    linkSource: InboxReportLinkSource | null
+): void {
+    const previousReportId = cache.previousReportId ?? null
+    const deadline = Date.now() + OPEN_RANK_WAIT_MS
+    let sent = false
+
+    const fire = (resolved: ReturnType<typeof findReportRank>, options?: CaptureOptions): void => {
+        if (sent) {
+            return
+        }
+        sent = true
+        cache.pendingOpenCapture = undefined
+        cache.disposables.dispose('openRank')
+        captureInboxReportOpened(
+            {
+                report: tracking.report,
+                openMethod,
+                linkSource,
+                previousReportId,
+                rank: resolved.rank,
+                listSize: resolved.listSize,
+                section: resolved.section,
+                rankerId: resolved.rankerId,
+                personalTier: resolved.personalTier,
+                personalReasonShown: resolved.personalReasonShown,
+            },
+            // The wait puts the capture up to `OPEN_RANK_WAIT_MS` after the report opened, and
+            // posthog-js stamps an event at the capture moment. Without the override, a scroll or an
+            // action taken in the detail pane during the wait reads earlier than the open that
+            // started it. The caller's options win, so the unload flush keeps `send_instantly`.
+            { timestamp: new Date(tracking.openedAt), ...options }
+        )
+    }
+    // The first read sees the list as the person left it, so a rank found there is the rank they
+    // acted on, even while a filter refetch is in flight. Every later read waits for the lists to
+    // settle: the flat list merges the selected states, and a state that answers late adds rows that
+    // can sort above the report, which makes a rank read from the states that answered first too
+    // small.
+    const fireWhenReady = (firstRead: boolean): void => {
+        const resolved = findReportRank(tracking.report.id)
+        if ((firstRead && resolved.rank !== null) || reportListsSettled() || Date.now() >= deadline) {
+            fire(resolved)
+        }
+    }
+
+    cache.pendingOpenCapture = (options?: CaptureOptions) => fire(findReportRank(tracking.report.id), options)
+    fireWhenReady(true)
+    if (sent) {
+        return
+    }
+    // kea-disposables runs this setup again on each resume. A resume without a pause replaces the
+    // stored cleanup and leaves the earlier interval running, so each tick checks `sent` and stops
+    // itself rather than rely on `dispose` alone.
+    cache.disposables.add(() => {
+        const interval = setInterval(() => {
+            if (sent) {
+                clearInterval(interval)
+                return
+            }
+            fireWhenReady(false)
+        }, OPEN_RANK_POLL_MS)
+        return () => clearInterval(interval)
+    }, 'openRank')
+}
+
+/**
+ * Send a still-waiting open now, so no close can precede it. The unload flush must pass its
+ * `options` on: posthog-js batches a capture that carries none, and it drains that queue from its
+ * own `pagehide` handler, which is registered at `init()` and therefore runs before this one. An
+ * open enqueued after the drain never leaves the page.
+ */
+function flushPendingOpen(cache: Record<string, any>, options?: CaptureOptions): void {
+    const capture = cache.pendingOpenCapture as ((options?: CaptureOptions) => void) | undefined
+    capture?.(options)
 }
 
 /**
@@ -249,12 +439,10 @@ function inboxSurfaceUrl(values: {
     isFindingsOpen: boolean
     isRunsOpen: boolean
     isTriageOpen: boolean
-    isRedesign: boolean
 }): string {
     if (values.selectedReportId) {
-        // Under the redesign every report lives in the one Reports list; the legacy layout keeps the
-        // report under the tab that listed it, so its back control returns there.
-        return urls.inboxReport(values.isRedesign ? 'reports' : values.activeTab, values.selectedReportId)
+        // Every report lives in the one Reports list.
+        return urls.inboxReport('reports', values.selectedReportId)
     }
     if (values.selectedScoutSkillName) {
         return urls.inboxScout(values.selectedScoutSkillName, values.selectedScoutFindingId ?? undefined)
@@ -280,6 +468,48 @@ interface InboxOpenTracking {
     openedAt: number
     /** Set once the first detail-pane scroll has fired `Inbox report scrolled` for this open. */
     scrolled: boolean
+    /** Visible time banked before `visibleSince`. */
+    activeMs: number
+    /** When the tab last became visible during this open, or null while the tab is hidden. */
+    visibleSince: number | null
+    /** Set once `Inbox report read` has fired for this open. */
+    read: boolean
+}
+
+function openActiveMs(open: InboxOpenTracking): number {
+    return open.activeMs + (open.visibleSince === null ? 0 : Date.now() - open.visibleSince)
+}
+
+function clearReportReadTimer(cache: Record<string, any>): void {
+    clearTimeout(cache.reportReadTimer)
+    cache.reportReadTimer = undefined
+}
+
+/**
+ * Fire `Inbox report read` once the open report has a scroll and enough visible time. Before that,
+ * check again at the moment the visible time can reach the threshold. A hidden tab schedules
+ * nothing, because the visibility listener calls this again when the tab comes back.
+ */
+function captureReadWhenDue(cache: Record<string, any>): void {
+    clearReportReadTimer(cache)
+    const open: InboxOpenTracking | undefined = cache.openTracking
+    if (!open || open.read || !open.scrolled || open.visibleSince === null) {
+        return
+    }
+    const activeMs = openActiveMs(open)
+    if (activeMs < REPORT_READ_ACTIVE_MS) {
+        cache.reportReadTimer = setTimeout(() => captureReadWhenDue(cache), REPORT_READ_ACTIVE_MS - activeMs)
+        return
+    }
+    open.read = true
+    const { rank, listSize } = findReportRank(open.report.id)
+    captureInboxReportRead({
+        report: open.report,
+        rank,
+        listSize,
+        activeTimeMs: activeMs,
+        timeSinceOpenMs: Date.now() - open.openedAt,
+    })
 }
 
 /**
@@ -296,62 +526,65 @@ function flushOpenReport(
     if (!open) {
         return
     }
-    captureInboxReportClosed({ report: open.report, timeSpentMs: Date.now() - open.openedAt, closeMethod }, options)
+    flushPendingOpen(cache, options)
+    clearReportReadTimer(cache)
+    captureInboxReportClosed(
+        {
+            report: open.report,
+            timeSpentMs: Date.now() - open.openedAt,
+            activeTimeMs: openActiveMs(open),
+            closeMethod,
+        },
+        options
+    )
     cache.openTracking = undefined
-}
-
-/**
- * Run the current inbox URL through `urlToAction` again. A `replace` to the unchanged URL still
- * dispatches `locationChanged`, and the scene logic treats an unchanged scene and params as no
- * navigation, so only the route handlers run.
- */
-function replayInboxLocation(): void {
-    const { pathname, search, hash } = router.values.location
-    const path = removeProjectIdIfPresent(pathname)
-    if (path !== urls.inbox() && !path.startsWith(`${urls.inbox()}/`)) {
-        return
-    }
-    router.actions.replace(pathname + search + hash)
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface inboxSceneLogicValues {
     featureFlags: FeatureFlagsSet // featureFlagLogic
-    receivedFeatureFlags: boolean // featureFlagLogic
+    scoutConfigs: SignalScoutConfig[] | null // scoutFleetLogic
+    activePane: TodayRailPane // todayShellLogic
+    todayRailEnabled: boolean // todayShellLogic
     user: UserType | null // userLogic
     activeTab: InboxTabKey
     activeTabState: InboxTabKey | null
     breadcrumbs: Breadcrumb[]
+    homePaneHidesTabs: boolean
     isFindingsOpen: boolean
-    isRedesign: boolean
     isRunsOpen: boolean
     isScratchpadOpen: boolean
     isStaff: boolean
     isTriageOpen: boolean
+    linkImplementReportId: string | null
+    scoutDetailTab: ScoutDetailTab | null
+    scoutInstructionsFile: string | null
+    scoutInstructionsVersion: number | null
     scoutTemplateDraft: ScoutCreateInitialValues | null
+    scoutsInAutomate: boolean
     selectedReport: SignalReport | null
     selectedReportId: string | null
     selectedReportLoading: boolean
     selectedReportResponse: SignalReport | null
     selectedReportResponseLoading: boolean
+    selectedScoutConfig: SignalScoutConfig | null
     selectedScoutFindingId: string | null
     selectedScoutSkillName: string | null
+    settingsInInbox: boolean
     signalRuns: SignalRun[]
     signalRunsLoading: boolean
     signalRunsResponse: SignalRun[] | null
     signalRunsResponseLoading: boolean
+    titleName: string
+    todayRecent: TodayAutomateRecent | null
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface inboxSceneLogicActions {
-    setFeatureFlags: (
-        flags: string[],
-        variants: Record<string, boolean | string>
-    ) => {
-        flags: string[]
-        variants: Record<string, boolean | string>
-    } // featureFlagLogic
     loadSourceConfigs: () => any // signalSourcesLogic
+    applySelectedReportMetricSnapshots: (snapshots: SignalReportMetricSnapshotsApi[]) => {
+        snapshots: SignalReportMetricSnapshotsApi[]
+    }
     loadRuns: (_payload: void) => void
     loadRunsFailure: (
         error: string,
@@ -388,6 +621,9 @@ export interface inboxSceneLogicActions {
             id: string
         }
     }
+    refreshSelectedReportMetrics: (id: string) => {
+        id: string
+    }
     reportDetailScrolled: () => {
         value: true
     }
@@ -400,8 +636,20 @@ export interface inboxSceneLogicActions {
     setFindingsOpen: (open: boolean) => {
         open: boolean
     }
+    setLinkImplementReportId: (id: string | null) => {
+        id: string | null
+    }
     setRunsOpen: (open: boolean) => {
         open: boolean
+    }
+    setScoutDetailTab: (tab: ScoutDetailTab | null) => {
+        tab: 'instructions' | 'learned' | 'reports' | 'runs' | 'signals' | 'told' | 'trials' | null
+    }
+    setScoutInstructionsFile: (filePath: string | null) => {
+        filePath: string | null
+    }
+    setScoutInstructionsVersion: (version: number | null) => {
+        version: number | null
     }
     setScoutTemplateDraft: (draft: ScoutCreateInitialValues | null) => {
         draft: ScoutCreateInitialValues | null
@@ -411,17 +659,21 @@ export interface inboxSceneLogicActions {
     }
     setSelectedReportId: (
         id: string | null,
-        openMethod?: InboxReportOpenMethod
+        openMethod?: InboxReportOpenMethod,
+        linkSource?: InboxReportLinkSource | null
     ) => {
         id: string | null
+        linkSource: InboxReportLinkSource | null
         openMethod: InboxReportOpenMethod
     }
     setSelectedScoutSkillName: (
         skillName: string | null,
-        findingId?: string | null
+        findingId?: string | null,
+        tab?: ScoutDetailTab | null
     ) => {
         findingId: string | null
         skillName: string | null
+        tab: 'instructions' | 'learned' | 'reports' | 'runs' | 'signals' | 'told' | 'trials' | null
     }
     setTriageOpen: (open: boolean) => {
         open: boolean
@@ -431,8 +683,33 @@ export interface inboxSceneLogicActions {
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface inboxSceneLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
-        isRedesign: (featureFlags: FeatureFlagsSet) => boolean
-        activeTab: (activeTabState: InboxTabKey | null, isRedesign: boolean) => InboxTabKey
+        activeTab: (activeTabState: InboxTabKey | null) => InboxTabKey
+        scoutsInAutomate: (
+            todayRailEnabled: boolean,
+            activePane: TodayRailPane,
+            activeTab: InboxTabKey,
+            selectedScoutSkillName: string | null
+        ) => boolean
+        selectedScoutConfig: (
+            selectedScoutSkillName: string | null,
+            scoutConfigs: SignalScoutConfig[] | null
+        ) => SignalScoutConfig | null
+        homePaneHidesTabs: (featureFlags: FeatureFlagsSet, activePane: TodayRailPane) => boolean
+        settingsInInbox: (
+            homePaneHidesTabs: boolean,
+            activeTab: InboxTabKey,
+            selectedReportId: string | null
+        ) => boolean
+        titleName: (scoutsInAutomate: boolean, settingsInInbox: boolean) => string
+        breadcrumbs: (
+            selectedReport: SignalReport | null,
+            selectedReportId: string | null,
+            scoutsInAutomate: boolean,
+            selectedScoutConfig: SignalScoutConfig | null,
+            featureFlags: FeatureFlagsSet,
+            settingsInInbox: boolean
+        ) => Breadcrumb[]
+        todayRecent: (selectedScoutConfig: SignalScoutConfig | null) => TodayAutomateRecent | null
         isStaff: (user: UserType | null) => boolean
         signalRuns: (signalRunsResponse: SignalRun[] | null) => SignalRun[]
         signalRunsLoading: (signalRunsResponse: SignalRun[] | null, signalRunsResponseLoading: boolean) => boolean
@@ -454,33 +731,73 @@ export type inboxSceneLogicType = MakeLogicType<
  * (scout detail, scratchpad, findings, runs, triage mode), and the project-wide runs list. The
  * per-view report lists + their counts live in the keyed `reportListLogic` (one instance per view).
  */
+export const INBOX_SCENE_NAME = sceneConfigurations[Scene.Inbox].name ?? 'Self-driving inbox'
+
 export const inboxSceneLogic = kea<inboxSceneLogicType>([
     path(['scenes', 'inbox', 'inboxSceneLogic']),
 
     connect(() => ({
         // Mount inboxFiltersLogic with the scene so its URL sync (shareable filter params) applies on
-        // deep-link load, before the filter bar / list have rendered.
-        logic: [inboxFiltersLogic],
-        values: [userLogic, ['user'], featureFlagLogic, ['featureFlags', 'receivedFeatureFlags']],
-        actions: [signalSourcesLogic, ['loadSourceConfigs'], featureFlagLogic, ['setFeatureFlags']],
+        // deep-link load, before the filter bar / list have rendered. inboxBulkActionsLogic owns the
+        // `reportStateChanged` broadcast the report refresh below sends, and kea throws when an action
+        // is dispatched through an unmounted logic, so the scene keeps it alive instead of relying on
+        // a component (the list toolbar, the detail actions) having rendered first.
+        logic: [inboxFiltersLogic, inboxBulkActionsLogic],
+        values: [
+            userLogic,
+            ['user'],
+            featureFlagLogic,
+            ['featureFlags'],
+            scoutFleetLogic,
+            ['scoutConfigs'],
+            todayShellLogic,
+            ['todayRailEnabled', 'activePane'],
+        ],
+        actions: [signalSourcesLogic, ['loadSourceConfigs']],
     })),
 
     actions({
-        setSelectedReportId: (id: string | null, openMethod: InboxReportOpenMethod = 'unknown') => ({
+        setSelectedReportId: (
+            id: string | null,
+            openMethod: InboxReportOpenMethod = 'unknown',
+            linkSource: InboxReportLinkSource | null = null
+        ) => ({
             id,
             openMethod,
+            linkSource,
         }),
+        // A link with `link_action=implement`, such as the Implement button in Slack, asks the
+        // report detail to open its implementation choices. The detail clears it once it opens them.
+        setLinkImplementReportId: (id: string | null) => ({ id }),
         // Seed (or clear) the selected report synchronously from an already-loaded list row, so the
         // detail renders without a spinner while the authoritative fetch runs in the background.
         seedSelectedReport: (report: SignalReport | null) => ({ report }),
+        // Ask the server for the newest snapshot of the open report's metrics. Best effort: a failure
+        // leaves the saved snapshot in place, and the detail shows the live query result anyway.
+        refreshSelectedReportMetrics: (id: string) => ({ id }),
+        applySelectedReportMetricSnapshots: (snapshots: SignalReportMetricSnapshotsApi[]) => ({ snapshots }),
         setActiveTab: (tab: InboxTabKey) => ({ tab }),
         // Scout detail surface: selecting a scout opens its full-width detail over the list. An
         // optional finding id deep-links to one emitted finding within that scout (highlighted +
-        // scrolled into view if it's still in the recent window).
-        setSelectedScoutSkillName: (skillName: string | null, findingId: string | null = null) => ({
+        // scrolled into view if it's still in the recent window). The pane travels with the
+        // selection so a route can name the tab its URL asked for in the same action: a second
+        // action for the tab would first write a URL without it, and that write is a history entry.
+        setSelectedScoutSkillName: (
+            skillName: string | null,
+            findingId: string | null = null,
+            tab: ScoutDetailTab | null = null
+        ) => ({
             skillName,
             findingId,
+            tab,
         }),
+        // Which pane of the open scout's page is showing. Carried in the URL so a link to a scout's
+        // runs survives a reload.
+        setScoutDetailTab: (tab: ScoutDetailTab | null) => ({ tab }),
+        // The Instructions pane's file, `null` for SKILL.md. Carried in the URL so a link can point at one file.
+        setScoutInstructionsFile: (filePath: string | null) => ({ filePath }),
+        // The skill version the Instructions pane reads, `null` for the latest.
+        setScoutInstructionsVersion: (version: number | null) => ({ version }),
         // Scout fleet-memory (scratchpad) surface: a full-width browse/search view over the list,
         // mutually exclusive with the report and scout-detail views. Reached from the fleet-memory callout.
         setScratchpadOpen: (open: boolean) => ({ open }),
@@ -508,7 +825,7 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
             {
                 loadRuns: async (_payload: void, breakpoint) => {
                     const [scoutResult, signalResult] = await Promise.allSettled([
-                        api.signalScout.runs.list({ limit: SCOUT_RUNS_LIMIT }),
+                        signalsScoutRunsList(String(ApiConfig.getCurrentProjectId()), { limit: SCOUT_RUNS_LIMIT }),
                         // `internal: 'all'` so the pipeline's runs (research and implementation, both
                         // created internal) are included. They're hidden from the default task list.
                         api.tasks.list({
@@ -545,10 +862,11 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
             null as SignalReport | null,
             {
                 loadSelectedReport: async ({ id }: { id: string }, breakpoint) => {
+                    const before = values.selectedReportResponse
                     try {
                         const report = await api.signalReports.get(id)
                         breakpoint()
-                        return report
+                        return keepFieldsWrittenDuringFetch(report, before, values.selectedReportResponse)
                     } catch (error) {
                         // Discard a superseded load so a slow response for a report the user already
                         // navigated away from can't overwrite the current one (e.g. a stale 404
@@ -573,6 +891,9 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
             // dispatches `seedSelectedReport` in the same tick, so we never flash through a stale
             // report or a spinner when the row is already loaded. The loader repopulates it on fetch.
             seedSelectedReport: (_, { report }) => report,
+            // Only the numbers change: the report keeps its prose and queries as loaded.
+            applySelectedReportMetricSnapshots: (state, { snapshots }) =>
+                state ? mergeReportMetricSnapshots(state, snapshots) : state,
         },
         selectedReportId: [
             null as string | null,
@@ -580,7 +901,14 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                 setSelectedReportId: (_, { id }) => id,
             },
         ],
-        // Null until a route sets a tab; `activeTab` fills in the layout's landing tab.
+        linkImplementReportId: [
+            null as string | null,
+            {
+                setLinkImplementReportId: (_, { id }) => id,
+                setSelectedReportId: (state, { id }) => (state === id ? state : null),
+            },
+        ],
+        // Null until a route sets a tab; `activeTab` fills in the landing tab.
         activeTabState: [
             null as InboxTabKey | null,
             {
@@ -652,36 +980,126 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                 setSelectedScoutSkillName: (_, { findingId }) => findingId,
             },
         ],
+        scoutDetailTab: [
+            null as ScoutDetailTab | null,
+            {
+                setScoutDetailTab: (_, { tab }) => tab,
+                // The pane the navigation named wins: a route passes the tab its URL carries, so a
+                // finding link that names another pane opens that one. A roster click passes
+                // nothing, which leaves the page on the pane its path implies.
+                setSelectedScoutSkillName: (_, { findingId, tab }) => scoutUrlPane(tab, findingId),
+            },
+        ],
+        // Leaving the pane drops `file` from the URL, so it drops the file here too. Coming back
+        // then opens SKILL.md, as a reload of that URL would.
+        scoutInstructionsFile: [
+            null as string | null,
+            {
+                setScoutInstructionsFile: (_, { filePath }) => filePath,
+                setScoutDetailTab: (state, { tab }) => (tab === 'instructions' ? state : null),
+                setSelectedScoutSkillName: () => null,
+            },
+        ],
+        scoutInstructionsVersion: [
+            null as number | null,
+            {
+                setScoutInstructionsVersion: (_, { version }) => version,
+                setSelectedScoutSkillName: () => null,
+            },
+        ],
     }),
 
     selectors({
-        isRedesign: [
-            (s) => [s.featureFlags],
-            (featureFlags: FeatureFlagsSet): boolean => isInboxRedesignEnabled(featureFlags),
-        ],
-        // The landing tab differs per layout (Reports under the redesign, Pull requests with the
-        // flag off), and a bare `/inbox` keeps whichever tab was already active. A tab set under one
-        // layout can outlive a mid-session flag flip (async flag resolution, or a bookmarked URL of
-        // the other layout). Fall back to the layout's landing tab when the active tab is not one of
-        // this layout's tabs, so the body never renders a tab the active layout has no panel for.
+        // A bare `/inbox` keeps whichever tab was already active, and lands on Reports before any
+        // route sets one.
         activeTab: [
-            (s) => [s.activeTabState, s.isRedesign],
-            (activeTabState: InboxTabKey | null, isRedesign: boolean): InboxTabKey =>
-                activeTabState && isInboxTabKey(activeTabState, isRedesign)
-                    ? activeTabState
-                    : isRedesign
-                      ? 'reports'
-                      : 'pulls',
+            (s) => [s.activeTabState],
+            (activeTabState: InboxTabKey | null): InboxTabKey =>
+                activeTabState && isInboxTabKey(activeTabState) ? activeTabState : 'reports',
+        ],
+        // Scouts is its own row in the Automate pane, so while that pane is open its pages drop the inbox tabs and
+        // title. Opened as a tab of the inbox from any other pane, the tabs stay so the other inbox tabs stay reachable.
+        scoutsInAutomate: [
+            (s) => [s.todayRailEnabled, s.activePane, s.activeTab, s.selectedScoutSkillName],
+            (
+                todayRailEnabled: boolean,
+                activePane: TodayRailPane,
+                activeTab: InboxTabKey,
+                selectedScoutSkillName: string | null
+            ): boolean =>
+                todayRailEnabled && activePane === 'automate' && (activeTab === 'scouts' || !!selectedScoutSkillName),
+        ],
+        selectedScoutConfig: [
+            (s) => [s.selectedScoutSkillName, s.scoutConfigs],
+            (
+                selectedScoutSkillName: string | null,
+                scoutConfigs: SignalScoutConfig[] | null
+            ): SignalScoutConfig | null =>
+                scoutConfigs?.find((candidate) => candidate.skill_name === selectedScoutSkillName) ?? null,
+        ],
+        // Only while the inbox is open from the Home pane, which links each inbox page itself. Opened from the
+        // Products pane, or with TODAY_HOME_INBOX_TABS on, the tabs stay so the rest of Self-driving stays reachable.
+        homePaneHidesTabs: [
+            (s) => [s.featureFlags, s.activePane],
+            (featureFlags: FeatureFlagsSet, activePane: TodayRailPane): boolean =>
+                isTodayHomePaneEnabled(featureFlags) &&
+                activePane === 'home' &&
+                !featureFlags[FEATURE_FLAGS.TODAY_HOME_INBOX_TABS],
+        ],
+        /** The Home pane has no Settings row or tab, so settings reads as a page inside the inbox. */
+        settingsInInbox: [
+            (s) => [s.homePaneHidesTabs, s.activeTab, s.selectedReportId],
+            (homePaneHidesTabs: boolean, activeTab: InboxTabKey, selectedReportId: string | null): boolean =>
+                homePaneHidesTabs && activeTab === 'settings' && !selectedReportId,
+        ],
+        /** The list view's scene title. The trail takes its parent from the breadcrumbs below. */
+        titleName: [
+            (s) => [s.scoutsInAutomate, s.settingsInInbox],
+            (scoutsInAutomate: boolean, settingsInInbox: boolean): string =>
+                scoutsInAutomate ? 'Scouts' : settingsInInbox ? 'Settings' : INBOX_SCENE_NAME,
         ],
         breadcrumbs: [
-            () => [],
-            (): Breadcrumb[] => [
-                {
-                    key: 'inbox',
-                    name: sceneConfigurations[Scene.Inbox].name,
-                    iconType: 'inbox',
-                },
+            (s) => [
+                s.selectedReport,
+                s.selectedReportId,
+                s.scoutsInAutomate,
+                s.selectedScoutConfig,
+                s.featureFlags,
+                s.settingsInInbox,
             ],
+            (
+                selectedReport: SignalReport | null,
+                selectedReportId: string | null,
+                scoutsInAutomate: boolean,
+                selectedScoutConfig: SignalScoutConfig | null,
+                featureFlags: FeatureFlagsSet,
+                settingsInInbox: boolean
+            ): Breadcrumb[] => {
+                const root: Breadcrumb = scoutsInAutomate
+                    ? { key: 'scouts', name: 'Scouts', iconType: 'inbox', path: urls.inbox('scouts') }
+                    : { key: 'inbox', name: INBOX_SCENE_NAME, iconType: 'inbox', path: urls.inbox('reports') }
+                if (settingsInInbox) {
+                    return [root, { key: 'settings', name: 'Settings', path: urls.inbox('settings') }]
+                }
+                // Under the new navigation the phone header shows the last breadcrumb, so a scout's page names the scout.
+                if (featureFlags[FEATURE_FLAGS.TODAY_RAIL_NAV] && selectedScoutConfig) {
+                    return [root, { key: selectedScoutConfig.skill_name, name: scoutDisplayName(selectedScoutConfig) }]
+                }
+                return selectedReport && selectedReport.id === selectedReportId
+                    ? [root, { key: selectedReport.id, name: selectedReport.title }]
+                    : [root]
+            },
+        ],
+        [TODAY_RECENT_KEY]: [
+            (s) => [s.selectedScoutConfig],
+            (selectedScoutConfig: SignalScoutConfig | null): TodayAutomateRecent | null =>
+                selectedScoutConfig
+                    ? {
+                          type: 'scout',
+                          name: scoutDisplayName(selectedScoutConfig),
+                          href: urls.inboxScout(selectedScoutConfig.skill_name),
+                      }
+                    : null,
         ],
         isStaff: [
             () => [userLogic.selectors.user],
@@ -710,32 +1128,24 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
     }),
 
     listeners(({ actions, values, cache, selectors }) => ({
-        setFeatureFlags: (_, __, ___, previousState) => {
-            // Routes handled before PostHog answered ran against the flag the last visit persisted,
-            // and held their layout redirects (see `urlToAction`). Route the current URL again once
-            // the layout is known, and again on a mid-session flip, so the surface the URL names
-            // opens under the layout that renders.
-            const wasResolved = featureFlagLogic.selectors.receivedFeatureFlags(previousState)
-            if (wasResolved && selectors.isRedesign(previousState) === values.isRedesign) {
-                return
+        [inboxBulkActionsLogic.actionTypes.reportWriteFailed]: ({ reportIds }: { reportIds: string[] }) => {
+            const id = values.selectedReportId
+            if (id && reportIds.includes(id)) {
+                actions.loadSelectedReport({ id })
             }
-            replayInboxLocation()
         },
-        setActiveTab: ({ tab }) => {
-            // With the flag off the runs list is a tab, so its slow poll follows the tab. Under the
-            // redesign it is a panel and `setRunsOpen` owns the poll; it must not be touched here,
-            // because opening that panel also moves the tab to Scouts.
-            if (values.isRedesign) {
-                return
-            }
-            if (tab === 'runs') {
-                actions.loadRuns()
-                cache.disposables.add(() => {
-                    const interval = setInterval(() => actions.loadRuns(), RUNS_POLL_INTERVAL_MS)
-                    return () => clearInterval(interval)
-                }, 'runsPoll')
-            } else {
-                cache.disposables.dispose('runsPoll')
+        // A claim from a list row can change the open report. Patch it the way the detail pane's own claim
+        // does, which also skips the copy that pane already patched.
+        [inboxBulkActionsLogic.actionTypes.reportClaimChanged]: ({
+            reportId,
+            assignee,
+        }: {
+            reportId: string
+            assignee: SignalReport['assignee']
+        }) => {
+            const report = values.selectedReport
+            if (report?.id === reportId && !objectsEqual(report.assignee ?? null, assignee ?? null)) {
+                actions.seedSelectedReport({ ...report, assignee })
             }
         },
         setRunsOpen: ({ open }) => {
@@ -784,15 +1194,18 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                 actions.setActiveTab('reports')
             }
         },
-        setSelectedReportId: ({ id, openMethod }) => {
+        setSelectedReportId: ({ id, openMethod, linkSource }) => {
             // Close the previously open report (if any) before opening/clearing. `next_report` when
             // switching straight to another report, `deselected` when returning to the list.
             const open: InboxOpenTracking | undefined = cache.openTracking
             if (open) {
+                flushPendingOpen(cache)
+                clearReportReadTimer(cache)
                 const closeMethod: InboxReportCloseMethod = id ? 'next_report' : 'deselected'
                 captureInboxReportClosed({
                     report: open.report,
                     timeSpentMs: Date.now() - open.openedAt,
+                    activeTimeMs: openActiveMs(open),
                     closeMethod,
                 })
                 cache.previousReportId = open.report.id
@@ -807,14 +1220,13 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
             clearScratchpadSearch()
             // The open method is resolved once the authoritative record lands in loadSelectedReportSuccess.
             cache.pendingOpenMethod = openMethod
+            cache.pendingLinkSource = linkSource
             // A report and a scout detail are mutually exclusive full-width views.
             if (values.selectedScoutSkillName !== null) {
                 actions.setSelectedScoutSkillName(null)
             }
-            // Under the redesign a report page is a Reports-tab surface even when reached from a
-            // scout page, so its back button returns to the report list. With the flag off the
-            // report stays under the tab that listed it.
-            if (values.isRedesign && values.activeTab !== 'reports') {
+            // Keep Monitoring or Scouts behind its report so closing the report does not add a Reports entry to browser history.
+            if (values.activeTab !== 'reports' && values.activeTab !== 'monitoring' && values.activeTab !== 'scouts') {
                 actions.setActiveTab('reports')
             }
             // Reuse the list row if we already have it (instant render), then refresh from the server.
@@ -823,28 +1235,69 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
         },
         // Fire `Inbox report opened` once the authoritative record lands (skip background refreshes
         // of the already-open report). Rank/list_size come from whichever loaded list holds it.
-        loadSelectedReportSuccess: ({ selectedReportResponse }) => {
+        loadSelectedReportSuccess: ({ selectedReportResponse }, _, __, previousState) => {
             const report = selectedReportResponse
+            // The report lists stay mounted behind the detail pane and reconcile only on this
+            // broadcast, so a status the server moved behind us (a webhook suppressing the report)
+            // would leave their row and count showing the old state. Compare against the record we
+            // held for the same report, so navigating between two reports never counts as a change.
+            const previous = selectors.selectedReport(previousState)
+            if (report && previous?.id === report.id && previous.status !== report.status) {
+                inboxBulkActionsLogic.actions.reportStateChanged()
+            }
             // Skip already-open refreshes, and stale loads for a report the user already navigated away
             // from before the fetch returned (else we'd log a phantom open + a later bogus dwell close).
             if (!report || values.selectedReportId !== report.id || cache.openTracking?.report.id === report.id) {
                 return
             }
-            const { rank, listSize, section } = findReportRank(report.id, values.isRedesign)
-            captureInboxReportOpened({
+            const openedAt = Date.now()
+            const tracking: InboxOpenTracking = {
                 report,
-                openMethod: (cache.pendingOpenMethod as InboxReportOpenMethod | undefined) ?? 'unknown',
-                previousReportId: cache.previousReportId ?? null,
-                rank,
-                listSize,
-                section,
-            })
-            cache.openTracking = { report, openedAt: Date.now(), scrolled: false }
+                openedAt,
+                scrolled: false,
+                activeMs: 0,
+                visibleSince: document.visibilityState === 'hidden' ? null : openedAt,
+                read: false,
+            }
+            cache.openTracking = tracking
+            captureOpenWhenRanked(
+                cache,
+                tracking,
+                (cache.pendingOpenMethod as InboxReportOpenMethod | undefined) ?? 'unknown',
+                (cache.pendingLinkSource as InboxReportLinkSource | null | undefined) ?? null
+            )
             cache.pendingOpenMethod = undefined
+            cache.pendingLinkSource = undefined
             // Best-effort server-side view record: consumption evidence that keeps the authoring
             // scout from being auto-paused as ignored. The analytics event above stays the rich
             // record (rank, open method, dwell), so a failure here is swallowed.
             void signalsReportsViewedCreate(String(teamLogic.values.currentTeamId), report.id).catch(() => {})
+            if (reportNeedsMetricRefresh(report, Date.now())) {
+                actions.refreshSelectedReportMetrics(report.id)
+            }
+        },
+        refreshSelectedReportMetrics: async ({ id }, breakpoint) => {
+            if (!isReportMetricsEnabled(values.featureFlags)) {
+                return
+            }
+            let response: Awaited<ReturnType<typeof signalsReportsRefreshMetricsCreate>>
+            try {
+                response = await signalsReportsRefreshMetricsCreate(String(teamLogic.values.currentTeamId), {
+                    report_ids: [id],
+                })
+            } catch {
+                return
+            }
+            breakpoint()
+            if (values.selectedReportId !== id) {
+                return
+            }
+            const snapshots = [...response.reports]
+            actions.applySelectedReportMetricSnapshots(snapshots)
+            // The row for this report in every loaded list shows the same number.
+            for (const mounted of mountedReportLists()) {
+                mounted.actions.applyReportMetricSnapshots(snapshots)
+            }
         },
         reportDetailScrolled: () => {
             // Fire the dwell signal once per open, on the first scroll. The metric's dwell branch
@@ -854,13 +1307,14 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                 return
             }
             open.scrolled = true
-            const { rank, listSize } = findReportRank(open.report.id, values.isRedesign)
+            const { rank, listSize } = findReportRank(open.report.id)
             captureInboxReportScrolled({
                 report: open.report,
                 rank,
                 listSize,
                 timeSinceOpenMs: Date.now() - open.openedAt,
             })
+            captureReadWhenDue(cache)
         },
         setSelectedScoutSkillName: ({ skillName }) => {
             if (skillName !== null) {
@@ -913,7 +1367,7 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
         },
     })),
 
-    events(({ cache }) => ({
+    events(({ actions, cache, values }) => ({
         afterMount: () => {
             // `beforeUnmount` flushes dwell time on in-app navigation, but a tab close or hard page
             // unload never unmounts the scene, so half the closes were dropped. Flush on `pagehide`
@@ -928,12 +1382,60 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                 'reportUnloadFlush',
                 { pauseOnPageHidden: false }
             )
+            // The open report is fetched once and then lags the server (closing its PR on GitHub
+            // suppresses it through the webhook), so re-fetch when the tab comes back into view.
+            // Same opt-out as above: the listener must be alive while hidden to see the return.
+            cache.disposables.add(
+                () => {
+                    const disposables = cache.disposables
+                    const onVisibilityChange = (): void => {
+                        if (document.visibilityState !== 'visible' || disposables.isDisposed) {
+                            return
+                        }
+                        const id = values.selectedReportId
+                        if (id) {
+                            actions.loadSelectedReport({ id })
+                        }
+                    }
+                    document.addEventListener('visibilitychange', onVisibilityChange)
+                    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+                },
+                'selectedReportRefreshOnVisible',
+                { pauseOnPageHidden: false }
+            )
+            // Bank the open report's visible time, so a report left open in a background tab does not
+            // count as read. Same opt-out as above, because the hide and the return are what count.
+            cache.disposables.add(
+                () => {
+                    const onVisibilityChange = (): void => {
+                        const open: InboxOpenTracking | undefined = cache.openTracking
+                        if (!open) {
+                            return
+                        }
+                        if (document.visibilityState === 'hidden') {
+                            if (open.visibleSince !== null) {
+                                open.activeMs += Date.now() - open.visibleSince
+                                open.visibleSince = null
+                            }
+                            clearReportReadTimer(cache)
+                        } else {
+                            open.visibleSince ??= Date.now()
+                            captureReadWhenDue(cache)
+                        }
+                    }
+                    document.addEventListener('visibilitychange', onVisibilityChange)
+                    return () => document.removeEventListener('visibilitychange', onVisibilityChange)
+                },
+                'reportActiveTime',
+                { pauseOnPageHidden: false }
+            )
         },
         // The Runs list loads lazily when its panel opens (via the `setRunsOpen` listener). There is no
         // mount pre-fetch, so an inbox visit that never opens Runs doesn't pay for its two requests.
         beforeUnmount: () => {
             // Flush dwell time for a report still open when the scene unmounts (navigated away).
             flushOpenReport(cache, 'unmount')
+            setInboxServedRanker(null)
         },
     })),
 
@@ -965,17 +1467,35 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
             // Opened from triage mode: the report page's back control returns to the spot in the
             // queue, which the triage URL carries at this moment.
             openMethod === 'triage'
-                ? { back: removeProjectIdIfPresent(router.values.location.pathname) + router.values.location.search }
-                : router.values.searchParams,
+                ? { back: inboxBackPath(router.values.location) }
+                : withoutLinkParams(router.values.searchParams),
             router.values.hashParams,
-            { replace: false },
+            // Replace, so Back does not return to the link URL and its `link_source`.
+            { replace: hasLinkParams(router.values.searchParams) },
         ],
-        setSelectedScoutSkillName: () => [
+        setSelectedScoutSkillName: ({ findingId }) => [
             inboxSurfaceUrl(values),
-            router.values.searchParams,
+            scoutTabSearchParams(values.scoutDetailTab, findingId),
             router.values.hashParams,
             { replace: false },
         ],
+        setScoutDetailTab: () => [
+            inboxSurfaceUrl(values),
+            scoutTabSearchParams(values.scoutDetailTab, values.selectedScoutFindingId),
+            router.values.hashParams,
+            // A tab switch is not a navigation step — Back should leave the scout, not walk its tabs.
+            { replace: true },
+        ],
+        setScoutInstructionsFile: ({ filePath }) => {
+            const { file: _ignored, ...rest } = router.values.searchParams
+            return [
+                inboxSurfaceUrl(values),
+                filePath ? { ...rest, file: filePath } : rest,
+                router.values.hashParams,
+                // Like a tab switch, opening a file is not a navigation step.
+                { replace: true },
+            ]
+        },
         setScratchpadOpen: () => [
             inboxSurfaceUrl(values),
             router.values.searchParams,
@@ -1023,21 +1543,6 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                 actions.setTriageOpen(false)
             }
         }
-        // A layout redirect rewrites the URL for the layout the flag names. On a cold load the
-        // handlers run before PostHog answers, against the flag the last visit persisted, and a
-        // redirect issued then would erase the surface the URL names before the `setFeatureFlags`
-        // listener can route it again. Hold the URL until flags land; that listener replays it.
-        const redirectForLayout = (
-            path: string,
-            searchParams: Record<string, any>,
-            hashParams: Record<string, any>
-        ): boolean => {
-            if (!values.receivedFeatureFlags) {
-                return false
-            }
-            router.actions.replace(path, searchParams, hashParams)
-            return true
-        }
         return {
             [urls.inboxScratchpad()]: () => {
                 if (!values.isScratchpadOpen) {
@@ -1049,84 +1554,116 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                     actions.setFindingsOpen(true)
                 }
             },
-            [urls.inboxRuns()]: (_, searchParams, hashParams) => {
-                // With the flag off the runs list is still the Runs tab.
-                if (!values.isRedesign) {
-                    redirectForLayout(urls.inbox('runs'), searchParams, hashParams)
-                    return
-                }
+            [urls.inboxRuns()]: () => {
                 if (!values.isRunsOpen) {
                     actions.setRunsOpen(true)
                 }
             },
-            [urls.inboxTriage()]: (_, searchParams, hashParams) => {
-                // Triage mode only exists under the redesign; the queue it walks is the Reports tab.
-                if (!values.isRedesign) {
-                    redirectForLayout(urls.inbox('reports'), searchParams, hashParams)
-                    return
-                }
-                cache.inboxListVisited = true
+            [urls.inboxTriage()]: () => {
+                markInboxListVisited()
                 if (!values.isTriageOpen) {
                     actions.setTriageOpen(true)
                 }
             },
-            [urls.inbox()]: (_, __, hashParams) => {
-                cache.inboxListVisited = true
+            [urls.inbox()]: (_, searchParams, hashParams) => {
+                const redirectPath = inboxTabRedirectPath(undefined, searchParams, hashParams)
+                if (redirectPath) {
+                    router.actions.replace(
+                        redirectPath,
+                        searchParams,
+                        inboxRedirectHashParams(redirectPath, hashParams)
+                    )
+                    return
+                }
+                // The Scouts page of the Automate pane is not an inbox tab, so the inbox's own entry opens Reports
+                // rather than keeping it.
+                if (values.activeTab === 'scouts' && cache.scoutsTabOpenedInAutomate) {
+                    router.actions.replace(urls.inbox('reports'), searchParams, hashParams)
+                    return
+                }
+                markInboxListVisited()
                 consumeScoutTemplateHash(actions, hashParams)
                 closeAllSurfaces()
             },
             [urls.inbox(':tab')]: ({ tab }: { tab?: string }, searchParams, hashParams) => {
-                // Tab segments from the other inbox layout still arrive from Slack messages, bookmarks,
-                // and a flag that flipped between visits: send them to the surface that replaced them.
-                const redirectPath = inboxTabRedirectPath(tab, values.isRedesign)
+                if (tab === 'scout-trials') {
+                    return
+                }
+                // Tab segments from the old inbox layout still arrive from Slack messages and
+                // bookmarks: send them to the surface that replaced them.
+                const redirectPath = inboxTabRedirectPath(tab, searchParams, hashParams)
                 if (redirectPath) {
-                    redirectForLayout(redirectPath, searchParams, hashParams)
+                    router.actions.replace(
+                        redirectPath,
+                        searchParams,
+                        inboxRedirectHashParams(redirectPath, hashParams)
+                    )
+                    return
+                }
+                if (tab === 'monitoring' && !values.featureFlags[FEATURE_FLAGS.SIGNALS_REPORT_MONITORING]) {
+                    router.actions.replace(urls.inbox('reports'), searchParams, hashParams)
                     return
                 }
                 // A bare report deep-link `/inbox/<reportId>` is redirected to report form. Mark the list
                 // as visited only when we're actually staying on a list view — otherwise the redirected
                 // report would be misclassified as an in-app click instead of a deep-link.
-                if (tab && !isInboxTabKey(tab, values.isRedesign)) {
+                if (tab && !isInboxTabKey(tab)) {
                     router.actions.replace(urls.inboxReport('reports', tab), searchParams, hashParams)
                     return
                 }
-                cache.inboxListVisited = true
+                markInboxListVisited()
                 consumeScoutTemplateHash(actions, hashParams)
-                // Staff-only tabs (Not actionable): bounce non-staff to the default tab. Under the
-                // redesign that list is a section the Reports tab hides from non-staff instead.
-                if (!values.isRedesign && isStaffOnlyTab(tab) && userLogic.values.user != null && !values.isStaff) {
-                    actions.setActiveTab('pulls')
-                    return
-                }
-                if (isInboxTabKey(tab, values.isRedesign) && values.activeTab !== tab) {
+                // A selected report takes precedence in actionToUrl, so clear it before changing tabs.
+                closeAllSurfaces()
+                if (isInboxTabKey(tab) && values.activeTab !== tab) {
                     actions.setActiveTab(tab)
                 }
-                closeAllSurfaces()
+                cache.scoutsTabOpenedInAutomate = tab === 'scouts' && values.scoutsInAutomate
             },
-            [urls.inboxScout(':skillName')]: ({ skillName }: { skillName?: string }) => {
-                // `/inbox/scouts/scratchpad`, `/inbox/scouts/findings`, and `/inbox/scouts/runs` also match
-                // this pattern; their own handlers own those paths (no real scout skill_name collides —
-                // they're `signals-scout-*`).
+            [urls.inboxScout(':skillName')]: (
+                { skillName }: { skillName?: string },
+                searchParams: Record<string, string | undefined>
+            ) => {
+                // Static scout pages also match this pattern and must not select a scout.
                 if (skillName === 'scratchpad' || skillName === 'findings' || skillName === 'runs') {
                     return
                 }
                 const name = skillName ?? null
+                const tab = asScoutDetailTab(searchParams.tab)
                 // Also reset the finding when landing on the bare scout URL after a finding deep-link.
                 if (values.selectedScoutSkillName !== name || values.selectedScoutFindingId !== null) {
-                    actions.setSelectedScoutSkillName(name)
+                    actions.setSelectedScoutSkillName(name, null, tab)
+                }
+                // Only a tab move within the scout already open reaches this, because the selection
+                // above carries the tab. Sending both would push a URL without the tab first.
+                if (values.scoutDetailTab !== tab) {
+                    actions.setScoutDetailTab(tab)
+                }
+                const file = tab === 'instructions' ? scoutUrlInstructionsFile(searchParams) : null
+                if (values.scoutInstructionsFile !== file) {
+                    actions.setScoutInstructionsFile(file)
                 }
             },
-            [urls.inboxScout(':skillName', ':findingId')]: ({
-                skillName,
-                findingId,
-            }: {
-                skillName?: string
-                findingId?: string
-            }) => {
+            [urls.inboxScout(':skillName', ':findingId')]: (
+                { skillName, findingId }: { skillName?: string; findingId?: string },
+                searchParams: Record<string, string | undefined>
+            ) => {
                 const name = skillName ?? null
                 const finding = findingId ?? null
+                // A finding opens on Signals, where it is highlighted, but the reader can move to
+                // another pane without leaving the finding behind. The URL records that move, so it
+                // has to be read back here rather than reset to Signals.
+                const tab = asScoutDetailTab(searchParams.tab)
                 if (values.selectedScoutSkillName !== name || values.selectedScoutFindingId !== finding) {
-                    actions.setSelectedScoutSkillName(name, finding)
+                    actions.setSelectedScoutSkillName(name, finding, tab)
+                }
+                const pane = scoutUrlPane(tab, finding)
+                if (values.scoutDetailTab !== pane) {
+                    actions.setScoutDetailTab(pane)
+                }
+                const file = pane === 'instructions' ? scoutUrlInstructionsFile(searchParams) : null
+                if (values.scoutInstructionsFile !== file) {
+                    actions.setScoutInstructionsFile(file)
                 }
             },
             [urls.inboxReport(':tab', ':reportId')]: (
@@ -1142,39 +1679,32 @@ export const inboxSceneLogic = kea<inboxSceneLogicType>([
                 if (!reportId) {
                     return
                 }
-                if (values.isRedesign) {
-                    // `/inbox/pulls/<id>` and friends: the same report, now addressed through the one
-                    // Reports list that replaced those tabs. While the redirect is held, open the
-                    // report under this layout rather than leave the page empty until flags land.
-                    if (
-                        tab !== 'reports' &&
-                        redirectForLayout(urls.inboxReport('reports', reportId), searchParams, hashParams)
-                    ) {
-                        return
-                    }
-                    if (values.activeTab !== 'reports') {
-                        actions.setActiveTab('reports')
-                    }
-                } else {
-                    if (isStaffOnlyTab(tab) && userLogic.values.user != null && !values.isStaff) {
-                        actions.setActiveTab('pulls')
-                        return
-                    }
-                    if (isInboxTabKey(tab, false) && values.activeTab !== tab) {
-                        actions.setActiveTab(tab)
-                    }
+                // `/inbox/pulls/<id>` and friends: the same report, now addressed through the one
+                // Reports list that replaced those tabs.
+                if (tab !== 'reports') {
+                    router.actions.replace(urls.inboxReport('reports', reportId), searchParams, hashParams)
+                    return
                 }
                 if (values.selectedReportId !== reportId) {
                     // A `back` pointing at triage means the open came from the triage card's "Full
                     // report" link, which navigates by URL rather than through `openCurrent`; attribute
-                    // it to triage so the metric isn't split with plain list clicks. Otherwise: a first
-                    // route before any list URL was seen is a cold deep-link, else an in-app click.
+                    // it to triage so the metric isn't split with plain list clicks. Otherwise: a link
+                    // PostHog wrote, or a first route before any list URL was seen, is a deep-link,
+                    // else an in-app click. A tab that already saw the list can still open a link.
                     const fromTriage =
                         typeof searchParams.back === 'string' && searchParams.back.startsWith(urls.inboxTriage())
+                    const linkSource = fromTriage ? null : parseInboxReportLinkSource(searchParams.link_source)
                     actions.setSelectedReportId(
                         reportId,
-                        fromTriage ? 'triage' : cache.inboxListVisited ? 'click' : 'deeplink'
+                        fromTriage ? 'triage' : linkSource !== null || !hasVisitedInboxList() ? 'deeplink' : 'click',
+                        linkSource
                     )
+                } else if (hasLinkParams(searchParams)) {
+                    // A copied address bar must not pass the original `link_source` on to the next reader.
+                    router.actions.replace(router.values.location.pathname, withoutLinkParams(searchParams), hashParams)
+                }
+                if (searchParams.link_action === 'implement') {
+                    actions.setLinkImplementReportId(reportId)
                 }
             },
         }

@@ -2,7 +2,7 @@ import { BindLogic, useActions, useValues } from 'kea'
 import { router } from 'kea-router'
 import { useEffect, useState } from 'react'
 
-import { IconOpenSidebar } from '@posthog/icons'
+import { IconApps, IconOpenSidebar } from '@posthog/icons'
 import { LemonButton, LemonTag } from '@posthog/lemon-ui'
 
 import { AccessDenied } from 'lib/components/AccessDenied'
@@ -14,19 +14,28 @@ import { useFileSystemLogView } from 'lib/hooks/useFileSystemLogView'
 import { featureFlagLogic } from 'lib/logic/featureFlagLogic'
 import { cn } from 'lib/utils/css-classes'
 import { SceneExport } from 'scenes/sceneTypes'
+import { urls } from 'scenes/urls'
 
 import { SceneBreadcrumbBackButton } from '~/layout/scenes/components/SceneBreadcrumbs'
+import { SceneTitleSection } from '~/layout/scenes/components/SceneTitleSection'
+import { TodayFileScenePinButton } from '~/layout/today/TodayFileScenePinButton'
+import { todayShellLogic } from '~/layout/today/todayShellLogic'
+
+import { NotebookAppScene } from 'products/notebooks/frontend/AppBuilder/NotebookAppScene'
 
 import { Notebook } from './Notebook/Notebook'
 import { NotebookLoadingState } from './Notebook/NotebookLoadingState'
 import { notebookLogic } from './Notebook/notebookLogic'
 import {
     NotebookExpandButton,
+    NotebookJupyterModeButton,
     NotebookKernelInfoButton,
     NotebookVariablesButton,
     NotebookPresence,
     NotebookSyncInfo,
 } from './Notebook/NotebookMeta'
+import { NotebookRunAllBanner } from './Notebook/NotebookRunAllBanner'
+import { NotebookRunAllButton } from './Notebook/NotebookRunAllButton'
 import { NotebookShareModal } from './Notebook/NotebookShareModal'
 import { NotebookMenu } from './NotebookMenu'
 import { notebookPanelLogic } from './NotebookPanel/notebookPanelLogic'
@@ -46,7 +55,32 @@ export const scene: SceneExport<NotebookSceneLogicProps> = {
     }),
 }
 
+function NotebookAppEntry({ shortId }: { shortId: string }): JSX.Element | null {
+    const logic = notebookLogic({ shortId, target: NotebookTarget.Scene })
+    const { notebook, canEditNotebook, isLocalOnly } = useValues(logic)
+    const { saveNotebookNow } = useActions(logic)
+    if (!notebook || !canEditNotebook || notebook.is_template || isLocalOnly) {
+        return null
+    }
+
+    return (
+        <LemonButton
+            size="small"
+            type="secondary"
+            icon={<IconApps />}
+            data-attr="notebook-header-app-builder"
+            onClick={() => {
+                saveNotebookNow()
+                router.actions.push(urls.notebook(shortId), { view: 'builder' })
+            }}
+        >
+            {notebook.app_draft || notebook.app_published ? 'App builder' : 'Create app'}
+        </LemonButton>
+    )
+}
+
 export function NotebookScene(): JSX.Element {
+    const [collapsedToolbarContainer, setCollapsedToolbarContainer] = useState<HTMLDivElement | null>(null)
     const { notebookId, loading } = useValues(notebookSceneLogic)
     const { createNotebook } = useActions(notebookSceneLogic)
     const { notebook, accessDeniedToNotebook } = useValues(
@@ -56,7 +90,9 @@ export function NotebookScene(): JSX.Element {
     const { selectedNotebook, visibility } = useValues(notebookPanelLogic)
     const [isMarkdownSourceOpen, setIsMarkdownSourceOpen] = useState(false)
     const { featureFlags } = useValues(featureFlagLogic)
+    const { searchParams } = useValues(router)
     const sceneMenuBarEnabled = !!featureFlags[FEATURE_FLAGS.SCENE_MENU_BAR]
+    const { todayRailEnabled } = useValues(todayShellLogic)
 
     useEffect(() => {
         if (notebookId === 'new') {
@@ -125,20 +161,38 @@ export function NotebookScene(): JSX.Element {
         return <NotebookLoadingState />
     }
 
+    if (featureFlags[FEATURE_FLAGS.NOTEBOOK_APP_BUILDER] && searchParams.view === 'app') {
+        return <NotebookAppScene shortId={notebookId}>{null}</NotebookAppScene>
+    }
+
     return (
         <>
             <NotebookSceneMenuBar shortId={notebookId} />
-            <div className={cn('flex items-center justify-between', sceneMenuBarEnabled && 'mt-2')}>
+            {/* Under the Today layout the title row carries the breadcrumbs, as on every other scene. */}
+            {todayRailEnabled && (
+                <SceneTitleSection
+                    name={notebook?.title || 'Unnamed'}
+                    isLoading={!notebook}
+                    resourceType={{ type: 'notebook' }}
+                    nameAction={<TodayFileScenePinButton pane="analytics" dataAttrKey="notebook" />}
+                />
+            )}
+            <div className={cn('flex flex-wrap gap-2 items-center justify-between', sceneMenuBarEnabled && 'mt-2')}>
                 <div className="flex gap-2 items-center">
-                    <SceneBreadcrumbBackButton />
+                    {!todayRailEnabled && <SceneBreadcrumbBackButton />}
                     {isTemplate && <LemonTag type="highlight">TEMPLATE</LemonTag>}
                     <UserActivityIndicator at={notebook?.last_modified_at} by={notebook?.last_modified_by} />
+                    {featureFlags[FEATURE_FLAGS.NOTEBOOK_APP_BUILDER] && searchParams.view !== 'builder' && (
+                        <NotebookAppEntry shortId={notebookId} />
+                    )}
                     <BindLogic logic={notebookLogic} props={{ shortId: notebookId, target: NotebookTarget.Scene }}>
                         <NotebookVariablesButton type="tertiary" size="small" />
+                        <NotebookRunAllButton type="tertiary" size="small" />
                     </BindLogic>
                 </div>
 
-                <div className="flex gap-2 items-center">
+                <div className="flex flex-wrap gap-2 items-center justify-end ml-auto">
+                    <div ref={setCollapsedToolbarContainer} className="shrink-0 empty:hidden" />
                     <NotebookSyncInfo shortId={notebookId} />
                     <NotebookPresence shortId={notebookId} />
 
@@ -151,6 +205,11 @@ export function NotebookScene(): JSX.Element {
                                 size="small"
                                 onBeforeShowKernelInfo={() => setIsMarkdownSourceOpen(false)}
                             />
+                        </BindLogic>
+                    )}
+                    {!sceneMenuBarEnabled && (
+                        <BindLogic logic={notebookLogic} props={{ shortId: notebookId, target: NotebookTarget.Scene }}>
+                            <NotebookJupyterModeButton type="secondary" size="small" />
                         </BindLogic>
                     )}
                     {!sceneMenuBarEnabled && <NotebookExpandButton type="secondary" size="small" inPanel={false} />}
@@ -177,13 +236,20 @@ export function NotebookScene(): JSX.Element {
                 </div>
             </div>
 
-            <Notebook
-                key={notebookId}
-                shortId={notebookId}
-                editable={!isTemplate}
-                markdownSourceOpen={isMarkdownSourceOpen}
-                onMarkdownSourceOpenChange={setIsMarkdownSourceOpen}
-            />
+            <BindLogic logic={notebookLogic} props={{ shortId: notebookId, target: NotebookTarget.Scene }}>
+                <NotebookRunAllBanner shortId={notebookId} />
+            </BindLogic>
+
+            <NotebookAppScene shortId={notebookId}>
+                <Notebook
+                    collapsedToolbarContainer={collapsedToolbarContainer}
+                    key={notebookId}
+                    shortId={notebookId}
+                    editable={!isTemplate}
+                    markdownSourceOpen={isMarkdownSourceOpen}
+                    onMarkdownSourceOpenChange={setIsMarkdownSourceOpen}
+                />
+            </NotebookAppScene>
             <NotebookShareModal shortId={notebookId} />
         </>
     )

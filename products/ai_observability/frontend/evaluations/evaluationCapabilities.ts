@@ -1,30 +1,64 @@
+import { accessLevelSatisfied, toAccessControlLevel } from 'lib/utils/accessControlUtils'
+
+import { AccessControlLevel, AccessControlResourceType } from '~/types'
+
 import type { LLMProviderKey } from '../settings/llmProviderKeysLogic'
 import type { EvaluationConfig, EvaluationOutputType, EvaluationType, LLMJudgeEvaluation } from './types'
 
 // Mirrors REPORTABLE_OUTPUT_TYPES_BY_TARGET in evaluation_configs.py — keep the two in step.
 const REPORTABLE_OUTPUT_TYPES_BY_TARGET: Record<string, ReadonlySet<EvaluationOutputType>> = {
-    generation: new Set(['boolean', 'sentiment']),
-    trace: new Set(['boolean']),
-    session: new Set(['boolean']),
+    generation: new Set(['boolean', 'sentiment', 'numeric', 'categorical']),
+    trace: new Set(['boolean', 'numeric', 'categorical']),
+    session: new Set(['boolean', 'numeric', 'categorical']),
 }
 
 export function isBooleanEvaluationOutput(outputType: EvaluationOutputType | null | undefined): boolean {
     return outputType === 'boolean'
 }
 
-export function evaluationSupportsReports(
+export function evaluationSupportsReportHistory(
     evaluation: Pick<EvaluationConfig, 'output_type' | 'target'> | null | undefined
 ): boolean {
-    if (evaluation?.output_type == null || evaluation.target == null) {
-        return false
-    }
-    return REPORTABLE_OUTPUT_TYPES_BY_TARGET[evaluation.target]?.has(evaluation.output_type) ?? false
+    return !!evaluation && (REPORTABLE_OUTPUT_TYPES_BY_TARGET[evaluation.target]?.has(evaluation.output_type) ?? false)
+}
+
+/** Why someone can't generate a report for an evaluation they can only view, or undefined when they can. */
+export function reportGenerateAccessReason(
+    evaluation: Pick<EvaluationConfig, 'user_access_level'>
+): string | undefined {
+    const level = evaluation.user_access_level
+    return level &&
+        !accessLevelSatisfied(
+            AccessControlResourceType.Evaluation,
+            toAccessControlLevel(level),
+            AccessControlLevel.Editor
+        )
+        ? 'You need edit access to this evaluation to generate reports.'
+        : undefined
+}
+
+export function evaluationSupportsReports(
+    evaluation:
+        | (Pick<EvaluationConfig, 'output_type' | 'target'> & Partial<Pick<EvaluationConfig, 'output_config'>>)
+        | null
+        | undefined
+): boolean {
+    return (
+        evaluationSupportsReportHistory(evaluation) &&
+        (!['numeric', 'categorical'].includes(evaluation?.output_type ?? '') ||
+            !!evaluation?.output_config?.passing_rule)
+    )
 }
 
 export function evaluationSupportsRunOutcomes(
-    evaluation: Pick<EvaluationConfig, 'output_type' | 'target'> | null | undefined
+    evaluation:
+        | (Pick<EvaluationConfig, 'output_type' | 'target'> & Partial<Pick<EvaluationConfig, 'output_config'>>)
+        | null
+        | undefined
 ): boolean {
-    return evaluation?.target === 'generation' && isBooleanEvaluationOutput(evaluation.output_type)
+    return evaluation?.output_type === 'numeric' || evaluation?.output_type === 'categorical'
+        ? !!evaluation.output_config?.passing_rule
+        : isBooleanEvaluationOutput(evaluation?.output_type)
 }
 
 export function evaluationTypeUsesModelConfiguration(evaluationType: EvaluationType | null | undefined): boolean {
@@ -77,8 +111,4 @@ export function evaluationCanResolveModel(
 
 export function evaluationTypeDefaultsToBooleanOutput(evaluationType: EvaluationType | null | undefined): boolean {
     return evaluationType === 'llm_judge' || evaluationType === 'hog'
-}
-
-export function evaluationTypeHasEditableCriteria(evaluationType: EvaluationType | null | undefined): boolean {
-    return evaluationTypeDefaultsToBooleanOutput(evaluationType)
 }

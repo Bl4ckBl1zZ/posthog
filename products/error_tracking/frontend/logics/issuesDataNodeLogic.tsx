@@ -2,6 +2,7 @@ import { MakeLogicType, actions, afterMount, connect, kea, listeners, path, prop
 import posthog from 'posthog-js'
 
 import { DataNodeLogicProps, dataNodeLogic } from '~/queries/nodes/DataNode/dataNodeLogic'
+import type { ErrorTrackingQueryIssueSeverity } from '~/queries/schema/schema-general'
 import { ErrorTrackingIssue, ErrorTrackingQuery } from '~/queries/schema/schema-general'
 
 import type {
@@ -27,6 +28,7 @@ import type {
     TraceSpansTreeQueryResponse,
 } from '../../../../frontend/src/queries/schema/schema-general'
 import { issueActionsLogic } from '../components/IssueActions/issueActionsLogic'
+import type { ResolvedUntilEnumApi } from '../generated/api.schemas'
 import { mergeIssues } from '../utils'
 import { batchSpikeEventsLogic } from './batchSpikeEventsLogic'
 
@@ -64,6 +66,7 @@ export interface issuesDataNodeLogicValues {
         | TraceSpansAggregationQueryResponse
         | TraceSpansAttributeBreakdownQueryResponse
         | TraceSpansQueryResponse
+        | TraceSpansTreeQueryResponse
         | null // nodeLogic
     responseLoading: boolean // nodeLogic
     results: ErrorTrackingIssue[]
@@ -96,12 +99,18 @@ export interface issuesDataNodeLogicActions {
     } // issueActionsLogic
     mutationFailure: (
         mutationName: string,
-        error: unknown
+        error: unknown,
+        issueId?: string | undefined
     ) => {
         error: unknown
+        issueId: string | undefined
         mutationName: string
     } // issueActionsLogic
-    mutationSuccess: (mutationName: string) => {
+    mutationSuccess: (
+        mutationName: string,
+        issueId?: string | undefined
+    ) => {
+        issueId: string | undefined
         mutationName: string
     } // issueActionsLogic
     resolveIssues: (ids: string[]) => {
@@ -119,16 +128,18 @@ export interface issuesDataNodeLogicActions {
     } // issueActionsLogic
     updateIssueSeverity: (
         id: string,
-        severity: null | import('~/queries/schema').ErrorTrackingQueryIssueSeverity
+        severity: ErrorTrackingQueryIssueSeverity | null
     ) => {
         id: string
-        severity: null | import('~/queries/schema').ErrorTrackingQueryIssueSeverity
+        severity: ErrorTrackingQueryIssueSeverity | null
     } // issueActionsLogic
     updateIssueStatus: (
         id: string,
-        status: ErrorTrackingIssueStatus
+        status: ErrorTrackingIssueStatus,
+        resolvedUntil?: ResolvedUntilEnumApi | undefined
     ) => {
         id: string
+        resolvedUntil: ResolvedUntilEnumApi | undefined
         status: ErrorTrackingIssueStatus
     } // issueActionsLogic
     cancelQuery: () => {
@@ -166,8 +177,8 @@ export interface issuesDataNodeLogicActions {
             | TraceSpansAggregationQueryResponse
             | TraceSpansAttributeBreakdownQueryResponse
             | TraceSpansQueryResponse
-            | null
-            | undefined,
+            | TraceSpansTreeQueryResponse
+            | null,
         payload?:
             | {
                   overrideQuery: DataNode<Record<string, any>> | undefined
@@ -197,8 +208,8 @@ export interface issuesDataNodeLogicActions {
             | TraceSpansAggregationQueryResponse
             | TraceSpansAttributeBreakdownQueryResponse
             | TraceSpansQueryResponse
+            | TraceSpansTreeQueryResponse
             | null
-            | undefined
     } // nodeLogic
     setResponse: (
         response:
@@ -256,6 +267,7 @@ export interface issuesDataNodeLogicMeta {
                 | TraceSpansAggregationQueryResponse
                 | TraceSpansAttributeBreakdownQueryResponse
                 | TraceSpansQueryResponse
+                | TraceSpansTreeQueryResponse
                 | null
         ) => ErrorTrackingIssue[]
     }

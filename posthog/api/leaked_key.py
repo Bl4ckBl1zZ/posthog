@@ -1,5 +1,7 @@
 from hashlib import sha256
 
+from django.db import models
+
 import posthoganalytics
 from drf_spectacular.utils import OpenApiResponse
 from rest_framework import serializers
@@ -22,12 +24,21 @@ from posthog.utils import get_instance_region
 PUBLIC_REPORT_MORE_INFO = "This key was reported as leaked via PostHog's public key-revocation API."
 
 
+class LeakedKeyType(models.TextChoices):
+    # Explicit labels: the auto-generated ones title-case member names into the public
+    # OpenAPI docs ("Oauth Access Token").
+    PERSONAL_API_KEY = CANONICAL_PERSONAL_API_KEY, "Personal API key"
+    PROJECT_SECRET_API_KEY = CANONICAL_PROJECT_SECRET_API_KEY, "Project secret API key"
+    OAUTH_ACCESS_TOKEN = CANONICAL_OAUTH_ACCESS_TOKEN, "OAuth access token"
+    OAUTH_REFRESH_TOKEN = CANONICAL_OAUTH_REFRESH_TOKEN, "OAuth refresh token"
+
+
 class LeakedKeyReportSerializer(serializers.Serializer):
     token = serializers.CharField(
         # The longest key we issue is 51 characters. The cap rejects an oversized body
         # before any hashing or lookup work happens.
         max_length=200,
-        help_text="The leaked PostHog personal API key, project secret API key, or OAuth access/refresh token to revoke.",
+        help_text="The leaked PostHog personal API key, project secret API key, legacy feature flags secure API key, or OAuth access/refresh token to revoke.",
     )
 
 
@@ -36,14 +47,9 @@ class LeakedKeyReportResponseSerializer(serializers.Serializer):
         help_text="Whether a matching PostHog key or token was found and revoked.",
     )
     type = serializers.ChoiceField(
-        choices=[
-            CANONICAL_PERSONAL_API_KEY,
-            CANONICAL_PROJECT_SECRET_API_KEY,
-            CANONICAL_OAUTH_ACCESS_TOKEN,
-            CANONICAL_OAUTH_REFRESH_TOKEN,
-        ],
+        choices=LeakedKeyType.choices,
         allow_null=True,
-        help_text="The type of key that was found and revoked, or null if no match was found.",
+        help_text="The type of key that was found and revoked, or null if no match was found. A legacy feature flags secure API key matches as project_secret_api_key through its migrated row (#63111).",
     )
 
 
@@ -52,8 +58,11 @@ class PublicLeakedKeyReport(APIView):
     Public, unauthenticated self-service endpoint: submit a leaked PostHog token and,
     if it matches a real credential, it's revoked immediately and the owner is
     notified — even if the submitted OAuth access token has itself already expired,
-    since the paired refresh token it protects may still be live. Safety relies on
-    possession of the plaintext token, not a signature — see secret_revocation.py.
+    since the paired refresh token it protects may still be live. A legacy feature
+    flags secure API key matches through its migrated PSAK row (#63111) and is rolled
+    like any other project secret API key; one with no migrated row is simply not found.
+    Safety relies on possession of the plaintext token, not a signature — see
+    secret_revocation.py.
 
     Region-local only, no cross-region relay: a "found": false result does not rule
     out the token being live in the other region. See the endpoint description below.
@@ -79,10 +88,12 @@ class PublicLeakedKeyReport(APIView):
         summary="Report and revoke a leaked PostHog API key or token",
         description=(
             "Public, unauthenticated endpoint for self-service revocation of a leaked PostHog "
-            "personal API key, project secret API key, or OAuth access/refresh token. If the "
-            "token matches a real credential, it is revoked immediately and the owner is "
-            "notified by email. This includes an expired OAuth access token: the paired "
-            "refresh token it protects may still be live.\n\n"
+            "personal API key, project secret API key, legacy feature flags secure API key, or "
+            "OAuth access/refresh token. If the token matches a real credential, it is revoked "
+            "immediately and the owner is notified by email. This includes an expired OAuth "
+            "access token: the paired refresh token it protects may still be live. A legacy "
+            "feature flags secure API key is matched through its migrated project secret API "
+            "key row and rolled like any other project secret API key.\n\n"
             'This endpoint only checks the region it is running on. `"found": false` does not '
             "guarantee the token is safe. If you're not sure which region issued it, check "
             "both: https://app.posthog.com/api/revoke_leaked_key and "

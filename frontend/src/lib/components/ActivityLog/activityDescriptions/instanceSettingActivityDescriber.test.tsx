@@ -39,8 +39,8 @@ const describedText = (item: ActivityLogItem): string => {
 
 describe('instanceSettingActivityDescriber', () => {
     it('renders a non-secret boolean change with both values', () => {
-        const text = describedText(makeLogItem('AUTO_START_ASYNC_MIGRATIONS', false, true))
-        expect(text).toContain('changed instance setting AUTO_START_ASYNC_MIGRATIONS from false to true')
+        const text = describedText(makeLogItem('GROWTH_SIGNUP_ENRICHMENT_ENABLED', false, true))
+        expect(text).toContain('changed instance setting GROWTH_SIGNUP_ENRICHMENT_ENABLED from false to true')
     })
 
     it('renders a non-secret string change with both values verbatim', () => {
@@ -57,7 +57,17 @@ describe('instanceSettingActivityDescriber', () => {
         ['cleared', '<redacted>', '<unset>'],
         ['updated', '<unset>', '<unset>'],
     ])('renders a secret %s transition without leaking sentinels', (verb, before, after) => {
-        const text = describedText(makeLogItem('EMAIL_HOST_PASSWORD', before, after))
+        const item = makeLogItem('EMAIL_HOST_PASSWORD', before, after)
+        const text = describedText(item)
+        const { summary } = instanceSettingActivityDescriber(item)
+        expect(
+            render(
+                <>
+                    {summary?.action} {summary?.target}
+                </>
+            ).container.textContent
+        ).toMatch(new RegExp(`^${verb} the instance setting EMAIL_HOST_PASSWORD$`, 'i'))
+        expect(summary?.preview).toBeUndefined()
         expect(text).toContain(`${verb} instance setting EMAIL_HOST_PASSWORD`)
         expect(text).not.toContain('<redacted>')
         expect(text).not.toContain('<unset>')

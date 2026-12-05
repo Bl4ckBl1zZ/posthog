@@ -1,5 +1,7 @@
 ---
 name: analyzing-experiment-session-replays
+metadata:
+  audience: customer
 description: 'Analyze session replay patterns across experiment variants to understand user behavior differences. Use when the user wants to see how users interact with different experiment variants, identify usability issues, compare behavior patterns between control and test groups, or get qualitative insights to complement quantitative experiment results. Also covers pairing the observed behavior with a linked survey when the user wants qualitative feedback beyond what recordings show.'
 ---
 
@@ -98,7 +100,7 @@ For each variant in the experiment, construct recording filters that match users
 
 **Key points:**
 
-- The `$feature/<flag_key>` event property records the flag's value on each event — filtering on it matches recordings where the flag was active with that variant. This is an approximation of exposure, broader than the experiment's exposure event (`$feature_flag_called`, or `$experiment_exposure` on the new rollout — both deduped per identity): right for browsing behavior across variants, but not an exact mirror of the analysis population — the `scanning-experiments-with-replay-vision` skill derives that exact filter when you need it
+- The `$feature/<flag_key>` event property records the flag's value on each event — filtering on it matches recordings where the flag was active with that variant. This is an approximation of exposure, broader than the experiment's exposure event (`$feature_flag_called`, or `$experiment_exposure` for an experiment that started on or after the 2026-09-01 cutoff, both deduped per identity): right for browsing behavior across variants, but not an exact mirror of the analysis population — the `scanning-experiments-with-replay-vision` skill derives that exact filter when you need it
 - `value` is an array of variant key strings (e.g. `["control"]`); for boolean flags use `["true"]` or `["false"]`
 - Avoid the `type: "flag"` / `flag_evaluates_to` property filter for variant scoping — the recordings query accepts it but silently ignores it, returning unfiltered results (last verified 2026-06-10). If you want to try it anyway, verify it actually filters first: a query with a nonexistent flag key should return zero recordings
 - Set the date range to the experiment's start and end dates
@@ -162,7 +164,7 @@ worth checking with the people who produced it. Once per conversation at most; d
 Default to asking every exposed user rather than one variant: a popover shown to only one arm is itself a
 difference between the arms, and the response event carries the variant anyway, so the split survives.
 
-→ See [`references/qualitative-feedback.md`](../diagnosing-experiment-results/references/qualitative-feedback.md) in [[diagnosing-experiment-results]]
+→ See [`references/qualitative-feedback.md`](../diagnosing-experiment-health/references/qualitative-feedback.md) in [[diagnosing-experiment-health]]
 
 ## Example interaction
 
@@ -216,6 +218,6 @@ Agent steps:
 
 ## Related skills
 
-- **`diagnosing-experiment-results`** — the quantitative side: bias checks and significance on the same experiment
+- **`diagnosing-experiment-health`** — the quantitative side: bias checks and significance on the same experiment
 - **`investigating-replay`** — deep-dive a single session from either variant
 - **`finding-sessions-to-watch`** — general session shortlisting outside the experiment context

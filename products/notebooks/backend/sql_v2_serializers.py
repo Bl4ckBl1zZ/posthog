@@ -5,7 +5,7 @@ from django.db import models
 from drf_spectacular.utils import extend_schema_field
 from rest_framework import serializers
 
-from products.notebooks.backend.sql_v2_variables import RESERVED_VARIABLE_NAMES
+from products.notebooks.backend.sql_v2_variables import RESERVED_VARIABLE_NAMES, notebook_calendar_date
 
 
 @extend_schema_field(serializers.DictField(child=serializers.FloatField()))
@@ -46,6 +46,7 @@ class NotebookSQLV2RefSerializer(serializers.Serializer):
 MAX_VARIABLES_PER_NOTEBOOK = 10
 MAX_VARIABLE_NAME_CHARS = 200
 MAX_VARIABLE_VALUE_CHARS = 1_000
+MAX_VARIABLE_LIST_ITEMS = 100
 
 
 class NotebookVariableSerializer(serializers.Serializer):
@@ -58,22 +59,51 @@ class NotebookVariableSerializer(serializers.Serializer):
     # CharField, not ChoiceField: a `type` enum collides with other generated enums under
     # --fail-on-warn (same precedent as the status fields below).
     type = serializers.CharField(
-        help_text="How to coerce the value: 'string', 'number', 'boolean', or 'date'. Unknown types read as 'string'."
+        help_text="Variable type: 'string', 'number', 'boolean', 'date', or 'list' (an array of strings). Unknown types read as 'string'."
     )
     value = serializers.JSONField(
         required=False,
         allow_null=True,
         help_text=(
-            "The variable's current value. A 'date' accepts an absolute date or a relative "
-            "expression ('-7d', 'mStart'), resolved against the project timezone."
+            "The variable's current value. A 'date' is an absolute date or datetime in ISO 8601 form "
+            "('2025-01-31', '2025-01-31T09:00:00Z'); relative expressions such as '-7d' are rejected."
         ),
     )
 
     def validate_value(self, value: Any) -> Any:
-        # Only scalars are ever bound, so anything longer than this is not a value someone typed.
-        if isinstance(value, str) and len(value) > MAX_VARIABLE_VALUE_CHARS:
+        if value is None or isinstance(value, list):
+            return value
+        if not isinstance(value, str | int | float | bool):
+            raise serializers.ValidationError("Use a string, a number, a boolean, or null.")
+        # The printed form is what a run and a state read carry, so bound that rather than the
+        # string alone. A long number reaches the engine the same way a long string does.
+        if len(str(value)) > MAX_VARIABLE_VALUE_CHARS:
             raise serializers.ValidationError(f"A variable value can be at most {MAX_VARIABLE_VALUE_CHARS} characters.")
         return value
+
+    def validate(self, attrs: dict[str, Any]) -> dict[str, Any]:
+        value = attrs.get("value")
+        if attrs.get("type") == "list":
+            if value is None:
+                attrs["value"] = []
+            elif not isinstance(value, list):
+                raise serializers.ValidationError({"value": "Use a list of text values."})
+            elif len(value) > MAX_VARIABLE_LIST_ITEMS:
+                raise serializers.ValidationError({"value": f"Use up to {MAX_VARIABLE_LIST_ITEMS} items."})
+            elif not all(isinstance(item, str) for item in value):
+                raise serializers.ValidationError({"value": "Use a list of text values."})
+            elif sum(map(len, value)) > MAX_VARIABLE_VALUE_CHARS:
+                raise serializers.ValidationError(
+                    {
+                        "value": f"Use up to {MAX_VARIABLE_LIST_ITEMS} items and {MAX_VARIABLE_VALUE_CHARS} characters in total."
+                    }
+                )
+        elif isinstance(value, list):
+            raise serializers.ValidationError({"value": "Choose the list type to use multiple values."})
+        # Relative dates would re-resolve against the clock when a cell checks for stale input.
+        if attrs.get("type") == "date" and value is not None and notebook_calendar_date(value) is None:
+            raise serializers.ValidationError({"value": "Use an absolute date, like 2025-01-31."})
+        return attrs
 
     def validate_name(self, value: str) -> str:
         name = value.strip()
@@ -92,6 +122,11 @@ class NotebookSQLV2NodeType(models.TextChoices):
 
 
 class NotebookSQLV2RunRequestSerializer(serializers.Serializer):
+    reuse_results = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text="Reuse the requesting user's running or completed HogQL run with the same cell and resolved query from the last hour. Does not apply to token-only callers, kernel runs, or connection runs.",
+    )
     node_id = serializers.CharField(help_text="ProseMirror node id of the SQLV2 node being run.")
     node_type = serializers.ChoiceField(
         choices=NotebookSQLV2NodeType.choices,
@@ -162,7 +197,7 @@ class NotebookSQLV2PageRequestSerializer(serializers.Serializer):
         required=False,
         default=0,
         min_value=0,
-        help_text="Number of rows to skip; pages re-query ClickHouse with LIMIT/OFFSET.",
+        help_text="Number of rows to skip in the stored result frame.",
     )
     limit = serializers.IntegerField(
         required=False,
@@ -171,6 +206,16 @@ class NotebookSQLV2PageRequestSerializer(serializers.Serializer):
         max_value=500,
         help_text="Rows per page.",
     )
+
+
+class NotebookSQLV2PageResponseSerializer(serializers.Serializer):
+    columns = serializers.ListField(child=serializers.CharField(), help_text="Column names in result order.")
+    types = serializers.ListField(
+        child=serializers.ListField(child=serializers.CharField()),
+        help_text="Column name and type pairs in result order.",
+    )
+    rows = serializers.ListField(child=serializers.ListField(), help_text="Rows of cell values in column order.")
+    has_more = serializers.BooleanField(help_text="Whether another page follows these rows.")
 
 
 class NotebookSQLV2DataPlaneRequestSerializer(serializers.Serializer):
@@ -271,6 +316,14 @@ class NotebookSQLV2EnvelopeSerializer(serializers.Serializer):
         default=list,
         help_text="Rich outputs from a Python node run, e.g. matplotlib figures as PNGs.",
     )
+    result_text = serializers.CharField(
+        required=False,
+        allow_blank=True,
+        help_text=(
+            "The plain-text form of a Python node's last expression, as Jupyter shows it under Out[n]. "
+            "Absent when the cell ends in a statement, a None value, a semicolon, or a dataframe."
+        ),
+    )
     columns = serializers.ListField(
         child=serializers.CharField(),
         required=False,
@@ -300,6 +353,7 @@ class NotebookSQLV2EnvelopeSerializer(serializers.Serializer):
         allow_null=True,
         help_text="Identifier of the materialized result, used as the paging key.",
     )
+    delivery = serializers.CharField(required=False, help_text="How the run returned its rows.")
     error = serializers.CharField(
         required=False,
         allow_null=True,
@@ -368,9 +422,8 @@ class NotebookSQLV2RunStatusResponseSerializer(serializers.Serializer):
         child=serializers.ListField(help_text="A single result row as a list of cell values."),
         required=False,
         help_text=(
-            "SQL (hogql) runs only: the full capped row set for client-side paging, present while the "
-            "query manager's transient result is alive (~20 minutes). Absent afterwards and for kernel "
-            "(python/duckdb) runs, which keep only the envelope's first_page preview."
+            "Capped SQL rows for paging, available from the query cache or a retained app release. "
+            "The result envelope also includes the first saved page."
         ),
     )
 
@@ -389,16 +442,61 @@ class NotebookCellLastRunSerializer(serializers.Serializer):
     error = serializers.CharField(required=False, allow_null=True, help_text="Error message when the run failed.")
 
 
+class NotebookCellVisualizationSerializer(serializers.Serializer):
+    display = serializers.CharField(
+        help_text="Chart type the cell opens on, a chart display value such as 'ActionsBar' or 'ActionsLineGraph'."
+    )
+    x_axis = serializers.CharField(
+        allow_null=True,
+        help_text=(
+            "Column on the X axis. Null means the chart picks it: the first date column, or the first column the Y "
+            "series do not use when there is no date column."
+        ),
+    )
+    y_axis = serializers.ListField(
+        child=serializers.CharField(),
+        allow_null=True,
+        help_text=(
+            "Columns plotted as Y series. Null means the chart picks them: every numeric column. An empty list "
+            "means the author removed every series, so the chart plots nothing."
+        ),
+    )
+    series_breakdown = serializers.CharField(
+        allow_null=True,
+        help_text="Column that splits the Y series into one series per value, or null.",
+    )
+
+
 class NotebookCellStateSerializer(serializers.Serializer):
     node_id = serializers.CharField(help_text="Durable cell identity, used by the cell run and edit endpoints.")
     cell_type = serializers.CharField(
-        help_text="Cell kind: 'sql', 'python', or 'saved_insight' (embedded insight, never runs)."
+        help_text=(
+            "Cell kind: 'sql', 'python', 'saved_insight' (an insight with an optional prepared dataframe), or "
+            "'markdown' (prose, a heading, or a fenced block; never runs and joins no dependency graph)."
+        )
     )
     dataframe_name = serializers.CharField(
         allow_blank=True,
         help_text="Name other cells reference this cell's result by; blank means display-only.",
     )
-    code = serializers.CharField(allow_blank=True, help_text="The cell's source, truncated with a marker past 8KB.")
+    code = serializers.CharField(
+        allow_blank=True,
+        help_text=(
+            "The cell's source, truncated with a marker past 8KB. For a markdown cell this is the block's markdown."
+        ),
+    )
+    start = serializers.IntegerField(
+        help_text=(
+            "Offset where the cell's source starts in the notebook's markdown, in UTF-16 code "
+            "units, the same unit the collaboration diffs use."
+        )
+    )
+    end = serializers.IntegerField(
+        help_text=(
+            "Offset just past the cell's source, in UTF-16 code units, excluding the blank lines "
+            "that separate it from the next cell."
+        )
+    )
     status = serializers.CharField(
         help_text=(
             "Derived cell state: 'never_run', 'running', 'done', 'failed', 'interrupted', or 'stale' — "
@@ -417,6 +515,14 @@ class NotebookCellStateSerializer(serializers.Serializer):
     last_run = NotebookCellLastRunSerializer(
         required=False, allow_null=True, help_text="Summary of the most recent run; null when never run."
     )
+    visualization = NotebookCellVisualizationSerializer(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "SQL cells only: the chart the cell opens on, set in the editor or with the visualization parameter of "
+            "notebooks-add-cell. Null when the cell opens on its results table."
+        ),
+    )
 
 
 class NotebookKernelStateSerializer(serializers.Serializer):
@@ -431,7 +537,9 @@ class NotebookKernelStateSerializer(serializers.Serializer):
         required=False, allow_null=True, help_text="Memory in GB the notebook's sandbox is configured with."
     )
     idle_timeout_seconds = serializers.IntegerField(
-        required=False, allow_null=True, help_text="Seconds of inactivity before the sandbox shuts down."
+        required=False,
+        allow_null=True,
+        help_text="Maximum lifetime of the sandbox in seconds. It shuts down this long after it starts, even while in use.",
     )
 
 
@@ -457,6 +565,13 @@ class NotebookSQLV2StateResponseSerializer(serializers.Serializer):
         ),
     )
     kernel = NotebookKernelStateSerializer(help_text="The notebook's kernel runtime state and compute config.")
+    variables = NotebookVariableSerializer(
+        many=True,
+        help_text=(
+            "The notebook's declared variables, in display order. A SQL cell reads one as a `{name}` "
+            "placeholder and a Python cell as a global; a cell that reads an undeclared name fails to run."
+        ),
+    )
     cells = NotebookCellStateSerializer(
         many=True,
         help_text="Every cell in document order, with its dependency edges and derived run state.",
@@ -496,7 +611,9 @@ class NotebookKernelStatusResponseSerializer(serializers.Serializer):
         required=False, allow_null=True, help_text="Disk size in GB the sandbox is configured with."
     )
     idle_timeout_seconds = serializers.IntegerField(
-        required=False, allow_null=True, help_text="Seconds of inactivity before the sandbox shuts down."
+        required=False,
+        allow_null=True,
+        help_text="Maximum lifetime of the sandbox in seconds. It shuts down this long after it starts, even while in use.",
     )
     hourly_price = serializers.FloatField(
         help_text=(
@@ -539,7 +656,8 @@ class NotebookComputeOptionsResponseSerializer(serializers.Serializer):
         child=serializers.FloatField(), help_text="Memory sizes in GB the kernel config endpoint accepts."
     )
     allowed_idle_timeout_seconds = serializers.ListField(
-        child=serializers.IntegerField(), help_text="Idle timeouts in seconds the kernel config endpoint accepts."
+        child=serializers.IntegerField(),
+        help_text="Maximum sandbox lifetimes in seconds that the kernel config endpoint accepts.",
     )
 
 
@@ -551,7 +669,9 @@ class NotebookKernelConfigResponseSerializer(serializers.Serializer):
         required=False, allow_null=True, help_text="Configured memory in GB; null means the default applies."
     )
     idle_timeout_seconds = serializers.IntegerField(
-        required=False, allow_null=True, help_text="Configured idle timeout in seconds; null means the default."
+        required=False,
+        allow_null=True,
+        help_text="Configured maximum sandbox lifetime in seconds; null means the default.",
     )
     restarted = serializers.BooleanField(
         help_text=(
@@ -592,4 +712,147 @@ class NotebookSQLV2InterruptResponseSerializer(serializers.Serializer):
     detail = serializers.CharField(
         required=False,
         help_text="Present when the interrupt could not take effect yet, e.g. the run has not reached the kernel.",
+    )
+
+
+class NotebookRunStartRequestSerializer(serializers.Serializer):
+    include_prepared_insights = serializers.BooleanField(
+        required=False,
+        default=False,
+        help_text="Include prepared embedded insights when refreshing a dashboard widget.",
+    )
+    variables = NotebookVariableSerializer(
+        many=True,
+        required=False,
+        # DRF forwards this to the ListSerializer (LIST_SERIALIZER_KWARGS); the stubs only
+        # type Serializer.__init__, so mypy cannot see it.
+        max_length=MAX_VARIABLES_PER_NOTEBOOK,  # type: ignore[call-arg]
+        help_text=(
+            "Replace the notebook's variables with this list before the run starts, so the results "
+            "match what the document declares. Omit it to run with the variables already saved."
+        ),
+    )
+
+
+class NotebookRunStartResponseSerializer(serializers.Serializer):
+    run_id = serializers.UUIDField(
+        help_text="Identifier of the whole-notebook run. Poll the run status endpoint with it until the status is terminal."
+    )
+    cell_count = serializers.IntegerField(help_text="How many cells the run will execute, frozen when it started.")
+    starts_sandbox = serializers.BooleanField(
+        help_text=(
+            "True when this run has to provision a sandbox because it holds a Python cell and none is "
+            "live for the caller. Tell the user what that costs."
+        )
+    )
+    sandbox_hourly_price = serializers.FloatField(
+        required=False,
+        allow_null=True,
+        help_text=(
+            "What the sandbox this run provisions costs per hour in USD. Null when the run needs no new "
+            "sandbox, or when the backend is not charged."
+        ),
+    )
+
+
+class NotebookRunCellSerializer(serializers.Serializer):
+    node_id = serializers.CharField(help_text="Durable cell identity, the same id the cell run endpoints take.")
+    cell_type = serializers.CharField(help_text="Cell kind: 'sql' or 'python'.")
+    dataframe_name = serializers.CharField(
+        allow_blank=True, help_text="Name other cells reference this cell's result by; blank means display-only."
+    )
+    run_id = serializers.UUIDField(
+        required=False,
+        allow_null=True,
+        help_text="This cell's run in the whole-notebook run; null until the run reaches the cell.",
+    )
+    # CharField, not ChoiceField: a `status` enum collides with other generated enums.
+    status = serializers.CharField(
+        required=False,
+        allow_null=True,
+        help_text="The cell's own state: 'running', 'done', 'failed', or 'interrupted'; null before it starts.",
+    )
+    error = serializers.CharField(required=False, allow_null=True, help_text="Why this cell failed, when it did.")
+
+
+class NotebookRunStatusResponseSerializer(serializers.Serializer):
+    run_id = serializers.UUIDField(help_text="Identifier of the whole-notebook run.")
+    status = serializers.CharField(
+        help_text="Run state: 'running' (keep polling), or terminal — 'done', 'failed', or 'interrupted'."
+    )
+    trigger = serializers.CharField(help_text="Which surface started the run: 'ui' or 'mcp'.")
+    variables = NotebookVariableSerializer(
+        many=True, help_text="The variable values this run bound, snapshotted when it started."
+    )
+    cell_count = serializers.IntegerField(help_text="How many cells the run executes.")
+    current_index = serializers.IntegerField(help_text="Position in the plan the run has reached, counting from 0.")
+    current_node_id = serializers.CharField(
+        required=False, allow_null=True, help_text="The cell the run is on; null once the plan is finished."
+    )
+    failed_node_id = serializers.CharField(
+        required=False, allow_null=True, help_text="The cell that stopped the run, when one did."
+    )
+    error = serializers.CharField(
+        required=False, allow_null=True, help_text="Why the run stopped, in one sentence a person can read."
+    )
+    cells = NotebookRunCellSerializer(
+        many=True, help_text="Every planned cell in run order, with the state of its run in this notebook run."
+    )
+    created_at = serializers.DateTimeField(help_text="When the run started.")
+    finished_at = serializers.DateTimeField(
+        required=False, allow_null=True, help_text="When the run reached a terminal state; null while running."
+    )
+
+
+class NotebookRunInterruptResponseSerializer(serializers.Serializer):
+    interrupted = serializers.BooleanField(
+        help_text="True when this call stopped the run. False when it had already finished, which is not an error."
+    )
+    status = serializers.CharField(help_text="The run's state after the call: 'done', 'failed', or 'interrupted'.")
+
+
+MAX_INTROSPECTION_CODE_LENGTH = 100_000
+
+
+class NotebookKernelCompleteRequestSerializer(serializers.Serializer):
+    code = serializers.CharField(
+        allow_blank=True,
+        trim_whitespace=False,
+        max_length=MAX_INTROSPECTION_CODE_LENGTH,
+        help_text="The full source of the cell being edited.",
+    )
+    cursor_pos = serializers.IntegerField(
+        min_value=0, help_text="Character offset of the cursor in `code`, counting from 0."
+    )
+
+
+class NotebookKernelCompletionSerializer(serializers.Serializer):
+    text = serializers.CharField(help_text="The text that replaces `code[cursor_start:cursor_end]`.")
+    type = serializers.CharField(
+        allow_blank=True,
+        help_text="What the match names, as the kernel reports it: 'function', 'module', 'instance', … or blank.",
+    )
+
+
+class NotebookKernelCompleteResponseSerializer(serializers.Serializer):
+    matches = NotebookKernelCompletionSerializer(
+        many=True, help_text="Completions from the live kernel's namespace. Empty when no kernel is running."
+    )
+    cursor_start = serializers.IntegerField(help_text="Start offset of the text the completions replace.")
+    cursor_end = serializers.IntegerField(help_text="End offset of the text the completions replace.")
+
+
+class NotebookKernelInspectRequestSerializer(NotebookKernelCompleteRequestSerializer):
+    detail_level = serializers.IntegerField(
+        min_value=0,
+        max_value=1,
+        default=0,
+        help_text="0 for the signature and docstring, 1 to add the source when the kernel can find it.",
+    )
+
+
+class NotebookKernelInspectResponseSerializer(serializers.Serializer):
+    found = serializers.BooleanField(help_text="Whether the kernel found an object at the cursor.")
+    text = serializers.CharField(
+        allow_blank=True, help_text="The object's signature and docstring as plain text. Blank when not found."
     )

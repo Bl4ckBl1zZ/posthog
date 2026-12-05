@@ -8,7 +8,13 @@ import { Team } from '~/types'
 import { FixtureHogFlowBuilder } from '../_tests/builders/hogflow.builder'
 import { HOG_FLOW_MASK_EXAMPLES } from '../_tests/examples'
 import { CdpOutput } from '../cdp-services'
-import { BatchResolverState } from '../services/hogflows/batch-resolver.types'
+import {
+    BatchResolverState,
+    MAX_RESOLVER_ATTEMPTS,
+    deserializeResolverState,
+    serializeResolverState,
+} from '../services/hogflows/batch-resolver.types'
+import { AudienceFetchTimeoutError } from '../services/hogflows/hogflow-batch-person-query.service'
 import {
     HogInvocationResultRow,
     HogInvocationResultsService,
@@ -50,7 +56,9 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
             // Account broadcasts convert long after the send, so the run has to carry the version
             // that sent or the conversion is credited to whatever is published by then.
             expect(state.flowVersion).toBe(4)
+            expect(state.customerTaskIdempotencyVersion).toBe(1)
             expect(state.variables).toEqual({ greeting: 'hi' })
+            expect(state.sensitive).toBeUndefined()
             expect(invocation.parentRunId).toEqual('batch-job-1')
             expect(invocation.queue).toEqual('hogflow')
             expect((invocation as any).person).toBeUndefined()
@@ -80,6 +88,32 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
             expect(invocation.hogFlow).toBe(maskedHogFlow)
             expect(invocation.hogFlow.trigger_masking).toEqual(HOG_FLOW_MASK_EXAMPLES.everyTime.trigger_masking)
         })
+
+        it('stamps a protected message step on the run so a recovery path with only the workflow id keeps it out of the snapshot', () => {
+            const protectedFlow: HogFlow = {
+                ...hogFlow,
+                actions: [
+                    ...hogFlow.actions,
+                    {
+                        id: 'message',
+                        type: 'function_push',
+                        config: { template_id: 'template-native-push', sensitive: true, inputs: {} },
+                    } as any,
+                ],
+            }
+
+            const invocation = buildAccountHogFlowInvocation({
+                siteUrl: 'https://us.posthog.com',
+                parentRunId: 'batch-job-1',
+                team,
+                hogFlow: protectedFlow,
+                externalId: 'acme-1',
+                groupType: 'customer',
+                defaultVariables: {},
+            })
+
+            expect(invocation.state.sensitive).toBe(true)
+        })
     })
 
     describe('processOnePage run-level monitoring', () => {
@@ -99,6 +133,7 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
             hogFlowId: hogFlow.id,
             cursor: null,
             filters: { properties: [] },
+            audienceSnapshot: { waitUntil: '2026-08-11T02:00:00.000Z', requested: true, ready: true },
             maxAudienceSize: 100,
             totalEnqueued: 0,
             pagesProcessed: 0,
@@ -143,9 +178,9 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
             Object.assign(consumer, {
                 config: { SITE_URL: 'https://us.posthog.com' },
                 deps: { teamManager: { getTeam: jest.fn().mockResolvedValue(team) } },
-                hogFlowManager: { getHogFlow: jest.fn().mockResolvedValue(hogFlow) },
+                hogFlowManager: { getHogFlowCheckingPrimaryOnMiss: jest.fn().mockResolvedValue(hogFlow) },
                 hogFlowBatchPersonQueryService: {
-                    getBlastRadiusPersons: jest.fn().mockResolvedValue({
+                    getAudienceSnapshotPage: jest.fn().mockResolvedValue({
                         users_affected: ['person-1', 'person-2'],
                         cursor: null,
                         has_more: false,
@@ -154,6 +189,125 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
                 hogMasker: { filterByMasking },
                 hogFunctionMonitoringService: { queueAppMetrics, queueLogs: jest.fn() },
                 invocationResultsService: { invocationResultsRowsService: rowsService },
+            })
+        })
+
+        it('pages a realtime cohort audience from realtime membership, not the Django audience query', async () => {
+            const getMemberPage = jest.fn().mockResolvedValue({
+                ids: ['member-1', 'member-2', 'member-3'],
+                cursor: 'member-3',
+                has_more: false,
+            })
+            Object.assign(consumer, {
+                config: { SITE_URL: 'https://us.posthog.com', BEHAVIORAL_COHORTS_DATABASE_URL: 'postgres://cohorts' },
+                realtimeCohortAudience: { getMemberPage },
+            })
+
+            await (consumer as any).processOnePage(
+                { bulkCreateAndCheckIn, reschedule: jest.fn() },
+                { ...state, audienceSnapshot: undefined, realtimeCohort: { id: 42, teamId: 7 } }
+            )
+
+            // Membership rows belong to the cohort's own team, which can differ from the workflow's.
+            expect(getMemberPage).toHaveBeenCalledWith(7, 42, null)
+            expect(triggeredMetrics()).toHaveLength(3)
+        })
+
+        it('pages a ready audience snapshot from the stored ids, not the Django audience query', async () => {
+            const getAudienceSnapshotPage = jest.fn().mockResolvedValue({
+                users_affected: ['person-1', 'person-2', 'person-3'],
+                cursor: 'person-3',
+                has_more: false,
+            })
+            Object.assign((consumer as any).hogFlowBatchPersonQueryService, { getAudienceSnapshotPage })
+
+            await (consumer as any).processOnePage(
+                { bulkCreateAndCheckIn, reschedule: jest.fn() },
+                {
+                    ...state,
+                    cursor: 'person-0',
+                    audienceSnapshot: { waitUntil: '2026-08-11T02:00:00.000Z', ready: true },
+                }
+            )
+
+            expect(getAudienceSnapshotPage).toHaveBeenCalledWith(team, BATCH_JOB_ID, 'person-0')
+            expect(triggeredMetrics()).toHaveLength(3)
+        })
+
+        describe('a run the audience limit cuts short', () => {
+            const truncatedRuns = (): any[] =>
+                queueAppMetrics.mock.calls
+                    .flatMap(([metrics]) => metrics)
+                    .filter((m) => m.metric_name === 'audience_truncated')
+
+            const runJob = async (jobState: BatchResolverState, job: Record<string, jest.Mock> = {}): Promise<void> => {
+                Object.assign((consumer as any).hogFunctionMonitoringService, {
+                    flush: jest.fn().mockResolvedValue(undefined),
+                })
+                await (consumer as any).processResolverJob({
+                    id: 'job-truncated',
+                    teamId: team.id,
+                    functionId: hogFlow.id,
+                    parentRunId: BATCH_JOB_ID,
+                    cancelRequestedAt: null,
+                    state: serializeResolverState(jobState),
+                    heartbeat: jest.fn().mockResolvedValue(undefined),
+                    bulkCreateAndCheckIn,
+                    reschedule: jest.fn().mockResolvedValue(undefined),
+                    ...job,
+                })
+            }
+
+            const oneTruncatedRun = [
+                {
+                    team_id: team.id,
+                    app_source_id: BATCH_JOB_ID,
+                    metric_kind: 'other',
+                    metric_name: 'audience_truncated',
+                    count: 1,
+                },
+            ]
+
+            beforeEach(() => {
+                ;(consumer as any).hogFlowBatchPersonQueryService.getAudienceSnapshotPage.mockResolvedValue({
+                    users_affected: ['person-1', 'person-2', 'person-3'],
+                    cursor: 'person-3',
+                    has_more: true,
+                })
+            })
+
+            it('counts one truncated run when a page crosses the limit', async () => {
+                await runJob({ ...state, maxAudienceSize: 2 })
+
+                expect(truncatedRuns()).toEqual(oneTruncatedRun)
+                expect(triggeredMetrics()).toHaveLength(2)
+            })
+
+            it('counts nothing when the crossing page does not commit', async () => {
+                bulkCreateAndCheckIn.mockRejectedValue(new Error('lock lost'))
+
+                await expect(runJob({ ...state, maxAudienceSize: 2 })).rejects.toThrow('lock lost')
+
+                expect(truncatedRuns()).toEqual([])
+            })
+
+            it('counts one truncated run when the run reaches the limit on a page boundary', async () => {
+                await runJob({ ...state, cursor: 'person-2', totalEnqueued: 2, pagesProcessed: 1, maxAudienceSize: 2 })
+
+                expect(truncatedRuns()).toEqual(oneTruncatedRun)
+            })
+
+            it('counts nothing when ending the run at the limit does not commit', async () => {
+                const reschedule = jest.fn().mockRejectedValue(new Error('lock lost'))
+
+                await expect(
+                    runJob(
+                        { ...state, cursor: 'person-2', totalEnqueued: 2, pagesProcessed: 1, maxAudienceSize: 2 },
+                        { reschedule }
+                    )
+                ).rejects.toThrow('lock lost')
+
+                expect(truncatedRuns()).toEqual([])
             })
         })
 
@@ -191,16 +345,38 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
             }
         })
 
-        it('stamps the enqueue time into the state that gets persisted', async () => {
+        it.each([
+            ['an ordinary workflow', false, undefined],
+            // A recovery path that holds only the workflow id reads this stamp to keep the message out of the snapshot.
+            ['a workflow with a protected message step', true, true],
+        ])('persists the enqueue time and run stamps for new person runs of %s', async (_name, sensitive, stamp) => {
             // The stamp is written onto the invocation by queueLifecycleRow, so it only lands in
             // cyclotron if that runs before the state is serialized. Out of order, the terminal
             // row written when the run wakes records the wake time and wins the argMax collapse.
+            const flow: HogFlow = {
+                ...hogFlow,
+                actions: [
+                    ...hogFlow.actions,
+                    {
+                        id: 'message',
+                        type: 'function_push',
+                        config: { template_id: 'template-native-push', sensitive, inputs: {} },
+                    } as any,
+                ],
+            }
+            ;(consumer as any).hogFlowManager.getHogFlowCheckingPrimaryOnMiss.mockResolvedValue(flow)
             await processPage()
 
             const { newJobs } = bulkCreateAndCheckIn.mock.calls[0][0]
             expect(newJobs).toHaveLength(2)
             for (const job of newJobs) {
-                expect(job.state.toString()).toContain('firstScheduledAt')
+                const jobState = parseJSON(job.state.toString()).state
+                expect(jobState).toMatchObject({
+                    firstScheduledAt: expect.any(String),
+                    actionStepCount: 0,
+                    customerTaskIdempotencyVersion: 1,
+                })
+                expect(jobState.sensitive).toBe(stamp)
             }
         })
 
@@ -261,12 +437,12 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
 
     describe('cancel-flagged resolver jobs', () => {
         it('terminates on dequeue without fetching a page, even when the state is unparseable', async () => {
-            const getBlastRadiusPersons = jest.fn()
+            const getAudienceSnapshotPage = jest.fn()
             const queueLogs = jest.fn()
             const flush = jest.fn().mockResolvedValue(undefined)
             const consumer = Object.create(CdpCyclotronWorkerBatchResolve.prototype)
             Object.assign(consumer, {
-                hogFlowBatchPersonQueryService: { getBlastRadiusPersons },
+                hogFlowBatchPersonQueryService: { getAudienceSnapshotPage },
                 hogFunctionMonitoringService: { queueLogs, flush },
             })
             const cancel = jest.fn().mockResolvedValue(undefined)
@@ -285,12 +461,452 @@ describe('CdpCyclotronWorkerBatchResolve', () => {
             await (consumer as any).processResolverJob(job)
 
             expect(cancel).toHaveBeenCalledTimes(1)
-            expect(getBlastRadiusPersons).not.toHaveBeenCalled()
+            expect(getAudienceSnapshotPage).not.toHaveBeenCalled()
             // The stop is visible on the batch run's log stream, keyed by parent run id.
             expect(queueLogs).toHaveBeenCalledTimes(1)
             const [logs] = queueLogs.mock.calls[0]
             expect(logs[0].log_source_id).toEqual('batch-job-1')
             expect(flush).toHaveBeenCalled()
+        })
+    })
+
+    describe('resolver job lock heartbeats', () => {
+        afterEach(() => {
+            jest.useRealTimers()
+        })
+
+        it.each([false, true])('clears the heartbeat timer (heartbeat fails: %s)', async (heartbeatFails) => {
+            jest.useFakeTimers()
+            const state: BatchResolverState = {
+                batchJobId: 'batch-job-hb',
+                teamId: team.id,
+                hogFlowId: hogFlow.id,
+                cursor: null,
+                filters: { properties: [] },
+                audienceSnapshot: { waitUntil: '2026-08-11T02:00:00.000Z', requested: true, ready: true },
+                maxAudienceSize: 100,
+                totalEnqueued: 0,
+                pagesProcessed: 0,
+                attempts: 0,
+                variables: {},
+                startedAt: '2026-08-11T00:00:00.000Z',
+            }
+            // Long enough for two heartbeat ticks, inside the 30s default fetch budget.
+            const getAudienceSnapshotPage = jest.fn().mockImplementation(async () => {
+                await new Promise<void>((resolve) => {
+                    setTimeout(() => resolve(), 25_000)
+                })
+                return { users_affected: [], cursor: null, has_more: false }
+            })
+            const consumer = Object.create(CdpCyclotronWorkerBatchResolve.prototype)
+            Object.assign(consumer, {
+                config: { SITE_URL: 'https://us.posthog.com' },
+                deps: { teamManager: { getTeam: jest.fn().mockResolvedValue(team) } },
+                hogFlowManager: { getHogFlowCheckingPrimaryOnMiss: jest.fn().mockResolvedValue(hogFlow) },
+                hogFlowBatchPersonQueryService: { getAudienceSnapshotPage },
+                hogMasker: {
+                    filterByMasking: jest.fn((invocations) => ({
+                        masked: [],
+                        notMasked: invocations,
+                        release: jest.fn().mockResolvedValue(undefined),
+                    })),
+                },
+                hogFunctionMonitoringService: {
+                    queueAppMetrics: jest.fn(),
+                    queueLogs: jest.fn(),
+                    flush: jest.fn().mockResolvedValue(undefined),
+                },
+                invocationResultsService: {
+                    invocationResultsRowsService: { flush: jest.fn().mockResolvedValue(undefined) },
+                },
+            })
+            const heartbeat = heartbeatFails
+                ? jest.fn().mockRejectedValue(new Error('Heartbeat unavailable'))
+                : jest.fn().mockResolvedValue(undefined)
+            const job = {
+                id: 'job-heartbeat',
+                teamId: team.id,
+                functionId: hogFlow.id,
+                parentRunId: 'batch-job-hb',
+                cancelRequestedAt: null,
+                state: serializeResolverState(state),
+                heartbeat,
+                bulkCreateAndCheckIn: jest.fn().mockResolvedValue({ newJobIds: [] }),
+                reschedule: jest.fn().mockResolvedValue(undefined),
+                ack: jest.fn().mockResolvedValue(undefined),
+                fail: jest.fn().mockResolvedValue(undefined),
+            }
+
+            const processPromise = (consumer as any).processResolverJob(job)
+            await jest.advanceTimersByTimeAsync(25_000)
+            await processPromise
+
+            expect(heartbeat).toHaveBeenCalledTimes(2)
+            expect(getAudienceSnapshotPage).toHaveBeenCalledTimes(1)
+            expect(job.bulkCreateAndCheckIn).toHaveBeenCalledTimes(1)
+            expect(jest.getTimerCount()).toBe(0)
+            await jest.advanceTimersByTimeAsync(20_000)
+            expect(heartbeat).toHaveBeenCalledTimes(2)
+        })
+    })
+    describe('audience snapshot', () => {
+        const buildConsumer = (requestAudienceSnapshot: jest.Mock, queueLogs: jest.Mock): any => {
+            const consumer = Object.create(CdpCyclotronWorkerBatchResolve.prototype)
+            Object.assign(consumer, {
+                config: { SITE_URL: 'https://us.posthog.com' },
+                deps: { teamManager: { getTeam: jest.fn().mockResolvedValue(team) } },
+                hogFlowManager: { getHogFlowCheckingPrimaryOnMiss: jest.fn().mockResolvedValue(hogFlow) },
+                hogFlowBatchPersonQueryService: { requestAudienceSnapshot },
+                hogFunctionMonitoringService: {
+                    queueAppMetrics: jest.fn(),
+                    queueLogs,
+                    flush: jest.fn().mockResolvedValue(undefined),
+                },
+                invocationResultsService: {
+                    invocationResultsRowsService: { flush: jest.fn().mockResolvedValue(undefined) },
+                },
+            })
+            return consumer
+        }
+
+        const buildJob = (state: BatchResolverState): any => ({
+            id: 'job-snapshot',
+            teamId: team.id,
+            functionId: hogFlow.id,
+            parentRunId: state.batchJobId,
+            cancelRequestedAt: null,
+            state: serializeResolverState(state),
+            heartbeat: jest.fn().mockResolvedValue(undefined),
+            bulkCreateAndCheckIn: jest.fn().mockResolvedValue({ newJobIds: [] }),
+            reschedule: jest.fn().mockResolvedValue(undefined),
+            ack: jest.fn().mockResolvedValue(undefined),
+            fail: jest.fn().mockResolvedValue(undefined),
+        })
+
+        const waitingState = (waitUntilOffsetMs: number): BatchResolverState => ({
+            batchJobId: 'batch-job-snapshot',
+            teamId: team.id,
+            hogFlowId: hogFlow.id,
+            cursor: null,
+            filters: { properties: [] },
+            dedupeKey: 'email',
+            audienceSnapshot: { waitUntil: new Date(Date.now() + waitUntilOffsetMs).toISOString() },
+            maxAudienceSize: 100,
+            totalEnqueued: 0,
+            pagesProcessed: 0,
+            attempts: 0,
+            variables: {},
+            startedAt: '2026-08-11T00:00:00.000Z',
+        })
+
+        it("asks Django to resolve the audience with the run's dedupe key and cap, and polls while it resolves", async () => {
+            const requestAudienceSnapshot = jest
+                .fn()
+                .mockResolvedValue({ status: 'resolving', audience_size: null, error: null })
+            const consumer = buildConsumer(requestAudienceSnapshot, jest.fn())
+            const job = buildJob(waitingState(3600 * 1000))
+
+            await consumer.processResolverJob(job)
+
+            expect(requestAudienceSnapshot).toHaveBeenCalledWith(team, 'batch-job-snapshot', {
+                dedupeKey: 'email',
+                maxAudienceSize: 100,
+            })
+            const [{ scheduledAt, state }] = job.reschedule.mock.calls[0]
+            expect(scheduledAt.getTime() - Date.now()).toBeGreaterThan(10_000)
+            expect(scheduledAt.getTime() - Date.now()).toBeLessThanOrEqual(15_000)
+            expect(deserializeResolverState(state).audienceSnapshot?.ready).toBeUndefined()
+            // Later polls carry the marker, so only the first dequeue counts as the run starting.
+            expect(deserializeResolverState(state).audienceSnapshot?.requested).toBe(true)
+        })
+
+        it('starts paging once the stored audience is ready', async () => {
+            const requestAudienceSnapshot = jest
+                .fn()
+                .mockResolvedValue({ status: 'ready', audience_size: 12, error: null })
+            const consumer = buildConsumer(requestAudienceSnapshot, jest.fn())
+            const job = buildJob(waitingState(3600 * 1000))
+
+            await consumer.processResolverJob(job)
+
+            const [{ scheduledAt, state }] = job.reschedule.mock.calls[0]
+            expect(scheduledAt.getTime()).toBeLessThanOrEqual(Date.now())
+            expect(deserializeResolverState(state).audienceSnapshot?.ready).toBe(true)
+            expect(deserializeResolverState(state).pendingTerminal).toBeUndefined()
+        })
+
+        it.each([
+            [undefined, []],
+            [[], []],
+            [['$host'], ['This run left out 1 test account filter that only applies to events, not people: $host']],
+            [
+                ['$host', '$browser'],
+                ['This run left out 2 test account filters that only apply to events, not people: $host, $browser'],
+            ],
+        ])('names the test account filters a ready audience left out: %j', async (skipped, messages) => {
+            const queueLogs = jest.fn()
+            const requestAudienceSnapshot = jest.fn().mockResolvedValue({
+                status: 'ready',
+                audience_size: 12,
+                error: null,
+                skipped_test_account_filters: skipped,
+            })
+            const consumer = buildConsumer(requestAudienceSnapshot, queueLogs)
+
+            await consumer.processResolverJob(buildJob(waitingState(3600 * 1000)))
+
+            expect(queueLogs.mock.calls.map(([entries]) => entries[0].message)).toEqual(messages)
+        })
+
+        it.each([
+            [
+                'Django could not resolve it',
+                { status: 'failed', audience_size: null, error: 'Audience query timed out after 20 minutes.' },
+                3600 * 1000,
+                'Batch resolver failed: Audience query timed out after 20 minutes.',
+            ],
+            [
+                'it is still resolving at the deadline',
+                { status: 'resolving', audience_size: null, error: null },
+                -1000,
+                "Batch resolver failed: the audience didn't finish resolving in time",
+            ],
+        ])('fails the run with a reason the customer can act on when %s', async (_name, response, offset, message) => {
+            const queueLogs = jest.fn()
+            const consumer = buildConsumer(jest.fn().mockResolvedValue(response), queueLogs)
+            const job = buildJob(waitingState(offset))
+
+            await consumer.processResolverJob(job)
+
+            const [{ state }] = job.reschedule.mock.calls[0]
+            expect(deserializeResolverState(state).pendingTerminal).toEqual('failed')
+            expect(queueLogs.mock.calls[0][0][0].message).toContain(message)
+        })
+
+        it('retries a snapshot request Django did not answer, like a page fetch', async () => {
+            const consumer = buildConsumer(jest.fn().mockRejectedValue(new Error('network down')), jest.fn())
+            const job = buildJob(waitingState(3600 * 1000))
+
+            await consumer.processResolverJob(job)
+
+            const [{ state }] = job.reschedule.mock.calls[0]
+            expect(deserializeResolverState(state).attempts).toEqual(1)
+            expect(deserializeResolverState(state).pendingTerminal).toBeUndefined()
+        })
+    })
+
+    describe('permanent audience fetch failure', () => {
+        const buildConsumer = (getAudienceSnapshotPage: jest.Mock, queueLogs: jest.Mock): any => {
+            const consumer = Object.create(CdpCyclotronWorkerBatchResolve.prototype)
+            Object.assign(consumer, {
+                config: { SITE_URL: 'https://us.posthog.com' },
+                deps: { teamManager: { getTeam: jest.fn().mockResolvedValue(team) } },
+                hogFlowManager: { getHogFlowCheckingPrimaryOnMiss: jest.fn().mockResolvedValue(hogFlow) },
+                hogFlowBatchPersonQueryService: { getAudienceSnapshotPage },
+                hogFunctionMonitoringService: {
+                    queueAppMetrics: jest.fn(),
+                    queueLogs,
+                    flush: jest.fn().mockResolvedValue(undefined),
+                },
+                invocationResultsService: {
+                    invocationResultsRowsService: { flush: jest.fn().mockResolvedValue(undefined) },
+                },
+            })
+            return consumer
+        }
+
+        const buildJob = (state: BatchResolverState): any => ({
+            id: 'job-last-attempt',
+            teamId: team.id,
+            functionId: hogFlow.id,
+            parentRunId: state.batchJobId,
+            cancelRequestedAt: null,
+            state: serializeResolverState(state),
+            heartbeat: jest.fn().mockResolvedValue(undefined),
+            bulkCreateAndCheckIn: jest.fn().mockResolvedValue({ newJobIds: [] }),
+            reschedule: jest.fn().mockResolvedValue(undefined),
+            ack: jest.fn().mockResolvedValue(undefined),
+            fail: jest.fn().mockResolvedValue(undefined),
+        })
+
+        // One attempt short of the cap, so the failure in each case is the permanent one.
+        const lastAttemptState = (): BatchResolverState => ({
+            batchJobId: 'batch-job-fail',
+            teamId: team.id,
+            hogFlowId: hogFlow.id,
+            cursor: null,
+            filters: { properties: [] },
+            audienceSnapshot: { waitUntil: '2026-08-11T02:00:00.000Z', requested: true, ready: true },
+            maxAudienceSize: 100,
+            totalEnqueued: 0,
+            pagesProcessed: 0,
+            attempts: MAX_RESOLVER_ATTEMPTS - 1,
+            variables: {},
+            startedAt: '2026-08-11T00:00:00.000Z',
+        })
+
+        it.each([
+            ['before its deadline parks it again without reading members', 3600 * 1000, false],
+            ['at its deadline fails the run', -1000, true],
+        ])('a realtime cohort resolver woken %s', async (_name, untilOffsetMs, fails) => {
+            const getAudienceSnapshotPage = jest.fn()
+            const queueLogs = jest.fn()
+            const consumer = buildConsumer(getAudienceSnapshotPage, queueLogs)
+            const waitUntil = new Date(Date.now() + untilOffsetMs).toISOString()
+            const job = buildJob({
+                ...lastAttemptState(),
+                attempts: 0,
+                audienceSnapshot: undefined,
+                realtimeCohort: { id: 7, teamId: team.id, waitUntil },
+            })
+
+            await consumer.processResolverJob(job)
+
+            expect(getAudienceSnapshotPage).not.toHaveBeenCalled()
+            const [{ scheduledAt, state }] = job.reschedule.mock.calls[0]
+            if (fails) {
+                expect(deserializeResolverState(state).pendingTerminal).toEqual('failed')
+                expect(queueLogs.mock.calls[0][0][0].message).toContain("didn't finish calculating")
+            } else {
+                expect(scheduledAt.toISOString()).toEqual(waitUntil)
+                expect(state).toBeUndefined()
+            }
+        })
+
+        it('tells the customer what to change when the audience query timed out', async () => {
+            const queueLogs = jest.fn()
+            const consumer = buildConsumer(
+                jest.fn().mockRejectedValue(new AudienceFetchTimeoutError('audience_snapshot_page', 30_000)),
+                queueLogs
+            )
+            const job = buildJob(lastAttemptState())
+
+            await consumer.processResolverJob(job)
+
+            expect(queueLogs).toHaveBeenCalledWith(
+                [
+                    expect.objectContaining({
+                        message:
+                            'Batch resolver failed: Audience query timed out after 30s on the last of ' +
+                            `${MAX_RESOLVER_ATTEMPTS} attempts. Use fewer or simpler audience filters, or a smaller audience.`,
+                    }),
+                ],
+                'hog_flow'
+            )
+        })
+
+        it('fails a realtime cohort run at once when the resolver has no behavioral cohorts database', async () => {
+            // Without its own URL the router reads the main database, so retrying would never succeed.
+            const queueLogs = jest.fn()
+            const getAudienceSnapshotPage = jest.fn()
+            const consumer = buildConsumer(getAudienceSnapshotPage, queueLogs)
+            const job = buildJob({
+                ...lastAttemptState(),
+                attempts: 0,
+                audienceSnapshot: undefined,
+                realtimeCohort: { id: 42, teamId: team.id },
+            })
+
+            await consumer.processResolverJob(job)
+
+            expect(getAudienceSnapshotPage).not.toHaveBeenCalled()
+            expect(queueLogs).toHaveBeenCalledWith(
+                [
+                    expect.objectContaining({
+                        message:
+                            "Batch resolver failed: Sending to a real-time cohort isn't available here yet. Use a different audience.",
+                    }),
+                ],
+                'hog_flow'
+            )
+        })
+
+        it('refuses a run over the workflows billing limit with a reason the customer can act on', async () => {
+            const getAudienceSnapshotPage = jest.fn()
+            const queueLogs = jest.fn()
+            const consumer = buildConsumer(getAudienceSnapshotPage, queueLogs)
+            Object.assign(consumer, {
+                deps: {
+                    teamManager: { getTeam: jest.fn().mockResolvedValue(team) },
+                    quotaLimiting: { isTeamQuotaLimited: jest.fn().mockResolvedValue(true) },
+                },
+                hogFlowManager: {
+                    getHogFlowCheckingPrimaryOnMiss: jest
+                        .fn()
+                        .mockResolvedValue({ ...hogFlow, billable_action_types: ['function_email'] }),
+                },
+                hogFunctionMonitoringService: {
+                    queueAppMetric: jest.fn(),
+                    queueAppMetrics: jest.fn(),
+                    queueLogs,
+                    flush: jest.fn().mockResolvedValue(undefined),
+                },
+                workflowsActivationReporter: { report: jest.fn() },
+            })
+            const job = buildJob({ ...lastAttemptState(), attempts: 0 })
+
+            await consumer.processResolverJob(job)
+
+            expect(getAudienceSnapshotPage).not.toHaveBeenCalled()
+            expect(queueLogs).toHaveBeenCalledWith(
+                [
+                    expect.objectContaining({
+                        message:
+                            'Batch resolver failed: this project is over its workflows billing limit, so nobody was enrolled in this run. Raise the limit in billing, then start the run again.',
+                    }),
+                ],
+                'hog_flow'
+            )
+            const { state } = job.reschedule.mock.calls[0][0]
+            expect(deserializeResolverState(state).terminalReason).toEqual('quota_limited')
+        })
+
+        it.each([
+            [0, 'This run has no stored audience. Start the run again.'],
+            [
+                2,
+                'This run has no stored audience, so it stopped after enrolling 2 people. Starting it again can send to them a second time.',
+            ],
+        ])(
+            'fails a person audience run queued without a stored audience, %i already enrolled, instead of querying it page by page',
+            async (totalEnqueued, message) => {
+                const getAudienceSnapshotPage = jest.fn()
+                const queueLogs = jest.fn()
+                const consumer = buildConsumer(getAudienceSnapshotPage, queueLogs)
+                const job = buildJob({ ...lastAttemptState(), attempts: 0, totalEnqueued, audienceSnapshot: undefined })
+
+                await consumer.processResolverJob(job)
+
+                expect(getAudienceSnapshotPage).not.toHaveBeenCalled()
+                expect(job.bulkCreateAndCheckIn).not.toHaveBeenCalled()
+                expect(queueLogs).toHaveBeenCalledWith(
+                    [
+                        expect.objectContaining({
+                            message: `Batch resolver failed: ${message}`,
+                        }),
+                    ],
+                    'hog_flow'
+                )
+                const { state } = job.reschedule.mock.calls[0][0]
+                expect(deserializeResolverState(state).terminalReason).toEqual('audience_query_failed')
+            }
+        )
+
+        it('keeps the generic reason for a failure that is not a timeout', async () => {
+            const queueLogs = jest.fn()
+            const consumer = buildConsumer(jest.fn().mockRejectedValue(new Error('network down')), queueLogs)
+            const job = buildJob(lastAttemptState())
+
+            await consumer.processResolverJob(job)
+
+            expect(queueLogs).toHaveBeenCalledWith(
+                [
+                    expect.objectContaining({
+                        message: `Batch resolver failed: Audience fetch failed permanently after ${MAX_RESOLVER_ATTEMPTS} attempts`,
+                    }),
+                ],
+                'hog_flow'
+            )
         })
     })
 })

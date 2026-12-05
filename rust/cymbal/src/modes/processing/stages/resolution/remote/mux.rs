@@ -16,6 +16,7 @@ use cymbal_proto::cymbal::resolution::v1::cymbal_resolution_client::CymbalResolu
 use cymbal_proto::cymbal::resolution::v1::{
     resolve_outcome, Error, ErrorKind, ResolveItem, ResolveOutcome,
 };
+use cymbal_proto::CYMBAL_RESOLUTION_MAX_MESSAGE_SIZE_BYTES;
 use futures::StreamExt;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -97,13 +98,17 @@ impl StreamFailure {
     }
 }
 
-impl ResolveItemSession {
-    pub(super) fn cancel(&self) {
+// A caller that stops waiting, such as a Resolution stage cut at its batch deadline, must not
+// leave its waiter in the mux until the stream answers or closes.
+impl Drop for ResolveItemSession {
+    fn drop(&mut self) {
         if let Some(inner) = &self.inner {
             inner.remove_waiter(self.stream_id);
         }
     }
+}
 
+impl ResolveItemSession {
     #[cfg(test)]
     async fn wait_terminal(
         mut self,
@@ -114,10 +119,7 @@ impl ResolveItemSession {
             Ok(None) => Err(RemoteCallError::Retryable(Status::unavailable(
                 "remote resolution session was dropped",
             ))),
-            Err(_) => {
-                self.cancel();
-                Err(RemoteCallError::Deadline(deadline))
-            }
+            Err(_) => Err(RemoteCallError::Deadline(deadline)),
         }
     }
 }
@@ -333,7 +335,9 @@ async fn run_stream(
         }
     };
 
-    let mut client = CymbalResolutionClient::new(channel);
+    let mut client = CymbalResolutionClient::new(channel)
+        .max_decoding_message_size(CYMBAL_RESOLUTION_MAX_MESSAGE_SIZE_BYTES)
+        .max_encoding_message_size(CYMBAL_RESOLUTION_MAX_MESSAGE_SIZE_BYTES);
     let response = client.resolve(request).await;
 
     let mut response_stream = match response {
@@ -535,6 +539,17 @@ mod tests {
             outcomes[0].result,
             Some(resolve_outcome::Result::Error(ref err)) if err.kind == ErrorKind::Overloaded as i32
         ));
+        assert_eq!(mux.waiter_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_session_leaves_no_waiter() {
+        let (addr, channel) = spawn_test_channel(RecordingService::default()).await;
+        let mux = ResolveMux::new(addr, channel, "test-secret".to_string(), 8);
+
+        // Nothing awaits between the submit and the drop, so the stream has not answered yet.
+        drop(mux.submit_session(item(1)));
+
         assert_eq!(mux.waiter_count(), 0);
     }
 }

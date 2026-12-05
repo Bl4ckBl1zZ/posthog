@@ -20,7 +20,7 @@ export const aiCostModalityExtractionCounter = new Counter({
 
 export const aiCostTotalOutcomeCounter = new Counter({
     name: 'llma_ai_cost_outcome_total',
-    // "unknown" means nothing priced the event — no token counts, no request or
+    // "unknown" means nothing priced the event — no priceable token counts, no request or
     // web search charge, and no cost the client sent — so no cost was recorded.
     // "zero" is a usage report of nothing, which is a different fact. "error"
     // means the computed total came out NaN, which takes an Infinity-sized cost
@@ -33,6 +33,12 @@ export const aiToolCallExtractionCounter = new Counter({
     name: 'llma_ai_tool_call_extraction_total',
     help: 'AI tool call extraction outcomes',
     labelNames: ['status'],
+})
+
+export const aiToolUsageExtractionCounter = new Counter({
+    name: 'llma_ai_tool_usage_extraction_total',
+    help: 'AI tool result and unknown tool extraction outcomes',
+    labelNames: ['kind', 'status'],
 })
 
 export const aiOtelMiddlewareCounter = new Counter({

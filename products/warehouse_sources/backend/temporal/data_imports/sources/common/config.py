@@ -8,6 +8,8 @@ import functools
 import importlib
 import dataclasses
 
+from products.warehouse_sources.backend.facade.contracts import ConfigValueError, UndecryptedConfigError
+
 META_KEY = "_SOURCE_CONFIG_META"
 
 _T = typing.TypeVar("_T")
@@ -127,24 +129,6 @@ def _noop_convert(x: typing.Any) -> typing.Any:
 _ENCRYPTED_SECRET_PREFIX = "gAAAAA"
 
 
-class UndecryptedConfigError(ValueError):
-    """Raised when a config value reaches conversion still Fernet-encrypted.
-
-    Upstream decryption of the stored job inputs failed (e.g. the key that wrote them is no
-    longer in the keychain), so the raw token would otherwise crash the field converter with an
-    opaque, secret-leaking error such as ``invalid literal for int() with base 10: 'gAAAAA...'``.
-    """
-
-
-class ConfigValueError(ValueError):
-    """Raised when a config field's value can't be converted to its declared type.
-
-    A converter (e.g. ``int``) failing on user-supplied input would otherwise crash with an
-    opaque, value-leaking builtin error such as ``invalid literal for int() with base 10: 'lakjsd'``.
-    We name the field but never its value, so nothing a user typed reaches logs or error tracking.
-    """
-
-
 def _convert_value(
     convert: typing.Callable[[typing.Any], typing.Any], value: typing.Any, field_name: str
 ) -> typing.Any:
@@ -167,11 +151,61 @@ class MetaConfig:
     converter: typing.Callable[[typing.Any], typing.Any] = _noop_convert
 
 
+def _selection_options(config_type: type) -> tuple[str, ...] | None:
+    """The values a select container's `selection` field accepts, or None if it has no such field.
+
+    A select field (e.g. Stripe `auth_method`) is a nested config whose branch is named by
+    `selection`. Callers of the source API may send that branch as a bare string under the
+    container name instead of a mapping, so both spellings must resolve to the same branch.
+    """
+    for field in dataclasses.fields(config_type):
+        if field.name != "selection":
+            continue
+        field_type = _resolve_field_type(field, module_path=config_type.__module__)
+        options = tuple(arg for arg in typing.get_args(field_type) if isinstance(arg, str))
+        return options or None
+    return None
+
+
+_SWITCH_OFF_VALUES = frozenset({"false", "no", "0"})
+
+
+def _is_disabled_switch_group(config_type: type, value: typing.Any) -> bool:
+    """Whether `value` explicitly turns off a switch-group config (a nested config with `enabled`).
+
+    The setup form sends a disabled group as `{"enabled": False, <inner fields>: ""}`, but API
+    and MCP callers send only `{"enabled": False}` or a bare `False`. The inner fields are
+    unused when the group is off, so they must not be reported as missing. Only the known
+    "off" spellings count, so a malformed flag such as "on" still gets full validation.
+    """
+    if not any(f.name == "enabled" for f in dataclasses.fields(config_type)):
+        return False
+    flag = value.get("enabled") if isinstance(value, dict) else value
+    if isinstance(flag, bool):
+        return not flag
+    return isinstance(flag, str) and flag.strip().lower() in _SWITCH_OFF_VALUES
+
+
+def missing_field_error(field_name: str) -> str:
+    """The error `validate_config` reports for a required field that is absent.
+
+    Exposed so a source that replaces one of these with its own copy can match on it without
+    duplicating the wording."""
+    return f"Required field '{field_name}' is missing"
+
+
 def validate_config(
-    config_cls: type, d: dict[str, typing.Any], prefixes: tuple[str, ...] | None = None
+    config_cls: type,
+    d: dict[str, typing.Any],
+    prefixes: tuple[str, ...] | None = None,
+    *,
+    require_fields: bool = True,
 ) -> tuple[bool, list[str]]:
     """
     Validate a dict against a config class.
+
+    With `require_fields=False`, absent fields are not errors, but present values are still
+    converted. A disabled switch group uses this, because `to_config` still converts its values.
 
     Returns:
         (is_valid, error_messages): Tuple of validation result and list of error messages
@@ -193,32 +227,68 @@ def validate_config(
         field_flat_key = _get_flat_key(field, prefixes or (), d)
         field_nested_key = _get_nested_key(field, d)
 
+        is_required = field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING
+
         if field_flat_key not in d and field_nested_key not in d and field.name not in d:
             # Field not found in dict
-            if field.default is dataclasses.MISSING and field.default_factory is dataclasses.MISSING:
-                errors.append(f"Required field '{field.name}' is missing")
+            if require_fields and is_required:
+                errors.append(missing_field_error(field.name))
+            continue
+
+        is_nested_config = is_config(field_type) or _is_union_of_config(field_type)
+
+        if (
+            require_fields
+            and is_required
+            and not is_nested_config
+            and not _accepts_none(field_type)
+            and _lookup_present_value(d, field_flat_key, field_nested_key, field.name) is None
+        ):
+            # An explicit null for a required field (e.g. `host: null` from an API caller) would
+            # otherwise pass and crash the credential check on the first string operation.
+            errors.append(missing_field_error(field.name))
             continue
 
         # Validate nested configs
-        if is_config(field_type) or _is_union_of_config(field_type):
+        if is_nested_config:
             if is_config(field_type):
                 config_types = [field_type]
             else:
                 config_types = [arg for arg in typing.get_args(field_type) if is_config(arg)]
 
             for config_type in config_types:
+                group_disabled = field_nested_key in d and _is_disabled_switch_group(config_type, d[field_nested_key])
                 if field_nested_key in d and isinstance(d[field_nested_key], dict):
-                    is_valid, nested_errors = validate_config(config_type, d[field_nested_key], prefixes)
+                    is_valid, nested_errors = validate_config(
+                        config_type,
+                        d[field_nested_key],
+                        prefixes,
+                        require_fields=require_fields and not group_disabled,
+                    )
                     if not is_valid:
                         errors.extend(nested_errors)
                 else:
+                    # A select container sent as a bare string names the branch to use, so an
+                    # unknown value would otherwise pass validation and land on the default branch.
+                    selection_options = _selection_options(config_type)
+                    nested_value = d.get(field_nested_key)
+                    if (
+                        selection_options is not None
+                        and isinstance(nested_value, str)
+                        and nested_value not in selection_options
+                    ):
+                        errors.append(f"Field '{field.name}' must be one of: {', '.join(selection_options)}")
+                        continue
+
                     # Trying a flat structure
                     field_type_meta = _try_get_meta(config_type)
                     if field_type_meta:
                         field_prefixes = _resolve_field_prefixes(
                             config_type, field_type_meta, field_meta, top_level_prefixes
                         )
-                        is_valid, nested_errors = validate_config(config_type, d, field_prefixes)
+                        is_valid, nested_errors = validate_config(
+                            config_type, d, field_prefixes, require_fields=require_fields and not group_disabled
+                        )
                         if not is_valid:
                             errors.extend(nested_errors)
 
@@ -226,14 +296,12 @@ def validate_config(
             # Scalar field with a converter: presence is checked above, but a value that can't be
             # converted to the declared type (e.g. `port: "lakjsd"`) would otherwise slip through and
             # crash later in `to_config`. Run the converter now so it surfaces as a validation error.
-            if field_flat_key in d:
-                field_key = field_flat_key
-            elif field_nested_key in d:
-                field_key = field_nested_key
-            else:
-                field_key = field.name
             try:
-                _convert_value(field_meta.converter, d[field_key], field.name)
+                _convert_value(
+                    field_meta.converter,
+                    _lookup_present_value(d, field_flat_key, field_nested_key, field.name),
+                    field.name,
+                )
             except (ValueError, TypeError):
                 errors.append(f"Field '{field.name}' has an invalid value")
 
@@ -363,8 +431,17 @@ def to_config(
                     )
                     child_reserved_keys = reserved_keys | (sibling_names - {field.name})
 
+                    # A select container sent as a bare string (`auth_method: "oauth"`) names the
+                    # branch the caller chose, so read it as `selection`. Without this the flat
+                    # spelling silently falls back to the default branch.
+                    flat_source = d
+                    selection_options = _selection_options(config_type)
+                    nested_value = d.get(field_nested_key)
+                    if selection_options is not None and nested_value in selection_options:
+                        flat_source = {**d, "selection": nested_value}
+
                     try:
-                        value = to_config(config_type, d, field_prefixes, reserved_keys=child_reserved_keys)
+                        value = to_config(config_type, flat_source, field_prefixes, reserved_keys=child_reserved_keys)
                     except TypeError:
                         # We want to try all possible config types
                         continue
@@ -448,6 +525,21 @@ def _try_get_meta(t: type) -> MetaConfig | None:
     except AttributeError:
         field_type_meta = None
     return field_type_meta
+
+
+def _lookup_present_value(d: dict[str, typing.Any], flat_key: str, nested_key: str, name: str) -> typing.Any:
+    if flat_key in d:
+        return d[flat_key]
+    if nested_key in d:
+        return d[nested_key]
+    return d[name]
+
+
+def _accepts_none(t: typing.Any) -> bool:
+    if t is typing.Any or t is type(None):
+        return True
+    origin = typing.get_origin(t)
+    return (origin is typing.Union or origin is types.UnionType) and type(None) in typing.get_args(t)
 
 
 def _is_union_of_config(t: typing.Any) -> bool:
@@ -729,6 +821,8 @@ def str_to_bool(s: str | bool) -> bool:
     """A converter to return a bool from a str."""
     if isinstance(s, bool):
         return s
+    if not isinstance(s, str):
+        raise TypeError(f"expected a string or bool, got {type(s).__name__}")
 
     return s.lower() in {"true", "yes", "1"}
 
@@ -749,6 +843,8 @@ def str_to_optional_int(s: str | int | float | None) -> int | None:
     elif isinstance(s, int | float):
         # Covers ints, bools, and floats (e.g. numeric JSON values from the frontend).
         return int(s)
+    elif not isinstance(s, str):
+        raise TypeError(f"expected a string, number, or None, got {type(s).__name__}")
     elif s.strip() == "":
         return None
     else:
@@ -784,34 +880,3 @@ def str_to_optional_list(s: str | list[typing.Any] | None) -> list[str] | None:
         raise TypeError(f"expected a string, list, or None, got {type(s).__name__}")
     values = [value for value in values if value]
     return values or None
-
-
-_DefaultType = typing.TypeVar("_DefaultType")
-
-
-def default_from_settings(
-    key: str, converter: typing.Callable[[str], _DefaultType] = _noop_convert
-) -> typing.Callable[[], _DefaultType]:
-    """Return a default factory that obtains the value from app settings."""
-
-    def default_factory() -> _DefaultType:
-        from django.conf import settings
-
-        return converter(getattr(settings, key))
-
-    return default_factory
-
-
-def default_from_env(
-    key: str, converter: typing.Callable[[str], _DefaultType] = _noop_convert
-) -> typing.Callable[[], _DefaultType]:
-    """Return a default factory that obtains the value from an env variable."""
-
-    def default_factory() -> _DefaultType:
-        import os
-
-        value = os.environ[key]
-
-        return converter(value)
-
-    return default_factory

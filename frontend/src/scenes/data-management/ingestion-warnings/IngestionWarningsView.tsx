@@ -18,7 +18,6 @@ import { urls } from 'scenes/urls'
 import { SceneContent } from '~/layout/scenes/components/SceneContent'
 import { SceneSection } from '~/layout/scenes/components/SceneSection'
 import { SceneTitleSection } from '~/layout/scenes/components/SceneTitleSection'
-import { ProductKey } from '~/queries/schema/schema-general'
 
 import { IngestionWarning, IngestionWarningSummary, ingestionWarningsLogic } from './ingestionWarningsLogic'
 
@@ -26,15 +25,16 @@ const HedgehogReadingIsMagic = pngHoggie(readingIsMagicPng)
 
 export const WARNING_TYPE_TO_DESCRIPTION: Record<string, string> = {
     cannot_merge_already_identified: 'Refused to merge an already identified user',
-    cannot_merge_with_illegal_distinct_id: 'Refused to merge with an illegal distinct id',
-    merge_move_limit_exceeded: 'A merge exceeded its distinct id move limit and was dropped',
+    cannot_merge_with_illegal_distinct_id: 'Refused to merge with an illegal distinct ID',
+    merge_move_limit_exceeded: 'A merge exceeded its distinct ID move limit and was dropped',
     merge_settled_failure: 'A merge settled without merging and cannot be retried',
-    skipping_event_invalid_uuid: 'Refused to process event with invalid uuid',
+    skipping_event_invalid_uuid: 'Refused to process event with invalid UUID',
     ignored_invalid_timestamp: 'Ignored an invalid timestamp, event was still ingested',
     event_timestamp_in_future: 'An event was sent more than 23 hours in the future',
     ingestion_capacity_overflow: 'Event ingestion has overflowed capacity',
     message_size_too_large: 'Discarded event exceeding 1MB limit',
     person_properties_size_violation: 'Person properties exceeded the size limit and were trimmed or rejected',
+    person_properties_depth_violation: 'Person properties were nested more than 128 levels deep and were rejected',
     replay_timestamp_invalid: 'Replay event timestamp is invalid',
     replay_timestamp_too_far: 'Replay event timestamp was too far in the future',
     replay_message_too_large: 'Replay data was dropped because it was too large to ingest',
@@ -42,6 +42,12 @@ export const WARNING_TYPE_TO_DESCRIPTION: Record<string, string> = {
     schema_validation_failed: 'Event rejected due to schema validation failure',
     invalid_heatmap_data: 'Invalid heatmap data',
     invalid_group_set: 'Discarded a $groupidentify event whose $group_set is not an object',
+    invalid_event_when_process_person_profile_is_false:
+        'Discarded an event that requires person processing because $process_person_profile was set to false',
+    event_dropped_person_processing_disabled:
+        'Discarded an event that requires person processing, which is turned off for this project',
+    cookieless_team_disabled: 'Discarded cookieless event because cookieless tracking is disabled',
+    ai_content_removed: 'Kept an AI event but removed its input, output and tools because it was over the size limit',
     // Emitted by the capture service when it drops events at validation time
     missing_event_name: 'Discarded event with no event name',
     event_name_too_long: 'Discarded event whose name exceeds the length limit',
@@ -55,12 +61,13 @@ export const WARNING_TYPE_TO_DESCRIPTION: Record<string, string> = {
     invalid_batch: 'Rejected a batch with invalid metadata',
     missing_event_uuid: 'Rejected a batch containing an event with no UUID',
     invalid_event_uuid: 'Rejected a batch containing an event with an invalid UUID',
-    duplicate_event_uuid: 'Rejected a batch containing duplicate event UUIDs',
+    duplicate_event_uuid: "Discarded events that reused another event's UUID in the same request",
     high_volume_distinct_id: 'Skipped person profile processing for a high-volume distinct ID',
     // Emitted by the capture service for its AI endpoints
     invalid_ai_event: 'Discarded an AI event with an unsupported event name or no $ai_model',
     invalid_ai_payload: 'Rejected a malformed AI or OpenTelemetry request',
     no_ai_spans_ingested: 'Accepted an OpenTelemetry export with no AI spans, so nothing was ingested',
+    misrouted_event: 'Discarded a non-AI event sent to the LLM analytics capture endpoint',
     // Emitted by the capture service for its session replay endpoint
     missing_session_id: 'Discarded a session replay batch with no $session_id',
     invalid_session_id: 'Discarded a session replay batch with an invalid $session_id',
@@ -82,11 +89,35 @@ export const WARNING_TYPE_TO_DOCS_ANCHOR: Record<string, string> = {
     event_timestamp_in_future: 'an-event-was-sent-more-than-23-hours-in-the-future',
     ingestion_capacity_overflow: 'event-ingestion-has-overflowed-capacity',
     message_size_too_large: 'discarded-event-exceeding-1mb-limit',
+    person_properties_depth_violation: 'person-properties-nested-too-deep',
     replay_timestamp_invalid: 'replay-event-timestamp-is-invalid',
     replay_timestamp_too_far: 'replay-event-timestamp-was-too-far-in-the-future',
     set_on_exception: 'invalid-set-operations-on-exception-events',
     invalid_heatmap_data: 'invalid-heatmap-data',
+    invalid_group_set: 'discarded-groupidentify-event-with-invalid-group_set',
+    group_type_too_long: 'discarded-groupidentify-event-with-group_type-exceeding-400-characters',
     high_volume_distinct_id: 'skipped-person-profile-processing-for-a-high-volume-distinct-id',
+    distinct_id_truncated: 'ingested-event-after-shortening-its-distinct-id-to-the-200-character-limit',
+    cookieless_team_disabled: 'discarded-cookieless-event-because-cookieless-tracking-is-disabled',
+    missing_event_name: 'discarded-event-with-no-event-name',
+    missing_distinct_id: 'discarded-event-with-no-distinct-id',
+    event_name_too_long: 'capture-v1-validation-warnings',
+    distinct_id_too_large: 'capture-v1-validation-warnings',
+    invalid_event_timestamp: 'capture-v1-validation-warnings',
+    malformed_event_properties: 'capture-v1-validation-warnings',
+    invalid_options: 'capture-v1-validation-warnings',
+    empty_batch: 'capture-v1-validation-warnings',
+    invalid_batch: 'capture-v1-validation-warnings',
+    missing_event_uuid: 'capture-v1-validation-warnings',
+    invalid_event_uuid: 'capture-v1-validation-warnings',
+    duplicate_event_uuid: 'capture-v1-validation-warnings',
+    invalid_ai_event: 'discarded-ai-events',
+    invalid_ai_payload: 'discarded-ai-events',
+    no_ai_spans_ingested: 'discarded-ai-events',
+    misrouted_event: 'discarded-ai-events',
+    missing_session_id: 'discarded-session-replay-batches',
+    invalid_session_id: 'discarded-session-replay-batches',
+    missing_snapshot_data: 'discarded-session-replay-batches',
 }
 
 export const WARNING_TYPE_RENDERER = {
@@ -172,7 +203,7 @@ export const WARNING_TYPE_RENDERER = {
         }
         return (
             <>
-                Refused to process event with invalid uuid: <code>{details.eventUuid}</code>.
+                Refused to process event with invalid UUID: <code>{details.eventUuid}</code>.
             </>
         )
     },
@@ -342,6 +373,24 @@ export const WARNING_TYPE_RENDERER = {
             </>
         )
     },
+    cookieless_team_disabled: function Render(warning: IngestionWarning): JSX.Element {
+        const details = warning.details as {
+            eventUuid: string
+            event: string
+            distinctId: string
+        }
+        return (
+            <>
+                Discarded a <code>{details.event}</code> event sent in cookieless mode (event uuid:{' '}
+                <code>{details.eventUuid}</code>) because cookieless tracking is disabled for this project. Enable it
+                under{' '}
+                <Link to={urls.settings('environment-web-analytics', 'cookieless-server-hash-mode')}>
+                    Settings → Web analytics → Cookieless tracking
+                </Link>
+                , or remove <code>cookieless_mode</code> from your posthog-js config.
+            </>
+        )
+    },
     schema_validation_failed: function Render(warning: IngestionWarning): JSX.Element {
         const details = warning.details as {
             eventUuid: string
@@ -397,9 +446,7 @@ export function IngestionWarningsView(): JSX.Element {
             />
             {showProductIntro ? (
                 <ProductIntroduction
-                    productName="Ingestion warnings"
                     thingName="ingestion warning"
-                    productKey={ProductKey.INGESTION_WARNINGS}
                     isEmpty={true}
                     titleOverride="Nice! No ingestion warnings in the past 30 days"
                     description="Your incoming events look clean. If we detect any issues with your data, we'll show them here."

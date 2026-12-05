@@ -28,6 +28,11 @@ export interface AcpNotification {
  */
 export interface StoredLogEntry {
     type: 'notification'
+    event_id?: string
+    first_event_id?: string
+    covered_event_ids?: string[]
+    /** Client-side ownership; the shared backend log payload stays unchanged. */
+    source_run_id?: string
     timestamp?: string
     notification: AcpNotification
 }
@@ -44,6 +49,8 @@ export interface TaskRunStateFrame {
     status?: string
     stage?: string | null
     output?: unknown
+    task_summary?: string | null
+    task_tags?: string[]
     branch?: string | null
     error_message?: string | null
     updated_at?: string | null
@@ -66,11 +73,14 @@ export interface PermissionOption {
     kind: string
     /** `_meta.customInput === true` — the option accepts optional free-text feedback. */
     customInput?: boolean
+    hint?: string
+    _meta?: { customInput?: boolean; hint?: string }
 }
 
 /** Top-level permission frame hoisted onto the stream by the relay. */
 export interface PermissionRequestFrame {
     type: 'permission_request'
+    event_id?: string
     requestId?: string
     toolCallId?: string
     options?: PermissionOption[]
@@ -152,6 +162,7 @@ export interface SessionUpdateToolCall {
     kind?: string
     status?: string
     rawInput?: Record<string, unknown>
+    rawOutput?: unknown
     input?: Record<string, unknown>
     locations?: { path: string; line?: number }[]
     content?: unknown[]
@@ -173,6 +184,7 @@ export interface SessionUpdateClaudeCodeMeta {
 }
 
 export interface SessionUpdateToolCallMeta {
+    posthog?: { toolName: string; mcp?: { server: string; tool: string }; parentToolCallId?: string }
     claudeCode?: SessionUpdateClaudeCodeMeta
 }
 
@@ -197,6 +209,12 @@ export interface SessionUpdateCurrentMode {
     mode?: string
 }
 
+/** The agent's whole config after any change, such as a model switch. Each option carries its id and current value. */
+export interface SessionUpdateConfigOptions {
+    sessionUpdate: 'config_option_update'
+    configOptions?: { id?: string; currentValue?: unknown }[]
+}
+
 export type SessionUpdateBody =
     | SessionUpdateAgentMessageChunk
     | SessionUpdateAgentMessage
@@ -204,6 +222,7 @@ export type SessionUpdateBody =
     | SessionUpdateToolCall
     | SessionUpdateToolCallUpdate
     | SessionUpdateCurrentMode
+    | SessionUpdateConfigOptions
 
 export interface SessionUpdateParams {
     sessionId?: string
@@ -223,6 +242,7 @@ const KNOWN_SESSION_UPDATES: ReadonlySet<string> = new Set([
     'tool_call',
     'tool_call_update',
     'current_mode_update',
+    'config_option_update',
 ])
 
 export function isKnownSessionUpdate(update: unknown): update is SessionUpdateBody {
@@ -305,6 +325,42 @@ export interface SessionUpdateUsage {
 
 export function isSessionUpdateUsage(update: unknown): update is SessionUpdateUsage {
     return isRecord(update) && update.sessionUpdate === 'usage_update'
+}
+
+/** The agent's full slash-command list. Each frame replaces the previous list. */
+export interface SessionUpdateAvailableCommands {
+    sessionUpdate: 'available_commands_update'
+    availableCommands?: unknown
+}
+
+export function isSessionUpdateAvailableCommands(update: unknown): update is SessionUpdateAvailableCommands {
+    return isRecord(update) && update.sessionUpdate === 'available_commands_update'
+}
+
+/** An agent-advertised command, guarded down from the loosely-typed ACP `AvailableCommand`. */
+export interface AgentCommand {
+    name: string
+    description: string
+    hint?: string
+}
+
+export function parseAvailableCommands(raw: unknown): AgentCommand[] {
+    if (!Array.isArray(raw)) {
+        return []
+    }
+    return raw.flatMap((command): AgentCommand[] => {
+        if (!isRecord(command) || typeof command.name !== 'string' || !command.name) {
+            return []
+        }
+        const hint = isRecord(command.input) && typeof command.input.hint === 'string' ? command.input.hint : undefined
+        return [
+            {
+                name: command.name.replace(/^\//, ''),
+                description: typeof command.description === 'string' ? command.description : '',
+                ...(hint ? { hint } : {}),
+            },
+        ]
+    })
 }
 
 /**
@@ -401,6 +457,42 @@ export interface PosthogTurnCompleteParams {
     traceId?: string
 }
 
+export interface SuggestedInsightRefParams {
+    insightShortId?: string
+    insightId?: number | null
+    insightName?: string
+}
+
+/** Loose on purpose: the fold validates it. */
+export interface PosthogTurnSuggestionParams {
+    turnIndex?: number
+    kind?: string
+    intent?: string
+    confidence?: number
+    title?: string
+    description?: string
+    scout?: {
+        mode?: string
+        displayName?: string
+        description?: string
+        body?: string
+        cadence?: string
+    }
+    notebook?: {
+        title?: string
+        summary?: string
+        incident?: { timeline?: string; cause?: string; fix?: string } | null
+    }
+    alert?: SuggestedInsightRefParams & { direction?: string; changePercent?: number }
+    subscription?: SuggestedInsightRefParams & { cadence?: string }
+    errorAlert?: { issueId?: string; issueName?: string }
+}
+
+export interface PosthogTurnSuggestionResolvedParams {
+    turnIndex?: number
+    outcome?: string
+}
+
 export interface PosthogNotificationParamsByMethod {
     '_posthog/console': PosthogConsoleParams
     '_posthog/progress': PosthogProgressParams
@@ -418,6 +510,8 @@ export interface PosthogNotificationParamsByMethod {
     '_posthog/permission_resolved': PosthogPermissionResolvedParams
     '_posthog/run_started': PosthogRunStartedParams
     '_posthog/turn_complete': PosthogTurnCompleteParams
+    '_posthog/turn_suggestion': PosthogTurnSuggestionParams
+    '_posthog/turn_suggestion_resolved': PosthogTurnSuggestionResolvedParams
 }
 
 /**

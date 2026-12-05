@@ -25,12 +25,15 @@ import {
   type BedrockGatewayVariant,
   type CloudRegion,
   classifyGatewayLimitError,
+  classifyPromptFailure,
+  customModelMeta,
   type ExecutionMode,
   flattenSelectOptions,
   getBackoffDelay,
   getCloudUrlFromRegion,
   getConfigOptionByCategory,
   getReasoningEffortOptions,
+  isAnthropicModelId,
   isFatalSessionError,
   isJsonRpcNotification,
   isJsonRpcRequest,
@@ -53,6 +56,7 @@ import {
   type TaskRunArtifact,
   type TaskRunStatus,
   TRANSCRIPT_TAIL_WINDOW,
+  TranscriptBoundaries,
 } from "@posthog/shared";
 import { ANALYTICS_EVENTS } from "@posthog/shared/analytics-events";
 import {
@@ -67,9 +71,18 @@ import {
 } from "@posthog/shared/domain-types";
 import type { SendCommandOutput } from "../cloud-task/schemas";
 import type { CommentTarget } from "../comments/anchors";
-import type { AgentSessionNotification } from "../notification/agentSessionNotifications";
+import { readApiErrorBody } from "../integrations/apiErrorBody";
+import { isGithubConnectionRequiredError } from "../integrations/connectErrors";
+import type {
+  AgentSessionNotification,
+  AgentSessionNotificationTrigger,
+} from "../notification/agentSessionNotifications";
 import { extractPostHogObjectReferences } from "../posthog-objects/references";
 import type { SpeechKind, SpeechSource } from "../speech/identifiers";
+import {
+  harnessForModelValue,
+  isValidConfigValue,
+} from "../task-detail/configOptions";
 import {
   CONTEXT_WINDOW_OPTION_CATEGORY,
   FAST_MODE_OPTION_CATEGORY,
@@ -86,6 +99,11 @@ import type {
 } from "./cloudArtifactIdentifiers";
 import { classifyCloudLogAppend } from "./cloudLogGap";
 import { CloudLogGapReconciler } from "./cloudLogGapReconciler";
+import {
+  type CloudModelAccess,
+  cloudAccessFor,
+  cloudModelAccessFromState,
+} from "./cloudModelAccess";
 import { CloudRunIdleTracker } from "./cloudRunIdleTracker";
 import {
   type CloudRuntimeOptions,
@@ -96,6 +114,7 @@ import {
 import {
   addMissingCloudRuntimeConfigOptions,
   buildCloudDefaultConfigOptions,
+  buildCloudResumeConfigOptions,
   extractLatestConfigOptionsFromEntries,
 } from "./cloudSessionConfig";
 import {
@@ -104,6 +123,7 @@ import {
   routeLocalConnect,
 } from "./connectRouting";
 import {
+  confirmsPersistentApproval,
   formatPermissionAnswerPrompt,
   type PermissionSelectionPlan,
   planPermissionResponse,
@@ -125,12 +145,18 @@ import {
   normalizePromptToBlocks,
   promptReferencesAbsoluteFolder,
   selectEchoedOptimisticItemIds,
+  selectEchoedOptimisticItemIdsAfterRebuild,
   selectUnseededPendingFollowups,
   shellExecutesToContextBlocks,
 } from "./sessionEvents";
 import { selectSessionsToEvict } from "./sessionEviction";
 import { createBaseSession } from "./sessionFactory";
 import { type ParsedSessionLogs, parseSessionLogContent } from "./sessionLogs";
+import {
+  classifySessionStartError,
+  readSessionStartupPhase,
+  type SessionStartupPhase,
+} from "./sessionStartup";
 
 const LOCAL_SESSION_RECONNECT_ATTEMPTS = 3;
 const LOCAL_SESSION_RECONNECT_BACKOFF = {
@@ -328,6 +354,7 @@ export interface SessionTrpc {
     onSessionIdleKilled: TrpcSubscription;
   };
   workspace: { verify: TrpcQuery };
+  claudeSubscriptionToken: { has: TrpcQuery };
   cloudTask: {
     watch: TrpcMutation;
     unwatch: TrpcMutation;
@@ -335,6 +362,7 @@ export interface SessionTrpc {
     sendCommand: TrpcMutation;
     stop: TrpcMutation;
     designateRelayedMcpServers: TrpcMutation;
+    designateClaudeSubscription: TrpcMutation;
     onUpdate: TrpcSubscription;
   };
   logs: {
@@ -348,7 +376,6 @@ export interface SessionTrpc {
     /** Optional: only the Electron host exposes the tail read. Core feature-
      * detects and falls back to a full read when it's absent. */
     readLocalLogsTail?: TrpcQuery;
-    fetchS3Logs: TrpcQuery;
     writeLocalLogs: TrpcMutation;
   };
 }
@@ -356,8 +383,13 @@ export interface SessionTrpc {
 export interface ISessionStore {
   setSession(session: AgentSession): void;
   removeSession(taskRunId: string): void;
-  setTaskStarting?(taskId: string): void;
-  clearTaskStarting?(taskId: string): void;
+  setTaskStarting?(taskId: string, runId?: string): void;
+  clearTaskStarting?(taskId: string, runId?: string): void;
+  setTaskStartupPhase?(
+    taskId: string,
+    runId: string,
+    phase: SessionStartupPhase,
+  ): void;
   updateSession(taskRunId: string, updates: Partial<AgentSession>): void;
   appendEvents(
     taskRunId: string,
@@ -502,6 +534,10 @@ export interface SessionServiceDeps {
     bedrockGatewayVariant?: BedrockGatewayVariant;
     codexModelAccess?: ModelAccess;
     claudeModelAccess?: ModelAccess;
+    claudeCloudSubscriptionOn?: boolean;
+    claudeCloudSubscriptionEnabled?: boolean;
+    codexCloudSubscriptionOn?: boolean;
+    codexCloudSubscriptionEnabled?: boolean;
   };
   usageLimit: { show: (...args: any[]) => any };
   readonly addDirectoryDialog: { open: boolean };
@@ -588,6 +624,7 @@ export interface ReconcileTaskConnectionParams {
 }
 
 const ACTIVITY_HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000;
+const LOCAL_RUN_HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000;
 
 export type SessionPlan = Extract<SessionUpdate, { sessionUpdate: "plan" }>;
 
@@ -1135,7 +1172,7 @@ function agentMessageIndexBeforeEvent(
     const updateKind = agentMessageUpdateKind(events[index]);
     if (updateKind === "ignored") continue;
     if (updateKind === "chunk") {
-      position.chunkRunActive = true;
+      startAgentMessageChunkRun(position, events[index]);
     } else if (updateKind === "final") {
       position.messageIndex += 1;
       position.chunkRunActive = false;
@@ -1158,8 +1195,8 @@ function indexAgentMessagePositions(
   for (const event of events) {
     const updateKind = agentMessageUpdateKind(event);
     if (updateKind === "chunk") {
+      startAgentMessageChunkRun(position, event);
       positions.set(event, position.messageIndex);
-      position.chunkRunActive = true;
     } else if (updateKind === "final") {
       positions.set(event, position.messageIndex);
       position.messageIndex += 1;
@@ -1472,6 +1509,7 @@ function agentMessageUpdateKind(
 interface AgentMessagePosition {
   messageIndex: number;
   chunkRunActive: boolean;
+  chunkParent?: string;
 }
 
 function isSessionPromptEvent(event: AcpMessage): boolean {
@@ -1484,6 +1522,38 @@ function finishAgentMessageChunkRun(position: AgentMessagePosition): void {
   if (!position.chunkRunActive) return;
   position.messageIndex += 1;
   position.chunkRunActive = false;
+  position.chunkParent = undefined;
+}
+
+function chunkParentToolCallId(event: AcpMessage): string | undefined {
+  const message = event.message;
+  if (!isJsonRpcNotification(message)) return undefined;
+  const parent = (
+    message.params as
+      | {
+          update?: {
+            _meta?: { claudeCode?: { parentToolCallId?: unknown } };
+          };
+        }
+      | undefined
+  )?.update?._meta?.claudeCode?.parentToolCallId;
+  return typeof parent === "string" ? parent : undefined;
+}
+
+// SessionLogWriter stores a chunk from another subagent as a new message, so a
+// change of parent ends the run. Returns whether this chunk started a run.
+function startAgentMessageChunkRun(
+  position: AgentMessagePosition,
+  event: AcpMessage,
+): boolean {
+  const parent = chunkParentToolCallId(event);
+  if (position.chunkRunActive && position.chunkParent !== parent) {
+    finishAgentMessageChunkRun(position);
+  }
+  if (position.chunkRunActive) return false;
+  position.chunkRunActive = true;
+  position.chunkParent = parent;
+  return true;
 }
 
 function discardChunksSupersededByHydratedMessages(
@@ -1496,12 +1566,17 @@ function discardChunksSupersededByHydratedMessages(
     messageIndex: 0,
     chunkRunActive: false,
   };
+  // Every line goes through the tracker in arrival order, the way the writer
+  // feeds it, so the two agree on which responses answer a control call.
+  const hydratedBoundaries = new TranscriptBoundaries();
   for (const event of hydratedTurn.events) {
+    const neutral = hydratedBoundaries.isNeutral(event.message);
     if (isSessionPromptEvent(event)) continue;
+    if (neutral) continue;
     const updateKind = agentMessageUpdateKind(event);
     if (updateKind === "ignored") continue;
     if (updateKind === "chunk") {
-      hydratedPosition.chunkRunActive = true;
+      startAgentMessageChunkRun(hydratedPosition, event);
       continue;
     }
     if (updateKind === "final") {
@@ -1523,6 +1598,7 @@ function discardChunksSupersededByHydratedMessages(
     chunkRunActive: false,
   };
   let discardChunkRun = false;
+  const liveBoundaries = new TranscriptBoundaries();
   const events: AcpMessage[] = [];
   const eventHashes: number[] = [];
   for (
@@ -1531,14 +1607,17 @@ function discardChunksSupersededByHydratedMessages(
     eventIndex += 1
   ) {
     const event = liveTurn.events[eventIndex];
+    const neutral = liveBoundaries.isNeutral(event.message);
     let keep = true;
     if (isSessionPromptEvent(event)) {
       discardChunkRun = false;
+    } else if (neutral) {
+      // The writer's chunk buffer stays open across these, so the live
+      // position must not advance either.
     } else {
       const updateKind = agentMessageUpdateKind(event);
       if (updateKind === "chunk") {
-        if (!livePosition.chunkRunActive) {
-          livePosition.chunkRunActive = true;
+        if (startAgentMessageChunkRun(livePosition, event)) {
           discardChunkRun = hydratedMessagePositions.has(
             livePosition.messageIndex,
           );
@@ -1733,6 +1812,11 @@ export function classifyTurnEventKind(
 
 export class SessionService {
   private connectingTasks = new Map<string, Promise<void>>();
+  private connectingToastTimers = new Map<
+    string,
+    { startedAt: number; timer: ReturnType<typeof setTimeout> }
+  >();
+  private shownConnectingToastSessions = new Map<string, number>();
   private reconcilingTasks = new Set<string>();
   private reconcileSkipLogged = new Set<string>();
   private taskCreationMarks = new Map<string, number>();
@@ -1740,6 +1824,10 @@ export class SessionService {
   private activityHeartbeats = new Map<
     string,
     { timer: ReturnType<typeof setInterval>; holders: number }
+  >();
+  private localRunHeartbeats = new Map<
+    string,
+    ReturnType<typeof setInterval>
   >();
   private localRepoPaths = new Map<string, string>();
   private localRecoveryAttempts = new Map<string, Promise<boolean>>();
@@ -1856,22 +1944,20 @@ export class SessionService {
   constructor(private readonly d: SessionServiceDeps) {
     this.cloudRunIdleTracker = new CloudRunIdleTracker();
     this.cloudLogGapReconciler = new CloudLogGapReconciler({
-      fetchLogs: (logUrl, taskRunId, minEntryCount) =>
-        this.fetchSessionLogs(logUrl, taskRunId, { minEntryCount }),
+      fetchLogs: (taskId, taskRunId, minEntryCount) =>
+        this.fetchSessionLogs(taskId, taskRunId, { minEntryCount }),
       getSession: (taskRunId) => {
         const session = d.store.getSessions()[taskRunId];
         if (!session) return undefined;
         return {
           taskId: session.taskId,
           processedLineCount: session.processedLineCount ?? 0,
-          logUrl: session.logUrl,
         };
       },
-      commit: (taskRunId, rawEntries, logUrl, processedLineCount) =>
+      commit: (taskRunId, rawEntries, processedLineCount) =>
         this.commitReconciledCloudEvents(
           taskRunId,
           rawEntries,
-          logUrl,
           processedLineCount,
         ),
       logger: d.log,
@@ -1917,7 +2003,7 @@ export class SessionService {
       return;
     }
     if (task.latest_run?.environment !== "cloud") {
-      this.d.store.setTaskStarting?.(taskId);
+      this.d.store.setTaskStarting?.(taskId, task.latest_run?.id);
     }
     if (existingSession?.status === "connecting") {
       this.d.log.info("Session already in connecting state", { taskId });
@@ -1982,7 +2068,6 @@ export class SessionService {
       const route = routeLocalConnect({
         hasAuth: auth !== null,
         latestRunId: latestRun?.id,
-        latestRunLogUrl: latestRun?.log_url,
       });
 
       if (route.kind === "no-auth" || !auth) {
@@ -1998,17 +2083,16 @@ export class SessionService {
       }
 
       if (route.kind === "resume-existing") {
-        const { taskRunId: existingRunId, logUrl } = route;
+        const { taskRunId: existingRunId } = route;
         if (!this.d.getIsOnline()) {
           this.d.log.info("Skipping connection attempt - offline", { taskId });
           const { rawEntries } = await this.fetchSessionLogs(
-            logUrl,
+            taskId,
             existingRunId,
           );
           const events = convertStoredEntriesToEvents(rawEntries);
           const session = createBaseSession(existingRunId, taskId, taskTitle);
           session.events = events;
-          session.logUrl = logUrl;
           session.status = "disconnected";
           session.errorMessage = OFFLINE_SESSION_MESSAGE;
           this.d.store.setSession(session);
@@ -2020,8 +2104,8 @@ export class SessionService {
         // session once everything below resolves.
         const [workspaceResult, logResult] = await Promise.all([
           this.d.trpc.workspace.verify.query({ taskId }),
-          this.fetchSessionLogs(logUrl, existingRunId),
-          this.paintTailFirst(existingRunId, taskId, taskTitle, logUrl),
+          this.fetchSessionLogs(taskId, existingRunId),
+          this.paintTailFirst(existingRunId, taskId, taskTitle),
         ]);
 
         if (!workspaceResult.exists) {
@@ -2032,7 +2116,6 @@ export class SessionService {
           const events = convertStoredEntriesToEvents(logResult.rawEntries);
           const session = createBaseSession(existingRunId, taskId, taskTitle);
           session.events = events;
-          session.logUrl = logUrl;
           session.status = "error";
           session.errorMessage = workspaceResult.missingPath
             ? `Working directory no longer exists: ${workspaceResult.missingPath}`
@@ -2045,7 +2128,6 @@ export class SessionService {
           taskId,
           existingRunId,
           taskTitle,
-          logUrl,
           repoPath,
           auth,
           logResult,
@@ -2084,19 +2166,19 @@ export class SessionService {
       this.d.track(ANALYTICS_EVENTS.AGENT_SESSION_ERROR, {
         task_id: taskId,
         error_type: "connect_failed",
+        ...classifySessionStartError(message),
       });
 
       const taskRunId = latestRun?.id ?? `error-${taskId}`;
       const session = createBaseSession(taskRunId, taskId, taskTitle);
       this.stampRunConfig(session, params);
-      if (latestRun?.log_url) {
+      if (latestRun) {
         try {
           const { rawEntries } = await this.fetchSessionLogs(
-            latestRun.log_url,
+            taskId,
             latestRun.id,
           );
           session.events = convertStoredEntriesToEvents(rawEntries);
-          session.logUrl = latestRun.log_url;
         } catch {
           // Ignore log fetch errors
         }
@@ -2179,7 +2261,6 @@ export class SessionService {
     taskId: string,
     taskRunId: string,
     taskTitle: string,
-    logUrl: string | undefined,
     repoPath: string,
     auth: AuthCredentials,
     prefetchedLogs?: {
@@ -2189,7 +2270,7 @@ export class SessionService {
     },
   ): Promise<boolean> {
     const { rawEntries, sessionId, adapter } =
-      prefetchedLogs ?? (await this.fetchSessionLogs(logUrl, taskRunId));
+      prefetchedLogs ?? (await this.fetchSessionLogs(taskId, taskRunId));
     const events = convertStoredEntriesToEvents(rawEntries);
 
     const storedAdapter = this.d.adapterStore.getAdapter(taskRunId);
@@ -2204,8 +2285,8 @@ export class SessionService {
     // previous in-memory events when the log read produced nothing.
     session.events =
       events.length === 0 && previous?.events.length ? previous.events : events;
-    if (logUrl) {
-      session.logUrl = logUrl;
+    if (hasSessionPromptEvent(session.events)) {
+      session.firstPromptForRunId = taskRunId;
     }
     if (persistedConfigOptions) {
       session.configOptions = persistedConfigOptions;
@@ -2216,6 +2297,11 @@ export class SessionService {
     }
 
     if (previous) {
+      // A fast-painted connecting session can be replaced before reconnect finishes.
+      // Keep its timestamp so the delayed notice stays attached to this attempt.
+      if (previous.status === "connecting") {
+        session.startedAt = previous.startedAt;
+      }
       session.optimisticItems = previous.optimisticItems;
       session.messageQueue = previous.messageQueue;
       // Keep the in-place edit hold with the queue it guards: dropping it here
@@ -2223,10 +2309,12 @@ export class SessionService {
       session.editingQueuedId = previous.editingQueuedId;
       session.isPromptPending = previous.isPromptPending;
       session.promptStartedAt = previous.promptStartedAt;
+      session.currentPromptId = previous.currentPromptId;
       session.pausedDurationMs = previous.pausedDurationMs;
     }
 
     this.d.store.setSession(session);
+    this.updatePromptStateFromEvents(taskRunId, session.events);
     this.subscribeToChannel(taskRunId);
 
     try {
@@ -2270,10 +2358,12 @@ export class SessionService {
       const persistedFastMode =
         fastOpt?.type === "select" ? fastOpt.currentValue === "on" : undefined;
 
+      let workspaceMissing = false;
       this.d.trpc.workspace.verify
         .query({ taskId })
         .then((workspaceResult) => {
           if (!workspaceResult.exists) {
+            workspaceMissing = true;
             this.d.log.warn("Workspace no longer exists", {
               taskId,
               missingPath: workspaceResult.missingPath,
@@ -2284,6 +2374,7 @@ export class SessionService {
                 ? `Working directory no longer exists: ${workspaceResult.missingPath}`
                 : "The working directory for this task no longer exists. Please start a new session.",
             });
+            this.stopLocalRunHeartbeat(taskRunId);
           }
         })
         .catch((err) => {
@@ -2309,7 +2400,6 @@ export class SessionService {
         bedrockGatewayVariant,
         apiHost: auth.apiHost,
         projectId: auth.projectId,
-        logUrl,
         sessionId,
         adapter: resolvedAdapter,
         permissionMode: persistedMode,
@@ -2356,6 +2446,9 @@ export class SessionService {
           configOptions,
           ...readCapabilities(result),
         });
+        if (!workspaceMissing) {
+          this.startLocalRunHeartbeat(taskRunId);
+        }
 
         // Persist the merged config options
         if (configOptions) {
@@ -2385,9 +2478,15 @@ export class SessionService {
             ),
           );
         }
+        this.flushQueuedMessagesIfIdle(taskId);
         return true;
       } else {
         this.d.log.warn("Reconnect returned null", { taskId, taskRunId });
+        this.d.track(ANALYTICS_EVENTS.AGENT_SESSION_ERROR, {
+          task_id: taskId,
+          error_type: "reconnect_failed",
+          failure_reason: "other",
+        });
         this.setErrorSession(
           taskId,
           taskRunId,
@@ -2400,6 +2499,11 @@ export class SessionService {
       const errorMessage =
         error instanceof Error ? error.message : String(error);
       this.d.log.warn("Reconnect failed", { taskId, error: errorMessage });
+      this.d.track(ANALYTICS_EVENTS.AGENT_SESSION_ERROR, {
+        task_id: taskId,
+        error_type: "reconnect_failed",
+        ...classifySessionStartError(errorMessage),
+      });
       this.setErrorSession(
         taskId,
         taskRunId,
@@ -2457,7 +2561,7 @@ export class SessionService {
    * Handle an idle-kill from the main process without destroying session state.
    * The main process already cleaned up the agent, so we only need to
    * unsubscribe from the channel and mark the session as errored.
-   * Preserves events, logUrl, configOptions and adapter so that Retry
+   * Preserves events, configOptions and adapter so that Retry
    * can reconnect with full context via resumeSession.
    */
   private handleIdleKill(taskRunId: string): void {
@@ -2479,7 +2583,8 @@ export class SessionService {
     errorMessage: string,
     errorTitle?: string,
   ): void {
-    // Preserve events and logUrl from the existing session so the
+    this.stopLocalRunHeartbeat(taskRunId);
+    // Preserve events from the existing session so the
     // retry / reset flows can re-hydrate without a fresh log fetch.
     // Note: the error overlay is opaque, so these events aren't visible
     // to the user — they're carried forward for the next reconnect attempt.
@@ -2490,9 +2595,6 @@ export class SessionService {
     session.errorMessage = errorMessage;
     if (existing?.events?.length) {
       session.events = existing.events;
-    }
-    if (existing?.logUrl) {
-      session.logUrl = existing.logUrl;
     }
     if (existing?.initialPrompt?.length) {
       session.initialPrompt = existing.initialPrompt;
@@ -2665,28 +2767,51 @@ export class SessionService {
       claude: modelAccess?.claude ?? settingsClaudeModelAccess,
     };
     const preferredModel = model ?? this.d.DEFAULT_GATEWAY_MODEL;
-    const result = await this.d.trpc.agent.start.mutate({
-      taskId,
-      taskRunId: taskRun.id,
-      repoPath,
-      apiHost: auth.apiHost,
-      projectId: auth.projectId,
-      permissionMode: executionMode,
-      adapter,
-      codexModelAccess: resolvedModelAccess.codex,
-      claudeModelAccess: resolvedModelAccess.claude,
-      customInstructions: startCustomInstructions || undefined,
-      rtkEnabled: rtkEnabledLocal,
-      spokenNarration: spokenNarrationEnabled === true,
-      bedrockGatewayVariant,
-      effort: effortLevelSchema.safeParse(reasoningLevel).success
-        ? (reasoningLevel as EffortLevel)
-        : undefined,
-      contextWindow,
-      fastMode,
-      model: preferredModel,
-      importedSessionId,
-    });
+    this.d.store.setTaskStarting?.(taskId, taskRun.id);
+    const startupSubscription = this.d.trpc.agent.onSessionEvent.subscribe(
+      { taskRunId: taskRun.id },
+      {
+        onData: (event) => {
+          const phase = readSessionStartupPhase(event);
+          if (phase)
+            this.d.store.setTaskStartupPhase?.(taskId, taskRun.id, phase);
+        },
+        onError: () => {
+          this.d.log.warn("Startup progress is unavailable", {
+            taskId,
+            taskRunId: taskRun.id,
+          });
+        },
+      },
+    );
+    const result = await this.d.trpc.agent.start
+      .mutate({
+        taskId,
+        taskRunId: taskRun.id,
+        repoPath,
+        apiHost: auth.apiHost,
+        projectId: auth.projectId,
+        permissionMode: executionMode,
+        adapter,
+        codexModelAccess: resolvedModelAccess.codex,
+        claudeModelAccess: resolvedModelAccess.claude,
+        customInstructions: startCustomInstructions || undefined,
+        rtkEnabled: rtkEnabledLocal,
+        spokenNarration: spokenNarrationEnabled === true,
+        bedrockGatewayVariant,
+        effort: effortLevelSchema.safeParse(reasoningLevel).success
+          ? (reasoningLevel as EffortLevel)
+          : undefined,
+        contextWindow,
+        fastMode,
+        model: preferredModel,
+        importedSessionId,
+      })
+      .catch((error) => {
+        this.d.store.clearTaskStarting?.(taskId, taskRun.id);
+        throw error;
+      })
+      .finally(() => startupSubscription.unsubscribe());
 
     const session = createBaseSession(taskRun.id, taskId, taskTitle);
     session.channel = result.channel;
@@ -2704,11 +2829,8 @@ export class SessionService {
     // the replay is already in the local run log, so load it for the UI.
     if (importedSessionId) {
       try {
-        const { rawEntries } = await this.fetchSessionLogs(
-          undefined,
-          taskRun.id,
-        );
-        session.events = convertStoredEntriesToEvents(rawEntries);
+        const local = await this.readLocalSessionLogs(taskRun.id);
+        session.events = convertStoredEntriesToEvents(local?.rawEntries ?? []);
       } catch {
         this.d.log.warn(
           "Failed to load replayed history for imported session",
@@ -2742,7 +2864,9 @@ export class SessionService {
     }
 
     this.d.store.setSession(session);
+    this.d.store.clearTaskStarting?.(taskId, taskRun.id);
     this.subscribeToChannel(taskRun.id);
+    this.startLocalRunHeartbeat(taskRun.id);
 
     this.d.track(ANALYTICS_EVENTS.TASK_RUN_STARTED, {
       task_id: taskId,
@@ -2760,17 +2884,15 @@ export class SessionService {
     taskId: string;
     taskRunId: string;
     taskTitle: string;
-    logUrl: string;
   }): Promise<void> {
-    const { taskId, taskRunId, taskTitle, logUrl } = params;
+    const { taskId, taskRunId, taskTitle } = params;
     const existing = this.d.store.getSessionByTaskId(taskId);
     if (existing && existing.events.length > 0) return;
 
-    const { rawEntries } = await this.fetchSessionLogs(logUrl, taskRunId);
+    const { rawEntries } = await this.fetchSessionLogs(taskId, taskRunId);
     const events = convertStoredEntriesToEvents(rawEntries);
     const session = createBaseSession(taskRunId, taskId, taskTitle);
     session.events = events;
-    session.logUrl = logUrl;
     session.status = "disconnected";
     this.d.store.setSession(session);
   }
@@ -2990,13 +3112,12 @@ export class SessionService {
           await this.hydrateCloudTaskSessionFromLogs(
             taskId,
             taskRunId,
-            session.logUrl,
             undefined,
             session.cloudStatus,
           );
         } else {
           const { rawEntries, totalLineCount } = await this.fetchSessionLogs(
-            session.logUrl,
+            taskId,
             taskRunId,
           );
           const fresh = this.d.store.getSessionByTaskId(taskId);
@@ -3162,6 +3283,45 @@ export class SessionService {
     });
   }
 
+  private startLocalRunHeartbeat(taskRunId: string): void {
+    const session = this.getSessionByRunId(taskRunId);
+    if (!session || session.isCloud || this.localRunHeartbeats.has(taskRunId)) {
+      return;
+    }
+    const { taskId } = session;
+    const beat = () => {
+      void this.sendLocalRunHeartbeat(taskId, taskRunId);
+    };
+    beat();
+    this.localRunHeartbeats.set(
+      taskRunId,
+      setInterval(beat, LOCAL_RUN_HEARTBEAT_INTERVAL_MS),
+    );
+  }
+
+  private async sendLocalRunHeartbeat(
+    taskId: string,
+    taskRunId: string,
+  ): Promise<void> {
+    try {
+      const client = await this.d.getAuthenticatedClient();
+      await client?.heartbeatTaskRun(taskId, taskRunId);
+    } catch (error) {
+      if (requestErrorStatus(error) === 409) {
+        this.stopLocalRunHeartbeat(taskRunId);
+        return;
+      }
+      this.d.log.warn("Local run heartbeat failed", { taskRunId, error });
+    }
+  }
+
+  private stopLocalRunHeartbeat(taskRunId: string): void {
+    const timer = this.localRunHeartbeats.get(taskRunId);
+    if (timer === undefined) return;
+    clearInterval(timer);
+    this.localRunHeartbeats.delete(taskRunId);
+  }
+
   /**
    * A subscription completing without an error means the host tore down the
    * transport rather than the agent finishing: the renderer would otherwise
@@ -3185,6 +3345,7 @@ export class SessionService {
         "Session subscription keeps ending without an error, giving up",
         { taskRunId, which, attempts },
       );
+      this.stopLocalRunHeartbeat(taskRunId);
       return;
     }
     this.hostEndedResubscribes.set(taskRunId, attempts);
@@ -3203,6 +3364,7 @@ export class SessionService {
     this.subscriptions.delete(taskRunId);
     subscription?.event.unsubscribe();
     subscription?.permission?.unsubscribe();
+    this.stopLocalRunHeartbeat(taskRunId);
     this.hostEndedResubscribes.delete(taskRunId);
     this.lastSessionEventAt.delete(taskRunId);
     this.sessionEventStats.delete(taskRunId);
@@ -3230,6 +3392,9 @@ export class SessionService {
     for (const taskRunId of this.subscriptions.keys()) {
       this.unsubscribeFromChannel(taskRunId);
     }
+    for (const taskRunId of [...this.localRunHeartbeats.keys()]) {
+      this.stopLocalRunHeartbeat(taskRunId);
+    }
 
     // Clean up all cloud task watchers
     for (const taskId of [...this.cloudTaskWatchers.keys()]) {
@@ -3252,6 +3417,11 @@ export class SessionService {
     }
     for (const timer of this.eventEvictionTimers.values()) clearTimeout(timer);
     this.eventEvictionTimers.clear();
+    for (const { timer } of this.connectingToastTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.connectingToastTimers.clear();
+    this.shownConnectingToastSessions.clear();
     this.evictedRunIds.clear();
     this.residentBackgroundRunIds.clear();
     this.connectingTasks.clear();
@@ -3316,9 +3486,26 @@ export class SessionService {
     }
 
     if (!session?.taskId || !tally.agentText) return;
-    const references = extractPostHogObjectReferences(tally.agentText);
+    void this.registerTurnReferences(
+      session.taskId,
+      taskRunId,
+      tally.agentText,
+      `turn-${tally.startedAtTs}`,
+    );
+  }
+
+  private async registerTurnReferences(
+    taskId: string,
+    taskRunId: string,
+    agentText: string,
+    sourceMessageId: string,
+  ): Promise<void> {
+    const auth = await this.getCloudCommandAuth().catch(() => null);
+    const references = extractPostHogObjectReferences(
+      agentText,
+      auth ? { appUrl: auth.apiHost, projectId: auth.teamId } : null,
+    );
     if (references.length === 0) return;
-    const sourceMessageId = `turn-${tally.startedAtTs}`;
     const inputs: PostHogObjectReferenceInput[] = references.map(
       (reference) => ({
         name: reference.label,
@@ -3327,7 +3514,7 @@ export class SessionService {
         source_message_id: sourceMessageId,
       }),
     );
-    this.registerPostHogReferences(session.taskId, taskRunId, inputs);
+    this.registerPostHogReferences(taskId, taskRunId, inputs);
   }
 
   // References enter the pending map before the attempt and leave it only on
@@ -3424,11 +3611,19 @@ export class SessionService {
         } else if (kind === "output") turnTally.agentOutputEvents += 1;
       }
       if (isJsonRpcRequest(msg) && msg.method === "session/prompt") {
+        const promptSession = this.d.store.getSessions()[taskRunId];
+        const promptPosition = getStoredLogEventPosition(acpMsg);
+        const promptBelongsToRun = promptSession?.isCloud
+          ? promptPosition?.taskRunId === taskRunId
+          : true;
         this.d.store.updateSession(taskRunId, {
           isPromptPending: true,
           promptStartedAt: acpMsg.ts,
           pausedDurationMs: 0,
           currentPromptId: msg.id,
+          ...(promptBelongsToRun
+            ? { firstPromptForRunId: taskRunId }
+            : undefined),
         });
         this.liveTurnContent.set(taskRunId, {
           startedAtTs: acpMsg.ts,
@@ -3436,7 +3631,6 @@ export class SessionService {
           agentOutputEvents: 0,
           agentText: "",
         });
-        const promptSession = this.d.store.getSessions()[taskRunId];
         if (promptSession?.isCloud) {
           this.cloudRunIdleTracker.markBusy(promptSession);
           if (promptSession.agentIdleForRunId) {
@@ -3507,6 +3701,7 @@ export class SessionService {
                 taskRunId,
                 session,
                 stopReason,
+                "cloud_turn_complete",
                 turnStartedAtTs ? acpMsg.ts - turnStartedAtTs : undefined,
               );
             }
@@ -3599,12 +3794,18 @@ export class SessionService {
     taskRunId: string,
     session: NotifiableAgentSession,
     stopReason: string,
+    trigger: Extract<
+      AgentSessionNotificationTrigger,
+      "local_prompt_response" | "cloud_turn_complete"
+    >,
     durationMs?: number,
   ): void {
     this.d.notifyAgentSession({
       kind: "turn_completed",
+      trigger,
       taskTitle: session.taskTitle,
       taskId: session.taskId,
+      taskRunId,
       stopReason,
       durationMs,
       isTaskAuthor: session.isTaskAuthor,
@@ -3615,11 +3816,17 @@ export class SessionService {
   private notifyNeedsInput(
     taskRunId: string,
     session: NotifiableAgentSession,
+    trigger: Extract<
+      AgentSessionNotificationTrigger,
+      "local_permission_request" | "cloud_permission_request"
+    >,
   ): void {
     this.d.notifyAgentSession({
       kind: "needs_input",
+      trigger,
       taskTitle: session.taskTitle,
       taskId: session.taskId,
+      taskRunId,
       isTaskAuthor: session.isTaskAuthor,
       agentSpoke: this.agentSpokeSinceTurnStarted(
         taskRunId,
@@ -3699,6 +3906,7 @@ export class SessionService {
           taskRunId,
           session,
           stopReason,
+          "local_prompt_response",
           turnStartedAtTs ? acpMsg.ts - turnStartedAtTs : undefined,
         );
       }
@@ -3944,12 +4152,13 @@ export class SessionService {
 
     this.d.store.setPendingPermissions(taskRunId, newPermissions);
     this.d.taskViewedApi.markActivity(session.taskId);
-    this.notifyNeedsInput(taskRunId, session);
+    this.notifyNeedsInput(taskRunId, session, "local_permission_request");
   }
 
   private handleCloudPermissionRequest(
     taskRunId: string,
     update: DerivedPermissionRequest,
+    { isLive = false }: { isLive?: boolean } = {},
   ): void {
     this.d.log.info("Cloud permission request received", {
       taskRunId,
@@ -4000,8 +4209,11 @@ export class SessionService {
     });
 
     this.d.store.setPendingPermissions(taskRunId, newPermissions);
-    this.d.taskViewedApi.markActivity(session.taskId);
-    this.notifyNeedsInput(taskRunId, session);
+    // A replayed request is history the reader just opened, not new activity.
+    if (isLive) {
+      this.d.taskViewedApi.markActivity(session.taskId);
+    }
+    this.notifyNeedsInput(taskRunId, session, "cloud_permission_request");
   }
 
   private surfacePersistedPendingPermissions(
@@ -4148,9 +4360,15 @@ export class SessionService {
         );
       }
       if (session.status === "connecting") {
-        throw new Error(
-          "Session is still connecting. Please wait and try again.",
-        );
+        const promptText = extractPromptText(prompt);
+        this.d.store.enqueueMessage(taskId, promptText, prompt);
+        this.scheduleConnectingToast(session.taskId, session.startedAt);
+        this.d.log.info("Message queued", {
+          taskId,
+          queueLength: session.messageQueue.length + 1,
+          reason: "connecting",
+        });
+        return { stopReason: "queued" };
       }
       throw new Error(`Session is not ready (status: ${session.status})`);
     }
@@ -4217,6 +4435,40 @@ export class SessionService {
 
     return this.sendLocalPrompt(session, blocks, promptText, {
       optimisticApplied: true,
+    });
+  }
+
+  private scheduleConnectingToast(taskId: string, startedAt: number): void {
+    if (this.shownConnectingToastSessions.get(taskId) === startedAt) return;
+
+    const existing = this.connectingToastTimers.get(taskId);
+    if (existing?.startedAt === startedAt) return;
+    if (existing) clearTimeout(existing.timer);
+
+    const delay = Math.max(0, startedAt + 20_000 - Date.now());
+    if (delay === 0) {
+      this.showConnectingToast(taskId, startedAt);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      this.connectingToastTimers.delete(taskId);
+      const session = this.d.store.getSessionByTaskId(taskId);
+      if (session?.status !== "connecting") return;
+      // A resume repaints the session and gives the replacement a fresh
+      // `startedAt`, so the session connecting now is rarely the one this timer
+      // was armed against. Follow that session and wait out the rest of its own
+      // delay, rather than dropping the notice the wait was measured for.
+      this.scheduleConnectingToast(taskId, session.startedAt);
+    }, delay);
+    this.connectingToastTimers.set(taskId, { startedAt, timer });
+  }
+
+  private showConnectingToast(taskId: string, startedAt: number): void {
+    if (this.shownConnectingToastSessions.get(taskId) === startedAt) return;
+    this.shownConnectingToastSessions.set(taskId, startedAt);
+    this.d.toast.error("Session is still connecting.", {
+      id: `session-connecting-${taskId}-${startedAt}`,
     });
   }
 
@@ -4563,6 +4815,11 @@ export class SessionService {
           "The AI provider could not complete the request. Your session is unaffected, so please send the message again.",
           { cause: error },
         );
+      }
+
+      const failure = classifyPromptFailure(error, errorDetails);
+      if (failure.kind === "request_rejected") {
+        throw new Error(failure.message, { cause: error });
       }
 
       throw error;
@@ -4939,13 +5196,22 @@ export class SessionService {
     }
     const { auth } = authStatus;
 
+    if (session.claudeModelAccess === "own-subscription") {
+      await this.designateClaudeSubscription(
+        session.taskId,
+        session.taskRunId,
+      ).catch((error) => {
+        this.d.store.clearTailOptimisticItems(session.taskRunId);
+        throw error;
+      });
+    }
+
     this.watchCloudTask(
       session.taskId,
       session.taskRunId,
       cloudCommandAuth.apiHost,
       cloudCommandAuth.teamId,
       undefined,
-      session.logUrl,
       undefined,
       session.adapter ?? "claude",
     );
@@ -5068,6 +5334,32 @@ export class SessionService {
     }
   }
 
+  async retryGithubRequiredCloudRun(
+    taskId: string,
+    prompt: string,
+  ): Promise<void> {
+    const session = this.d.store.getSessionByTaskId(taskId);
+    if (!session?.isCloud || session.cloudStatus !== "failed") {
+      throw new Error("This task is not waiting for a GitHub connection");
+    }
+    // Reopening a failed task settles its status but not its reason, so the
+    // cached message is empty on the journey this recovery exists for: the
+    // user leaves while an owner approves access, then comes back.
+    let errorMessage = session.cloudErrorMessage;
+    if (!errorMessage) {
+      await this.refreshCloudRunStatus(session);
+      errorMessage =
+        this.d.store.getSessions()[session.taskRunId]?.cloudErrorMessage;
+    }
+    if (!isGithubConnectionRequiredError(errorMessage)) {
+      throw new Error("This task is not waiting for a GitHub connection");
+    }
+    await this.resumeCloudRun(
+      this.d.store.getSessionByTaskId(taskId) ?? session,
+      prompt,
+    );
+  }
+
   /**
    * Dispatches all currently queued cloud messages as a single combined
    * prompt. Drains the queue up-front and rolls it back on failure so the
@@ -5177,7 +5469,6 @@ export class SessionService {
       await this.hydrateCloudTaskSessionFromLogs(
         session.taskId,
         session.taskRunId,
-        session.logUrl,
         undefined,
         session.cloudStatus,
       );
@@ -5250,13 +5541,6 @@ export class SessionService {
     let updatedTask: Task;
     let runtimeOptions: CloudRuntimeOptions;
     try {
-      const artifactIds = await this.d.h.uploadTaskStagedAttachments(
-        authCredentials.client,
-        session.taskId,
-        transport.filePaths,
-        transport.skillBundles,
-      );
-
       const previousRun = await authCredentials.client.getTaskRun(
         session.taskId,
         session.taskRunId,
@@ -5286,6 +5570,27 @@ export class SessionService {
       });
 
       runtimeOptions = getCloudRuntimeOptions(session, previousRun);
+      const previousAccess = cloudModelAccessFromState(previousState);
+      if (previousAccess.kind === "own-subscription") {
+        if (session.isTaskAuthor === false) {
+          const task = await authCredentials.client.getTask(session.taskId);
+          if (task.channel) {
+            throw new Error(
+              "Only the person who created this task can resume it. Start a new task to continue.",
+            );
+          }
+        }
+        await this.resolveCloudModelAccess(
+          previousAccess.adapter,
+          "own-subscription",
+        );
+      }
+      const artifactIds = await this.d.h.uploadTaskStagedAttachments(
+        authCredentials.client,
+        session.taskId,
+        transport.filePaths,
+        transport.skillBundles,
+      );
 
       try {
         this.markTaskCreationInFlight(session.taskId);
@@ -5299,6 +5604,8 @@ export class SessionService {
             reasoningLevel: runtimeOptions.reasoningLevel,
             initialPermissionMode: runtimeOptions.initialPermissionMode,
             resumeFromRunId: session.taskRunId,
+            claudeModelAccess: cloudAccessFor(previousAccess, "claude"),
+            codexModelAccess: cloudAccessFor(previousAccess, "codex"),
             pendingUserMessage: transport.messageText,
             pendingUserArtifactIds:
               artifactIds.length > 0 ? artifactIds : undefined,
@@ -5312,6 +5619,23 @@ export class SessionService {
                 : undefined,
           },
         );
+        if (
+          previousAccess.kind === "own-subscription" &&
+          previousAccess.adapter === "claude" &&
+          updatedTask.latest_run?.id
+        ) {
+          try {
+            await this.designateClaudeSubscription(
+              session.taskId,
+              updatedTask.latest_run.id,
+            );
+          } catch (error) {
+            await authCredentials.client
+              .cancelTaskRun(session.taskId, updatedTask.latest_run.id)
+              .catch(() => undefined);
+            throw error;
+          }
+        }
       } catch (error) {
         // Only the resume call gates on authorship: non-creators of a channeled
         // task get a 404 (not a 403) here, so on a task the app can already read
@@ -5324,6 +5648,11 @@ export class SessionService {
           throw new Error(
             "Only the person who created this task can send it messages. Start a new session to continue the work yourself.",
           );
+        }
+        if (requestErrorStatus(error) === 409) {
+          this.d.queryClient.invalidateQueries({ queryKey: ["tasks"] });
+          const refusal = readApiErrorBody(error).error;
+          if (refusal) throw new Error(refusal);
         }
         throw error;
       }
@@ -5339,6 +5668,7 @@ export class SessionService {
       throw new Error("Failed to create resume run");
     }
 
+    this.d.store.setTaskStarting?.(session.taskId, newRun.id);
     this.supersededRunIds.add(session.taskRunId);
     while (this.supersededRunIds.size > MAX_SUPERSEDED_RUN_IDS) {
       const oldest = this.supersededRunIds.values().next().value;
@@ -5354,6 +5684,10 @@ export class SessionService {
     );
     newSession.status = "disconnected";
     newSession.isCloud = true;
+    newSession.resumeAncestorRunIds = [
+      ...(session.resumeAncestorRunIds ?? []),
+      session.taskRunId,
+    ];
     newSession.isPromptPending = true;
     newSession.promptStartedAt = Date.now();
     newSession.events = [...session.events];
@@ -5385,7 +5719,6 @@ export class SessionService {
       auth.apiHost,
       auth.teamId,
       undefined,
-      newRun.log_url,
       initialMode,
       newRun.runtime_adapter ?? session.adapter ?? "claude",
       initialModel,
@@ -5610,7 +5943,6 @@ export class SessionService {
         cloudOutput: run.output ?? null,
         cloudArtifacts: run.artifacts ?? [],
         cloudErrorMessage: run.error_message,
-        logUrl: run.log_url ?? session.logUrl,
       });
       return run.status;
     } catch (error) {
@@ -5799,6 +6131,9 @@ export class SessionService {
             optionId,
             customInput,
             answers,
+            ...(confirmsPersistentApproval(permission, optionId)
+              ? { confirmPersistentApproval: true }
+              : {}),
           });
         } catch (error) {
           const latestCloudStatus = await this.refreshCloudRunStatus(session);
@@ -5947,6 +6282,37 @@ export class SessionService {
 
     // Skip if value is already set — avoids expensive IPC round-trip (e.g. setModel ~2s)
     if (previousValue === value) {
+      return true;
+    }
+
+    if (session.isCloud && isTerminalStatus(session.cloudStatus)) {
+      if (session.isPromptPending) return false;
+      const option = configOptions[optionIndex];
+      if (!isValidConfigValue(option, value)) return false;
+      if (
+        option.category === "model" &&
+        session.claudeModelAccess === "own-subscription" &&
+        !isAnthropicModelId(value)
+      )
+        return false;
+
+      let nextOptions = configOptions.map((opt) =>
+        opt.id === configId && opt.type === "select"
+          ? { ...opt, currentValue: value }
+          : opt,
+      );
+      if (option.category === "model") {
+        nextOptions = buildCloudResumeConfigOptions(
+          nextOptions,
+          harnessForModelValue(option, value) ?? session.adapter ?? "claude",
+          value,
+        );
+      }
+      // The next prompt starts a new run. The old sandbox can no longer accept settings.
+      this.d.store.updateSession(session.taskRunId, {
+        configOptions: nextOptions,
+      });
+      this.d.setPersistedConfigOptions(session.taskRunId, nextOptions);
       return true;
     }
 
@@ -6129,34 +6495,49 @@ export class SessionService {
         codexModelAccess,
         claudeModelAccess,
       } = session;
-      await this.teardownSession(session.taskRunId);
-      const authStatus = await this.getAuthCredentialsStatus();
-      if (authStatus.kind === "restoring") {
-        throw new Error("Authentication is still restoring. Please wait.");
-      }
-      if (authStatus.kind !== "ready") {
-        throw new Error(
-          "Unable to reach server. Please check your connection.",
+      try {
+        const authStatus = await this.getAuthCredentialsStatus();
+        if (authStatus.kind === "restoring") {
+          throw new Error("Authentication is still restoring. Please wait.");
+        }
+        if (authStatus.kind !== "ready") {
+          throw new Error(
+            "Unable to reach server. Please check your connection.",
+          );
+        }
+        await this.teardownSession(session.taskRunId);
+        await this.createNewLocalSession(
+          taskId,
+          taskTitle,
+          repoPath,
+          authStatus.auth,
+          initialPrompt,
+          executionMode,
+          adapter,
+          model,
+          reasoningLevel,
+          undefined,
+          contextWindow,
+          fastMode,
+          { codex: codexModelAccess, claude: claudeModelAccess },
         );
+      } catch (error) {
+        const recoverySession =
+          this.d.store.getSessionByTaskId(taskId) ?? session;
+        this.d.store.setSession({
+          ...recoverySession,
+          status: "error",
+          errorTitle: "Failed to connect",
+          errorMessage: error instanceof Error ? error.message : String(error),
+        });
+        this.localRepoPaths.set(taskId, repoPath);
+        throw error;
       }
-      await this.createNewLocalSession(
-        taskId,
-        taskTitle,
-        repoPath,
-        authStatus.auth,
-        initialPrompt,
-        executionMode,
-        adapter,
-        model,
-        reasoningLevel,
-        undefined,
-        contextWindow,
-        fastMode,
-        { codex: codexModelAccess, claude: claudeModelAccess },
-      );
       return;
     }
-    await this.reconnectInPlace(taskId, repoPath);
+    if (!(await this.reconnectInPlace(taskId, repoPath))) {
+      throw new Error("Failed to reconnect to session. Please try again.");
+    }
   }
 
   /**
@@ -6172,19 +6553,20 @@ export class SessionService {
   private async runHasConversationHistory(
     session: AgentSession,
   ): Promise<boolean> {
-    const isPromptEcho = (event: AcpMessage): boolean =>
-      isJsonRpcRequest(event.message) &&
-      event.message.method === "session/prompt";
-    if (session.events.some((event) => !isPromptEcho(event))) {
+    const isConversationEvent = (event: AcpMessage): boolean =>
+      !readSessionStartupPhase(event) &&
+      !(
+        isJsonRpcRequest(event.message) &&
+        event.message.method === "session/prompt"
+      );
+    if (session.events.some(isConversationEvent)) {
       return true;
     }
     const { rawEntries } = await this.fetchSessionLogs(
-      session.logUrl,
+      session.taskId,
       session.taskRunId,
     );
-    return convertStoredEntriesToEvents(rawEntries).some(
-      (event) => !isPromptEcho(event),
-    );
+    return convertStoredEntriesToEvents(rawEntries).some(isConversationEvent);
   }
 
   /**
@@ -6216,7 +6598,7 @@ export class SessionService {
     const session = this.d.store.getSessionByTaskId(taskId);
     if (!session) return false;
 
-    const { taskRunId, taskTitle, logUrl } = session;
+    const { taskRunId, taskTitle } = session;
 
     // Cancel lingering backend agent (ignore errors — it may not exist
     // after a failed reconnect)
@@ -6236,7 +6618,7 @@ export class SessionService {
     }
     const auth = authStatus.auth;
 
-    const prefetchedLogs = await this.fetchSessionLogs(logUrl, taskRunId);
+    const prefetchedLogs = await this.fetchSessionLogs(taskId, taskRunId);
 
     // Determine sessionId: undefined = use from logs, null = strip (fresh), string = use as-is
     const sessionId =
@@ -6248,7 +6630,6 @@ export class SessionService {
       taskId,
       taskRunId,
       taskTitle,
-      logUrl,
       repoPath,
       auth,
       { ...prefetchedLogs, sessionId },
@@ -6269,13 +6650,18 @@ export class SessionService {
     adapter: Adapter,
     initialModel?: string,
     initialReasoningEffort?: string,
+    allHarnessModels = false,
   ): Promise<void> {
-    const cacheKey = `${apiHost}::${adapter}`;
+    const cacheKey = `${apiHost}::${adapter}::${allHarnessModels}`;
     let entry = this.previewConfigOptionsCache.get(cacheKey);
     if (!entry || Date.now() - entry.fetchedAt > 300_000) {
       if (entry) this.previewConfigOptionsCache.delete(cacheKey);
       const promise = this.d.trpc.agent.getPreviewConfigOptions
-        .query({ apiHost, adapter })
+        .query({
+          apiHost,
+          adapter,
+          ...(allHarnessModels ? { allHarnessModels: true } : {}),
+        })
         .catch((err: unknown) => {
           this.d.log.warn(
             "Failed to fetch preview config options for cloud session",
@@ -6299,6 +6685,21 @@ export class SessionService {
     const previewOptions = await entry.promise;
     const session = this.d.store.getSessions()[taskRunId];
     if (!session || session.adapter !== adapter) return;
+    if (!allHarnessModels && isTerminalStatus(session.cloudStatus)) {
+      return this.fetchAndApplyCloudPreviewOptions(
+        taskRunId,
+        apiHost,
+        adapter,
+        initialModel,
+        initialReasoningEffort,
+        true,
+      );
+    }
+    if (
+      allHarnessModels &&
+      (!isTerminalStatus(session.cloudStatus) || session.isPromptPending)
+    )
+      return;
 
     const existingOptions = session.configOptions ?? [];
     const existingModelOption = getConfigOptionByCategory(
@@ -6342,6 +6743,7 @@ export class SessionService {
           option.category === "thought_level"
             ? (reasoningLabels[preferredValue] ?? preferredValue)
             : preferredValue,
+        ...(option.category === "model" ? { _meta: customModelMeta() } : {}),
       };
 
       if (option.options.length > 0 && "group" in option.options[0]) {
@@ -6400,16 +6802,48 @@ export class SessionService {
     if (preferredModel && modelEffortOptions === null) {
       previewCategories.add("thought_level");
     }
-    const merged = [
+    let merged = [
       ...existingOptions.filter(
         (option) => !previewCategories.has(option.category),
       ),
       ...extras,
     ];
+    if (allHarnessModels && preferredModel) {
+      merged = buildCloudResumeConfigOptions(
+        merged,
+        harnessForModelValue(
+          getConfigOptionByCategory(merged, "model"),
+          preferredModel,
+        ) ?? adapter,
+        preferredModel,
+      );
+    }
 
     if (JSON.stringify(existingOptions) === JSON.stringify(merged)) return;
 
     this.d.store.updateSession(taskRunId, { configOptions: merged });
+  }
+
+  async prepareCloudResume(taskId: string): Promise<void> {
+    const session = this.d.store.getSessionByTaskId(taskId);
+    if (!session?.isCloud || !isTerminalStatus(session.cloudStatus)) return;
+    try {
+      const auth = await this.getCloudCommandAuth();
+      if (!auth) return;
+      await this.fetchAndApplyCloudPreviewOptions(
+        session.taskRunId,
+        auth.apiHost,
+        session.adapter ?? "claude",
+        undefined,
+        undefined,
+        true,
+      );
+    } catch (error) {
+      this.d.log.warn("Failed to load models for cloud continuation", {
+        taskId,
+        error,
+      });
+    }
   }
 
   /**
@@ -6436,13 +6870,64 @@ export class SessionService {
     });
   }
 
+  async resolveCloudModelAccess(
+    adapter: Adapter,
+    requested?: ModelAccess,
+  ): Promise<CloudModelAccess> {
+    const access =
+      requested ??
+      (this.d.settings[`${adapter}CloudSubscriptionOn`]
+        ? "own-subscription"
+        : "posthog-gateway");
+    if (access === "posthog-gateway") return { kind: access };
+    if (!this.d.settings[`${adapter}CloudSubscriptionEnabled`]) {
+      const plan = adapter === "claude" ? "Claude" : "ChatGPT";
+      throw new Error(
+        `${plan} plan billing is unavailable for cloud tasks. Try again later.`,
+      );
+    }
+    if (adapter === "claude") {
+      if (!(await this.d.trpc.claudeSubscriptionToken.has.query())) {
+        throw new Error(
+          "Save a Claude token in Settings > Harness before you start or resume this task.",
+        );
+      }
+    } else {
+      const authStatus = await this.getAuthCredentialsStatus();
+      if (authStatus.kind !== "ready")
+        throw new Error("Authentication required for cloud commands");
+      const integration =
+        await authStatus.auth.client.getCodexUserIntegration();
+      if (integration.status === "reauth_required") {
+        throw new Error(
+          "Your ChatGPT account needs a new login. Connect it again in Settings > Harness before you start or resume this task.",
+        );
+      }
+      if (integration.status !== "connected") {
+        throw new Error(
+          "Connect your ChatGPT account in Settings > Harness before you start or resume this task.",
+        );
+      }
+    }
+    return { kind: access, adapter };
+  }
+
+  async designateClaudeSubscription(
+    taskId: string,
+    runId: string,
+  ): Promise<void> {
+    await this.d.trpc.cloudTask.designateClaudeSubscription.mutate({
+      taskId,
+      runId,
+    });
+  }
+
   watchCloudTask(
     taskId: string,
     runId: string,
     apiHost: string,
     teamId: number,
     onStatusChange?: () => void,
-    logUrl?: string,
     initialMode?: string,
     adapter: Adapter = "claude",
     initialModel?: string,
@@ -6454,6 +6939,27 @@ export class SessionService {
     isTaskAuthor = true,
   ): () => void {
     const taskRunId = runId;
+    const watchedSession = this.d.store.getSessionByTaskId(taskId);
+    if (
+      !isTerminalStatus(runStatus) &&
+      watchedSession?.firstPromptForRunId !== taskRunId
+    ) {
+      this.d.store.setTaskStarting?.(taskId, taskRunId);
+    }
+    const modelAccessOf = (value: unknown): ModelAccess | undefined =>
+      value === "own-subscription" || value === "posthog-gateway"
+        ? value
+        : undefined;
+    const claudeModelAccess = modelAccessOf(runState?.claude_model_access);
+    const codexModelAccess = modelAccessOf(runState?.codex_model_access);
+    if (watchedSession?.taskRunId === taskRunId) {
+      if (claudeModelAccess) {
+        this.d.store.updateSession(taskRunId, { claudeModelAccess });
+      }
+      if (codexModelAccess) {
+        this.d.store.updateSession(taskRunId, { codexModelAccess });
+      }
+    }
     const persistedConfigOptions = this.d.getPersistedConfigOptions(taskRunId);
     const persistedAdapter = this.d.adapterStore.getAdapter(taskRunId);
     const buildInitialConfigOptions = (
@@ -6503,7 +7009,6 @@ export class SessionService {
           void this.hydrateCloudTaskSessionFromLogs(
             taskId,
             taskRunId,
-            logUrl,
             taskDescription,
             runStatus,
             runState,
@@ -6561,7 +7066,6 @@ export class SessionService {
         void this.hydrateResumeCloudTaskSessionFromLogs(
           taskId,
           taskRunId,
-          logUrl,
           taskDescription,
           runStatus,
           runState,
@@ -6592,7 +7096,6 @@ export class SessionService {
           this.hydrateCloudTaskSessionFromLogs(
             taskId,
             taskRunId,
-            logUrl,
             taskDescription,
             runStatus,
             runState,
@@ -6646,11 +7149,20 @@ export class SessionService {
       session.status = "disconnected";
       session.isCloud = true;
       session.isTaskAuthor = isTaskAuthor;
+      session.resumeAncestorRunIds =
+        typeof runState?.resume_from_run_id === "string"
+          ? [runState.resume_from_run_id]
+          : undefined;
       session.adapter = adapter;
+      session.claudeModelAccess = claudeModelAccess;
       session.configOptions = buildInitialConfigOptions(
         initialMode,
         existing?.taskRunId === taskRunId ? existing.adapter : persistedAdapter,
       );
+      if (existing && existing.taskRunId !== taskRunId) {
+        session.messageQueue = [...existing.messageQueue];
+        session.editingQueuedId = existing.editingQueuedId;
+      }
       this.d.store.setSession(session);
       // Creation supplies the exact prompt before setup logs can arrive.
       // Reopened tasks have no creation seed and must await transcript hydration.
@@ -6719,7 +7231,6 @@ export class SessionService {
       void this.hydrateCloudTaskSessionFromLogs(
         taskId,
         taskRunId,
-        logUrl,
         taskDescription,
         runStatus,
         runState,
@@ -6734,9 +7245,10 @@ export class SessionService {
           cloudTranscriptEntryCount: update.totalEntryCount,
         });
       }
-      const watcher = this.cloudTaskWatchers.get(taskId);
-      const resumeHistoryCountOffset =
-        watcher?.runId === runId ? (watcher.resumeHistoryCountOffset ?? 0) : 0;
+      const resumeHistoryCountOffset = this.resumeHistoryCountOffsetFor(
+        taskId,
+        runId,
+      );
       let normalizedUpdate: CloudTaskUpdatePayload = update;
       if (
         resumeHistoryCountOffset > 0 &&
@@ -6751,8 +7263,9 @@ export class SessionService {
         };
         // The offset makes the count leaf-relative while windowStart stays
         // chain-relative; a windowed commit would mix the two units, so gaps
-        // on resume watchers keep falling back to the reconciler.
-        if (normalizedUpdate.kind === "snapshot") {
+        // on resume watchers keep falling back to the reconciler. A rebuilt
+        // snapshot commits each unit separately, so it keeps its window.
+        if (normalizedUpdate.kind === "snapshot" && !normalizedUpdate.rebuilt) {
           normalizedUpdate.windowStart = undefined;
         }
       }
@@ -6824,7 +7337,6 @@ export class SessionService {
         void this.hydrateResumeCloudTaskSessionFromLogs(
           taskId,
           taskRunId,
-          logUrl,
           taskDescription,
           runStatus,
           runState,
@@ -6833,7 +7345,6 @@ export class SessionService {
         void this.hydrateCloudTaskSessionFromLogs(
           taskId,
           taskRunId,
-          logUrl,
           taskDescription,
           runStatus,
           runState,
@@ -6889,7 +7400,6 @@ export class SessionService {
   private hydrateCloudTaskSessionFromLogs(
     taskId: string,
     taskRunId: string,
-    logUrl?: string,
     taskDescription?: string,
     runStatus?: TaskRunStatus,
     runState?: Record<string, unknown>,
@@ -6913,7 +7423,6 @@ export class SessionService {
     const hydration = this.performCloudTaskSessionHydration(
       taskId,
       taskRunId,
-      logUrl,
       taskDescription,
       runStatus,
       runState,
@@ -6945,7 +7454,6 @@ export class SessionService {
   private async hydrateResumeCloudTaskSessionFromLogs(
     taskId: string,
     taskRunId: string,
-    logUrl?: string,
     taskDescription?: string,
     runStatus?: TaskRunStatus,
     runState?: Record<string, unknown>,
@@ -6958,7 +7466,6 @@ export class SessionService {
     const result = await this.hydrateCloudTaskSessionFromLogs(
       taskId,
       taskRunId,
-      logUrl,
       taskDescription,
       runStatus,
       runState,
@@ -7011,6 +7518,37 @@ export class SessionService {
         hydratedCount: result.entries.length,
       });
     }
+  }
+
+  private async runPromptExistsBefore(
+    client: SessionLogsClient,
+    taskId: string,
+    taskRunId: string,
+    endOffset: number,
+  ): Promise<boolean> {
+    try {
+      let offset = 0;
+      const scanEnd = Math.min(endOffset, CLOUD_HYDRATION_MAX_ENTRIES);
+      while (offset < scanEnd) {
+        const page = await client.getTaskRunSessionLogsPage(taskId, taskRunId, {
+          limit: Math.min(SESSION_LOGS_MAX_PAGE_SIZE, scanEnd - offset),
+          offset,
+        });
+        if (page.entries.length === 0) return false;
+        if (hasSessionPromptEvent(convertStoredEntriesToEvents(page.entries))) {
+          return true;
+        }
+        offset += page.entries.length;
+      }
+    } catch (error) {
+      this.d.log.warn("Cloud prompt history check failed", {
+        taskId,
+        taskRunId,
+        endOffset,
+        error,
+      });
+    }
+    return false;
   }
 
   /**
@@ -7166,7 +7704,6 @@ export class SessionService {
   private async performCloudTaskSessionHydration(
     taskId: string,
     taskRunId: string,
-    logUrl?: string,
     taskDescription?: string,
     runStatus?: TaskRunStatus,
     runState?: Record<string, unknown>,
@@ -7175,6 +7712,7 @@ export class SessionService {
     let liveStreamLineCount: number;
     let resumeLeafEntryStartIndex: number | undefined;
     let transcriptWindow: ChainTranscriptWindow | null = null;
+    let hasPromptBeforeWindow = false;
     // How many entries a capped fetch dropped off the front of rawEntries on
     // paths that produce no window. The stream cursors count from the start of
     // the chain, and the engine's own totals still include those entries, so
@@ -7266,7 +7804,7 @@ export class SessionService {
           );
           const overlap = suffixPrefixOverlap(ancestorKeys, currentKeys);
           const persistedLeafEntries = currentRunEntries.slice(overlap);
-          const leafLogs = await this.fetchSessionLogs(logUrl, taskRunId);
+          const leafLogs = await this.fetchSessionLogs(taskId, taskRunId);
           const leafKeys = new Set(
             persistedLeafEntries.map((entry) => JSON.stringify(entry)),
           );
@@ -7300,10 +7838,10 @@ export class SessionService {
         rawEntries = window.entries;
         liveStreamLineCount = window.chainTotal;
         // A terminal run whose persisted chain comes back empty can still
-        // have a complete S3 session log (persistence raced teardown); fall
+        // have a complete run log (persistence raced teardown); fall
         // back to it rather than hydrating an empty final transcript.
-        if (rawEntries.length === 0 && logUrl) {
-          const parsed = await this.fetchSessionLogs(logUrl, taskRunId);
+        if (rawEntries.length === 0) {
+          const parsed = await this.fetchSessionLogs(taskId, taskRunId);
           if (parsed.rawEntries.length > 0) {
             transcriptWindow = null;
             rawEntries = parsed.rawEntries;
@@ -7315,31 +7853,40 @@ export class SessionService {
     } else {
       // The local cache read is free and offline-safe, so it keeps priority;
       // a cache miss fetches only the newest window of the persisted chain
-      // instead of the whole log file. The full S3 read survives as the
+      // instead of the whole log file. The full run log read survives as the
       // fallback for old servers and auth that is still restoring.
-      const local = await this.fetchSessionLogs(undefined, taskRunId);
-      if (local.rawEntries.length > 0) {
+      const local = await this.readLocalSessionLogs(taskRunId);
+      if (local?.rawEntries.length) {
         rawEntries = local.rawEntries;
         liveStreamLineCount = local.totalLineCount;
       } else {
         const authStatus = await this.getAuthCredentialsStatus();
-        const window =
-          authStatus.kind === "ready"
-            ? await this.fetchChainTranscriptWindow(
-                authStatus.auth.client,
-                taskId,
-                taskRunId,
-              )
-            : null;
-        // An empty persisted chain can trail an S3 log that already has
+        const sessionLogsClient =
+          authStatus.kind === "ready" ? authStatus.auth.client : null;
+        const window = sessionLogsClient
+          ? await this.fetchChainTranscriptWindow(
+              sessionLogsClient,
+              taskId,
+              taskRunId,
+            )
+          : null;
+        // An empty persisted chain can trail a run log that already has
         // entries (persistence lag), so only a non-empty window short-circuits
         // the full read.
         if (window && window.entries.length > 0) {
           transcriptWindow = window;
           rawEntries = window.entries;
           liveStreamLineCount = window.chainTotal;
+          if (sessionLogsClient && window.windowStart > 0) {
+            hasPromptBeforeWindow = await this.runPromptExistsBefore(
+              sessionLogsClient,
+              taskId,
+              taskRunId,
+              window.windowStart,
+            );
+          }
         } else {
-          const parsed = await this.fetchSessionLogs(logUrl, taskRunId);
+          const parsed = await this.fetchSessionLogs(taskId, taskRunId);
           rawEntries = parsed.rawEntries;
           liveStreamLineCount = parsed.totalLineCount;
         }
@@ -7388,9 +7935,21 @@ export class SessionService {
         );
       }
     }
+    const hasCurrentRunOutput = events.some((event) => {
+      const position = getStoredLogEventPosition(event);
+      return (
+        (!isResumeRun || position?.taskRunId === taskRunId) &&
+        classifyTurnEventKind(event.message) !== "other"
+      );
+    });
     const hasCurrentRunUserPrompt = isResumeRun
       ? hasSessionPromptEventForTaskRun(events, taskRunId)
-      : hasSessionPromptEvent(events);
+      : hasPromptBeforeWindow || hasSessionPromptEvent(events);
+    if (hasCurrentRunUserPrompt || hasCurrentRunOutput) {
+      this.d.store.updateSession(taskRunId, {
+        firstPromptForRunId: taskRunId,
+      });
+    }
 
     // A reload loses the in-memory placeholder; restore it from the resume
     // state or initial task description until the active run records its prompt.
@@ -7480,7 +8039,6 @@ export class SessionService {
     this.d.store.updateSession(taskRunId, {
       events,
       isCloud: true,
-      logUrl: logUrl ?? session.logUrl,
       cloudTranscriptEntryCount: chainTotal,
       transcriptWindowStart: windowStart,
       // Terminal hydration records the whole chain as processed so nothing
@@ -7793,6 +8351,8 @@ export class SessionService {
       throw new Error("No active cloud session for task");
     }
 
+    if (session.errorRetryable === false) return;
+
     const previousErrorTitle = session.errorTitle;
     const previousErrorMessage = session.errorMessage;
     const previousErrorRetryable = session.errorRetryable;
@@ -7842,6 +8402,7 @@ export class SessionService {
     for (const session of Object.values(sessions)) {
       if (!session.isCloud) continue;
       if (session.status !== "error") continue;
+      if (session.errorRetryable === false) continue;
       this.d.log.info("Auto-retrying errored cloud session on focus", {
         taskId: session.taskId,
       });
@@ -7990,7 +8551,6 @@ export class SessionService {
       authStatus.auth.apiHost,
       authStatus.auth.projectId,
       undefined,
-      run.log_url,
       typeof run.state?.initial_permission_mode === "string"
         ? run.state.initial_permission_mode
         : undefined,
@@ -8024,6 +8584,10 @@ export class SessionService {
     this.d.store.setTaskStarting?.(taskId);
   }
 
+  public clearVisibleTaskStarting(taskId: string): void {
+    this.d.store.clearTaskStarting?.(taskId);
+  }
+
   private clearTaskCreationInFlight(taskId: string): void {
     this.taskCreationMarks.delete(taskId);
     this.d.store.clearTaskStarting?.(taskId);
@@ -8035,7 +8599,7 @@ export class SessionService {
     const expired =
       Date.now() - markedAt > SessionService.TASK_CREATION_IN_FLIGHT_TTL_MS;
     if (expired) {
-      this.clearTaskCreationInFlight(taskId);
+      this.taskCreationMarks.delete(taskId);
       return false;
     }
     return true;
@@ -8074,7 +8638,6 @@ export class SessionService {
       getCloudUrlFromRegion(cloudAuth.cloudRegion),
       cloudAuth.projectId,
       onCloudStatusChange,
-      task.latest_run?.log_url,
       initialMode,
       adapter,
       initialModel,
@@ -8168,13 +8731,12 @@ export class SessionService {
     session: ReconcileSessionState | undefined,
   ): void {
     if (session && session.eventCount > 0) return;
-    if (!task.latest_run?.id || !task.latest_run?.log_url) return;
+    if (!task.latest_run?.id) return;
 
     this.loadLogsOnly({
       taskId: task.id,
       taskRunId: task.latest_run.id,
       taskTitle: task.title || task.description || "Task",
-      logUrl: task.latest_run.log_url,
     });
   }
 
@@ -8397,7 +8959,7 @@ export class SessionService {
     }
 
     if (update.kind === "permission_request") {
-      this.handleCloudPermissionRequest(taskRunId, update);
+      this.handleCloudPermissionRequest(taskRunId, update, { isLive: true });
       return;
     }
 
@@ -8423,13 +8985,24 @@ export class SessionService {
       const session = this.d.store.getSessions()[taskRunId];
       const currentCount = session?.processedLineCount ?? 0;
       const expectedCount = update.totalEntryCount;
-      const plan = classifyCloudLogAppend(
-        currentCount,
-        expectedCount,
-        update.newEntries.length,
-      );
+      const plan =
+        update.kind === "snapshot" && update.rebuilt
+          ? ({ kind: "rebuild" } as const)
+          : classifyCloudLogAppend(
+              currentCount,
+              expectedCount,
+              update.newEntries.length,
+            );
 
-      if (plan.kind === "caught-up") {
+      if (plan.kind === "rebuild" && update.kind === "snapshot") {
+        this.commitWindowedCloudSnapshot(
+          taskRunId,
+          update.newEntries,
+          update.windowStart ?? 0,
+          expectedCount,
+          this.resumeHistoryCountOffsetFor(update.taskId, update.runId),
+        );
+      } else if (plan.kind === "caught-up") {
         // Already caught up — skip duplicate entries
       } else if (plan.kind === "append-tail") {
         this.appendCloudTailEvents(
@@ -8454,6 +9027,8 @@ export class SessionService {
           taskRunId,
           update.newEntries,
           update.windowStart,
+          undefined,
+          this.resumeHistoryCountOffsetFor(update.taskId, update.runId),
         );
       } else {
         if (update.kind === "logs" && session) {
@@ -8471,8 +9046,9 @@ export class SessionService {
           taskRunId,
           expectedCount,
           currentCount,
-          newEntries: update.newEntries,
-          logUrl: session?.logUrl,
+          entryBatches: [
+            { endCount: expectedCount, entries: update.newEntries },
+          ],
         });
       }
     }
@@ -8521,6 +9097,53 @@ export class SessionService {
         // Pending resume messages can never be sent to a settled run.
         this.clearTerminalCloudPromptState(taskRunId);
         this.stopCloudTaskWatch(update.taskId);
+      }
+    }
+    if (update.kind === "logs" || update.kind === "snapshot") {
+      for (const entry of update.newEntries) {
+        if (entry.type !== "notification") continue;
+        const notification = entry.notification as {
+          method?: string;
+          params?: {
+            initializationPhase?: string;
+            message?: string;
+            reason?: string;
+          };
+        };
+        if (
+          notification.method !== POSTHOG_NOTIFICATIONS.INITIALIZATION_FAILED
+        ) {
+          continue;
+        }
+        if (notification.params?.initializationPhase === "credential_relay") {
+          this.d.store.updateSession(taskRunId, {
+            status: "error",
+            errorTitle: "Claude token unavailable",
+            errorMessage:
+              "Open Desktop and check your Claude token in Settings > Harness. Then start the task again.",
+            errorRetryable: false,
+            isPromptPending: false,
+          });
+        } else if (
+          notification.params?.initializationPhase === "subscription_token"
+        ) {
+          // OpenAI outages and network failures pass; only a dead login or a run that lost its
+          // grant needs the user to reconnect.
+          const transient =
+            notification.params?.reason === "openai_unavailable" ||
+            notification.params?.reason === "request_failed";
+          this.d.store.updateSession(taskRunId, {
+            status: "error",
+            errorTitle: transient
+              ? "ChatGPT token request failed"
+              : "ChatGPT account unavailable",
+            errorMessage: transient
+              ? "PostHog could not get a ChatGPT token for this run. Start the task again in a few minutes."
+              : "Connect your ChatGPT account again in Settings > Harness. Then start the task again.",
+            errorRetryable: transient,
+            isPromptPending: false,
+          });
+        }
       }
     }
   }
@@ -8797,7 +9420,6 @@ export class SessionService {
     taskRunId: string,
     taskId: string,
     taskTitle: string,
-    logUrl: string,
   ): Promise<void> {
     const tailQuery = this.d.trpc.logs.readLocalLogsTail;
     if (!tailQuery) return;
@@ -8814,7 +9436,6 @@ export class SessionService {
       if (rawEntries.length === 0) return;
       const session = createBaseSession(taskRunId, taskId, taskTitle);
       session.events = convertStoredEntriesToEvents(rawEntries);
-      session.logUrl = logUrl;
       session.status = "connecting";
       this.d.store.setSession(session);
     } catch (error) {
@@ -8856,9 +9477,28 @@ export class SessionService {
     return { content };
   }
 
+  private async readLocalSessionLogs(
+    taskRunId: string,
+  ): Promise<ParsedSessionLogs | undefined> {
+    try {
+      const { content, originalLineCount } =
+        await this.readLocalLogsPreferCollapsed(taskRunId);
+      if (!content?.trim()) return undefined;
+      const parsed = this.parseLogContent(content);
+      // Collapsed content has fewer lines than the file, so keep the
+      // server's original line count for resume/gap tracking.
+      return originalLineCount === undefined
+        ? parsed
+        : { ...parsed, totalLineCount: originalLineCount };
+    } catch {
+      this.d.log.warn("Failed to read local logs", { taskRunId });
+      return undefined;
+    }
+  }
+
   private async fetchSessionLogs(
-    logUrl: string | undefined,
-    taskRunId?: string,
+    taskId: string,
+    taskRunId: string,
     options: { minEntryCount?: number } = {},
   ): Promise<ParsedSessionLogs> {
     const empty: ParsedSessionLogs = {
@@ -8866,48 +9506,29 @@ export class SessionService {
       totalLineCount: 0,
       parseFailureCount: 0,
     };
-    if (!logUrl && !taskRunId) return empty;
-    let localResult: ParsedSessionLogs | undefined;
-
-    if (taskRunId) {
-      try {
-        const { content, originalLineCount } =
-          await this.readLocalLogsPreferCollapsed(taskRunId);
-        if (content?.trim()) {
-          const parsed = this.parseLogContent(content);
-          // Collapsed content has fewer lines than the file, so keep the
-          // server's original line count for resume/gap tracking.
-          localResult =
-            originalLineCount === undefined
-              ? parsed
-              : { ...parsed, totalLineCount: originalLineCount };
-          if (
-            !options.minEntryCount ||
-            localResult.totalLineCount >= options.minEntryCount
-          ) {
-            return localResult;
-          }
-        }
-      } catch {
-        this.d.log.warn("Failed to read local logs, falling back to S3", {
-          taskRunId,
-        });
+    const localResult = await this.readLocalSessionLogs(taskRunId);
+    if (localResult) {
+      if (localResult.totalLineCount >= (options.minEntryCount ?? 0)) {
+        return localResult;
       }
     }
 
-    if (!logUrl) return localResult ?? empty;
-
     try {
-      const content = await this.d.trpc.logs.fetchS3Logs.query({ logUrl });
-      if (!content?.trim()) return localResult ?? empty;
+      const authStatus = await this.awaitAuthCredentialsSettled();
+      if (authStatus.kind !== "ready") return localResult ?? empty;
+      const content: string = await authStatus.auth.client.getTaskRunLog(
+        taskId,
+        taskRunId,
+      );
+      if (!content.trim()) return localResult ?? empty;
 
       const result = this.parseLogContent(content);
 
-      if (taskRunId && result.rawEntries.length > 0) {
+      if (result.rawEntries.length > 0) {
         this.d.trpc.logs.writeLocalLogs
           .mutate({ taskRunId, content })
           .catch((err: unknown) => {
-            this.d.log.warn("Failed to cache S3 logs locally", {
+            this.d.log.warn("Failed to cache run logs locally", {
               taskRunId,
               err,
             });
@@ -8922,7 +9543,13 @@ export class SessionService {
       }
 
       return result;
-    } catch {
+    } catch (error) {
+      this.d.log.warn("Failed to fetch run log", {
+        taskId,
+        taskRunId,
+        status: requestErrorStatus(error),
+        error,
+      });
       return localResult ?? empty;
     }
   }
@@ -8937,6 +9564,24 @@ export class SessionService {
       session.optimisticItems,
       events,
       session.processedLineCount ?? 0,
+    );
+    if (echoed.length > 0) {
+      this.d.store.removeOptimisticItems(taskRunId, echoed);
+    }
+  }
+
+  private clearEchoedOptimisticItemsAfterRebuild(
+    taskRunId: string,
+    events: AcpMessage[],
+    firstEntryIndex: number,
+  ): void {
+    const session = this.getSessionByRunId(taskRunId);
+    if (!session?.optimisticItems.length) return;
+    const echoed = selectEchoedOptimisticItemIdsAfterRebuild(
+      session.optimisticItems,
+      events,
+      session.events,
+      { taskRunId, firstEntryIndex },
     );
     if (echoed.length > 0) {
       this.d.store.removeOptimisticItems(taskRunId, echoed);
@@ -8978,7 +9623,6 @@ export class SessionService {
   private commitReconciledCloudEvents(
     taskRunId: string,
     rawEntries: StoredLogEntry[],
-    logUrl: string | undefined,
     processedLineCount: number,
   ): void {
     let events = convertStoredEntriesToEvents(rawEntries, undefined, {
@@ -9010,23 +9654,37 @@ export class SessionService {
     this.d.store.updateSession(taskRunId, {
       events,
       isCloud: true,
-      logUrl,
       processedLineCount,
       transcriptWindowStart: 0,
     });
     this.updatePromptStateFromEvents(taskRunId, events);
   }
 
+  private resumeHistoryCountOffsetFor(taskId: string, runId: string): number {
+    const watcher = this.cloudTaskWatchers.get(taskId);
+    return watcher?.runId === runId
+      ? (watcher.resumeHistoryCountOffset ?? 0)
+      : 0;
+  }
+
   private commitWindowedCloudSnapshot(
     taskRunId: string,
     entries: StoredLogEntry[],
     windowStart: number,
+    processedLineCount?: number,
+    ancestorEntryCount = 0,
   ): void {
+    const startEntryIndex = Math.max(0, windowStart - ancestorEntryCount);
     const events = convertStoredEntriesToEvents(entries, undefined, {
       taskRunId,
-      startEntryIndex: windowStart,
+      startEntryIndex,
+      firstPositionedEntryIndex: Math.max(0, ancestorEntryCount - windowStart),
     });
-    this.clearEchoedTailOptimisticItems(taskRunId, events);
+    this.clearEchoedOptimisticItemsAfterRebuild(
+      taskRunId,
+      events,
+      startEntryIndex,
+    );
     this.cloudRunIdleTracker.delete(taskRunId);
     // Moving the window start also trips loadOlderCloudTranscript's
     // stale-window guard if a prepend was in flight, instead of duplicating
@@ -9034,7 +9692,7 @@ export class SessionService {
     this.d.store.updateSession(taskRunId, {
       events,
       isCloud: true,
-      processedLineCount: windowStart + entries.length,
+      processedLineCount: processedLineCount ?? windowStart + entries.length,
       transcriptWindowStart: windowStart,
     });
     this.updatePromptStateFromEvents(taskRunId, events);

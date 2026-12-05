@@ -11,15 +11,16 @@ import { initKeaTests } from '~/test/init'
 
 import {
     AuthorizedUrlListType,
+    NEW_URL,
     SuggestedDomain,
     appEditorUrl,
     authorizedUrlListLogic,
-    checkUrlIsAuthorized,
     checkUrlIsSafeToFrame,
     directToolbarUrl,
     filterNotAuthorizedUrls,
     validateProposedUrl,
 } from './authorizedUrlListLogic'
+import { checkUrlIsAuthorized } from './authorizedUrlMatching'
 
 describe('the authorized urls list logic', () => {
     let logic: ReturnType<typeof authorizedUrlListLogic.build>
@@ -43,7 +44,6 @@ describe('the authorized urls list logic', () => {
             type: AuthorizedUrlListType.TOOLBAR_URLS,
             actionId: null,
             experimentId: null,
-            productTourId: null,
             query: null,
         })
         logic.mount()
@@ -67,7 +67,7 @@ describe('the authorized urls list logic', () => {
 
     describe('applying a suggestion', () => {
         // Regression coverage: the `addUrl` listener must await `saveUrls` before triggering
-        // `markTaskAsCompleted`. Both send PATCHes to /api/environments/:id, and the `currentTeam`
+        // `markTaskAsCompleted`. Both send PATCHes to /api/projects/:id, and the `currentTeam`
         // subscription in this logic replaces local `authorizedUrls` from whichever response lands
         // last. If the onboarding-tasks PATCH fires in parallel with the app_urls PATCH, its
         // response can carry a stale app_urls snapshot and wipe the just-added URL out of the UI.
@@ -92,7 +92,7 @@ describe('the authorized urls list logic', () => {
             await flushPromises()
 
             expect(api.update).toHaveBeenCalledWith(
-                `api/environments/${MOCK_TEAM_ID}`,
+                `api/projects/${MOCK_TEAM_ID}`,
                 expect.objectContaining({
                     app_urls: expect.arrayContaining(['https://new-suggestion.example.com']),
                 })
@@ -116,6 +116,50 @@ describe('the authorized urls list logic', () => {
                 proposedUrlChanged: true,
                 proposedUrlHasErrors: true,
                 proposedUrlValidationErrors: { url: 'Please enter a valid URL' },
+            })
+        })
+
+        // The form opens prefilled with `https://`, so a pasted full URL doubles the protocol
+        test.each([
+            ['https://www.example.com', 'https://www.example.com'],
+            ['http://localhost:3000', 'http://localhost:3000'],
+        ])('keeps a single protocol when "%s" is pasted over the prefilled one', async (pasted, expected) => {
+            await expectLogic(logic, () => {
+                logic.actions.newUrl()
+                logic.actions.setProposedUrlValue('url', `${NEW_URL}${pasted}`)
+            }).toFinishAllListeners()
+
+            await expectLogic(logic).toMatchValues({
+                proposedUrl: { url: expected },
+                proposedUrlHasErrors: false,
+            })
+        })
+
+        it('repairs a saved URL that already has two protocols when it is edited', async () => {
+            // An earlier test leaves `api.update` mocked with a promise it never resolves
+            const update = jest.spyOn(api, 'update').mockResolvedValue({})
+
+            await expectLogic(logic, () => {
+                logic.actions.setAuthorizedUrls(['https://https://www.example.com'])
+                logic.actions.setEditUrlIndex(0)
+            }).toFinishAllListeners()
+
+            await expectLogic(logic, () => {
+                logic.actions.submitProposedUrl()
+            }).toFinishAllListeners()
+
+            expect(update).toHaveBeenCalledWith(`api/projects/${MOCK_TEAM_ID}`, {
+                app_urls: ['https://www.example.com'],
+            })
+        })
+
+        it('allows an unchanged URL when editing', async () => {
+            await expectLogic(logic, () => {
+                logic.actions.setAuthorizedUrls(['https://example.com'])
+                logic.actions.setEditUrlIndex(0)
+            }).toMatchValues({
+                proposedUrl: { url: 'https://example.com' },
+                proposedUrlHasErrors: false,
             })
         })
     })
@@ -243,7 +287,6 @@ describe('the authorized urls list logic', () => {
                 type: AuthorizedUrlListType.RECORDING_DOMAINS,
                 actionId: null,
                 experimentId: null,
-                productTourId: null,
                 query: null,
             })
             logic.mount()
@@ -258,7 +301,7 @@ describe('the authorized urls list logic', () => {
 
             expectLogic(logic, () => logic.actions.addUrl('http://*.example.com')).toFinishAllListeners()
 
-            expect(api.update).toHaveBeenCalledWith(`api/environments/${MOCK_TEAM_ID}`, {
+            expect(api.update).toHaveBeenCalledWith(`api/projects/${MOCK_TEAM_ID}`, {
                 recording_domains: ['https://recordings.posthog.com/', 'http://*.example.com'],
             })
         })
@@ -277,6 +320,10 @@ describe('the authorized urls list logic', () => {
                 {
                     proposedUrl: 'capacitor://localhost',
                     validityMessage: undefined,
+                },
+                {
+                    proposedUrl: 'https://https://www.example.com',
+                    validityMessage: "Please enter a valid domain (URLs with a path aren't allowed)",
                 },
             ]
 
@@ -339,18 +386,6 @@ describe('the authorized urls list logic', () => {
             const params = parseHash(directToolbarUrl('https://example.com', { experimentId: 99 }))
             expect(params.userIntent).toBe('edit-experiment')
             expect(params.experimentId).toBe(99)
-        })
-
-        it('sets userIntent to edit-product-tour when productTourId is provided', () => {
-            const params = parseHash(directToolbarUrl('https://example.com', { productTourId: 'tour_1' }))
-            expect(params.userIntent).toBe('edit-product-tour')
-            expect(params.productTourId).toBe('tour_1')
-        })
-
-        it('sets userIntent to add-product-tour when productTourId is "new"', () => {
-            const params = parseHash(directToolbarUrl('https://example.com', { productTourId: 'new' }))
-            expect(params.userIntent).toBe('add-product-tour')
-            expect(params.productTourId).toBeUndefined()
         })
 
         it('includes dataAttributes when provided', () => {

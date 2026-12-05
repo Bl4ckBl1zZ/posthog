@@ -1,4 +1,8 @@
+import asyncio
+import dataclasses
+
 import pytest
+from posthog.test.base import NonAtomicBaseTest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from parameterized import parameterized
@@ -11,6 +15,7 @@ from products.logs.backend.alert_signal_emitter import (
     build_signal_description,
     build_signal_extra,
     emit_alert_state_change_signal,
+    emit_notified_alert_signals,
     signal_action_and_weight,
 )
 from products.logs.backend.alert_state_machine import NotificationAction
@@ -68,11 +73,20 @@ class TestBuildSignalExtra:
         assert extra["filters"] == {"serviceNames": ["checkout"], "severityLevels": ["error"]}
         assert extra["url"].endswith("/project/7/logs")
 
-    @parameterized.expand([("firing",), ("broken",)])
-    def test_built_extra_satisfies_signal_schema(self, action):
+    @parameterized.expand(
+        [
+            ("firing", "firing", {}),
+            ("broken", "broken", {}),
+            ("grouped_firing", "firing", {"service_name": "checkout", "severity_text": "error"}),
+        ]
+    )
+    def test_built_extra_satisfies_signal_schema(
+        self, _name: str, action: AlertSignalAction, group_labels: dict[str, str]
+    ) -> None:
         # emit_signal validates extra against this variant with extra="forbid";
         # if build_signal_extra drifts from the schema, every emit fails validation.
-        LogsAlertStateChangeSignalExtra.model_validate(build_signal_extra(_notified(action)))
+        notified = dataclasses.replace(_notified(action), group_labels=group_labels)
+        LogsAlertStateChangeSignalExtra.model_validate(build_signal_extra(notified))
 
 
 class TestBuildSignalDescription:
@@ -114,3 +128,18 @@ class TestEmitAlertStateChangeSignal:
             ok = await emit_alert_state_change_signal(MagicMock(spec=Team), _notified("broken"))
 
         assert ok is False
+
+
+class TestEmitNotifiedAlertSignals(NonAtomicBaseTest):
+    def test_emits_one_signal_per_notified_alert_of_a_team_that_exists(self):
+        notified = [
+            dataclasses.replace(_notified("firing"), team_id=self.team.id),
+            dataclasses.replace(_notified("broken"), team_id=self.team.id, alert_id="b" * 8),
+            dataclasses.replace(_notified("firing"), team_id=self.team.id + 1000),
+        ]
+
+        with patch("products.logs.backend.alert_signal_emitter.emit_signal", new=AsyncMock()) as mock_emit:
+            count = asyncio.run(emit_notified_alert_signals(notified))
+
+        assert count == 2
+        assert [c.kwargs["team"].id for c in mock_emit.call_args_list] == [self.team.id, self.team.id]

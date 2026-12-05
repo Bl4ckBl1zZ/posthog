@@ -1,21 +1,7 @@
-"""HogQL rollups of per-test CI spans by owning team.
+"""Per-test CI spans rolled up by the owning team stamped on each span (``test.owner_team``).
 
-Ownership is stamped on the spans at emission time: the CI reporter resolves each test's
-file path through ``posthog_owners`` (the repo's distributed ``owners.yaml`` files, with
-``products/*/product.yaml`` as an alias) and sets ``test.owner_team``, so no server-side
-ownership map exists. Spans without a stamp
-aggregate under the literal team ``'unowned'``, an honest first-class bucket that surfaces
-ownership gaps instead of dropping them.
-
-Teams are organizational owners of code surfaces; nothing here aggregates by author
-(SPEC §2). Both queries group ``_test_spans.run_evidence()``, so they carry its caveats and its
-grain: sub-threshold passing runs are not emitted, so every figure is an absolute count over
-signal spans, never a rate.
-
-This is the ownership dimension of the test-health data: only these spans know which team owns a
-test and what its failures cost the fleet.
-
-Reads the ``posthog.trace_spans`` table on the LOGS ClickHouse cluster, not the warehouse.
+Every figure is an absolute count, never a rate, because passing runs under the emission threshold
+have no spans. Spans with no stamp aggregate under the team ``'unowned'``.
 """
 
 from datetime import datetime
@@ -34,42 +20,45 @@ from products.engineering_analytics.backend.facade.contracts import (
 from products.engineering_analytics.backend.logic._shared import _prior_window
 from products.engineering_analytics.backend.logic.queries._curated import CuratedGitHubSource
 from products.engineering_analytics.backend.logic.queries._test_spans import (
+    query_setup_breaks,
     run_evidence,
     scan_placeholders,
     selector_from_nodeid,
 )
 
-# The shared run evidence, bounded and scanning [scan_from, date_to] in one pass; `is_current`
-# splits the current window from its equal-length prior twin.
+# One scan covers [scan_from, date_to]. `is_current` separates the current window from the prior one.
 _RUN_EVIDENCE = run_evidence(bounded=True)
 
-# A test lands under one team, resolved by its latest ownership stamp, so a re-stamped test is
-# never counted for two teams at once.
+_RUN_IDENTITY = "(ci_engine, workflow_run_key, head_sha, run_id)"
+
+# The latest ownership stamp owns the whole test, so a re-stamped test never counts for two teams.
 _ROSTER_SELECT = f"""
     SELECT
         owner_team,
-        countIf(recovery_runs_current > 0) AS flaky_test_count,
-        countIf(recovery_runs_prior > 0) AS flaky_test_count_prior,
-        countIf(recovery_runs_current = 0 AND blast_radius_current) AS regression_test_count,
-        countIf(recovery_runs_prior = 0 AND blast_radius_prior) AS regression_test_count_prior,
-        sum(failed_runs_current) AS failed_run_count,
-        sum(failed_runs_prior) AS failed_run_count_prior,
-        sum(recovery_runs_current) AS same_commit_recovery_run_count,
-        sum(recovery_runs_prior) AS same_commit_recovery_run_count_prior,
-        sum(xfail_runs_current) AS quarantined_failed_run_count,
-        sum(xfail_runs_prior) AS quarantined_failed_run_count_prior,
+        countIf(notEmpty(recovery_runs_current)) AS flaky_test_count,
+        countIf(notEmpty(recovery_runs_prior)) AS flaky_test_count_prior,
+        countIf(empty(recovery_runs_current) AND blast_radius_current) AS regression_test_count,
+        countIf(empty(recovery_runs_prior) AND blast_radius_prior) AS regression_test_count_prior,
+        -- One run can fail many owned tests. The run counts take the union of run ids across the
+        -- team's tests, because a sum of per-test run counts counts that run once per test.
+        length(groupUniqArrayArray(failed_runs_current)) AS failed_run_count,
+        length(groupUniqArrayArray(failed_runs_prior)) AS failed_run_count_prior,
+        length(groupUniqArrayArray(recovery_runs_current)) AS same_commit_recovery_run_count,
+        length(groupUniqArrayArray(recovery_runs_prior)) AS same_commit_recovery_run_count_prior,
+        length(groupUniqArrayArray(xfail_runs_current)) AS quarantined_failed_run_count,
+        length(groupUniqArrayArray(xfail_runs_prior)) AS quarantined_failed_run_count_prior,
         max(last_signal) AS last_seen_at
     FROM (
         SELECT
             runner,
             nodeid,
             argMax(owner_team, run_signal_at) AS owner_team,
-            countIf(recovered_in_run AND is_current) AS recovery_runs_current,
-            countIf(recovered_in_run AND NOT is_current) AS recovery_runs_prior,
-            countIf(failed_in_run AND is_current) AS failed_runs_current,
-            countIf(failed_in_run AND NOT is_current) AS failed_runs_prior,
-            countIf(quarantined_in_run AND is_current) AS xfail_runs_current,
-            countIf(quarantined_in_run AND NOT is_current) AS xfail_runs_prior,
+            groupUniqArrayIf({_RUN_IDENTITY},recovered_in_run AND is_current) AS recovery_runs_current,
+            groupUniqArrayIf({_RUN_IDENTITY},recovered_in_run AND NOT is_current) AS recovery_runs_prior,
+            groupUniqArrayIf({_RUN_IDENTITY},failed_in_run AND is_current) AS failed_runs_current,
+            groupUniqArrayIf({_RUN_IDENTITY},failed_in_run AND NOT is_current) AS failed_runs_prior,
+            groupUniqArrayIf({_RUN_IDENTITY},quarantined_in_run AND is_current) AS xfail_runs_current,
+            groupUniqArrayIf({_RUN_IDENTITY},quarantined_in_run AND NOT is_current) AS xfail_runs_prior,
             countIf(failed_in_run AND branch IN ('master', 'main') AND is_current) > 0
                 OR uniqIf(pr_number, failed_in_run AND pr_number != '' AND is_current) >= {{min_failed_prs}}
                 AS blast_radius_current,
@@ -111,10 +100,15 @@ _TEST_SIGNAL_SELECT = f"""
 def _window_placeholders(
     *, curated: CuratedGitHubSource, date_from: datetime, date_to: datetime | None
 ) -> dict[str, ast.Expr]:
-    # The prior window twins the current one: [scan_from, date_from) vs [date_from, date_to].
     window = _prior_window(date_from, date_to)
     return scan_placeholders(
-        repository=curated.repository, date_from=date_from, scan_from=window.scan_from, date_to=window.resolved_to
+        repository=curated.repository,
+        date_from=date_from,
+        scan_from=window.scan_from,
+        date_to=window.resolved_to,
+        setup_breaks=query_setup_breaks(
+            curated=curated, date_from=date_from, scan_from=window.scan_from, date_to=window.resolved_to
+        ),
     )
 
 
@@ -127,8 +121,7 @@ def query_team_ci_health(
     limit: int,
     owner_team: str | None = None,
 ) -> TeamCIHealthList:
-    # Fail closed, same as flaky_tests: without a repository identity another connected
-    # repo's spans would leak into this roster.
+    # Without a repository identity, another connected repo's spans would leak into this roster.
     if not curated.repository:
         return TeamCIHealthList(items=[], truncated=False, limit=limit)
 

@@ -3,12 +3,15 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use personhog_coordination::follow::REBIND_LOG;
 use personhog_coordination::store::PersonhogStore;
-use personhog_coordination::types::HandoffPhase;
+use personhog_coordination::types::{
+    ChangelogTarget, ClusterEndpoint, HandoffPhase, MigrationPhase, MigrationRequest,
+};
 
 mod etcd;
-mod kafka;
+pub(crate) mod kafka;
 mod process;
 
 use process::ServiceProcess;
@@ -32,11 +35,29 @@ const REPLICA_METRICS_PORT: u16 = 24151;
 const IDENTITY_METRICS_PORT: u16 = 24152;
 const WRITER_METRICS_PORT: u16 = 24153;
 const ROUTER_METRICS_BASE_PORT: u16 = 24154;
+const WRITER_CONSUMER_GROUP: &str = "personhog-test-harness-writer";
 const LEADER_METRICS_BASE_PORT: u16 = 24160;
+/// Above the leader range, which grows with every scale-up.
+const PUBLISHER_METRICS_BASE_PORT: u16 = 24200;
+/// Above the publishers, whose count is a flag.
+const RELAY_METRICS_PORT: u16 = 24310;
+const RELAY_CONSUMER_GROUP: &str = "personhog-changelog-relay";
 const MAX_ROUTERS: u32 = 4;
+/// Partitions of the two per-run publish topics. More than one, so the
+/// keyed merge events spread the way they do in production.
+const PUBLISH_TOPIC_PARTITIONS: u32 = 4;
 
 const ETCD_PREFIX: &str = "/personhog-test-harness/";
+/// The follower instance's own registrations and assignments.
+const FOLLOWER_ETCD_PREFIX: &str = "/personhog-test-harness-followers/";
+/// Above the relay.
+const FOLLOWER_GRPC_BASE_PORT: u16 = 24400;
+const FOLLOWER_METRICS_BASE_PORT: u16 = 24450;
 const READY_DEADLINE: Duration = Duration::from_secs(90);
+const MIGRATION_DEADLINE: Duration = Duration::from_secs(180);
+const MIGRATION_POLL: Duration = Duration::from_millis(100);
+const RETIREMENT_DEADLINE: Duration = Duration::from_secs(60);
+const WRITER_MOVE_DEADLINE: Duration = Duration::from_secs(10);
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 pub struct StackConfig {
@@ -44,8 +65,11 @@ pub struct StackConfig {
     pub bin_dir: PathBuf,
     pub leaders: u32,
     pub routers: u32,
+    /// Changelog followers to spawn, in one follower instance the routers read from.
+    pub followers: u32,
     pub partitions: u32,
     pub kafka_hosts: String,
+    pub secondary_kafka_hosts: Option<String>,
     pub etcd_endpoints: String,
     pub persons_db_url: String,
     /// Writer flush cadence. Short by default so gate quiesce is quick.
@@ -59,7 +83,12 @@ pub struct StackConfig {
     /// Extra environment for spawned leaders, appended after the
     /// standard set (so it can override any of it).
     pub extra_leader_env: Vec<(String, String)>,
+    pub extra_router_env: Vec<(String, String)>,
     pub recovery_pool_size: usize,
+    /// etcd key prefix for this stack's coordination state; `None` uses the
+    /// harness default. Starting a stack clears its prefix, so two stacks on
+    /// one etcd need different prefixes.
+    pub etcd_prefix: Option<String>,
     /// etcd lease TTL for leaders, in seconds. Bounds how long a crashed
     /// (unrevoked) leader stays the registered owner.
     pub leader_lease_ttl: i64,
@@ -67,12 +96,64 @@ pub struct StackConfig {
     /// router for its initial-properties writes. Only needed when the run
     /// creates persons through the identity path.
     pub spawn_identity: bool,
+    /// Also spawn `personhog-publisher` replicas that drain the outbox the
+    /// identity service writes, to two per-run topics. Needs
+    /// `spawn_identity`: nothing else writes the outbox.
+    pub publish: Option<PublishConfig>,
+    /// Also spawn `personhog-changelog-relay`, which produces the person
+    /// rows the leaders' changelog carries.
+    pub relay: Option<RelayConfig>,
+}
+
+impl StackConfig {
+    /// Ends in one slash, so clearing the prefix cannot reach a sibling prefix that starts with the same text.
+    fn etcd_prefix(&self) -> String {
+        match &self.etcd_prefix {
+            Some(prefix) => format!("{}/", prefix.trim_end_matches('/')),
+            None => ETCD_PREFIX.to_string(),
+        }
+    }
+
+    fn follower_etcd_prefix(&self) -> String {
+        match &self.etcd_prefix {
+            Some(prefix) => format!("{}-followers/", prefix.trim_end_matches('/')),
+            None => FOLLOWER_ETCD_PREFIX.to_string(),
+        }
+    }
+}
+
+pub struct PublishConfig {
+    pub publishers: u32,
+    pub rows_per_pass: i64,
+    /// Existing topics to publish to. The stack creates and deletes its own
+    /// per-run pair when this is `None`, and leaves these alone otherwise.
+    pub topics: Option<PublishTopics>,
+}
+
+pub struct RelayConfig {
+    /// An existing topic. The stack neither creates nor deletes it.
+    pub output_topic: String,
+}
+
+#[derive(Clone)]
+pub struct PublishTopics {
+    pub distinct_ids: String,
+    pub merge_events: String,
 }
 
 /// A locally-spawned personhog stack: replica, writer, N leaders, and M
 /// leader-mode routers (each hosting a coordinator candidate), all pointed
 /// at the docker-compose Kafka/etcd/Postgres but isolated from the dev
 /// stack via their own ports, etcd prefix, and per-run changelog topic.
+/// Identity's companion tables; its env must name the full set.
+struct IdentityCompanionTables {
+    person_distinct_id: &'static str,
+    ff_hash_key_override: &'static str,
+    lifecycle_op: &'static str,
+    lifecycle_op_person: &'static str,
+    person_publish_outbox: &'static str,
+}
+
 pub struct Stack {
     config: StackConfig,
     infra: Vec<ServiceProcess>,
@@ -89,10 +170,21 @@ pub struct Stack {
     retired: Vec<ServiceProcess>,
     next_leader_index: u32,
     store: PersonhogStore,
+    /// The follower instance's coordination state, when the stack has followers.
+    follower_store: Option<PersonhogStore>,
     topic: String,
+    /// Topics a migration moved off; deleted with the live one at teardown.
+    retired_topics: Vec<String>,
+    secondary_topics: HashSet<String>,
+    writer_rebinds: usize,
+    /// Old generations awaiting the writer's drain and the retire op, with the saga's end.
+    pending_retire: Vec<(String, Instant)>,
     pub router_url: String,
-    /// Set when the stack spawned a personhog-identity service.
+    /// Set when the stack spawned a personhog-identity service: the traffic
+    /// router's URL, which proxies identity RPCs to it.
     pub identity_url: Option<String>,
+    publish_topics: Option<PublishTopics>,
+    owns_publish_topics: bool,
     pub log_dir: PathBuf,
 }
 
@@ -100,16 +192,24 @@ impl Stack {
     /// The distinct id and hash-key-override tables paired with a person
     /// table. Identity writes the mapping (and clears overrides) in the same
     /// id namespace as its person table, so the three always travel together.
-    fn identity_companion_tables(person_table: &str) -> Result<(&'static str, &'static str)> {
+    fn identity_companion_tables(person_table: &str) -> Result<IdentityCompanionTables> {
+        let (lifecycle_op, lifecycle_op_person) = crate::seed::lifecycle_tables_for(person_table);
+        let person_publish_outbox = crate::seed::publish_outbox_table_for(person_table);
         match person_table {
-            "posthog_person" => Ok((
-                "posthog_persondistinctid",
-                "posthog_featureflaghashkeyoverride",
-            )),
-            "personhog_person_tmp" => Ok((
-                "personhog_persondistinctid_tmp",
-                "personhog_featureflaghashkeyoverride_tmp",
-            )),
+            "posthog_person" => Ok(IdentityCompanionTables {
+                person_distinct_id: "posthog_persondistinctid",
+                ff_hash_key_override: "posthog_featureflaghashkeyoverride",
+                lifecycle_op,
+                lifecycle_op_person,
+                person_publish_outbox,
+            }),
+            "personhog_person_tmp" => Ok(IdentityCompanionTables {
+                person_distinct_id: "personhog_persondistinctid_tmp",
+                ff_hash_key_override: "personhog_featureflaghashkeyoverride_tmp",
+                lifecycle_op,
+                lifecycle_op_person,
+                person_publish_outbox,
+            }),
             other => bail!(
                 "--create-via-identity has no known identity table set for \
                  --pg-target-table {other:?}"
@@ -120,6 +220,9 @@ impl Stack {
     pub async fn up(config: StackConfig) -> Result<Self> {
         if config.routers == 0 || config.routers > MAX_ROUTERS {
             bail!("--routers must be between 1 and {MAX_ROUTERS}");
+        }
+        if config.publish.is_some() && !config.spawn_identity {
+            bail!("publishing needs the identity service: nothing else writes the outbox");
         }
 
         let run_id = chrono::Utc::now().format("%Y%m%d_%H%M%S").to_string();
@@ -137,13 +240,24 @@ impl Stack {
         if config.spawn_identity {
             binaries.push("personhog-identity");
         }
+        if config.publish.is_some() {
+            binaries.push("personhog-publisher");
+        }
+        if config.relay.is_some() {
+            binaries.push("personhog-changelog-relay");
+        }
         for bin in &binaries {
             let path = config.bin_dir.join(bin);
             if !path.exists() {
                 bail!(
                     "{} not found — build the stack first:\n  cargo build -p personhog-replica \
-                     -p personhog-router -p personhog-leader -p personhog-writer -p personhog-identity",
-                    path.display()
+                     -p personhog-router -p personhog-leader -p personhog-writer -p personhog-identity{}",
+                    path.display(),
+                    if config.relay.is_some() {
+                        " -p personhog-changelog-relay"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -157,9 +271,45 @@ impl Stack {
             "bringing up stack"
         );
 
-        let store = etcd::connect(&config.etcd_endpoints, ETCD_PREFIX).await?;
-        etcd::reset(&store, config.partitions).await?;
-        kafka::create_topic(&config.kafka_hosts, &topic, config.partitions).await?;
+        let store = etcd::connect(&config.etcd_endpoints, &config.etcd_prefix()).await?;
+        etcd::reset(&store, &topic, config.partitions, WRITER_CONSUMER_GROUP).await?;
+        if config.relay.is_some() {
+            // The relay refuses to start unless the config lists its group.
+            let listed = store
+                .add_changelog_retire_group(RELAY_CONSUMER_GROUP)
+                .await
+                .context("listing the relay's consumer group in config/changelog")?;
+            if !listed {
+                bail!("config/changelog moved before the relay's group could be listed");
+            }
+        }
+        let follower_store = if config.followers > 0 {
+            let followers =
+                etcd::connect(&config.etcd_endpoints, &config.follower_etcd_prefix()).await?;
+            followers
+                .delete_all()
+                .await
+                .context("clearing the follower etcd prefix")?;
+            Some(followers)
+        } else {
+            None
+        };
+        let owns_publish_topics = config
+            .publish
+            .as_ref()
+            .is_some_and(|publish| publish.topics.is_none());
+        let publish_topics = config.publish.as_ref().map(|publish| {
+            publish.topics.clone().unwrap_or_else(|| PublishTopics {
+                distinct_ids: format!("{topic}_distinct_ids"),
+                merge_events: format!("{topic}_merge_events"),
+            })
+        });
+        let mut topics = vec![(topic.as_str(), config.partitions)];
+        if let (true, Some(publish)) = (owns_publish_topics, &publish_topics) {
+            topics.push((publish.distinct_ids.as_str(), PUBLISH_TOPIC_PARTITIONS));
+            topics.push((publish.merge_events.as_str(), PUBLISH_TOPIC_PARTITIONS));
+        }
+        kafka::create_topics(&config.kafka_hosts, &topics).await?;
 
         let mut infra = Vec::new();
 
@@ -174,17 +324,44 @@ impl Stack {
             &log_dir,
         )?);
 
+        for index in 0..config.followers {
+            let name = format!("personhog-follower-{index}");
+            infra.push(ServiceProcess::spawn(
+                &format!("follower-{index}"),
+                &config.bin_dir.join("personhog-replica"),
+                &[
+                    (
+                        "GRPC_ADDRESS",
+                        format!("127.0.0.1:{}", FOLLOWER_GRPC_BASE_PORT + index as u16),
+                    ),
+                    ("PRIMARY_DATABASE_URL", config.persons_db_url.clone()),
+                    (
+                        "METRICS_PORT",
+                        (FOLLOWER_METRICS_BASE_PORT + index as u16).to_string(),
+                    ),
+                    ("FOLLOWER_ENABLED", "true".to_string()),
+                    ("FOLLOWER_ETCD_ENDPOINTS", config.etcd_endpoints.clone()),
+                    ("FOLLOWER_ETCD_PREFIX", config.follower_etcd_prefix()),
+                    ("FOLLOWER_CHANGELOG_ETCD_PREFIX", config.etcd_prefix()),
+                    // Tight enough that the probers' bound on a followed read holds.
+                    ("FOLLOWER_STALENESS_THRESHOLD_MS", "500".to_string()),
+                    ("FOLLOWER_END_CHECK_INTERVAL_MS", "100".to_string()),
+                    ("KAFKA_HOSTS", config.kafka_hosts.clone()),
+                    ("POD_NAME", name),
+                ],
+                &log_dir,
+            )?);
+        }
+
         infra.push(ServiceProcess::spawn(
             "writer",
             &config.bin_dir.join("personhog-writer"),
             &[
                 ("DATABASE_URL", config.persons_db_url.clone()),
                 ("KAFKA_HOSTS", config.kafka_hosts.clone()),
-                ("KAFKA_TOPIC", topic.clone()),
-                (
-                    "KAFKA_CONSUMER_GROUP",
-                    "personhog-test-harness-writer".to_string(),
-                ),
+                ("ETCD_ENDPOINTS", config.etcd_endpoints.clone()),
+                ("ETCD_PREFIX", config.etcd_prefix()),
+                ("KAFKA_CONSUMER_GROUP", WRITER_CONSUMER_GROUP.to_string()),
                 ("PG_TARGET_TABLE", config.pg_target_table.clone()),
                 (
                     "FLUSH_INTERVAL_MS",
@@ -209,7 +386,7 @@ impl Stack {
             }
             let name = format!("harness-router-{i}");
             let is_traffic_router = config.routers >= 2 && i == config.routers - 1;
-            let proc = ServiceProcess::spawn(
+            let proc = ServiceProcess::spawn_with_extra(
                 &name,
                 &config.bin_dir.join("personhog-router"),
                 &[
@@ -223,15 +400,30 @@ impl Stack {
                         format!("http://127.0.0.1:{REPLICA_GRPC_PORT}"),
                     ),
                     ("ETCD_ENDPOINTS", config.etcd_endpoints.clone()),
-                    ("ETCD_PREFIX", ETCD_PREFIX.to_string()),
+                    ("ETCD_PREFIX", config.etcd_prefix()),
                     ("BACKEND_TIMEOUT_MS", "5000".to_string()),
+                    // Identity RPCs enter through the router, as deployed.
+                    ("IDENTITY_ENABLED", config.spawn_identity.to_string()),
+                    (
+                        "IDENTITY_URL",
+                        format!("http://127.0.0.1:{IDENTITY_GRPC_PORT}"),
+                    ),
                     ("POD_NAME", name.clone()),
+                    (
+                        "FOLLOWER_INSTANCES",
+                        if config.followers > 0 {
+                            format!("local={}", config.follower_etcd_prefix())
+                        } else {
+                            String::new()
+                        },
+                    ),
                     ("COORDINATOR_ENABLED", (!is_traffic_router).to_string()),
                     (
                         "METRICS_PORT",
                         (ROUTER_METRICS_BASE_PORT + i as u16).to_string(),
                     ),
                 ],
+                &config.extra_router_env,
                 &log_dir,
             )?;
             routers.push((name, proc));
@@ -241,13 +433,12 @@ impl Stack {
         let router_url = format!("http://127.0.0.1:{traffic_router_port}");
 
         // Identity resolves and creates on the Postgres primary and pushes
-        // initial properties through the traffic router; it holds no etcd
-        // state, so it can come up alongside the routers. Its table set is
+        // initial properties through the traffic router; from etcd it reads
+        // only the partition count the reset above wrote. Its table set is
         // derived from the stack's person table so identity, writer, and the
         // leader fallback agree on one id namespace.
         let identity_url = if config.spawn_identity {
-            let (pdi_table, ffhko_table) =
-                Self::identity_companion_tables(&config.pg_target_table)?;
+            let companions = Self::identity_companion_tables(&config.pg_target_table)?;
             infra.push(ServiceProcess::spawn(
                 "identity",
                 &config.bin_dir.join("personhog-identity"),
@@ -255,23 +446,107 @@ impl Stack {
                     ("GRPC_ADDRESS", format!("127.0.0.1:{IDENTITY_GRPC_PORT}")),
                     ("PRIMARY_DATABASE_URL", config.persons_db_url.clone()),
                     ("ROUTER_URL", router_url.clone()),
+                    ("ETCD_ENDPOINTS", config.etcd_endpoints.clone()),
+                    ("ETCD_PREFIX", config.etcd_prefix()),
                     ("METRICS_PORT", IDENTITY_METRICS_PORT.to_string()),
                     ("PERSON_TABLE", config.pg_target_table.clone()),
-                    ("PERSON_DISTINCT_ID_TABLE", pdi_table.to_string()),
-                    ("FF_HASH_KEY_OVERRIDE_TABLE", ffhko_table.to_string()),
+                    (
+                        "PERSON_DISTINCT_ID_TABLE",
+                        companions.person_distinct_id.to_string(),
+                    ),
+                    (
+                        "FF_HASH_KEY_OVERRIDE_TABLE",
+                        companions.ff_hash_key_override.to_string(),
+                    ),
+                    ("LIFECYCLE_OP_TABLE", companions.lifecycle_op.to_string()),
+                    (
+                        "LIFECYCLE_OP_PERSON_TABLE",
+                        companions.lifecycle_op_person.to_string(),
+                    ),
+                    (
+                        "PERSON_PUBLISH_OUTBOX_TABLE",
+                        companions.person_publish_outbox.to_string(),
+                    ),
                     // The service default is off. The gate needs the
                     // sweeper: a leader kill abandons a merge mid-saga,
                     // and only the sweeper re-drives it. The short
                     // interval fits a short run.
                     ("LIFECYCLE_SWEEPER_ENABLED", "true".to_string()),
                     ("LIFECYCLE_SWEEP_INTERVAL_SECS", "3".to_string()),
+                    (
+                        "LIFECYCLE_OUTBOX_ENABLED",
+                        config.publish.is_some().to_string(),
+                    ),
                 ],
                 &log_dir,
             )?);
-            Some(format!("http://127.0.0.1:{IDENTITY_GRPC_PORT}"))
+            if let (Some(publish), Some(topics)) = (&config.publish, &publish_topics) {
+                for i in 0..publish.publishers {
+                    infra.push(ServiceProcess::spawn(
+                        &format!("publisher-{i}"),
+                        &config.bin_dir.join("personhog-publisher"),
+                        &[
+                            ("PRIMARY_DATABASE_URL", config.persons_db_url.clone()),
+                            ("PERSON_TABLE", config.pg_target_table.clone()),
+                            (
+                                "PERSON_DISTINCT_ID_TABLE",
+                                companions.person_distinct_id.to_string(),
+                            ),
+                            (
+                                "FF_HASH_KEY_OVERRIDE_TABLE",
+                                companions.ff_hash_key_override.to_string(),
+                            ),
+                            ("LIFECYCLE_OP_TABLE", companions.lifecycle_op.to_string()),
+                            (
+                                "LIFECYCLE_OP_PERSON_TABLE",
+                                companions.lifecycle_op_person.to_string(),
+                            ),
+                            (
+                                "PERSON_PUBLISH_OUTBOX_TABLE",
+                                companions.person_publish_outbox.to_string(),
+                            ),
+                            ("KAFKA_HOSTS", config.kafka_hosts.clone()),
+                            ("PERSON_DISTINCT_ID_TOPIC", topics.distinct_ids.clone()),
+                            ("PERSON_MERGE_EVENTS_ENABLED", "true".to_string()),
+                            ("PERSON_MERGE_EVENTS_TOPIC", topics.merge_events.clone()),
+                            ("PERSON_MERGE_EVENTS_TEAM_ALLOWLIST", "*".to_string()),
+                            (
+                                "LIFECYCLE_PUBLISH_MAX_ROWS_PER_PASS",
+                                publish.rows_per_pass.to_string(),
+                            ),
+                            // A short idle poll, so the drain after traffic
+                            // is bounded by the row budget, not the poll.
+                            ("LIFECYCLE_PUBLISH_INTERVAL_MS", "50".to_string()),
+                            (
+                                "METRICS_PORT",
+                                (PUBLISHER_METRICS_BASE_PORT + i as u16).to_string(),
+                            ),
+                        ],
+                        &log_dir,
+                    )?);
+                }
+            }
+            Some(router_url.clone())
         } else {
             None
         };
+
+        if let Some(relay) = &config.relay {
+            infra.push(ServiceProcess::spawn(
+                "changelog-relay",
+                &config.bin_dir.join("personhog-changelog-relay"),
+                &[
+                    ("KAFKA_HOSTS", config.kafka_hosts.clone()),
+                    ("OUTPUT_KAFKA_HOSTS", config.kafka_hosts.clone()),
+                    ("OUTPUT_TOPIC", relay.output_topic.clone()),
+                    ("KAFKA_CONSUMER_GROUP", RELAY_CONSUMER_GROUP.to_string()),
+                    ("ETCD_ENDPOINTS", config.etcd_endpoints.clone()),
+                    ("ETCD_PREFIX", config.etcd_prefix()),
+                    ("METRICS_PORT", RELAY_METRICS_PORT.to_string()),
+                ],
+                &log_dir,
+            )?);
+        }
 
         let mut stack = Self {
             config,
@@ -282,9 +557,16 @@ impl Stack {
             retired: Vec::new(),
             next_leader_index: 0,
             store,
+            follower_store,
             topic,
+            retired_topics: Vec::new(),
+            secondary_topics: HashSet::new(),
+            writer_rebinds: 0,
+            pending_retire: Vec::new(),
             router_url,
             identity_url,
+            publish_topics,
+            owns_publish_topics,
             log_dir,
         };
 
@@ -306,6 +588,8 @@ impl Stack {
     pub fn spawn_leader(&mut self) -> Result<String> {
         let index = self.next_leader_index;
         self.next_leader_index += 1;
+        let (lifecycle_op, lifecycle_op_person) =
+            crate::seed::lifecycle_tables_for(&self.config.pg_target_table);
 
         let grpc_port = LEADER_GRPC_BASE_PORT + index as u16;
         // A real pod name: the leader derives its advertise address from
@@ -333,21 +617,19 @@ impl Stack {
                     self.config.recovery_pool_size.to_string(),
                 ),
                 ("ETCD_ENDPOINTS", self.config.etcd_endpoints.clone()),
-                ("ETCD_PREFIX", ETCD_PREFIX.to_string()),
+                ("ETCD_PREFIX", self.config.etcd_prefix()),
                 ("KAFKA_HOSTS", self.config.kafka_hosts.clone()),
-                ("KAFKA_PERSON_STATE_TOPIC", self.topic.clone()),
                 // Must match the spawned writer's consumer group or the
                 // leader's committed-offset queries (warming ranges, dirty
                 // index pruning) silently see no progress at all.
-                (
-                    "WRITER_CONSUMER_GROUP",
-                    "personhog-test-harness-writer".to_string(),
-                ),
+                ("WRITER_CONSUMER_GROUP", WRITER_CONSUMER_GROUP.to_string()),
                 ("FALLBACK_DATABASE_URL", self.config.persons_db_url.clone()),
                 // Pair the fallback with the spawned writer's target: the
                 // dirty index treats an unmarked person's PG row as
                 // current, which is only true of the writer's own table.
                 ("FALLBACK_TABLE", self.config.pg_target_table.clone()),
+                ("LIFECYCLE_OP_TABLE", lifecycle_op.to_string()),
+                ("LIFECYCLE_OP_PERSON_TABLE", lifecycle_op_person.to_string()),
                 (
                     "METRICS_PORT",
                     (LEADER_METRICS_BASE_PORT + index as u16).to_string(),
@@ -419,6 +701,57 @@ impl Stack {
         tracing::info!(pod = %pod_name, "SIGSTOPped leader (zombie)");
         etcd::revoke_pod_lease(&self.store, &pod_name).await?;
         self.paused.push((pod_name.clone(), proc));
+        Ok(pod_name)
+    }
+
+    /// SIGSTOP the busiest leader with its lease intact: registered and
+    /// owning, but unable to drain, ack or serve until `resume_stalled`.
+    pub async fn stall_leader(&mut self) -> Result<String> {
+        let victim = self.busiest_leader().await?;
+        self.stall_named(&victim)
+    }
+
+    fn stall_named(&mut self, victim: &str) -> Result<String> {
+        let (pod_name, proc) = self.remove_leader(victim)?;
+        proc.sigstop();
+        tracing::info!(pod = %pod_name, "SIGSTOPped leader (stalled, lease kept)");
+        self.paused.push((pod_name.clone(), proc));
+        Ok(pod_name)
+    }
+
+    /// SIGKILL the stalled leader and revoke its lease.
+    async fn kill_stalled(&mut self) -> Result<String> {
+        let (pod_name, mut proc) = self.paused.pop().context("no stalled leader to kill")?;
+        proc.kill_now().await;
+        etcd::revoke_pod_lease(&self.store, &pod_name).await?;
+        tracing::info!(pod = %pod_name, "killed stalled leader");
+        self.retired.push(proc);
+        Ok(pod_name)
+    }
+
+    /// Whether every partition the saga holds on `pod` carries its drained ack.
+    async fn holder_drained(&self, pod: &str) -> Result<bool> {
+        for held in self.store.list_handoffs().await? {
+            if held.held_by.is_none() || held.new_owner != pod {
+                continue;
+            }
+            let acks = self.store.list_drained_acks(held.partition).await?;
+            if !acks
+                .iter()
+                .any(|a| a.pod_name == pod && a.handoff_id == held.handoff_id)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// SIGCONT the stalled leader; it resumes exactly where it was.
+    pub fn resume_stalled(&mut self) -> Result<String> {
+        let (pod_name, proc) = self.paused.pop().context("no stalled leader to resume")?;
+        proc.sigcont();
+        tracing::info!(pod = %pod_name, "SIGCONTed stalled leader");
+        self.leaders.push((pod_name.clone(), proc));
         Ok(pod_name)
     }
 
@@ -533,6 +866,14 @@ impl Stack {
         Ok(())
     }
 
+    /// SIGKILL the first follower and start it again. It comes back with nothing in
+    /// memory and must rebuild every partition it is still assigned before serving.
+    pub async fn crash_restart_follower(&mut self) -> Result<()> {
+        self.infra_mut("follower-0")?.respawn().await?;
+        tracing::info!("crash-restarted follower-0");
+        Ok(())
+    }
+
     /// SIGSTOP the writer — controlled writer-lag injection.
     pub fn pause_writer(&mut self) -> Result<()> {
         self.infra_mut("writer")?.sigstop();
@@ -544,6 +885,31 @@ impl Stack {
     pub fn resume_writer(&mut self) -> Result<()> {
         self.infra_mut("writer")?.sigcont();
         tracing::info!("resumed writer");
+        Ok(())
+    }
+
+    pub fn changelog_topic(&self) -> &str {
+        &self.topic
+    }
+
+    pub fn publish_topics(&self) -> Option<&PublishTopics> {
+        self.publish_topics.as_ref()
+    }
+
+    /// Crash-restart the first publisher: SIGKILL + respawn. Its in-flight
+    /// claim rolls back, so the rows stay pending for the other replica or
+    /// the respawn, and whatever it had already produced republishes.
+    pub async fn crash_restart_publisher(&mut self) -> Result<()> {
+        self.infra_mut("publisher-0")?.respawn().await?;
+        tracing::info!("crash-restarted publisher");
+        Ok(())
+    }
+
+    /// Crash-restart the identity service: SIGKILL + respawn. In-flight
+    /// RPCs fail unacked; a saga mid-flight is re-driven by the sweeper.
+    pub async fn crash_restart_identity(&mut self) -> Result<()> {
+        self.infra_mut("identity")?.respawn().await?;
+        tracing::info!("crash-restarted identity");
         Ok(())
     }
 
@@ -686,7 +1052,15 @@ impl Stack {
             // service fails the bring-up immediately instead of timing out.
             self.check_alive()?;
 
-            match etcd::check_ready(&self.store, partitions, leaders).await? {
+            let mut waiting = etcd::check_ready(&self.store, partitions, leaders).await?;
+            // Traffic must not start before the followers serve: until then Postgres
+            // answers for them, and a followed read shows what the writer has flushed.
+            if let (None, Some(followers)) = (&waiting, &self.follower_store) {
+                waiting = etcd::check_ready(followers, partitions, self.config.followers)
+                    .await?
+                    .map(|report| format!("followers: {report}"));
+            }
+            match waiting {
                 None => break,
                 Some(report) => {
                     if report != last_report {
@@ -723,13 +1097,33 @@ impl Stack {
     /// Fail if any spawned service has exited (retired and paused
     /// processes excluded — their state is chaos-induced).
     pub fn check_alive(&mut self) -> Result<()> {
+        let mut writer_rebinds = self.writer_rebinds;
         let procs = self
             .infra
             .iter_mut()
             .chain(self.routers.iter_mut().map(|(_, proc)| proc))
             .chain(self.leaders.iter_mut().map(|(_, proc)| proc));
         for proc in procs {
-            if let Some(status) = proc.exited() {
+            if let Some(exit) = proc.exited() {
+                let clean = exit.as_ref().is_ok_and(|status| status.success());
+                let status = match exit {
+                    Ok(status) => status.to_string(),
+                    Err(e) => format!("unknown ({e})"),
+                };
+                let logged = if proc.name() == "writer" {
+                    std::fs::read_to_string(proc.log_path())
+                        .unwrap_or_default()
+                        .matches(REBIND_LOG)
+                        .count()
+                } else {
+                    0
+                };
+                if logged > writer_rebinds && clean {
+                    writer_rebinds = logged;
+                    proc.restart_exited()?;
+                    println!("Migration: the writer exited ({status}) to follow the changelog onto another cluster; restarted it");
+                    continue;
+                }
                 let tail = proc.log_tail(30);
                 bail!(
                     "service {} exited ({status}); last log lines:\n{tail}",
@@ -737,7 +1131,16 @@ impl Stack {
                 );
             }
         }
+        self.writer_rebinds = writer_rebinds;
         Ok(())
+    }
+
+    pub fn writer_rebinds(&self) -> usize {
+        self.writer_rebinds
+    }
+
+    fn hosts_of(&self, topic: &str) -> String {
+        topic_hosts(&self.config, &self.secondary_topics, topic).to_string()
     }
 
     fn dump_recent_logs(&self) {
@@ -771,9 +1174,393 @@ impl Stack {
             .map(|proc| proc.terminate(SHUTDOWN_GRACE));
         futures::future::join_all(terminations).await;
 
-        kafka::delete_topic(&self.config.kafka_hosts, &self.topic).await?;
+        // Every topic is attempted even when one delete fails, so a failed
+        // teardown leaves at most that one topic behind.
+        let mut topics: Vec<&str> = self.retired_topics.iter().map(String::as_str).collect();
+        topics.push(self.topic.as_str());
+        if let (true, Some(publish)) = (self.owns_publish_topics, &self.publish_topics) {
+            topics.push(publish.distinct_ids.as_str());
+            topics.push(publish.merge_events.as_str());
+        }
+        let mut first_error = None;
+        for topic in topics {
+            let hosts = topic_hosts(&self.config, &self.secondary_topics, topic);
+            if let Err(e) = kafka::delete_topic(hosts, topic).await {
+                first_error.get_or_insert(e);
+            }
+        }
+        match first_error {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    /// Run a changelog migration to its end, with chaos keyed to its phases.
+    /// Retirement of the old generation is deferred to `retire_drained`.
+    pub async fn migrate(&mut self, chaos: MigrationChaos) -> Result<Duration> {
+        // Admission refuses a migration while an earlier generation still drains.
+        if !self.pending_retire.is_empty() {
+            self.retire_drained().await?;
+        }
+        let (mut from, revision) = self
+            .store
+            .get_changelog_config_with_mod_revision()
+            .await?
+            .context("config/changelog must be seeded")?;
+        if chaos.to_secondary && from.cluster.is_none() {
+            let primary = ClusterEndpoint {
+                name: PRIMARY_CLUSTER.to_string(),
+                hosts: self.config.kafka_hosts.clone(),
+                tls: false,
+            };
+            ensure!(
+                self.store
+                    .set_changelog_cluster(&from, revision, &primary)
+                    .await?,
+                "recording the live changelog's cluster lost a race"
+            );
+            from.cluster = Some(primary);
+        }
+        let generation = self.retired_topics.len() + 2;
+        let to_topic = format!("{}_g{generation}", self.topic);
+        let to_cluster = if chaos.to_secondary {
+            let hosts = self
+                .config
+                .secondary_kafka_hosts
+                .clone()
+                .context("a migration onto the secondary cluster needs its hosts")?;
+            self.secondary_topics.insert(to_topic.clone());
+            Some(ClusterEndpoint {
+                name: SECONDARY_CLUSTER.to_string(),
+                hosts,
+                tls: false,
+            })
+        } else {
+            None
+        };
+        kafka::create_topic(&self.hosts_of(&to_topic), &to_topic, chaos.to_partitions).await?;
+        let migration = MigrationRequest {
+            id: format!("harness-g{generation}"),
+            from: from.target(),
+            to: ChangelogTarget {
+                cluster: to_cluster,
+                topic: to_topic.clone(),
+                partitions: chaos.to_partitions,
+            },
+            requested_at_ms: now_millis(),
+            seen_at_ms: None,
+            waiting: Vec::new(),
+        };
+        // A leader stalled before the request keeps its lease, so the fleet still
+        // reads as quiet; the saga starts, holds its partitions and never drains them.
+        let mut stalled: Option<String> = None;
+        if chaos.stall == Some(StallAt::BeforeStart) {
+            let name = self.stall_leader().await?;
+            println!("Migration chaos: stalled leader {name} before the request");
+            stalled = Some(name);
+        }
+        ensure!(
+            self.store.create_migration_request(&migration).await?,
+            "a migration is already requested or in flight"
+        );
+        // The coordinator starts it once the fleet is quiet.
+        let requested = Instant::now();
+        // The request is read before the saga: the start creates one and
+        // deletes the other in a single transaction, so this order never sees neither.
+        loop {
+            let waiting = self
+                .store
+                .get_migration_request_with_mod_revision()
+                .await?
+                .is_some();
+            if self.store.get_migration().await?.is_some() {
+                break;
+            }
+            ensure!(
+                waiting,
+                "the request was rejected before starting: {:?}",
+                self.store
+                    .list_migration_history()
+                    .await?
+                    .into_iter()
+                    .find(|m| m.id == migration.id)
+            );
+            ensure!(
+                requested.elapsed() < MIGRATION_DEADLINE,
+                "the request did not start within {MIGRATION_DEADLINE:?}"
+            );
+            tokio::time::sleep(MIGRATION_POLL).await;
+        }
+        if chaos.pause_writer.is_some() {
+            self.pause_writer()?;
+        }
+        tracing::info!(
+            from = %from.topic,
+            to = %to_topic,
+            partitions = chaos.to_partitions,
+            waited_ms = requested.elapsed().as_millis() as u64,
+            "changelog migration started"
+        );
+
+        let start = Instant::now();
+        let mut last_phase = None;
+        let mut writer_paused = chaos.pause_writer;
+        let mut coordinator_killed = !chaos.kill_coordinator;
+        let mut leader_killed = chaos.kill_leader_at.is_none();
+        let mut leader_restarted = !chaos.restart_leader;
+        let mut sealed_while_stalled = chaos.stall != Some(StallAt::Sealing);
+        // A leader stopped at Sealing may already have sealed, which tests nothing, so the
+        // victim is stopped once it has drained and must hold no seal ack when Sealing begins.
+        let seal_victim_wanted = chaos.kill_leader_at == Some(MigrationPhase::Sealing)
+            || chaos.stall == Some(StallAt::Sealing);
+        let mut seal_victim: Option<String> = None;
+        let mut seal_victim_checked = false;
+        loop {
+            if let Some(pause) = writer_paused {
+                if start.elapsed() >= pause {
+                    self.resume_writer()?;
+                    writer_paused = None;
+                }
+            }
+            let Some(current) = self.store.get_migration().await? else {
+                break;
+            };
+            if last_phase != Some(current.phase) {
+                println!(
+                    "Migration {:.1}s: {:?} {}",
+                    start.elapsed().as_secs_f64(),
+                    current.phase,
+                    current.blocking.join("; ")
+                );
+                last_phase = Some(current.phase);
+            }
+            let holding = matches!(
+                current.phase,
+                MigrationPhase::Freezing | MigrationPhase::Draining
+            );
+            if seal_victim_wanted
+                && seal_victim.is_none()
+                && current.phase == MigrationPhase::Draining
+            {
+                let name = self.busiest_leader().await?;
+                if self.holder_drained(&name).await? {
+                    self.stall_named(&name)?;
+                    println!("Migration chaos: stalled leader {name} once drained");
+                    seal_victim = Some(name);
+                }
+            }
+            if let Some(name) = seal_victim.clone().filter(|_| !seal_victim_checked) {
+                if current.phase == MigrationPhase::Sealing {
+                    let sealed = self
+                        .store
+                        .list_seal_acks()
+                        .await?
+                        .into_iter()
+                        .any(|a| a.migration_id == current.id && a.pod_name == name);
+                    ensure!(!sealed, "leader {name} sealed before it stalled");
+                    seal_victim_checked = true;
+                    if chaos.kill_leader_at == Some(MigrationPhase::Sealing) {
+                        self.kill_stalled().await?;
+                        println!("Migration chaos: killed leader {name} at Sealing");
+                        leader_killed = true;
+                    } else {
+                        stalled = Some(name);
+                    }
+                }
+            }
+            if chaos.stall == Some(StallAt::Sealing) {
+                // Past Sealing, the seal grace let its peers seal for it; resume it so Resuming can restart it.
+                if stalled.is_some()
+                    && matches!(
+                        current.phase,
+                        MigrationPhase::Resuming | MigrationPhase::Complete
+                    )
+                {
+                    let name = stalled.take().expect("checked above");
+                    self.resume_stalled()?;
+                    println!(
+                        "Migration chaos: the saga flipped while {name} was stalled; resumed it"
+                    );
+                    sealed_while_stalled = true;
+                }
+            }
+            if !leader_restarted && holding {
+                let name = self.restart_leader().await?;
+                println!("Migration chaos: crash-restarted leader {name}");
+                leader_restarted = true;
+            }
+            if !coordinator_killed && current.phase == MigrationPhase::Sealing {
+                let name = self.kill_coordinator_router(true).await?;
+                println!("Migration chaos: killed coordinator router {name}");
+                coordinator_killed = true;
+            }
+            if !leader_killed
+                && chaos.kill_leader_at != Some(MigrationPhase::Sealing)
+                && Some(current.phase) == chaos.kill_leader_at
+            {
+                let name = self.kill_leader(true).await?;
+                println!("Migration chaos: killed leader {name}");
+                leader_killed = true;
+            }
+            if start.elapsed() > MIGRATION_DEADLINE {
+                bail!(
+                    "migration did not finish within {MIGRATION_DEADLINE:?}: {current:?}; {}",
+                    self.coordination_report().await
+                );
+            }
+            tokio::time::sleep(MIGRATION_POLL).await;
+        }
+        let saga = start.elapsed();
+        // A chaos step the harness never got to apply would let the gate pass vacuously.
+        ensure!(
+            coordinator_killed && leader_killed && leader_restarted && sealed_while_stalled,
+            "a requested chaos step never ran (coordinator killed {coordinator_killed}, \
+             leader killed {leader_killed}, leader restarted {leader_restarted}, \
+             sealed while stalled {sealed_while_stalled}); slow the coordinator so the phase is observable"
+        );
+        if let Some(name) = stalled {
+            self.resume_stalled()?;
+            println!("Migration chaos: resumed stalled leader {name}");
+        }
+        // The saga never waits for the writer, so the lag it injects outlives the saga.
+        if let Some(pause) = writer_paused {
+            tokio::time::sleep(pause.saturating_sub(start.elapsed())).await;
+            self.resume_writer()?;
+            println!(
+                "Migration chaos: resumed the writer {:.1}s after the saga started",
+                start.elapsed().as_secs_f64()
+            );
+        }
+        let archived = self
+            .store
+            .list_migration_history()
+            .await?
+            .into_iter()
+            .find(|m| m.id == migration.id)
+            .context("the migration record vanished without an archive")?;
+        let expected = if chaos.stall == Some(StallAt::BeforeStart) {
+            MigrationPhase::Cancelled
+        } else {
+            MigrationPhase::Complete
+        };
+        ensure!(
+            archived.phase == expected,
+            "migration ended in {:?}, expected {expected:?}: {}",
+            archived.phase,
+            archived.blocking.join("; ")
+        );
+        if expected == MigrationPhase::Cancelled {
+            kafka::delete_topic(&self.hosts_of(&to_topic), &to_topic).await?;
+            return Ok(saga);
+        }
+        self.config.partitions = chaos.to_partitions;
+        let old_topic = std::mem::replace(&mut self.topic, to_topic);
+        self.retired_topics.push(old_topic.clone());
+        self.pending_retire.push((old_topic, Instant::now()));
+        Ok(saga)
+    }
+
+    /// Wait for the coordinator to retire every old generation on its own,
+    /// once the writer reports it drained.
+    pub async fn retire_drained(&mut self) -> Result<()> {
+        let pending = std::mem::take(&mut self.pending_retire);
+        for (old_topic, saga_end) in pending {
+            let waited_from = Instant::now();
+            loop {
+                let draining = self
+                    .store
+                    .get_changelog_config()
+                    .await?
+                    .is_some_and(|c| c.draining.iter().any(|g| g.topic == old_topic));
+                if !draining {
+                    break;
+                }
+                self.check_alive()?;
+                ensure!(
+                    waited_from.elapsed() < RETIREMENT_DEADLINE,
+                    "the coordinator did not retire {old_topic} within {RETIREMENT_DEADLINE:?}"
+                );
+                tokio::time::sleep(MIGRATION_POLL).await;
+            }
+            println!(
+                "Migration: {old_topic} retired by the coordinator; checked {:.1}s after the saga, waited {:.1}s",
+                saga_end.elapsed().as_secs_f64(),
+                waited_from.elapsed().as_secs_f64()
+            );
+        }
+        // The writer re-checks the drain every 2s and flushes every second.
+        let moved_at = Instant::now();
+        loop {
+            if kafka::group_has_committed_offsets(
+                &self.hosts_of(&self.topic),
+                WRITER_CONSUMER_GROUP,
+                &self.topic,
+            )
+            .await?
+            {
+                break;
+            }
+            self.check_alive()?;
+            ensure!(
+                moved_at.elapsed() < WRITER_MOVE_DEADLINE,
+                "the writer did not commit on {} within {WRITER_MOVE_DEADLINE:?}",
+                self.topic
+            );
+            tokio::time::sleep(MIGRATION_POLL).await;
+        }
+        println!(
+            "Migration: the writer committed on {} {:.1}s after the last drain",
+            self.topic,
+            moved_at.elapsed().as_secs_f64()
+        );
         Ok(())
     }
+}
+
+/// When migration chaos stalls a leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StallAt {
+    /// Before the request: its partitions are held and never drain, so the
+    /// pre-flip deadline cancels the saga.
+    BeforeStart,
+    /// Once drained, before Sealing: its peers seal for it after the seal grace, and the saga completes.
+    Sealing,
+}
+
+pub struct MigrationChaos {
+    pub to_partitions: u32,
+    pub kill_coordinator: bool,
+    /// SIGKILL the busiest leader, lease revoked, when the saga reaches this phase; for Sealing it
+    /// is stalled once drained first.
+    pub kill_leader_at: Option<MigrationPhase>,
+    /// Crash-restart the busiest leader under its own name while the saga holds.
+    pub restart_leader: bool,
+    /// SIGSTOP the busiest leader with its lease kept.
+    pub stall: Option<StallAt>,
+    /// Pause the writer for this long as the migration starts.
+    pub pause_writer: Option<Duration>,
+    pub to_secondary: bool,
+}
+
+pub const PRIMARY_CLUSTER: &str = "harness-primary";
+pub const SECONDARY_CLUSTER: &str = "harness-secondary";
+
+fn topic_hosts<'a>(
+    config: &'a StackConfig,
+    secondary_topics: &HashSet<String>,
+    topic: &str,
+) -> &'a str {
+    match &config.secondary_kafka_hosts {
+        Some(secondary) if secondary_topics.contains(topic) => secondary,
+        _ => &config.kafka_hosts,
+    }
+}
+
+fn now_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock before the epoch")
+        .as_millis() as i64
 }
 
 async fn wait_tcp(addr: &str, deadline: Duration) -> Result<()> {

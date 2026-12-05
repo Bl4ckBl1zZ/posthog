@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 const { mockTrackToolCall, mockTrackExecuteSqlGeneration } = vi.hoisted(() => ({
     mockTrackToolCall: vi.fn(),
@@ -15,7 +15,6 @@ vi.mock('@/resources/internals', () => ({
     fetchContextMillResources: vi.fn().mockRejectedValue(new Error('mocked')),
     filterValidEntries: vi.fn().mockReturnValue([]),
     loadManifestFromArchive: vi.fn().mockReturnValue({ resources: [] }),
-    clearResourceCache: vi.fn(),
 }))
 
 vi.mock('@/resources', () => ({
@@ -25,63 +24,11 @@ vi.mock('@/resources', () => ({
 import { z } from 'zod'
 
 import { InstructionsBuilder } from '@/hono/instructions'
-import type { ResolvedState } from '@/hono/request-state-resolver'
 import { ToolCatalog } from '@/hono/tool-catalog'
 import { ToolExecutor } from '@/hono/tool-executor'
 import { estimateTokens } from '@/lib/estimate-tokens'
 
-import { toolFromPreBuilt } from '../shared/test-utils'
-
-function makeState(tools: { name: string }[], overrides: Partial<ResolvedState> = {}): ResolvedState {
-    return {
-        reqCtx: {
-            cache: { get: vi.fn(), set: vi.fn() },
-            safelyGetAnalyticsContext: vi.fn().mockResolvedValue(undefined),
-            trackEvent: vi.fn(),
-            trackContextSwitchEvent: vi.fn(),
-            getSessionUuid: vi.fn().mockResolvedValue(undefined),
-            getEffectiveSessionUuid: vi.fn().mockResolvedValue(undefined),
-        } as any,
-        context: {
-            api: {},
-            cache: {},
-            env: {},
-            stateManager: {},
-            sessionManager: {},
-            getDistinctId: vi.fn(),
-            trackEvent: vi.fn(),
-        } as any,
-        useSingleExec: false,
-        toolFeatureFlags: undefined,
-        apiKeyScopes: [],
-        oauthClientId: undefined,
-        clientProfile: {
-            capabilities: { supportsInstructions: true },
-            isCliModeEnabled: vi.fn(() => false),
-            isClaudeUiHost: vi.fn(() => false),
-            isInlineExecUiHost: vi.fn(() => false),
-            isClaudeChatHost: vi.fn(() => false),
-        } as any,
-        requestContext: {
-            authMethod: 'personal_api_key',
-            sessionId: 'sess-1',
-            mcpClientName: 'test',
-            mcpClientVersion: '1.0',
-            mcpProtocolVersion: '2025-03-26',
-            transport: 'streamable-http',
-        },
-        sessionContext: null,
-        allTools: tools as any,
-        scopeGatedTools: [],
-        gatewayToolsEnabled: false,
-        distinctId: 'test-distinct-id',
-        renderUiEnabled: false,
-        metadata: undefined,
-        metadataCompact: undefined,
-        groupTypes: undefined,
-        ...overrides,
-    }
-}
+import { makeToolExecutorState, toolFromPreBuilt } from '../shared/test-utils'
 
 type FakeToolBase = {
     schema: z.ZodObject<Record<string, never>>
@@ -115,12 +62,19 @@ describe('ToolExecutor token estimates', () => {
     let catalog: ToolCatalog
     let executor: ToolExecutor
 
-    beforeEach(async () => {
-        mockTrackToolCall.mockClear()
-        mockTrackExecuteSqlGeneration.mockClear()
+    beforeAll(async () => {
         catalog = new ToolCatalog()
         await catalog.warmup()
+    })
+
+    beforeEach(() => {
+        mockTrackToolCall.mockClear()
+        mockTrackExecuteSqlGeneration.mockClear()
         executor = new ToolExecutor(catalog, new InstructionsBuilder(''))
+    })
+
+    afterEach(() => {
+        vi.restoreAllMocks()
     })
 
     describe('direct tool calls', () => {
@@ -138,7 +92,7 @@ describe('ToolExecutor token estimates', () => {
 
             await executor.handleToolCall(
                 { name: 'execute-sql', arguments: { query: 'SELECT 1' } },
-                makeState([{ name: 'execute-sql' }])
+                makeToolExecutorState([{ name: 'execute-sql' }])
             )
 
             expect(mockTrackExecuteSqlGeneration).toHaveBeenCalledTimes(1)
@@ -151,7 +105,10 @@ describe('ToolExecutor token estimates', () => {
         it('does not emit a generation for other tools', async () => {
             vi.spyOn(catalog, 'getToolByName').mockReturnValue(makeFakeTool('my-tool') as any)
 
-            await executor.handleToolCall({ name: 'my-tool', arguments: {} }, makeState([{ name: 'my-tool' }]))
+            await executor.handleToolCall(
+                { name: 'my-tool', arguments: {} },
+                makeToolExecutorState([{ name: 'my-tool' }])
+            )
 
             expect(mockTrackExecuteSqlGeneration).not.toHaveBeenCalled()
         })
@@ -169,7 +126,7 @@ describe('ToolExecutor token estimates', () => {
 
             const response = (await executor.handleToolCall(
                 { name: 'my-tool', arguments: {} },
-                makeState([{ name: 'my-tool' }])
+                makeToolExecutorState([{ name: 'my-tool' }])
             )) as any
 
             const [toolName, , isError, , extra] = mockTrackToolCall.mock.calls[0]!
@@ -195,7 +152,7 @@ describe('ToolExecutor token estimates', () => {
 
             const response = (await executor.handleToolCall(
                 { name: 'ui-tool', arguments: {} },
-                makeState([{ name: 'ui-tool' }])
+                makeToolExecutorState([{ name: 'ui-tool' }])
             )) as any
 
             // structuredContent rides along for UI tools but must not be double-billed.
@@ -211,7 +168,10 @@ describe('ToolExecutor token estimates', () => {
                 }) as any
             )
 
-            await executor.handleToolCall({ name: 'fail-tool', arguments: {} }, makeState([{ name: 'fail-tool' }]))
+            await executor.handleToolCall(
+                { name: 'fail-tool', arguments: {} },
+                makeToolExecutorState([{ name: 'fail-tool' }])
+            )
 
             const [toolName, , isError, , extra] = mockTrackToolCall.mock.calls[0]!
             expect(toolName).toBe('fail-tool')
@@ -231,7 +191,7 @@ describe('ToolExecutor token estimates', () => {
 
             const response = (await executor.handleToolCall(
                 { name: 'exec', arguments: { command: 'tools' } },
-                makeState(tools, { useSingleExec: true })
+                makeToolExecutorState(tools, { useSingleExec: true })
             )) as any
 
             const execCall = mockTrackToolCall.mock.calls.find((call) => call[0] === 'exec')!
@@ -239,6 +199,64 @@ describe('ToolExecutor token estimates', () => {
             expect(execCall[4].input_tokens).toBe(estimateTokens({ command: 'tools' }))
             expect(execCall[4].output_tokens).toBe(estimateTokens(joinedText(response)))
             expect(execCall[4].output_tokens).not.toBe(estimateTokens(response))
+        })
+
+        it.each([
+            ['an exec inner call', true],
+            ['a direct tool call', false],
+        ])('bounds %s to the client limit and records the returned size', async (_, useSingleExec) => {
+            const tools = catalog
+                .getPreBuiltEntries()
+                .map((entry) => toolFromPreBuilt(catalog.getToolByName(entry.name)!, entry))
+            const target = tools.find((t) => t.name === 'docs-search')! as any
+            target.handler = vi.fn(async () => ({
+                results: Array.from({ length: 5_000 }, (_, i) => ({ id: i, body: 'x'.repeat(200) })),
+            }))
+            vi.spyOn(catalog, 'getToolByName').mockReturnValue({ ...target, build: () => target } as any)
+            const state = makeToolExecutorState(tools as any, {
+                useSingleExec,
+                clientProfile: {
+                    ...makeToolExecutorState([]).clientProfile,
+                    capabilities: { supportsInstructions: false, toolResultTokenLimit: 10_000 },
+                } as any,
+            })
+
+            const response = (await executor.handleToolCall(
+                useSingleExec
+                    ? { name: 'exec', arguments: { command: 'call docs-search {"query":"hi"}' } }
+                    : { name: 'docs-search', arguments: { query: 'hi' } },
+                state
+            )) as any
+
+            const returned = joinedText(response)
+            expect(Buffer.byteLength(returned, 'utf8')).toBeLessThanOrEqual(40_000)
+            const declaredRows = Number(/results\[(\d+)\]\{id,body\}:/.exec(returned)?.[1])
+            expect(returned.split('\n').filter((line) => /^ {2}\d+,x+$/.test(line))).toHaveLength(declaredRows)
+            const event = mockTrackToolCall.mock.calls.find((call) => call[0] === 'docs-search')!
+            expect(event[4].output_tokens).toBe(estimateTokens(returned))
+        })
+
+        it.each([
+            ['an exec inner call', true],
+            ['a direct tool call', false],
+        ])('returns %s whole when the client sets no limit', async (_, useSingleExec) => {
+            const tools = catalog
+                .getPreBuiltEntries()
+                .map((entry) => toolFromPreBuilt(catalog.getToolByName(entry.name)!, entry))
+            const target = tools.find((t) => t.name === 'execute-sql')! as any
+            const table = Array.from({ length: 6_000 }, (_, i) => `${i},${'x'.repeat(80)}`).join('\n')
+            target.handler = vi.fn(async () => table)
+            vi.spyOn(catalog, 'getToolByName').mockReturnValue({ ...target, build: () => target } as any)
+            const args = { query: 'select 1' }
+
+            const response = (await executor.handleToolCall(
+                useSingleExec
+                    ? { name: 'exec', arguments: { command: `call execute-sql ${JSON.stringify(args)}` } }
+                    : { name: 'execute-sql', arguments: args },
+                makeToolExecutorState(tools as any, { useSingleExec })
+            )) as any
+
+            expect(joinedText(response)).toContain(table)
         })
 
         it('attributes the canonical event to the inner tool via the standard $mcp_tool_name', async () => {
@@ -249,7 +267,7 @@ describe('ToolExecutor token estimates', () => {
                 .map((entry) => toolFromPreBuilt(catalog.getToolByName(entry.name)!, entry))
             const target = tools.find((t) => t.name === 'docs-search')! as any
             target.handler = vi.fn(async () => 'inner-ok')
-            const state = makeState(tools as any, { useSingleExec: true })
+            const state = makeToolExecutorState(tools as any, { useSingleExec: true })
 
             await executor.handleToolCall(
                 { name: 'exec', arguments: { command: 'call docs-search {"query":"hi"}' } },

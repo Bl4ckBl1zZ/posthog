@@ -12,8 +12,8 @@ import pytest_asyncio
 import botocore.exceptions
 
 from posthog.models.integration import Integration
-from posthog.temporal.tests.utils.models import acreate_batch_export, adelete_batch_export
 
+from products.batch_exports.backend.tests.temporal.utils.models import acreate_batch_export, adelete_batch_export
 from products.batch_exports.backend.tests.temporal.utils.s3 import aws_role, create_test_client, delete_all_from_s3
 
 if typing.TYPE_CHECKING:
@@ -86,6 +86,18 @@ def file_format(request) -> str:
         return f"JSONLines"
 
 
+@pytest.fixture
+def legacy_parquet_extension(request) -> bool:
+    """Whether Parquet files keep the compression codec in their extension.
+
+    Defaults to True to match an export whose Temporal schedule predates the setting.
+    """
+    try:
+        return request.param
+    except AttributeError:
+        return True
+
+
 @pytest_asyncio.fixture
 async def object_storage_client(bucket_name):
     """Manage an S3 client to interact with a local object storage bucket.
@@ -105,6 +117,21 @@ async def object_storage_client(bucket_name):
         await delete_all_from_s3(object_storage_client, bucket_name, key_prefix="")
 
         await object_storage_client.delete_bucket(Bucket=bucket_name)
+
+
+@pytest.fixture
+def gcs_checksum_compatibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Skip validation of checksums on partial reads.
+
+    The PyArrow AWS SDK we use to read back results eagerly compares checksums
+    on every request that contains them. This causes tests to fail on partial
+    reads as the GCS checksum is for the whole object.
+
+    We set validation to only when required to get around this. This requires
+    mocking the environment as PyArrow does not expose this as a setting.
+    """
+    # GCS returns whole-object checksums for range reads, which PyArrow validates against partial bytes.
+    monkeypatch.setenv("AWS_RESPONSE_CHECKSUM_VALIDATION", "when_required")
 
 
 @pytest_asyncio.fixture
@@ -132,6 +159,7 @@ async def s3_compatible_batch_export(
     exclude_events,
     temporal_client,
     file_format,
+    legacy_parquet_extension,
     s3_compatible_integration,
 ):
     destination_data = {
@@ -145,6 +173,7 @@ async def s3_compatible_batch_export(
             "compression": compression,
             "exclude_events": exclude_events,
             "file_format": file_format,
+            "legacy_parquet_extension": legacy_parquet_extension,
         },
     }
 

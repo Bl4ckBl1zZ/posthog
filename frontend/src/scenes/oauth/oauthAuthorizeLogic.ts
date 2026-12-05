@@ -1,103 +1,103 @@
-import { MakeLogicType, actions, connect, kea, listeners, path, reducers, selectors } from 'kea'
+import { decode } from 'he'
+import {
+    MakeLogicType,
+    actions,
+    afterMount,
+    beforeUnmount,
+    connect,
+    kea,
+    listeners,
+    path,
+    reducers,
+    selectors,
+} from 'kea'
 import { forms } from 'kea-forms'
 import type { DeepPartial, DeepPartialMap, FieldName, ValidationErrorType } from 'kea-forms'
 import { loaders } from 'kea-loaders'
 import { router, urlToAction } from 'kea-router'
+import posthog from 'posthog-js'
 
 import api from 'lib/api'
+import {
+    type ReauthenticationPrompt,
+    timeSensitiveAuthenticationLogic,
+} from 'lib/components/TimeSensitiveAuthentication/timeSensitiveAuthenticationLogic'
 import { lemonToast } from 'lib/lemon-ui/LemonToast/LemonToast'
-import { API_SCOPES, DEFAULT_OAUTH_SCOPES, getMinimumEquivalentScopes, getScopeDescription } from 'lib/scopes'
+import { awaitReauthentication } from 'lib/logic/apiStatusLogic'
+import {
+    IDENTITY_SCOPES,
+    buildOAuthScopeRows,
+    grantedResourceScopes,
+    identityScopeRows,
+    oauthScopeGroups,
+    requiredLevelsFromScopes,
+    type OAuthScopeGroup,
+    type OAuthScopeRow,
+    type RequiredLevel,
+    type ScopeAccessSelections,
+} from 'lib/oauthScopeRows'
+import { OAUTH_SCOPES_SUPPORTED } from 'lib/oauthScopes.generated'
+import { DEFAULT_OAUTH_SCOPES, getMinimumEquivalentScopes, type ScopeAccessLevel } from 'lib/scopes'
 import { getAppContext } from 'lib/utils/getAppContext'
 import { userLogic } from 'scenes/userLogic'
 
-import type { OAuthApplicationPublicMetadata, OrganizationBasicType, TeamBasicType, UserType } from '~/types'
+import type {
+    OAuthApplicationPublicMetadata,
+    OAuthEmaIssuerConsent,
+    OAuthGrantAccess,
+    OrganizationBasicType,
+    TeamBasicType,
+    UserType,
+} from '~/types'
+
+import { create as createOrganization } from 'products/platform_features/frontend/generated/api'
+
+import { LazyOAuthConnectSetupStep } from './setupStep/LazyOAuthConnectSetupStep'
 
 export type OAuthAuthorizationFormValues = {
-    scoped_organizations: number[]
+    scoped_organizations: string[]
     scoped_teams: number[]
     access_type: 'all' | 'organizations' | 'teams'
 }
 
-const IDENTITY_SCOPES = ['openid', 'profile', 'email', 'introspection']
+// pinned: values of the `exit` property on `oauth_setup_step_redirected`
+export type OAuthSetupStepExit = 'hog_setup' | 'github' | 'no_codebase' | 'skip' | 'timeout'
 
-const scopeObjectKey = (scope: string): string => (scope === '*' ? '*' : scope.split(':')[0])
+// The application's own authorization request can expire while the person stays on the step.
+export const SETUP_STEP_TIMEOUT_MS = 5 * 60 * 1000
 
-export type ScopeAccessLevel = 'none' | 'read' | 'write'
+// pinned: the same client properties the auth screens put on their events
+export type OAuthClientEventProperties = { oauth_client_name: string | null; oauth_client_id: string | null }
 
-const ACCESS_LEVEL_ORDER: Record<ScopeAccessLevel, number> = { none: 0, read: 1, write: 2 }
-
-const clampAccessLevel = (level: ScopeAccessLevel, min: ScopeAccessLevel, max: ScopeAccessLevel): ScopeAccessLevel => {
-    if (ACCESS_LEVEL_ORDER[level] < ACCESS_LEVEL_ORDER[min]) {
-        return min
+const grantReachesSelection = (access: OAuthGrantAccess | null, selection: OAuthAuthorizationFormValues): boolean => {
+    if (!access) {
+        return false
     }
-    if (ACCESS_LEVEL_ORDER[level] > ACCESS_LEVEL_ORDER[max]) {
-        return max
+    if (access.scoped_teams.length === 0 && access.scoped_organizations.length === 0) {
+        return true
     }
-    return level
-}
-
-export type OAuthScopeRow = {
-    /** Scope object key (e.g. 'feature_flag'), or '*' for the wildcard. */
-    key: string
-    /** Human name for the object (e.g. 'Feature flag'). */
-    label: string
-    /** Full sentence description at the granted level, for the locked (checkmark) list. */
-    description: string
-    /** Optional extra context from API_SCOPES, shown as an info tooltip. */
-    info?: string | JSX.Element
-    /** Warning for the currently selected level, if any. */
-    warning?: string | JSX.Element
-    /** Required floor — the grant can never go below this. 'none' when not required. */
-    minLevel: ScopeAccessLevel
-    /** Requested ceiling — the grant can never go above what the client asked for. */
-    maxLevel: Exclude<ScopeAccessLevel, 'none'>
-    /** Current (clamped) selection. */
-    value: ScopeAccessLevel
-    /** True when minLevel === maxLevel: nothing to choose, rendered as a locked checkmark row. */
-    locked: boolean
-}
-
-const WILDCARD_LABEL = 'All PostHog data'
-
-// Fallback for scopes absent from API_SCOPES (e.g. server-side scopes the local list lags
-// behind) — derive a readable label from the raw key.
-const humanizeScopeKey = (key: string): string => {
-    const humanized = key.replace(/_/g, ' ')
-    return humanized.charAt(0).toUpperCase() + humanized.slice(1)
-}
-
-// Required scopes are tracked per object at the action level that's required, so a
-// required `obj:read` still lets the read-only toggle downgrade an optional `obj:write`.
-export type RequiredLevel = 'read' | 'write'
-
-const requiredLevelsFromScopes = (requiredScopes: string[]): Map<string, RequiredLevel> => {
-    const levels = new Map<string, RequiredLevel>()
-    for (const scope of requiredScopes) {
-        if (!scope.includes(':') && scope !== '*') {
-            continue
-        }
-        const key = scopeObjectKey(scope)
-        const level: RequiredLevel = scope === '*' || scope.endsWith(':write') ? 'write' : 'read'
-        if (level === 'write' || !levels.has(key)) {
-            levels.set(key, level)
-        }
+    if (selection.access_type === 'teams') {
+        return (
+            selection.scoped_teams.length > 0 && selection.scoped_teams.every((id) => access.scoped_teams.includes(id))
+        )
     }
-    return levels
+    if (selection.access_type === 'organizations') {
+        return (
+            selection.scoped_organizations.length > 0 &&
+            selection.scoped_organizations.every((id) => access.scoped_organizations.includes(id))
+        )
+    }
+    return false
 }
-
-// Mirrors PRIVILEGED_SCOPES + OAUTH_HIDDEN_SCOPE_OBJECTS in posthog/scopes.py: objects
-// /authorize can never grant, so the wildcard expansion must skip them or the server
-// would reject the whole submit with invalid_scope.
-const OAUTH_UNGRANTABLE_OBJECTS: ReadonlySet<string> = new Set(['llm_gateway', 'metrics', 'wizard_session'])
 
 // `*` grants read+write to everything; its read-only form is every grantable object's read
-// scope. The server-computed list is authoritative — the local API_SCOPES list both lags
-// behind new backend scopes (under-granting) and contains ungrantable ones (over-granting,
-// which the server rejects). The local fallback only covers a missing app context.
+// scope. The server-computed list is authoritative, because it applies the app's ceiling.
+// The fallback only covers a missing app context, and takes the read scopes OAuth advertises
+// so it never names a scope the server would reject with invalid_scope.
 const wildcardReadScopes = (oauthApplication: OAuthApplicationPublicMetadata | null): string[] =>
     oauthApplication?.wildcard_read_scopes?.length
         ? oauthApplication.wildcard_read_scopes
-        : API_SCOPES.filter(({ key }) => !OAUTH_UNGRANTABLE_OBJECTS.has(key)).map(({ key }) => `${key}:read`)
+        : OAUTH_SCOPES_SUPPORTED.filter((scope) => scope.endsWith(':read'))
 
 const isNativeProtocol = (url: string): boolean => {
     try {
@@ -144,14 +144,26 @@ export const describeOAuthError = (data: unknown): string | null => {
     return ['The application sent an incorrect authorization request.', ...sentences].join(' ')
 }
 
+// pinned: API error code from TimeSensitiveActionPermission
+const SENSITIVE_ACTION_REQUIRED_REAUTH = 'sensitive_action_required_reauth'
+
+export function oauthReauthenticationPrompt(appName: string): ReauthenticationPrompt {
+    return {
+        title: `Confirm it's you to connect ${appName}`,
+        description: `Connecting ${appName} gives it lasting access to your PostHog account. Sign in again to confirm it's you.`,
+    }
+}
+
 const oauthAuthorize = async (
-    values: OAuthAuthorizationFormValues & { allow: boolean; scopes: string[] }
+    values: OAuthAuthorizationFormValues & { allow: boolean; scopes: string[] },
+    appName: string
 ): Promise<OAuthAuthorizeResult | null> => {
     // Not kea-router's `searchParams`: it JSON-parses object-like values and coerces numbers
     // and booleans, and its own `location.search` is re-encoded from those. RFC 6749 A.5 allows
     // any printable ASCII in `state`, so a raw-JSON state must reach the API byte-for-byte.
     const params = new URLSearchParams(window.location.search)
     try {
+        // nosemgrep: prefer-codegen-api -- Legacy raw API call to a route outside /api/, with an unchecked response type. No generated function can cover it until the route is in the OpenAPI schema.
         const response = await api.create('/oauth/authorize/', {
             client_id: params.get('client_id'),
             redirect_uri: params.get('redirect_uri'),
@@ -177,6 +189,11 @@ const oauthAuthorize = async (
         }
         return null
     } catch (error: any) {
+        if (error?.code === SENSITIVE_ACTION_REQUIRED_REAUTH) {
+            // The person closed the sign-in prompt. The form is still there, so the next click retries.
+            lemonToast.error(`Confirm it's you to connect ${appName}. Select Authorize to try again.`)
+            throw error
+        }
         const detail =
             error?.detail ||
             describeOAuthError(error?.data) ||
@@ -190,21 +207,30 @@ const oauthAuthorize = async (
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface oauthAuthorizeLogicValues {
     user: UserType | null // userLogic
-    adjustableScopeRows: OAuthScopeRow[]
+    accessControlsApply: boolean
     allOrganizations: OrganizationBasicType[]
-    allScopesRequired: boolean
     allTeams: TeamBasicType[] | null
     allTeamsLoading: boolean
+    alreadyGrantedScopeLevels: Map<string, RequiredLevel>
+    alreadyGrantedScopes: string[]
+    appName: string
     authorizationComplete: boolean
+    connectSetupStepEnabled: boolean
     consentResourceScopes: string[]
+    earlierGrantAccess: OAuthGrantAccess | null
+    earlierGrantScopes: string[]
     effectiveScopes: string[]
+    emaIssuerConsent: OAuthEmaIssuerConsent | null
     filteredTeams: TeamBasicType[] | null
-    identityScopeDescriptions: string[]
+    identityScopeRows: OAuthScopeRow[]
     isCanceling: boolean
+    isContinuingAfterReauthentication: boolean
     isMcpResource: boolean
     isOauthAuthorizationSubmitting: boolean
     isOauthAuthorizationValid: boolean
     isRedirecting: boolean
+    isStepUp: boolean
+    newOrganizationLoading: boolean
     newProjectLoading: boolean
     oauthApplication: OAuthApplicationPublicMetadata | null
     oauthApplicationLoading: boolean
@@ -217,31 +243,44 @@ export interface oauthAuthorizeLogicValues {
     oauthAuthorizationTouched: boolean
     oauthAuthorizationTouches: Record<string, boolean>
     oauthAuthorizationValidationErrors: DeepPartialMap<OAuthAuthorizationFormValues, ValidationErrorType>
+    oauthClientEventProperties: OAuthClientEventProperties
+    reauthenticationDismissed: boolean
+    reauthenticationRequired: boolean
     redirectDomain: string
     redirectUrl: string
     requiredAccessLevel: 'organization' | 'team' | null
     requiredScopeLevels: Map<string, RequiredLevel>
-    requiredScopeRows: OAuthScopeRow[]
-    scopeAccessSelections: {
-        bulk: ScopeAccessLevel | null
-        overrides: Record<string, ScopeAccessLevel>
-    }
+    scopeAccessSelections: ScopeAccessSelections
+    scopeGroups: OAuthScopeGroup[]
     scopeRows: OAuthScopeRow[]
     scopes: string[]
     scopesWereDefaulted: boolean
     selectedOrganization: string | null
+    setupStepExit: OAuthSetupStepExit | null
+    setupStepVisible: boolean
     showCreateProject: boolean
     showOauthAuthorizationErrors: boolean
-    showReadOnlyBulkAction: boolean
     sortedTeams: TeamBasicType[] | null
     teamHint: number | null
 }
 
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface oauthAuthorizeLogicActions {
+    setReauthenticationPrompt: (prompt: ReauthenticationPrompt | null) => {
+        prompt: ReauthenticationPrompt | null
+    } // timeSensitiveAuthenticationLogic
     cancel: () => {}
+    continueAfterReauthentication: () => {
+        value: true
+    }
+    createNewOrganization: (name: string) => {
+        name: string
+    }
     createNewProject: (name: string) => {
         name: string
+    }
+    leaveSetupStep: (exit: OAuthSetupStepExit) => {
+        exit: OAuthSetupStepExit
     }
     loadAllTeams: () => any
     loadAllTeamsFailure: (
@@ -273,11 +312,11 @@ export interface oauthAuthorizeLogicActions {
         oauthApplication: OAuthApplicationPublicMetadata | null
         payload?: any
     }
+    reauthenticate: () => {
+        value: true
+    }
     resetOauthAuthorization: (values?: OAuthAuthorizationFormValues) => {
         values?: OAuthAuthorizationFormValues
-    }
-    setAllScopeAccess: (level: ScopeAccessLevel) => {
-        level: ScopeAccessLevel
     }
     setAuthorizationComplete: (complete: boolean) => {
         complete: boolean
@@ -285,8 +324,18 @@ export interface oauthAuthorizeLogicActions {
     setCanceling: (canceling: boolean) => {
         canceling: boolean
     }
+    setEarlierGrant: (
+        scopes: string[],
+        access: OAuthGrantAccess | null
+    ) => {
+        access: OAuthGrantAccess | null
+        scopes: string[]
+    }
     setIsMcpResource: (isMcpResource: boolean) => {
         isMcpResource: boolean
+    }
+    setNewOrganizationLoading: (loading: boolean) => {
+        loading: boolean
     }
     setNewProjectLoading: (loading: boolean) => {
         loading: boolean
@@ -304,6 +353,9 @@ export interface oauthAuthorizeLogicActions {
     setOauthAuthorizationValues: (values: DeepPartial<OAuthAuthorizationFormValues>) => {
         values: DeepPartial<OAuthAuthorizationFormValues>
     }
+    setReauthenticationDismissed: (dismissed: boolean) => {
+        dismissed: boolean
+    }
     setRedirecting: (redirectUrl: string) => {
         redirectUrl: string
     }
@@ -316,6 +368,13 @@ export interface oauthAuthorizeLogicActions {
     ) => {
         level: ScopeAccessLevel
         scopeObject: string
+    }
+    setScopeGroupAccess: (
+        scopeObjects: string[],
+        level: ScopeAccessLevel
+    ) => {
+        level: ScopeAccessLevel
+        scopeObjects: string[]
     }
     setScopes: (scopes: string[]) => {
         scopes: string[]
@@ -335,6 +394,9 @@ export interface oauthAuthorizeLogicActions {
     }
     setTeamHint: (teamId: number | null) => {
         teamId: number | null
+    }
+    showSetupStep: () => {
+        value: true
     }
     submitOauthAuthorization: () => {
         value: boolean
@@ -360,6 +422,10 @@ export interface oauthAuthorizeLogicActions {
 // Generated by kea-typegen. Update if you're an agent, ignore if you're human.
 export interface oauthAuthorizeLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
+        oauthClientEventProperties: (
+            oauthApplication: OAuthApplicationPublicMetadata | null
+        ) => OAuthClientEventProperties
+        appName: (oauthApplication: OAuthApplicationPublicMetadata | null) => string
         allOrganizations: (user: UserType | null) => OrganizationBasicType[]
         sortedTeams: (
             allTeams: TeamBasicType[] | null,
@@ -370,25 +436,37 @@ export interface oauthAuthorizeLogicMeta {
             sortedTeams: TeamBasicType[] | null,
             selectedOrganization: string | null
         ) => TeamBasicType[] | null
-        identityScopeDescriptions: (scopes: string[]) => string[]
+        alreadyGrantedScopes: (
+            earlierGrantScopes: string[],
+            earlierGrantAccess: OAuthGrantAccess | null,
+            oauthAuthorization: OAuthAuthorizationFormValues
+        ) => string[]
+        identityScopeRows: (scopes: string[], appName: string, alreadyGrantedScopes: string[]) => OAuthScopeRow[]
+        isStepUp: (
+            alreadyGrantedScopes: string[],
+            scopeRows: OAuthScopeRow[],
+            identityScopeRows: OAuthScopeRow[]
+        ) => boolean
         requiredScopeLevels: (oauthApplication: OAuthApplicationPublicMetadata | null) => Map<string, RequiredLevel>
-        consentResourceScopes: (scopes: string[], oauthApplication: OAuthApplicationPublicMetadata | null) => string[]
+        alreadyGrantedScopeLevels: (alreadyGrantedScopes: string[]) => Map<string, RequiredLevel>
+        consentResourceScopes: (
+            scopes: string[],
+            oauthApplication: OAuthApplicationPublicMetadata | null,
+            alreadyGrantedScopes: string[]
+        ) => string[]
         scopeRows: (
             consentResourceScopes: string[],
-            scopeAccessSelections: {
-                bulk: ScopeAccessLevel | null
-                overrides: Record<string, ScopeAccessLevel>
-            },
-            requiredScopeLevels: Map<string, RequiredLevel>
+            scopeAccessSelections: ScopeAccessSelections,
+            requiredScopeLevels: Map<string, RequiredLevel>,
+            alreadyGrantedScopeLevels: Map<string, RequiredLevel>,
+            appName: string
         ) => OAuthScopeRow[]
-        requiredScopeRows: (scopeRows: OAuthScopeRow[]) => OAuthScopeRow[]
-        adjustableScopeRows: (scopeRows: OAuthScopeRow[]) => OAuthScopeRow[]
-        allScopesRequired: (scopeRows: OAuthScopeRow[]) => boolean
-        showReadOnlyBulkAction: (adjustableScopeRows: OAuthScopeRow[]) => boolean
+        scopeGroups: (scopeRows: OAuthScopeRow[], identityScopeRows: OAuthScopeRow[]) => OAuthScopeGroup[]
         effectiveScopes: (
             scopes: string[],
             scopeRows: OAuthScopeRow[],
-            oauthApplication: OAuthApplicationPublicMetadata | null
+            oauthApplication: OAuthApplicationPublicMetadata | null,
+            alreadyGrantedScopes: string[]
         ) => string[]
         redirectDomain: (oauthApplication: OAuthApplicationPublicMetadata | null) => string
     }
@@ -405,11 +483,14 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
     path(['oauth', 'authorize']),
     connect(() => ({
         values: [userLogic, ['user']],
+        // Connecting mounts the logic, which the sign-in prompt needs before this page can open it.
+        actions: [timeSensitiveAuthenticationLogic, ['setReauthenticationPrompt']],
     })),
     actions({
         setScopes: (scopes: string[]) => ({ scopes }),
+        setEarlierGrant: (scopes: string[], access: OAuthGrantAccess | null) => ({ scopes, access }),
         setScopeAccess: (scopeObject: string, level: ScopeAccessLevel) => ({ scopeObject, level }),
-        setAllScopeAccess: (level: ScopeAccessLevel) => ({ level }),
+        setScopeGroupAccess: (scopeObjects: string[], level: ScopeAccessLevel) => ({ scopeObjects, level }),
         setRequiredAccessLevel: (requiredAccessLevel: 'organization' | 'team' | null) => ({ requiredAccessLevel }),
         setTeamHint: (teamId: number | null) => ({ teamId }),
         setScopesWereDefaulted: (scopesWereDefaulted: boolean) => ({ scopesWereDefaulted }),
@@ -425,6 +506,13 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
         setShowCreateProject: (show: boolean) => ({ show }),
         createNewProject: (name: string) => ({ name }),
         setNewProjectLoading: (loading: boolean) => ({ loading }),
+        createNewOrganization: (name: string) => ({ name }),
+        setNewOrganizationLoading: (loading: boolean) => ({ loading }),
+        reauthenticate: true,
+        setReauthenticationDismissed: (dismissed: boolean) => ({ dismissed }),
+        continueAfterReauthentication: true,
+        showSetupStep: true,
+        leaveSetupStep: (exit: OAuthSetupStepExit) => ({ exit }),
     }),
     loaders({
         allTeams: [
@@ -433,10 +521,13 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
                 loadAllTeams: async () => {
                     const user = userLogic.values.user
                     if (!user?.organizations?.length) {
-                        return await api.loadPaginatedResults('api/projects')
+                        // Without an organization there are no projects to list, and `api/projects`
+                        // would 404 because it resolves the current organization.
+                        return []
                     }
                     const results = await Promise.all(
                         user.organizations.map((org) =>
+                            // nosemgrep: prefer-codegen-api -- Legacy raw API call with a hand-written URL and an unchecked response type. Use organizationsProjectsList() from '~/generated/core/api' instead.
                             api.loadPaginatedResults<TeamBasicType>(`api/organizations/${org.id}/projects`)
                         )
                     )
@@ -457,17 +548,61 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
             },
         ],
     }),
-    listeners(({ values, actions }) => ({
+    listeners(({ values, actions, cache }) => ({
+        loadOAuthApplicationSuccess: () => {
+            actions.setReauthenticationPrompt(oauthReauthenticationPrompt(values.appName))
+        },
+        showSetupStep: () => {
+            cache.disposables.add(
+                () => {
+                    const timer = window.setTimeout(() => actions.leaveSetupStep('timeout'), SETUP_STEP_TIMEOUT_MS)
+                    return () => window.clearTimeout(timer)
+                },
+                'setupStepTimeout',
+                // A long GitHub install happens in another tab, so the timer has to run while this one is hidden.
+                { pauseOnPageHidden: false }
+            )
+        },
+        leaveSetupStep: () => {
+            cache.disposables.dispose('setupStepTimeout')
+            actions.submitOauthAuthorization()
+        },
+        setRedirecting: () => {
+            if (values.setupStepExit !== null) {
+                posthog.capture(
+                    'oauth_setup_step_redirected',
+                    { ...values.oauthClientEventProperties, exit: values.setupStepExit },
+                    // The page leaves for the application right after this, which would drop a batched event.
+                    { transport: 'sendBeacon' }
+                )
+            }
+        },
+        reauthenticate: async () => {
+            actions.setReauthenticationDismissed(false)
+            if (await awaitReauthentication()) {
+                actions.continueAfterReauthentication()
+            } else {
+                actions.setReauthenticationDismissed(true)
+            }
+        },
+        continueAfterReauthentication: () => {
+            // The authorize URL holds the whole request. Loading it again with a recent sign-in lets the
+            // server issue the code and redirect to the app, so nothing the app sent is lost.
+            window.location.reload()
+        },
         cancel: async () => {
             actions.setCanceling(true)
             try {
-                const result = await oauthAuthorize({
-                    scoped_organizations: values.oauthAuthorization.scoped_organizations,
-                    scoped_teams: values.oauthAuthorization.scoped_teams,
-                    access_type: values.oauthAuthorization.access_type,
-                    allow: false,
-                    scopes: values.scopes,
-                })
+                const result = await oauthAuthorize(
+                    {
+                        scoped_organizations: values.oauthAuthorization.scoped_organizations,
+                        scoped_teams: values.oauthAuthorization.scoped_teams,
+                        access_type: values.oauthAuthorization.access_type,
+                        allow: false,
+                        scopes: values.scopes,
+                    },
+                    values.appName
+                )
                 if (result) {
                     location.href = result.redirectTo
                 }
@@ -475,12 +610,55 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
                 actions.setCanceling(false)
             }
         },
+        createNewOrganization: async ({ name }) => {
+            actions.setNewOrganizationLoading(true)
+            try {
+                await timeSensitiveAuthenticationLogic.findMounted()?.asyncActions.checkReauthentication()
+                const previousUser = userLogic.values.user
+                // The backend creates a default project with the organization and makes both current.
+                // nosemgrep: prefer-codegen-api -- False positive: this is the generated create() from products/platform_features/frontend/generated/api, which semgrep resolves to api.create because the module is named api.
+                const organization = await createOrganization({ name })
+                // The loaders below report their own failures and resolve anyway. A retry here would
+                // create a second organization, so offer a reload, which keeps the authorize URL.
+                const showReloadToast = (): void => {
+                    lemonToast.error(
+                        "Your organization was created, but it couldn't be loaded. Reload the page to continue.",
+                        {
+                            button: { label: 'Reload', action: () => window.location.reload() },
+                        }
+                    )
+                }
+                await userLogic.asyncActions.loadUser()
+                if (!userLogic.values.user) {
+                    // A failed loadUser sets the user to null, which hides this screen.
+                    if (previousUser) {
+                        userLogic.actions.loadUserSuccess(previousUser)
+                    }
+                    showReloadToast()
+                    return
+                }
+                await oauthAuthorizeLogic.asyncActions.loadAllTeams()
+                if (!values.allTeams?.some((team) => team.organization === organization.id)) {
+                    showReloadToast()
+                    return
+                }
+                if (values.requiredAccessLevel === 'team') {
+                    actions.setSelectedOrganization(organization.id, userLogic.values.user?.team?.id)
+                }
+            } catch (e: any) {
+                lemonToast.error(e.detail || "Couldn't create the organization. Try again.")
+            } finally {
+                actions.setNewOrganizationLoading(false)
+            }
+        },
         createNewProject: async ({ name }) => {
             actions.setNewProjectLoading(true)
             try {
                 const orgId = values.selectedOrganization
                 const endpoint = orgId ? `api/organizations/${orgId}/projects/` : 'api/projects/'
+                // nosemgrep: prefer-codegen-api -- Legacy raw API call with a URL built at runtime and an unchecked response type. Use a generated function if one covers this endpoint.
                 await api.create(endpoint, { name })
+                posthog.capture('oauth_project_created', { flow: 'authorize' })
                 lemonToast.success(`Project "${name}" created`)
                 actions.setShowCreateProject(false)
                 // Remember existing team IDs so we can find the new one after reload
@@ -507,22 +685,30 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
                 setScopes: (_, { scopes }) => scopes,
             },
         ],
-        // The user's picks. `bulk` is the last bulk action (Select all / Read-only / Deselect
-        // all); `overrides` are per-object picks made after it. Absent entries default to the
-        // requested ceiling, and every pick is clamped to [required floor, requested ceiling]
-        // in scopeRows, so bulk actions can apply one level blindly to heterogeneous rows.
-        scopeAccessSelections: [
-            { bulk: null, overrides: {} } as {
-                bulk: ScopeAccessLevel | null
-                overrides: Record<string, ScopeAccessLevel>
-            },
+        earlierGrantScopes: [
+            [] as string[],
             {
-                setScopeAccess: (state, { scopeObject, level }) => ({
+                setEarlierGrant: (_, { scopes }) => scopes,
+            },
+        ],
+        earlierGrantAccess: [
+            null as OAuthGrantAccess | null,
+            {
+                setEarlierGrant: (_, { access }) => access,
+            },
+        ],
+        // The user's picks per scope object. Absent entries default to the requested ceiling, and
+        // every pick is clamped to [required floor, requested ceiling] in scopeRows, so a group or
+        // list-wide pick can apply one level blindly to rows with different limits.
+        scopeAccessSelections: [
+            {} as ScopeAccessSelections,
+            {
+                setScopeAccess: (state, { scopeObject, level }) => ({ ...state, [scopeObject]: level }),
+                setScopeGroupAccess: (state, { scopeObjects, level }) => ({
                     ...state,
-                    overrides: { ...state.overrides, [scopeObject]: level },
+                    ...Object.fromEntries(scopeObjects.map((scopeObject) => [scopeObject, level])),
                 }),
-                setAllScopeAccess: (_, { level }) => ({ bulk: level, overrides: {} }),
-                setScopes: () => ({ bulk: null, overrides: {} }),
+                setScopes: () => ({}),
             },
         ],
         requiredAccessLevel: [
@@ -561,10 +747,36 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
                 setRedirecting: () => true,
             },
         ],
+        reauthenticationDismissed: [
+            false,
+            {
+                setReauthenticationDismissed: (_, { dismissed }) => dismissed,
+            },
+        ],
+        isContinuingAfterReauthentication: [
+            false,
+            {
+                continueAfterReauthentication: () => true,
+            },
+        ],
         redirectUrl: [
             '',
             {
                 setRedirecting: (_, { redirectUrl }) => redirectUrl,
+            },
+        ],
+        setupStepVisible: [
+            false,
+            {
+                showSetupStep: () => true,
+                // Nothing was granted, so the person goes back to the consent form, where the error shows.
+                submitOauthAuthorizationFailure: () => false,
+            },
+        ],
+        setupStepExit: [
+            null as OAuthSetupStepExit | null,
+            {
+                leaveSetupStep: (_, { exit }) => exit,
             },
         ],
         selectedOrganization: [
@@ -591,11 +803,21 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
                 setNewProjectLoading: (_, { loading }) => loading,
             },
         ],
+        newOrganizationLoading: [
+            false,
+            {
+                setNewOrganizationLoading: (_, { loading }) => loading,
+            },
+        ],
     }),
     listeners(({ actions, values }) => ({
         setRequiredAccessLevel: ({ requiredAccessLevel }) => {
             if (requiredAccessLevel === 'organization') {
                 actions.setOauthAuthorizationValue('access_type', 'organizations')
+                const currentOrganizationId = userLogic.values.user?.organization?.id
+                if (currentOrganizationId) {
+                    actions.setOauthAuthorizationValue('scoped_organizations', [currentOrganizationId])
+                }
             } else if (requiredAccessLevel === 'team') {
                 actions.setOauthAuthorizationValue('access_type', 'teams')
                 // With a team_id hint pending, let it drive org+project selection once
@@ -681,12 +903,24 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
                         : undefined,
             }),
             submit: async (values: OAuthAuthorizationFormValues) => {
-                const scopes = oauthAuthorizeLogic.values.effectiveScopes
-                const result = await oauthAuthorize({
-                    ...values,
-                    allow: true,
-                    scopes,
-                })
+                const { connectSetupStepEnabled, setupStepExit } = oauthAuthorizeLogic.values
+                // The grant happens when the person leaves the step, not before it. The authorization code
+                // is short-lived, and connecting GitHub during the step can outlast it.
+                if (connectSetupStepEnabled && setupStepExit === null) {
+                    actions.showSetupStep()
+                    return
+                }
+                // The scope rows only describe resource scopes, so they would drop the EMA scope.
+                const emaIssuerConsent = oauthAuthorizeLogic.values.emaIssuerConsent
+                const scopes = emaIssuerConsent ? [emaIssuerConsent.scope] : oauthAuthorizeLogic.values.effectiveScopes
+                const result = await oauthAuthorize(
+                    {
+                        ...values,
+                        allow: true,
+                        scopes,
+                    },
+                    oauthAuthorizeLogic.values.appName
+                )
                 if (!result) {
                     return
                 }
@@ -705,6 +939,29 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
         },
     })),
     selectors(() => ({
+        // The server sets this flag once for the page, so no action changes it.
+        accessControlsApply: [() => [], (): boolean => getAppContext()?.oauth_consent_access_controls_apply === true],
+        connectSetupStepEnabled: [() => [], (): boolean => getAppContext()?.oauth_connect_setup_step === true],
+        reauthenticationRequired: [() => [], (): boolean => getAppContext()?.oauth_reauthentication_required === true],
+        emaIssuerConsent: [
+            () => [],
+            (): OAuthEmaIssuerConsent | null => getAppContext()?.oauth_ema_issuer_consent ?? null,
+        ],
+        oauthClientEventProperties: [
+            (s) => [s.oauthApplication],
+            (oauthApplication: OAuthApplicationPublicMetadata | null): OAuthClientEventProperties => ({
+                oauth_client_name: oauthApplication?.name ?? null,
+                oauth_client_id: oauthApplication?.client_id ?? null,
+            }),
+        ],
+        appName: [
+            (s) => [s.oauthApplication],
+            // The name is HTML-escaped at ingestion (see posthog/api/oauth/client_name.py). Decode
+            // it back to plain text so React's own output escaping renders it correctly instead of
+            // showing literal entities like "&amp;".
+            (oauthApplication: OAuthApplicationPublicMetadata | null): string =>
+                oauthApplication ? decode(oauthApplication.name) : '',
+        ],
         allOrganizations: [
             (s) => [s.user],
             (user: UserType): OrganizationBasicType[] => {
@@ -749,18 +1006,36 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
                 return teams.filter((t) => t.organization === selectedOrg)
             },
         ],
-        identityScopeDescriptions: [
-            (s) => [s.scopes],
-            (scopes: string[]): string[] =>
-                scopes
-                    .filter((scope) => IDENTITY_SCOPES.includes(scope))
-                    .map(getScopeDescription)
-                    .filter(Boolean) as string[],
+        alreadyGrantedScopes: [
+            (s) => [s.earlierGrantScopes, s.earlierGrantAccess, s.oauthAuthorization],
+            (
+                earlierGrantScopes: string[],
+                earlierGrantAccess: OAuthGrantAccess | null,
+                oauthAuthorization: OAuthAuthorizationFormValues
+            ): string[] => (grantReachesSelection(earlierGrantAccess, oauthAuthorization) ? earlierGrantScopes : []),
+        ],
+        identityScopeRows: [
+            (s) => [s.scopes, s.appName, s.alreadyGrantedScopes],
+            (scopes: string[], appName: string, alreadyGrantedScopes: string[]): OAuthScopeRow[] =>
+                identityScopeRows(scopes, appName, alreadyGrantedScopes),
+        ],
+        isStepUp: [
+            (s) => [s.alreadyGrantedScopes, s.scopeRows, s.identityScopeRows],
+            (alreadyGrantedScopes: string[], scopeRows: OAuthScopeRow[], identityRows: OAuthScopeRow[]): boolean =>
+                alreadyGrantedScopes.length > 0 &&
+                [...scopeRows, ...identityRows].some((row) => !row.alreadyGranted || row.minLevel !== row.maxLevel),
         ],
         requiredScopeLevels: [
             (s) => [s.oauthApplication],
             (oauthApplication: OAuthApplicationPublicMetadata | null): Map<string, RequiredLevel> =>
                 requiredLevelsFromScopes(oauthApplication?.required_scopes ?? []),
+        ],
+        // A step-up keeps what the user granted this app before, so those scopes set a floor
+        // like required scopes do, with their own label.
+        alreadyGrantedScopeLevels: [
+            (s) => [s.alreadyGrantedScopes],
+            (alreadyGrantedScopes: string[]): Map<string, RequiredLevel> =>
+                requiredLevelsFromScopes(alreadyGrantedScopes),
         ],
         // Requested plus required resource scopes, collapsed to the highest action per
         // object. Both the rows and the grant derive from this one set, so the consent
@@ -771,14 +1046,18 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
         // `*` survives because the server resolves it separately (`wildcard_read_scopes`)
         // rather than matching it against the ceiling.
         consentResourceScopes: [
-            (s) => [s.scopes, s.oauthApplication],
-            (scopes: string[], oauthApplication: OAuthApplicationPublicMetadata | null): string[] => {
+            (s) => [s.scopes, s.oauthApplication, s.alreadyGrantedScopes],
+            (
+                scopes: string[],
+                oauthApplication: OAuthApplicationPublicMetadata | null,
+                alreadyGrantedScopes: string[]
+            ): string[] => {
                 const grantable = oauthApplication?.grantable_scopes
                 const grantableSet = grantable ? new Set(grantable) : null
                 const requested = grantableSet
                     ? scopes.filter((scope) => scope === '*' || !scope.includes(':') || grantableSet.has(scope))
                     : scopes
-                const required = (oauthApplication?.required_scopes ?? []).filter(
+                const required = [...(oauthApplication?.required_scopes ?? []), ...alreadyGrantedScopes].filter(
                     (scope) => scope.includes(':') || scope === '*'
                 )
                 return getMinimumEquivalentScopes([...requested, ...required]).filter(
@@ -788,86 +1067,49 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
         ],
         // One row per scope object. The requested set caps the ceiling, the required set
         // sets the floor, and the user's selection is clamped between the two — so no pick
-        // (including bulk actions) can grant more than requested or less than required.
+        // (including a group or list-wide pick) can grant more than requested or less than required.
         scopeRows: [
-            (s) => [s.consentResourceScopes, s.scopeAccessSelections, s.requiredScopeLevels],
+            (s) => [
+                s.consentResourceScopes,
+                s.scopeAccessSelections,
+                s.requiredScopeLevels,
+                s.alreadyGrantedScopeLevels,
+                s.appName,
+            ],
             (
                 consentResourceScopes: string[],
-                scopeAccessSelections: { bulk: ScopeAccessLevel | null; overrides: Record<string, ScopeAccessLevel> },
-                requiredScopeLevels: Map<string, RequiredLevel>
+                scopeAccessSelections: ScopeAccessSelections,
+                requiredScopeLevels: Map<string, RequiredLevel>,
+                alreadyGrantedScopeLevels: Map<string, RequiredLevel>,
+                appName: string
             ): OAuthScopeRow[] => {
-                const rows = consentResourceScopes.map((scope): OAuthScopeRow => {
-                    const key = scopeObjectKey(scope)
-                    const maxLevel: 'read' | 'write' = scope === '*' || scope.endsWith(':write') ? 'write' : 'read'
-                    const minLevel: ScopeAccessLevel = requiredScopeLevels.get(key) ?? 'none'
-                    const selected = scopeAccessSelections.overrides[key] ?? scopeAccessSelections.bulk ?? maxLevel
-                    const value = clampAccessLevel(selected, minLevel, maxLevel)
-                    const apiScope = key === '*' ? undefined : API_SCOPES.find((s) => s.key === key)
-                    const grantedScope = scope === '*' && value === 'write' ? '*' : `${key}:${value}`
-                    return {
-                        key,
-                        label: key === '*' ? WILDCARD_LABEL : (apiScope?.objectName ?? humanizeScopeKey(key)),
-                        description: getScopeDescription(grantedScope) ?? grantedScope,
-                        info: apiScope?.info,
-                        warning: value === 'none' ? undefined : apiScope?.warnings?.[value],
-                        minLevel,
-                        maxLevel,
-                        value,
-                        locked: minLevel === maxLevel,
-                    }
-                })
-                return rows.sort((a, b) => a.label.localeCompare(b.label))
+                return buildOAuthScopeRows(
+                    consentResourceScopes,
+                    scopeAccessSelections,
+                    requiredScopeLevels,
+                    alreadyGrantedScopeLevels,
+                    appName
+                )
             },
         ],
-        // Locked rows (required at exactly the requested level) render as a plain checkmark
-        // list — there is nothing to choose — while adjustable rows get an access selector.
-        requiredScopeRows: [
-            (s) => [s.scopeRows],
-            (scopeRows: OAuthScopeRow[]): OAuthScopeRow[] => scopeRows.filter((row) => row.locked),
-        ],
-        adjustableScopeRows: [
-            (s) => [s.scopeRows],
-            (scopeRows: OAuthScopeRow[]): OAuthScopeRow[] => scopeRows.filter((row) => !row.locked),
-        ],
-        allScopesRequired: [
-            (s) => [s.scopeRows],
-            (scopeRows: OAuthScopeRow[]): boolean => scopeRows.length > 0 && scopeRows.every((row) => row.locked),
-        ],
-        // Only offer the bulk read-only action when it would change something — i.e. at least
-        // one adjustable row can sit at write level.
-        showReadOnlyBulkAction: [
-            (s) => [s.adjustableScopeRows],
-            (adjustableScopeRows: OAuthScopeRow[]): boolean =>
-                adjustableScopeRows.some((row) => row.maxLevel === 'write'),
+        scopeGroups: [
+            (s) => [s.scopeRows, s.identityScopeRows],
+            (scopeRows: OAuthScopeRow[], identityScopeRows: OAuthScopeRow[]): OAuthScopeGroup[] =>
+                oauthScopeGroups(scopeRows, identityScopeRows),
         ],
         effectiveScopes: [
-            (s) => [s.scopes, s.scopeRows, s.oauthApplication],
+            (s) => [s.scopes, s.scopeRows, s.oauthApplication, s.alreadyGrantedScopes],
             (
                 scopes: string[],
                 scopeRows: OAuthScopeRow[],
-                oauthApplication: OAuthApplicationPublicMetadata | null
+                oauthApplication: OAuthApplicationPublicMetadata | null,
+                alreadyGrantedScopes: string[]
             ): string[] => {
                 const identity = scopes.filter((scope) => IDENTITY_SCOPES.includes(scope))
-                const resources = scopeRows.flatMap((row) => {
-                    if (row.value === 'none') {
-                        return []
-                    }
-                    if (row.key === '*') {
-                        return row.value === 'write' ? ['*'] : wildcardReadScopes(oauthApplication)
-                    }
-                    // Write grants read too, but clients diff the granted `scope` against what they
-                    // asked for, so a missing `:read` reads as a partial grant. Spell both out when
-                    // the client asked for both, and only then: granting a half it never requested
-                    // is the same mismatch in the other direction.
-                    if (row.value === 'write') {
-                        const readScope = `${row.key}:read`
-                        return scopes.includes(readScope) ? [readScope, `${row.key}:write`] : [`${row.key}:write`]
-                    }
-                    return [`${row.key}:${row.value}`]
-                })
+                const resources = grantedResourceScopes(scopeRows, scopes, () => wildcardReadScopes(oauthApplication))
                 // Also grant the required strings verbatim: collapsing read+write pairs above
                 // could otherwise drop a literal entry the server's set-difference check expects.
-                const required = (oauthApplication?.required_scopes ?? []).filter(
+                const required = [...(oauthApplication?.required_scopes ?? []), ...alreadyGrantedScopes].filter(
                     (scope) => scope.includes(':') || scope === '*'
                 )
                 return Array.from(new Set([...identity, ...resources, ...required]))
@@ -892,12 +1134,20 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
             },
         ],
     })),
-    urlToAction(({ actions }) => {
+    urlToAction(({ actions, values }) => {
         const handleAuthorize = (_: Record<string, any>, searchParams: Record<string, any>): void => {
             const requestedScopes = searchParams['scope']?.split(' ')?.filter((scope: string) => scope.length) ?? []
             const oauthMcpConsent = getAppContext()?.oauth_mcp_consent
+            const scopeResolution = getAppContext()?.oauth_scope_resolution
+            // The screen needs a set it can submit, because an empty one renders no
+            // permissions and posts a blank scope the API rejects. An empty server
+            // resolution therefore falls back to the identity-only DEFAULT_OAUTH_SCOPES,
+            // which is safe: it grants no resource access, so the person consents to
+            // nothing they did not see. The URL's own tokens are deliberately not reused,
+            // since those are what the server resolved to nothing.
+            const fallbackScopes = scopeResolution || !requestedScopes.length ? DEFAULT_OAUTH_SCOPES : requestedScopes
 
-            const scopesWereDefaulted = requestedScopes.length === 0
+            const scopesWereDefaulted = scopeResolution?.was_defaulted ?? requestedScopes.length === 0
 
             const rawRequiredAccessLevel = searchParams['required_access_level'] as 'organization' | 'project' | null
             const requiredAccessLevel = rawRequiredAccessLevel === 'project' ? 'team' : rawRequiredAccessLevel
@@ -907,27 +1157,66 @@ export const oauthAuthorizeLogic = kea<oauthAuthorizeLogicType>([
             const teamIdParam = Number(searchParams['team_id'])
             const teamHint = Number.isInteger(teamIdParam) && teamIdParam > 0 ? teamIdParam : null
 
+            // A step-up keeps the projects the token already applies to, so the screen starts there.
+            // The user can still pick others.
+            const earlierAccess = scopeResolution?.earlier_access
+            const earlierTeam = requiredAccessLevel === 'team' ? (earlierAccess?.scoped_teams[0] ?? null) : null
+
             actions.setScopesWereDefaulted(scopesWereDefaulted)
-            actions.setTeamHint(teamHint)
+            actions.setEarlierGrant(scopeResolution?.already_granted_scopes ?? [], earlierAccess ?? null)
+            actions.setTeamHint(teamHint ?? earlierTeam)
             actions.setRequiredAccessLevel(requiredAccessLevel || null)
+            if (earlierAccess && !requiredAccessLevel) {
+                actions.setOauthAuthorizationValues(
+                    earlierAccess.scoped_teams.length
+                        ? { access_type: 'teams', scoped_teams: earlierAccess.scoped_teams }
+                        : earlierAccess.scoped_organizations.length
+                          ? { access_type: 'organizations', scoped_organizations: earlierAccess.scoped_organizations }
+                          : { access_type: 'all' }
+                )
+            } else if (earlierAccess?.scoped_organizations.length && requiredAccessLevel === 'organization') {
+                actions.setOauthAuthorizationValue('scoped_organizations', [earlierAccess.scoped_organizations[0]])
+            }
+            const emaIssuerConsent = values.emaIssuerConsent
+            if (emaIssuerConsent) {
+                const firstEligible = emaIssuerConsent.organizations.find((org) => !org.disabled_reason)
+                actions.setOauthAuthorizationValues({
+                    access_type: 'organizations',
+                    scoped_organizations: firstEligible ? [firstEligible.id] : [],
+                })
+            }
             actions.loadOAuthApplication()
-            actions.loadAllTeams()
+            // The sign-in-again page reloads before it needs any project.
+            if (!emaIssuerConsent && !values.reauthenticationRequired) {
+                actions.loadAllTeams()
+            }
 
             if (scopesWereDefaulted && oauthMcpConsent?.is_mcp_resource) {
+                // The MCP branch narrows the resolved set to the scopes MCP tools actually
+                // require, so an app with a broad ceiling doesn't consent to more than the
+                // resource server can use.
                 actions.setIsMcpResource(true)
                 actions.setScopes(oauthMcpConsent.scopes ?? DEFAULT_OAUTH_SCOPES)
-            } else if (scopesWereDefaulted) {
-                actions.setIsMcpResource(false)
-                actions.setScopes(DEFAULT_OAUTH_SCOPES)
             } else {
                 actions.setIsMcpResource(false)
-                actions.setScopes(requestedScopes)
+                // `??` keeps an empty array, so the length is what to test here.
+                actions.setScopes(scopeResolution?.scopes.length ? scopeResolution.scopes : fallbackScopes)
             }
         }
 
         return {
             '/oauth/authorize': handleAuthorize,
-            '/oauth/authorize/': handleAuthorize,
         }
+    }),
+    afterMount(({ actions, values }) => {
+        if (values.reauthenticationRequired) {
+            actions.reauthenticate()
+        }
+        if (values.connectSetupStepEnabled) {
+            void LazyOAuthConnectSetupStep.preload()
+        }
+    }),
+    beforeUnmount(({ actions }) => {
+        actions.setReauthenticationPrompt(null)
     }),
 ])

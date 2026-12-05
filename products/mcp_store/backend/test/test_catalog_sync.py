@@ -139,7 +139,7 @@ class TestSyncMCPCatalog(TestCase):
             assert template.oauth_issuer_url == probe_result.oauth_metadata.get("issuer", "")
 
     @patch(
-        "products.mcp_store.backend.oauth_credentials.get_instance_settings",
+        "products.mcp_store.backend.oauth_credentials.get_many_or_instance_settings",
         return_value={"SLACK_APP_CLIENT_ID": "slack-client", "SLACK_APP_CLIENT_SECRET": "slack-secret"},
     )
     def test_existing_shared_oauth_entry_activates_from_instance_credentials(self, _settings):
@@ -180,7 +180,7 @@ class TestSyncMCPCatalog(TestCase):
         probe.assert_called_once_with(template.url, scope_allowlist=None, shared_client_id="slack-client")
 
     @patch(
-        "products.mcp_store.backend.oauth_credentials.get_instance_settings",
+        "products.mcp_store.backend.oauth_credentials.get_many_or_instance_settings",
         return_value={"SLACK_APP_CLIENT_ID": "", "SLACK_APP_CLIENT_SECRET": ""},
     )
     def test_instance_credential_source_deactivates_when_settings_are_missing(self, _settings):
@@ -291,7 +291,7 @@ class TestSyncMCPCatalog(TestCase):
         assert MCPServerTemplate.objects.get(url=_entry().url).is_active is False
 
     @patch(
-        "products.mcp_store.backend.oauth_credentials.get_instance_settings",
+        "products.mcp_store.backend.oauth_credentials.get_many_or_instance_settings",
         return_value={"SLACK_APP_CLIENT_ID": "slack-client", "SLACK_APP_CLIENT_SECRET": "slack-secret"},
     )
     def test_disabled_entry_remains_inactive_across_syncs(self, _settings):

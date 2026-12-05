@@ -12,11 +12,10 @@ import {
 import { LemonTag, LemonTagProps, Link, Tooltip } from '@posthog/lemon-ui'
 
 import { ErrorTrackingRelease, ReleaseGitMetadata } from 'lib/components/Errors/types'
+import { GitMetadataParser } from 'lib/components/Git/gitMetadataParser'
 import { ButtonPrimitive } from 'lib/ui/Button/ButtonPrimitives'
 import { copyToClipboard } from 'lib/utils/copyToClipboard'
 import { cn } from 'lib/utils/css-classes'
-
-import { GitMetadataParser } from './gitMetadataParser'
 
 export interface ReleasesPopoverContentProps {
     release: ErrorTrackingRelease
@@ -149,13 +148,13 @@ function PropertyDisplay({
     return maybeWrapWithTooltip(renderContent(), tooltip)
 }
 
-function versionDisplay(version: string): { display: string; truncated: boolean } {
+export function versionDisplay(version: string): { display: string; truncated: boolean } {
     const MAX_LENGTH = 10
     return version.length > MAX_LENGTH
         ? { display: version.slice(0, MAX_LENGTH) + '…', truncated: true }
         : { display: version, truncated: false }
 }
 
-function commitDisplay(commit: string): string {
+export function commitDisplay(commit: string): string {
     return commit.slice(0, 7)
 }

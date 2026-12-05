@@ -3,12 +3,15 @@ import { describe, expect, it } from 'vitest'
 import {
     EXEC_BUILT_PAYLOAD,
     STRUCTURED_CONTENT_ONLY_TEXT,
+    UI_APP_RENDER_NOTE,
     estimateResponseTokens,
     markExecPayload,
     buildToolResultPayload,
     isToolCallPayload,
 } from '@/lib/build-tool-result'
 import { estimateTokens } from '@/lib/estimate-tokens'
+import { formatResponse } from '@/lib/response'
+import { CHART_LINK_LABEL } from '@/lib/time-series-chart-data'
 import { POSTHOG_FORMATTED_RESULTS_OVERRIDE_KEY, POSTHOG_META_KEY } from '@/tools/types'
 import { APP_DATA_META_KEY } from '@/ui-apps/types'
 
@@ -57,6 +60,75 @@ const queryTrendsToolMeta = {
 } as const
 
 describe('buildToolResultPayload — query-trends for Claude Code', () => {
+    it.each(['optimized', 'json'] as const)(
+        'keeps native widget data without a UI resource or formatted table in %s mode',
+        (outputFormat) => {
+            const data = { short_id: 'example', query: { kind: 'HogQLQuery', query: "SELECT 'a\\nb'" } }
+            const payload = buildToolResultPayload({
+                handlerResult: data,
+                toolName: 'mock-tool',
+                params: { output_format: outputFormat },
+                includeAppData: true,
+            })
+            expect(payload._meta?.[APP_DATA_META_KEY]).toEqual(data)
+            expect(payload.structuredContent).toBeUndefined()
+            expect(payload.content[0]!.text).not.toBe(STRUCTURED_CONTENT_ONLY_TEXT)
+            if (outputFormat === 'json') {
+                expect(JSON.parse(payload.content[0]!.text)).toEqual(data)
+            }
+        }
+    )
+
+    it.each(['optimized', 'json'] as const)(
+        'carries a UI-resource tool payload once beside native widget data in %s mode',
+        (outputFormat) => {
+            const payload = buildToolResultPayload({
+                handlerResult: queryTrendsHandlerResult(/* withFormatted */ false),
+                toolMeta: queryTrendsToolMeta,
+                toolName: 'query-trends',
+                params: { output_format: outputFormat },
+                includeAppData: true,
+                distinctId: 'd',
+            })
+
+            // The widget reads `_meta`, so structuredContent would repeat what the text
+            // channel already hands the model.
+            expect(payload).not.toHaveProperty('structuredContent')
+            expect(payload._meta?.[APP_DATA_META_KEY]).toMatchObject({ results: expect.any(Array) })
+            if (outputFormat === 'json') {
+                expect(JSON.parse(payload.content[0]!.text)).toMatchObject({ results: expect.any(Array) })
+            }
+        }
+    )
+
+    it.each([
+        ['the formatted table', true, FORMATTED_TABLE],
+        ['the structuredContent pointer', false, STRUCTURED_CONTENT_ONLY_TEXT],
+    ])('appends the time series block after %s when asked', (_label, withFormatted, expectedBody) => {
+        const handlerResult = queryTrendsHandlerResult(withFormatted)
+        const [series] = handlerResult.results as Record<string, unknown>[]
+        series!.days = FORMATTED_TABLE.split('\n')
+            .slice(1)
+            .map((row) => row.split('|')[0])
+
+        const payload = buildToolResultPayload({
+            handlerResult,
+            toolMeta: queryTrendsToolMeta,
+            toolName: 'query-trends',
+            params: {},
+            forceUiDataToMeta: true,
+            appendTimeSeriesChartData: true,
+        })
+
+        const [body, link, block] = payload.content[0]!.text.split('\n\n')
+        expect(body).toBe(expectedBody)
+        expect(link).toBe(`${CHART_LINK_LABEL} ${handlerResult._posthogUrl}`)
+        expect(JSON.parse(block!.split('\n')[1]!).series[0]).toMatchObject({
+            name: '$pageview',
+            data: expect.arrayContaining([['2026-04-16', 25]]),
+        })
+    })
+
     it('returns formatted table as text AND suppresses structuredContent for claude-code', () => {
         const payload = buildToolResultPayload({
             handlerResult: queryTrendsHandlerResult(),
@@ -72,6 +144,10 @@ describe('buildToolResultPayload — query-trends for Claude Code', () => {
         // No structuredContent: Claude Code would otherwise prefer it over text,
         // defeating the purpose of the formatted_results override.
         expect(payload).not.toHaveProperty('structuredContent')
+        // A host that registers the tools directly still mounts the UI app from the
+        // resource URI it read in `tools/list`. Without this the app has no data at all
+        // and renders its failure state instead of the chart.
+        expect(payload._meta?.[APP_DATA_META_KEY]).toMatchObject({ results: expect.any(Array) })
     })
 
     it('keeps structuredContent when suppression is false', () => {
@@ -181,7 +257,7 @@ describe('buildToolResultPayload — query-trends for Claude Code', () => {
     })
 })
 
-// Inline-exec UI-app hosts (PostHog Desktop, Claude Code, Cowork) go through the exec
+// Inline-exec UI-app hosts (PostHog Desktop, Claude Code) go through the exec
 // wrapper, which sets `forceUiDataToMeta` + `includeUiResponseMeta`. The app payload
 // should only move onto `_meta` when a compact formatted table takes structuredContent's
 // place for the model — otherwise it stays in the standard structuredContent field so it
@@ -195,11 +271,12 @@ describe('buildToolResultPayload — inline-exec UI host (forceUiDataToMeta)', (
             params: {},
             forceUiDataToMeta: true,
             includeUiResponseMeta: true,
+            includeRenderNote: true,
             distinctId: 'd',
         })
 
         // Model reads the compact table, not the verbose JSON.
-        expect(payload.content[0]!.text).toBe(FORMATTED_TABLE)
+        expect(payload.content[0]!.text).toBe(`${FORMATTED_TABLE}\n\n${UI_APP_RENDER_NOTE}`)
         expect(payload).not.toHaveProperty('structuredContent')
         // The UI app hydrates from _meta since structuredContent was dropped.
         expect(payload._meta?.[APP_DATA_META_KEY]).toMatchObject({ results: expect.any(Array) })
@@ -258,12 +335,14 @@ describe('buildToolResultPayload — inline-exec UI host (forceUiDataToMeta)', (
             params: {},
             forceUiDataToMeta: true,
             includeUiResponseMeta: true,
+            includeRenderNote: true,
             distinctId: 'd',
         })
 
         expect(payload.structuredContent).toMatchObject(handlerResult)
         // The text channel points at structuredContent instead of repeating it.
-        expect(payload.content).toEqual([{ type: 'text', text: STRUCTURED_CONTENT_ONLY_TEXT }])
+        expect(payload.content[0]!.text).toContain(STRUCTURED_CONTENT_ONLY_TEXT)
+        expect(payload.content[0]!.text).toContain(UI_APP_RENDER_NOTE)
         expect(payload.content[0]!.text).not.toContain('Onboarding copy')
         expect(payload._meta?.[APP_DATA_META_KEY]).toBeUndefined()
     })
@@ -278,10 +357,13 @@ describe('buildToolResultPayload — inline-exec UI host (forceUiDataToMeta)', (
             params: {},
             forceUiDataToMeta: true,
             includeUiResponseMeta: true,
+            includeRenderNote: true,
             distinctId: 'd',
         })
 
-        expect(estimateResponseTokens(payload)).toBeGreaterThan(estimateTokens(STRUCTURED_CONTENT_ONLY_TEXT))
+        expect(estimateResponseTokens(payload)).toBe(
+            estimateTokens(payload.structuredContent) + estimateTokens(UI_APP_RENDER_NOTE)
+        )
     })
 
     it('keeps the mirrored text when the caller asked for JSON output', () => {
@@ -301,6 +383,122 @@ describe('buildToolResultPayload — inline-exec UI host (forceUiDataToMeta)', (
 })
 
 describe('buildToolResultPayload — non-query use cases', () => {
+    it.each([
+        { results: [{ id: 1 }], next: null, count: 1, previous: null },
+        { results: [], next: null, count: 0, previous: null },
+    ])('unwraps optimized lists but preserves JSON and widget data: %j', (handlerResult) => {
+        for (const outputFormat of ['optimized', 'json'] as const) {
+            const payload = buildToolResultPayload({
+                handlerResult,
+                toolName: 'mock-tool',
+                params: { output_format: outputFormat },
+                includeAppData: true,
+            })
+
+            expect(payload.content[0]!.text).toBe(
+                outputFormat === 'json' ? JSON.stringify(handlerResult) : formatResponse(handlerResult.results)
+            )
+            expect(payload._meta?.[APP_DATA_META_KEY]).toEqual(handlerResult)
+        }
+    })
+
+    it.each([
+        {
+            handlerResult: {
+                results: [{ id: 1 }],
+                next: 'https://example.com/api/items/?cursor=cD0yMDI2&search=foo',
+                previous: null,
+            },
+            expected:
+                'Showing 1 result. More results exist: call mock-tool again with the same arguments and set cursor=cD0yMDI2 to get the next page.',
+        },
+        {
+            handlerResult: {
+                results: [{ id: 1 }, { id: 2 }],
+                next: 'https://example.com/api/items/?limit=2&offset=2',
+                count: 5,
+                previous: null,
+                _posthogUrl: 'https://example.com/items',
+            },
+            expected:
+                'Showing 2 of 5 results. More results exist: call mock-tool again with the same arguments and set offset=2 and limit=2 to get the next page.',
+        },
+        {
+            handlerResult: {
+                results: [{ id: 1 }, { id: 2 }],
+                next: 'https://example.com/api/reports/?limit=2&offset=2&sort=recommended',
+                count: 5,
+                previous: null,
+                count_is_capped: false,
+                ranker: 'priority',
+                ranking_id: null,
+                _agentNote: 'Read a report before you claim it.',
+            },
+            expected:
+                'Showing 2 of 5 results. More results exist: call mock-tool again with the same arguments and set offset=2 and limit=2 to get the next page.',
+        },
+        {
+            handlerResult: {
+                results: [{ id: 1 }, { id: 2 }],
+                next: 'https://example.com/api/reports/?limit=2&offset=2&search=checkout',
+                count: 1002,
+                previous: null,
+                count_is_capped: true,
+            },
+            expected:
+                'Showing 2 of at least 1002 results. More results exist: call mock-tool again with the same arguments and set offset=2 and limit=2 to get the next page.',
+        },
+    ])('tells the agent how to read the next page: $handlerResult.next', ({ handlerResult, expected }) => {
+        const payload = buildToolResultPayload({ handlerResult, toolName: 'mock-tool', params: {} })
+
+        expect(payload.content[0]!.text).toBe(`${formatResponse(handlerResult)}\n\n${expected}`)
+    })
+
+    it('adds no next-page hint to an object that is not a page', () => {
+        const handlerResult = { results: [{ id: 1 }], next: 'https://example.com/api/items/?offset=1', status: 'ready' }
+
+        const payload = buildToolResultPayload({ handlerResult, toolName: 'mock-tool', params: {} })
+
+        expect(payload.content[0]!.text).toBe(formatResponse(handlerResult))
+    })
+
+    it.each(['optimized', 'json'] as const)(
+        'keeps widget data and JSON text whole when another page exists: %s',
+        (outputFormat) => {
+            const handlerResult = {
+                results: [{ id: 1 }],
+                next: 'https://example.com/api/items/?cursor=next',
+                previous: null,
+            }
+
+            const payload = buildToolResultPayload({
+                handlerResult,
+                toolName: 'mock-tool',
+                params: { output_format: outputFormat },
+                includeAppData: true,
+            })
+
+            if (outputFormat === 'json') {
+                expect(payload.content[0]!.text).toBe(JSON.stringify(handlerResult))
+            }
+            expect(payload._meta?.[APP_DATA_META_KEY]).toEqual(handlerResult)
+        }
+    )
+
+    it.each([
+        { results: [{ id: 1 }], query: { kind: 'HogQLQuery' } },
+        { results: [{ id: 1 }], next: null, previous: null, status: 'ready' },
+        { results: 'not a list', next: null, count: 1, previous: null },
+    ])('preserves non-pagination result objects: %j', (handlerResult) => {
+        const payload = buildToolResultPayload({
+            handlerResult,
+            toolName: 'mock-tool',
+            params: { output_format: 'json' },
+        })
+
+        expect(JSON.parse(payload.content[0]!.text)).toEqual(handlerResult)
+    })
+
     it('preserves array handler results', () => {
         const result = [{ id: 'template-1' }]
         Object.defineProperty(result, POSTHOG_FORMATTED_RESULTS_OVERRIDE_KEY, {

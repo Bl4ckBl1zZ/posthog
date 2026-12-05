@@ -13,7 +13,7 @@ export const errorTrackingAlertsCreateBodyNameMax = 400
 
 export const errorTrackingAlertsCreateBodyThrottleSecondsDefault = 0
 export const errorTrackingAlertsCreateBodyThrottleSecondsMin = 0
-export const errorTrackingAlertsCreateBodyThrottleSecondsMax = 2147483647
+export const errorTrackingAlertsCreateBodyThrottleSecondsMax = 2592000
 
 export const ErrorTrackingAlertsCreateBody = /* @__PURE__ */ zod.object({
     name: zod.string().max(errorTrackingAlertsCreateBodyNameMax).describe('Human-readable name of the alert.'),
@@ -52,7 +52,9 @@ export const ErrorTrackingAlertsCreateBody = /* @__PURE__ */ zod.object({
         .min(errorTrackingAlertsCreateBodyThrottleSecondsMin)
         .max(errorTrackingAlertsCreateBodyThrottleSecondsMax)
         .default(errorTrackingAlertsCreateBodyThrottleSecondsDefault)
-        .describe('Minimum seconds between thread-opening notifications per issue. 0 disables the throttle.'),
+        .describe(
+            'Minimum seconds between thread-opening notifications per issue, at most 30 days. 0 disables the throttle.'
+        ),
     destinations: zod
         .array(
             zod.object({
@@ -82,7 +84,7 @@ export const errorTrackingAlertsUpdateBodyNameMax = 400
 
 export const errorTrackingAlertsUpdateBodyThrottleSecondsDefault = 0
 export const errorTrackingAlertsUpdateBodyThrottleSecondsMin = 0
-export const errorTrackingAlertsUpdateBodyThrottleSecondsMax = 2147483647
+export const errorTrackingAlertsUpdateBodyThrottleSecondsMax = 2592000
 
 export const errorTrackingAlertsUpdateBodyEnabledDefault = true
 
@@ -123,7 +125,9 @@ export const ErrorTrackingAlertsUpdateBody = /* @__PURE__ */ zod.object({
         .min(errorTrackingAlertsUpdateBodyThrottleSecondsMin)
         .max(errorTrackingAlertsUpdateBodyThrottleSecondsMax)
         .default(errorTrackingAlertsUpdateBodyThrottleSecondsDefault)
-        .describe('Minimum seconds between thread-opening notifications per issue. 0 disables the throttle.'),
+        .describe(
+            'Minimum seconds between thread-opening notifications per issue, at most 30 days. 0 disables the throttle.'
+        ),
     destinations: zod
         .array(
             zod.object({
@@ -156,7 +160,7 @@ export const ErrorTrackingAlertsUpdateBody = /* @__PURE__ */ zod.object({
 export const errorTrackingAlertsPartialUpdateBodyNameMax = 400
 
 export const errorTrackingAlertsPartialUpdateBodyThrottleSecondsMin = 0
-export const errorTrackingAlertsPartialUpdateBodyThrottleSecondsMax = 2147483647
+export const errorTrackingAlertsPartialUpdateBodyThrottleSecondsMax = 2592000
 
 export const ErrorTrackingAlertsPartialUpdateBody = /* @__PURE__ */ zod.object({
     name: zod
@@ -204,7 +208,9 @@ export const ErrorTrackingAlertsPartialUpdateBody = /* @__PURE__ */ zod.object({
         .min(errorTrackingAlertsPartialUpdateBodyThrottleSecondsMin)
         .max(errorTrackingAlertsPartialUpdateBodyThrottleSecondsMax)
         .optional()
-        .describe('Minimum seconds between thread-opening notifications per issue. Omit to keep the current value.'),
+        .describe(
+            'Minimum seconds between thread-opening notifications per issue, at most 30 days. Omit to keep the current value.'
+        ),
     destinations: zod
         .array(
             zod.object({
@@ -318,9 +324,17 @@ export const ErrorTrackingAssignmentRulesPartialUpdateBody = /* @__PURE__ */ zod
 })
 
 export const ErrorTrackingAssignmentRulesReorderPartialUpdateBody = /* @__PURE__ */ zod.object({
-    filters: zod.unknown().optional(),
-    order_key: zod.number().optional(),
-    disabled_data: zod.unknown().optional(),
+    orders: zod
+        .record(zod.string(), zod.number())
+        .optional()
+        .describe('Mapping from assignment rule UUID to its new evaluation order.'),
+})
+
+export const ErrorTrackingBuiltInFiltersPartialUpdateBody = /* @__PURE__ */ zod.object({
+    enabled: zod
+        .boolean()
+        .optional()
+        .describe('`true` drops matching exceptions for this project. `false` stops dropping them.'),
 })
 
 export const ErrorTrackingBypassRulesCreateBody = /* @__PURE__ */ zod.object({
@@ -353,20 +367,10 @@ export const ErrorTrackingBypassRulesPartialUpdateBody = /* @__PURE__ */ zod.obj
 })
 
 export const ErrorTrackingBypassRulesReorderPartialUpdateBody = /* @__PURE__ */ zod.object({
-    filters: zod
-        .unknown()
+    orders: zod
+        .record(zod.string(), zod.number())
         .optional()
-        .describe('Property-group filters that define which incoming error events bypass rate limiting.'),
-    order_key: zod
-        .number()
-        .optional()
-        .describe("Position of the rule in the team's ordered list. Rules are evaluated greedily in ascending order."),
-    disabled_data: zod
-        .unknown()
-        .optional()
-        .describe(
-            'Populated when the rule has been automatically disabled (for example, after its filters failed to evaluate during ingestion). Null while the rule is active.'
-        ),
+        .describe('Mapping from bypass rule UUID to its new evaluation order.'),
 })
 
 export const ErrorTrackingExternalReferencesCreateBody = /* @__PURE__ */ zod
@@ -379,7 +383,7 @@ export const ErrorTrackingExternalReferencesCreateBody = /* @__PURE__ */ zod
         config: zod
             .record(zod.string(), zod.string())
             .describe(
-                'Provider-specific fields describing the external issue to create. Required keys depend on the integration kind: github -> {repository, title, body}; gitlab -> {title, body}; linear -> {team_id, title, description}; jira -> {project_key, title, description}. Examples: github {\"repository\":\"posthog\",\"title\":\"Checkout TypeError\",\"body\":\"Stack trace\"}; linear {\"team_id\":\"team-id\",\"title\":\"Checkout TypeError\",\"description\":\"Stack trace\"}; jira {\"project_key\":\"ENG\",\"title\":\"Checkout TypeError\",\"description\":\"Stack trace\"}.'
+                'Provider-specific fields describing the external issue to create. Required keys depend on the integration kind: github -> {repository, title, body}; gitlab -> {title, body}; linear -> {team_id, title, description}; jira -> {project_key, title, description}. Examples: github {\"repository\":\"posthog\",\"title\":\"Checkout TypeError\",\"body\":\"Stack trace\"}; linear {\"team_id\":\"team-id\",\"title\":\"Checkout TypeError\",\"description\":\"Stack trace\"}; jira {\"project_key\":\"ENG\",\"title\":\"Checkout TypeError\",\"description\":\"Stack trace\"}. Every kind also accepts an optional assignee key: a Linear user ID, a GitHub login, a GitLab user ID, or a Jira account ID.'
             ),
         issue: zod.uuid().describe('ID of the error tracking issue to link the reference to.'),
     })
@@ -398,7 +402,7 @@ export const ErrorTrackingExternalReferencesLinkIssueCreateBody = /* @__PURE__ *
     external_context: zod
         .record(zod.string(), zod.unknown())
         .describe(
-            'Identifier of the existing external issue to link, as returned by the search-issues endpoint. Required keys depend on the integration kind: github -> {repository, number}; gitlab -> {issue_id}; linear -> {id}; jira -> {key}.'
+            "Identifier and optional title of the existing external issue to link, as returned by the search-issues endpoint. Required keys depend on the integration kind: github -> {repository, number}; gitlab -> {issue_id}; linear -> {id}; jira -> {key}. For GitHub, add resource_type 'pull_request' to link a pull request instead of an issue."
         ),
 })
 
@@ -459,10 +463,10 @@ export const ErrorTrackingGroupingRulesPartialUpdateBody = /* @__PURE__ */ zod.o
 })
 
 export const ErrorTrackingGroupingRulesReorderPartialUpdateBody = /* @__PURE__ */ zod.object({
-    filters: zod.unknown().optional(),
-    description: zod.string().nullish(),
-    order_key: zod.number().optional(),
-    disabled_data: zod.unknown().optional(),
+    orders: zod
+        .record(zod.string(), zod.number())
+        .optional()
+        .describe('Mapping from grouping rule UUID to its new evaluation order.'),
 })
 
 export const ErrorTrackingIssuesUpdateBody = /* @__PURE__ */ zod.object({
@@ -479,6 +483,17 @@ export const ErrorTrackingIssuesUpdateBody = /* @__PURE__ */ zod.object({
         .describe('Issue severity to set, or null to remove the assigned severity.'),
     name: zod.string().nullish().describe('Optional issue display name.'),
     description: zod.string().nullish().describe('Optional issue description.'),
+    resolved_until: zod
+        .union([
+            zod
+                .enum(['next_occurrence', 'new_release'])
+                .describe('\* `next_occurrence` - Next occurrence\n\* `new_release` - New release'),
+            zod.null(),
+        ])
+        .optional()
+        .describe(
+            'What reopens the issue while it is resolved. next_occurrence reopens it on any new exception. new_release reopens it only on an exception from a newer release than any it was seen in, or on an exception without a release. Send it together with status resolved. When omitted or null, an issue that becomes resolved gets next_occurrence, and an issue that is already resolved keeps its value.\n\n\* `next_occurrence` - Next occurrence\n\* `new_release` - New release'
+        ),
 })
 
 export const ErrorTrackingIssuesPartialUpdateBody = /* @__PURE__ */ zod.object({
@@ -495,6 +510,17 @@ export const ErrorTrackingIssuesPartialUpdateBody = /* @__PURE__ */ zod.object({
         .describe('Issue severity to set, or null to remove the assigned severity.'),
     name: zod.string().nullish().describe('Optional issue display name.'),
     description: zod.string().nullish().describe('Optional issue description.'),
+    resolved_until: zod
+        .union([
+            zod
+                .enum(['next_occurrence', 'new_release'])
+                .describe('\* `next_occurrence` - Next occurrence\n\* `new_release` - New release'),
+            zod.null(),
+        ])
+        .optional()
+        .describe(
+            'What reopens the issue while it is resolved. next_occurrence reopens it on any new exception. new_release reopens it only on an exception from a newer release than any it was seen in, or on an exception without a release. Send it together with status resolved. When omitted or null, an issue that becomes resolved gets next_occurrence, and an issue that is already resolved keeps its value.\n\n\* `next_occurrence` - Next occurrence\n\* `new_release` - New release'
+        ),
 })
 
 export const ErrorTrackingIssuesAssignPartialUpdateBody = /* @__PURE__ */ zod.object({
@@ -513,49 +539,9 @@ export const ErrorTrackingIssuesAssignPartialUpdateBody = /* @__PURE__ */ zod.ob
         .describe('Assignment target. Set to null or omit to remove the current assignment.'),
 })
 
-export const ErrorTrackingIssuesCohortUpdateBody = /* @__PURE__ */ zod
-    .object({
-        id: zod.uuid(),
-        status: zod.string(),
-        severity: zod
-            .union([zod.enum(['low', 'medium', 'high', 'critical']), zod.null()])
-            .describe('Issue severity, or null when no severity is assigned.'),
-        name: zod.string().nullable(),
-        description: zod.string().nullable(),
-        first_seen: zod.iso.datetime({ offset: true }).nullable(),
-        assignee: zod.union([
-            zod.object({
-                id: zod.union([zod.number(), zod.string(), zod.null()]),
-                type: zod.string(),
-            }),
-            zod.null(),
-        ]),
-        external_issues: zod.array(
-            zod
-                .object({
-                    id: zod.uuid().describe('Unique ID of the external reference.'),
-                    integration: zod
-                        .object({
-                            id: zod.number().describe('ID of the integration backing this external reference.'),
-                            kind: zod
-                                .string()
-                                .describe("Integration provider, e.g. 'github', 'gitlab', 'linear', or 'jira'."),
-                            display_name: zod.string().describe('Human-readable name of the connected integration.'),
-                        })
-                        .describe('The connected integration this reference was created through.'),
-                    external_url: zod.string().describe("URL of the linked external issue in the provider's system."),
-                })
-                .describe('Read-only shape of an external reference, shared by every response.')
-        ),
-        cohort: zod.union([
-            zod.object({
-                id: zod.number(),
-                name: zod.string(),
-            }),
-            zod.null(),
-        ]),
-    })
-    .describe('Read-only serializer for issue contract types returned by the facade.')
+export const ErrorTrackingIssuesCohortUpdateBody = /* @__PURE__ */ zod.object({
+    cohortId: zod.number().describe('ID of the cohort to attach to the issue.'),
+})
 
 export const ErrorTrackingIssuesMergeCreateBody = /* @__PURE__ */ zod.object({
     ids: zod.array(zod.uuid()).describe('IDs of the issues to merge into the current issue.'),
@@ -580,52 +566,65 @@ export const ErrorTrackingIssuesSplitCreateBody = /* @__PURE__ */ zod.object({
         .describe('Fingerprints to split into new issues. Each fingerprint becomes its own new issue.'),
 })
 
-export const ErrorTrackingIssuesBulkCreateBody = /* @__PURE__ */ zod
-    .object({
-        id: zod.uuid(),
-        status: zod.string(),
-        severity: zod
-            .union([zod.enum(['low', 'medium', 'high', 'critical']), zod.null()])
-            .describe('Issue severity, or null when no severity is assigned.'),
-        name: zod.string().nullable(),
-        description: zod.string().nullable(),
-        first_seen: zod.iso.datetime({ offset: true }).nullable(),
-        assignee: zod.union([
-            zod.object({
-                id: zod.union([zod.number(), zod.string(), zod.null()]),
-                type: zod.string(),
-            }),
-            zod.null(),
-        ]),
-        external_issues: zod.array(
-            zod
-                .object({
-                    id: zod.uuid().describe('Unique ID of the external reference.'),
-                    integration: zod
-                        .object({
-                            id: zod.number().describe('ID of the integration backing this external reference.'),
-                            kind: zod
-                                .string()
-                                .describe("Integration provider, e.g. 'github', 'gitlab', 'linear', or 'jira'."),
-                            display_name: zod.string().describe('Human-readable name of the connected integration.'),
-                        })
-                        .describe('The connected integration this reference was created through.'),
-                    external_url: zod.string().describe("URL of the linked external issue in the provider's system."),
-                })
-                .describe('Read-only shape of an external reference, shared by every response.')
+export const errorTrackingIssuesTagPartialUpdateBodyKeyMax = 64
+
+export const ErrorTrackingIssuesTagPartialUpdateBody = /* @__PURE__ */ zod.object({
+    key: zod
+        .string()
+        .max(errorTrackingIssuesTagPartialUpdateBodyKeyMax)
+        .optional()
+        .describe(
+            'Key of the tag to apply or remove. The tag definitions endpoint lists the tags enabled for the project.'
         ),
-        cohort: zod.union([
+    applied: zod
+        .boolean()
+        .optional()
+        .describe('True applies the tag. False removes it and stops automatic taggers from applying it again.'),
+})
+
+export const ErrorTrackingIssuesBulkCreateBody = /* @__PURE__ */ zod.object({
+    action: zod
+        .enum(['set_status', 'assign'])
+        .describe('\* `set_status` - set_status\n\* `assign` - assign')
+        .describe(
+            'Which mutation to apply to every listed issue.\n\n\* `set_status` - set_status\n\* `assign` - assign'
+        ),
+    ids: zod.array(zod.uuid()).describe('IDs of the issues to update.'),
+    status: zod
+        .enum(['active', 'resolved', 'suppressed'])
+        .describe('\* `active` - active\n\* `resolved` - resolved\n\* `suppressed` - suppressed')
+        .optional()
+        .describe(
+            'Status to set. Required when action is set_status.\n\n\* `active` - active\n\* `resolved` - resolved\n\* `suppressed` - suppressed'
+        ),
+    assignee: zod
+        .union([
             zod.object({
-                id: zod.number(),
-                name: zod.string(),
+                id: zod.union([zod.number(), zod.string()]).describe('User ID or role UUID to assign the issue to.'),
+                type: zod
+                    .enum(['user', 'role'])
+                    .describe('\* `user` - user\n\* `role` - role')
+                    .describe('Assignment target type: user or role.\n\n\* `user` - user\n\* `role` - role'),
             }),
             zod.null(),
-        ]),
-    })
-    .describe('Read-only serializer for issue contract types returned by the facade.')
+        ])
+        .optional()
+        .describe('Assignment target. Required when action is assign; null unassigns.'),
+    resolved_until: zod
+        .union([
+            zod
+                .enum(['next_occurrence', 'new_release'])
+                .describe('\* `next_occurrence` - Next occurrence\n\* `new_release` - New release'),
+            zod.null(),
+        ])
+        .optional()
+        .describe(
+            'What reopens the issues while they are resolved, as on a single issue update. Only valid when action is set_status and status is resolved. When omitted or null, issues that become resolved get next_occurrence, and issues that are already resolved keep their value.\n\n\* `next_occurrence` - Next occurrence\n\* `new_release` - New release'
+        ),
+})
 
 /**
- * Fetch one error tracking issue with impact counts, top in_app frame, latest release, and optional sparkline.
+ * Fetch one error tracking issue with impact counts, trend, top in_app frame, first and latest release, and optional sparkline and event breakdown.
  * @summary Get compact error tracking issue details
  */
 export const errorTrackingQueryIssueCreateBodyFilterTestAccountsDefault = true
@@ -634,6 +633,7 @@ export const errorTrackingQueryIssueCreateBodyVolumeResolutionMin = 0
 export const errorTrackingQueryIssueCreateBodyVolumeResolutionMax = 200
 
 export const errorTrackingQueryIssueCreateBodyIncludeSparklineDefault = false
+export const errorTrackingQueryIssueCreateBodyIncludeBreakdownDefault = false
 
 export const ErrorTrackingQueryIssueCreateBody = /* @__PURE__ */ zod.object({
     issueId: zod.uuid().describe('Error tracking issue ID.'),
@@ -659,11 +659,19 @@ export const ErrorTrackingQueryIssueCreateBody = /* @__PURE__ */ zod.object({
         .min(errorTrackingQueryIssueCreateBodyVolumeResolutionMin)
         .max(errorTrackingQueryIssueCreateBodyVolumeResolutionMax)
         .default(errorTrackingQueryIssueCreateBodyVolumeResolutionDefault)
-        .describe('Volume buckets. Maximum 200.'),
+        .describe(
+            "Integer count of equal-width time buckets across dateRange, from 0 to 200. Not a time unit: 'hour', 'day', and 'week' are invalid. Example: 7 with a 7-day dateRange gives daily buckets. Defaults to 0, or to 12 when includeSparkline is true."
+        ),
     includeSparkline: zod
         .boolean()
         .default(errorTrackingQueryIssueCreateBodyIncludeSparklineDefault)
         .describe('Set true to include a compact numeric occurrence sparkline. Defaults to false.'),
+    includeBreakdown: zod
+        .boolean()
+        .default(errorTrackingQueryIssueCreateBodyIncludeBreakdownDefault)
+        .describe(
+            'Set true to include the issue page breakdowns: the most common paths (or URLs when events have no path), screens, browsers, OS, libraries, library versions, and app versions, each with a count, plus the sessions with the most events. Covers at most the last 30 days of dateRange. Adds one aggregate query, so request it only to answer where, for whom, or on which platforms the issue happens. Defaults to false.'
+        ),
 })
 
 /**
@@ -857,7 +865,7 @@ export const errorTrackingQueryIssuesListCreateBodyFilterGroupItemOperatorDefaul
 export const errorTrackingQueryIssuesListCreateBodyFilterGroupItemTypeDefault = `event`
 export const errorTrackingQueryIssuesListCreateBodyOrderByDefault = `occurrences`
 export const errorTrackingQueryIssuesListCreateBodyOrderDirectionDefault = `DESC`
-export const errorTrackingQueryIssuesListCreateBodyLimitDefault = 25
+export const errorTrackingQueryIssuesListCreateBodyLimitDefault = 10
 export const errorTrackingQueryIssuesListCreateBodyLimitMax = 100
 
 export const errorTrackingQueryIssuesListCreateBodyOffsetDefault = 0
@@ -876,6 +884,12 @@ export const errorTrackingQueryIssuesListCreateBodyUrlMax = 1000
 export const errorTrackingQueryIssuesListCreateBodyFilePathMax = 1000
 
 export const ErrorTrackingQueryIssuesListCreateBody = /* @__PURE__ */ zod.object({
+    firstSeenAfter: zod
+        .string()
+        .optional()
+        .describe(
+            'Only include issues first seen strictly after this ISO timestamp or relative date, such as -24h or -7d. Independent of dateRange, which filters occurrences.'
+        ),
     dateRange: zod
         .object({
             date_from: zod
@@ -1017,13 +1031,13 @@ export const ErrorTrackingQueryIssuesListCreateBody = /* @__PURE__ */ zod.object
             'Advanced flat AND property filters. Prefer typed shortcut fields when they fit. HogQL filters are rejected.'
         ),
     orderBy: zod
-        .enum(['last_seen', 'first_seen', 'occurrences', 'users', 'sessions'])
+        .enum(['last_seen', 'first_seen', 'occurrences', 'users', 'sessions', 'severity'])
         .describe(
-            '\* `last_seen` - last_seen\n\* `first_seen` - first_seen\n\* `occurrences` - occurrences\n\* `users` - users\n\* `sessions` - sessions'
+            '\* `last_seen` - last_seen\n\* `first_seen` - first_seen\n\* `occurrences` - occurrences\n\* `users` - users\n\* `sessions` - sessions\n\* `severity` - severity'
         )
         .default(errorTrackingQueryIssuesListCreateBodyOrderByDefault)
         .describe(
-            'Field used to sort issues. Defaults to occurrences.\n\n\* `last_seen` - last_seen\n\* `first_seen` - first_seen\n\* `occurrences` - occurrences\n\* `users` - users\n\* `sessions` - sessions'
+            'Field used to sort issues. Defaults to occurrences.\n\n\* `last_seen` - last_seen\n\* `first_seen` - first_seen\n\* `occurrences` - occurrences\n\* `users` - users\n\* `sessions` - sessions\n\* `severity` - severity'
         ),
     orderDirection: zod
         .enum(['ASC', 'DESC'])
@@ -1035,7 +1049,7 @@ export const ErrorTrackingQueryIssuesListCreateBody = /* @__PURE__ */ zod.object
         .min(1)
         .max(errorTrackingQueryIssuesListCreateBodyLimitMax)
         .default(errorTrackingQueryIssuesListCreateBodyLimitDefault)
-        .describe('Page size.'),
+        .describe('Page size. Defaults to 10. Use nextOffset to fetch more rows instead of a large page.'),
     offset: zod
         .number()
         .min(errorTrackingQueryIssuesListCreateBodyOffsetMin)
@@ -1046,7 +1060,9 @@ export const ErrorTrackingQueryIssuesListCreateBody = /* @__PURE__ */ zod.object
         .min(errorTrackingQueryIssuesListCreateBodyVolumeResolutionMin)
         .max(errorTrackingQueryIssuesListCreateBodyVolumeResolutionMax)
         .default(errorTrackingQueryIssuesListCreateBodyVolumeResolutionDefault)
-        .describe('Number of volume buckets. Defaults to 0 for compact aggregate counts.'),
+        .describe(
+            "Integer count of equal-width time buckets across dateRange, from 0 to 200. Not a time unit: 'hour', 'day', and 'week' are invalid. Example: 7 with a 7-day dateRange gives daily buckets. Defaults to 0, which returns only aggregate counts without volume buckets."
+        ),
     library: zod
         .union([zod.string(), zod.array(zod.string()).min(1)])
         .optional()
@@ -1055,7 +1071,7 @@ export const ErrorTrackingQueryIssuesListCreateBody = /* @__PURE__ */ zod.object
         .string()
         .max(errorTrackingQueryIssuesListCreateBodyReleaseMax)
         .optional()
-        .describe('Filter by exact release ID, version, or git commit ID captured in $exception_releases.'),
+        .describe('Filter by exact release ID, version, or git commit ID captured in $exception_release.'),
     fingerprint: zod
         .union([zod.string(), zod.array(zod.string()).min(1)])
         .optional()
@@ -1126,7 +1142,135 @@ export const ErrorTrackingReleasesPartialUpdateBody = /* @__PURE__ */ zod.object
         .describe('Free-form metadata object. Omit to preserve the current value.'),
 })
 
+/**
+ * Imports Sentry inbound filters and rate limits as PostHog suppression rules and rate limits.
+ */
+export const errorTrackingSentryMigrationApplyCreateBodyAuthTokenMax = 1024
+
+export const errorTrackingSentryMigrationApplyCreateBodyBaseUrlDefault = `https://sentry.io`
+export const errorTrackingSentryMigrationApplyCreateBodyBaseUrlMax = 2048
+
+export const errorTrackingSentryMigrationApplyCreateBodyOrganizationSlugMax = 255
+
+export const errorTrackingSentryMigrationApplyCreateBodyProjectSlugMax = 255
+
+export const errorTrackingSentryMigrationApplyCreateBodyRegionUrlMax = 2048
+
+export const errorTrackingSentryMigrationApplyCreateBodyItemIdsItemMax = 255
+
+export const errorTrackingSentryMigrationApplyCreateBodyItemIdsMax = 1000
+
+export const ErrorTrackingSentryMigrationApplyCreateBody = /* @__PURE__ */ zod.object({
+    auth_token: zod
+        .string()
+        .max(errorTrackingSentryMigrationApplyCreateBodyAuthTokenMax)
+        .describe(
+            "Sentry auth token with the `org:read` and `project:read` scopes. PostHog uses it for this request only and doesn't store it."
+        ),
+    base_url: zod
+        .string()
+        .max(errorTrackingSentryMigrationApplyCreateBodyBaseUrlMax)
+        .default(errorTrackingSentryMigrationApplyCreateBodyBaseUrlDefault)
+        .describe(
+            'Base URL of the Sentry instance. It must use `https:\/\/`. Defaults to `https:\/\/sentry.io`. Use your own URL for self-hosted Sentry.'
+        ),
+    organization_slug: zod
+        .string()
+        .max(errorTrackingSentryMigrationApplyCreateBodyOrganizationSlugMax)
+        .describe('Slug of the Sentry organization.'),
+    project_slug: zod
+        .string()
+        .max(errorTrackingSentryMigrationApplyCreateBodyProjectSlugMax)
+        .describe('Slug of the Sentry project to import from.'),
+    region_url: zod
+        .string()
+        .max(errorTrackingSentryMigrationApplyCreateBodyRegionUrlMax)
+        .nullish()
+        .describe(
+            'Region URL Sentry reports for the organization, as returned by the projects action. PostHog uses it only when it is on the same host as `base_url`.'
+        ),
+    item_ids: zod
+        .array(zod.string().max(errorTrackingSentryMigrationApplyCreateBodyItemIdsItemMax))
+        .max(errorTrackingSentryMigrationApplyCreateBodyItemIdsMax)
+        .describe('IDs of the preview items to import.'),
+})
+
+/**
+ * Imports Sentry inbound filters and rate limits as PostHog suppression rules and rate limits.
+ */
+export const errorTrackingSentryMigrationPreviewCreateBodyAuthTokenMax = 1024
+
+export const errorTrackingSentryMigrationPreviewCreateBodyBaseUrlDefault = `https://sentry.io`
+export const errorTrackingSentryMigrationPreviewCreateBodyBaseUrlMax = 2048
+
+export const errorTrackingSentryMigrationPreviewCreateBodyOrganizationSlugMax = 255
+
+export const errorTrackingSentryMigrationPreviewCreateBodyProjectSlugMax = 255
+
+export const errorTrackingSentryMigrationPreviewCreateBodyRegionUrlMax = 2048
+
+export const ErrorTrackingSentryMigrationPreviewCreateBody = /* @__PURE__ */ zod.object({
+    auth_token: zod
+        .string()
+        .max(errorTrackingSentryMigrationPreviewCreateBodyAuthTokenMax)
+        .describe(
+            "Sentry auth token with the `org:read` and `project:read` scopes. PostHog uses it for this request only and doesn't store it."
+        ),
+    base_url: zod
+        .string()
+        .max(errorTrackingSentryMigrationPreviewCreateBodyBaseUrlMax)
+        .default(errorTrackingSentryMigrationPreviewCreateBodyBaseUrlDefault)
+        .describe(
+            'Base URL of the Sentry instance. It must use `https:\/\/`. Defaults to `https:\/\/sentry.io`. Use your own URL for self-hosted Sentry.'
+        ),
+    organization_slug: zod
+        .string()
+        .max(errorTrackingSentryMigrationPreviewCreateBodyOrganizationSlugMax)
+        .describe('Slug of the Sentry organization.'),
+    project_slug: zod
+        .string()
+        .max(errorTrackingSentryMigrationPreviewCreateBodyProjectSlugMax)
+        .describe('Slug of the Sentry project to import from.'),
+    region_url: zod
+        .string()
+        .max(errorTrackingSentryMigrationPreviewCreateBodyRegionUrlMax)
+        .nullish()
+        .describe(
+            'Region URL Sentry reports for the organization, as returned by the projects action. PostHog uses it only when it is on the same host as `base_url`.'
+        ),
+})
+
+/**
+ * Imports Sentry inbound filters and rate limits as PostHog suppression rules and rate limits.
+ */
+export const errorTrackingSentryMigrationProjectsCreateBodyAuthTokenMax = 1024
+
+export const errorTrackingSentryMigrationProjectsCreateBodyBaseUrlDefault = `https://sentry.io`
+export const errorTrackingSentryMigrationProjectsCreateBodyBaseUrlMax = 2048
+
+export const ErrorTrackingSentryMigrationProjectsCreateBody = /* @__PURE__ */ zod.object({
+    auth_token: zod
+        .string()
+        .max(errorTrackingSentryMigrationProjectsCreateBodyAuthTokenMax)
+        .describe(
+            "Sentry auth token with the `org:read` and `project:read` scopes. PostHog uses it for this request only and doesn't store it."
+        ),
+    base_url: zod
+        .string()
+        .max(errorTrackingSentryMigrationProjectsCreateBodyBaseUrlMax)
+        .default(errorTrackingSentryMigrationProjectsCreateBodyBaseUrlDefault)
+        .describe(
+            'Base URL of the Sentry instance. It must use `https:\/\/`. Defaults to `https:\/\/sentry.io`. Use your own URL for self-hosted Sentry.'
+        ),
+})
+
+export const errorTrackingSettingsUpdateSettingsPartialUpdateBodyAutoResolveAfterDaysMax = 365
+
 export const ErrorTrackingSettingsUpdateSettingsPartialUpdateBody = /* @__PURE__ */ zod.object({
+    adaptive_ingestion_enabled: zod
+        .boolean()
+        .optional()
+        .describe('Project preference for adaptive ingestion. Turning this on does not currently change ingestion.'),
     project_rate_limit_value: zod
         .number()
         .min(1)
@@ -1151,6 +1295,26 @@ export const ErrorTrackingSettingsUpdateSettingsPartialUpdateBody = /* @__PURE__
         .min(1)
         .nullish()
         .describe('Bucket window over which the per-issue rate limit applies, in minutes.'),
+    ingestion_enabled: zod
+        .boolean()
+        .optional()
+        .describe(
+            'Whether the project ingests exception events. When false, ingestion drops every $exception event for this project before it is stored or billed, and the events cannot be recovered.'
+        ),
+    ai_issue_summaries_enabled: zod
+        .boolean()
+        .optional()
+        .describe(
+            "Whether PostHog writes an AI summary of each new issue in this project. Each summary uses the organization's AI credits. Setting it to true fails until the organization approves AI data processing. Setting it to false always succeeds."
+        ),
+    auto_resolve_after_days: zod
+        .number()
+        .min(1)
+        .max(errorTrackingSettingsUpdateSettingsPartialUpdateBodyAutoResolveAfterDaysMax)
+        .nullish()
+        .describe(
+            'Days without a new exception before an active issue can resolve automatically. Issues with no exception recorded since receipt tracking began stay open. Null turns it off.'
+        ),
 })
 
 export const errorTrackingSeverityRulesCreateBodyOrderKeyDefault = 0
@@ -1228,11 +1392,16 @@ export const ErrorTrackingSpikeDetectionConfigUpdateConfigPartialUpdateBody = /*
 })
 
 export const ErrorTrackingStackFramesBatchGetCreateBody = /* @__PURE__ */ zod.object({
-    raw_ids: zod.array(zod.string()).describe("Raw frame IDs in 'hash\/part' format to resolve in a single request."),
+    raw_ids: zod
+        .array(zod.string())
+        .optional()
+        .describe(
+            "Raw frame IDs in 'hash\/part' format to resolve in a single request. Send at most 1000 distinct IDs per request. Required when symbol_set is not set."
+        ),
     symbol_set: zod
         .string()
         .nullish()
-        .describe('Optional symbol set reference to scope the lookup to a single symbol set.'),
+        .describe('Symbol set reference to scope the lookup to a single symbol set. Required when raw_ids is not set.'),
 })
 
 export const errorTrackingSuppressionRulesCreateBodySamplingRateDefault = 1
@@ -1300,33 +1469,25 @@ export const ErrorTrackingSuppressionRulesPartialUpdateBody = /* @__PURE__ */ zo
 })
 
 export const ErrorTrackingSuppressionRulesReorderPartialUpdateBody = /* @__PURE__ */ zod.object({
-    filters: zod.unknown().optional(),
-    order_key: zod.number().optional(),
-    disabled_data: zod.unknown().optional(),
-    sampling_rate: zod.number().optional(),
+    orders: zod
+        .record(zod.string(), zod.number())
+        .optional()
+        .describe('Mapping from suppression rule UUID to its new evaluation order.'),
 })
 
 export const ErrorTrackingSymbolSetsFinishUploadUpdateBody = /* @__PURE__ */ zod.object({
     content_hash: zod.string().describe('Hash of the uploaded symbol set content.'),
 })
 
-export const ErrorTrackingSymbolSetsBulkDeleteCreateBody = /* @__PURE__ */ zod.object({
-    ids: zod.array(zod.uuid()).describe('Symbol set IDs to delete.'),
-})
+/**
+ * Report which of the given symbol sets still need `bulk_start_upload`. Symbol sets already uploaded with identical content are omitted and marked as still in use.
+ */
+export const errorTrackingSymbolSetsBulkCheckUploadCreateBodySymbolSetsItemContentLengthMin = 0
 
-export const ErrorTrackingSymbolSetsBulkFinishUploadCreateBody = /* @__PURE__ */ zod.object({
-    content_hashes: zod.record(zod.string(), zod.string()).describe('Map of symbol set ID to uploaded content hash.'),
-})
+export const errorTrackingSymbolSetsBulkCheckUploadCreateBodyForceDefault = false
+export const errorTrackingSymbolSetsBulkCheckUploadCreateBodySkipOnConflictDefault = false
 
-export const errorTrackingSymbolSetsBulkStartUploadCreateBodyForceDefault = false
-export const errorTrackingSymbolSetsBulkStartUploadCreateBodySkipOnConflictDefault = false
-
-export const ErrorTrackingSymbolSetsBulkStartUploadCreateBody = /* @__PURE__ */ zod.object({
-    chunk_ids: zod
-        .array(zod.string())
-        .optional()
-        .describe('Legacy list of symbol set references to upload, all associated with `release_id`.'),
-    release_id: zod.string().nullish().describe('Optional error tracking release ID used with `chunk_ids`.'),
+export const ErrorTrackingSymbolSetsBulkCheckUploadCreateBody = /* @__PURE__ */ zod.object({
     symbol_sets: zod
         .array(
             zod.object({
@@ -1339,6 +1500,69 @@ export const ErrorTrackingSymbolSetsBulkStartUploadCreateBody = /* @__PURE__ */ 
                     .string()
                     .nullish()
                     .describe('Optional hash of the symbol set content, used to skip unchanged uploads.'),
+                content_length: zod
+                    .number()
+                    .min(errorTrackingSymbolSetsBulkCheckUploadCreateBodySymbolSetsItemContentLengthMin)
+                    .nullish()
+                    .describe(
+                        'Optional byte count of the content about to be uploaded. When given, the upload response also carries a presigned PUT signed for exactly this length, which S3-compatible stores without presigned POST support (such as Cloudflare R2) accept.'
+                    ),
+            })
+        )
+        .describe(
+            'Symbol sets the client intends to upload, with per-symbol release IDs and content hashes. Send at most 1000 per request.'
+        ),
+    force: zod
+        .boolean()
+        .default(errorTrackingSymbolSetsBulkCheckUploadCreateBodyForceDefault)
+        .describe('Whether to overwrite uploaded symbol sets whose content hash changed.'),
+    skip_on_conflict: zod
+        .boolean()
+        .default(errorTrackingSymbolSetsBulkCheckUploadCreateBodySkipOnConflictDefault)
+        .describe('Whether to skip uploaded symbol sets whose content hash changed instead of failing.'),
+})
+
+export const ErrorTrackingSymbolSetsBulkDeleteCreateBody = /* @__PURE__ */ zod.object({
+    ids: zod.array(zod.uuid()).describe('Symbol set IDs to delete.'),
+})
+
+export const ErrorTrackingSymbolSetsBulkFinishUploadCreateBody = /* @__PURE__ */ zod.object({
+    upload_attempt_id: zod
+        .uuid()
+        .optional()
+        .describe('Optional ID from the corresponding bulk start request for upload analytics.'),
+    upload_run_id: zod
+        .uuid()
+        .optional()
+        .describe('Optional ID shared by every batch in one CLI upload run, including release-ID retries.'),
+    content_hashes: zod.record(zod.string(), zod.string()).describe('Map of symbol set ID to uploaded content hash.'),
+})
+
+export const errorTrackingSymbolSetsBulkStartUploadCreateBodySymbolSetsItemContentLengthMin = 0
+
+export const errorTrackingSymbolSetsBulkStartUploadCreateBodyForceDefault = false
+export const errorTrackingSymbolSetsBulkStartUploadCreateBodySkipOnConflictDefault = false
+
+export const ErrorTrackingSymbolSetsBulkStartUploadCreateBody = /* @__PURE__ */ zod.object({
+    symbol_sets: zod
+        .array(
+            zod.object({
+                chunk_id: zod.string().describe('Symbol set reference to upload.'),
+                release_id: zod
+                    .string()
+                    .nullish()
+                    .describe('Optional error tracking release ID associated with this symbol set.'),
+                content_hash: zod
+                    .string()
+                    .nullish()
+                    .describe('Optional hash of the symbol set content, used to skip unchanged uploads.'),
+                content_length: zod
+                    .number()
+                    .min(errorTrackingSymbolSetsBulkStartUploadCreateBodySymbolSetsItemContentLengthMin)
+                    .nullish()
+                    .describe(
+                        'Optional byte count of the content about to be uploaded. When given, the upload response also carries a presigned PUT signed for exactly this length, which S3-compatible stores without presigned POST support (such as Cloudflare R2) accept.'
+                    ),
             })
         )
         .optional()
@@ -1351,4 +1575,621 @@ export const ErrorTrackingSymbolSetsBulkStartUploadCreateBody = /* @__PURE__ */ 
         .boolean()
         .default(errorTrackingSymbolSetsBulkStartUploadCreateBodySkipOnConflictDefault)
         .describe('Whether to skip uploaded symbol sets whose content hash changed instead of failing.'),
+    upload_attempt_id: zod
+        .uuid()
+        .optional()
+        .describe('Optional ID used to correlate upload analytics across start and finish requests.'),
+    upload_run_id: zod
+        .uuid()
+        .optional()
+        .describe('Optional ID shared by every batch in one CLI upload run, including release-ID retries.'),
+    chunk_ids: zod
+        .array(zod.string())
+        .optional()
+        .describe('Legacy list of symbol set references to upload, all associated with `release_id`.'),
+    release_id: zod.string().nullish().describe('Optional error tracking release ID used with `chunk_ids`.'),
+})
+
+export const errorTrackingTagRulesCreateBodyLabelMax = 128
+
+export const errorTrackingTagRulesCreateBodyDescriptionDefault = ``
+export const errorTrackingTagRulesCreateBodyDescriptionMax = 1000
+
+export const errorTrackingTagRulesCreateBodyKindDefault = `property`
+export const errorTrackingTagRulesCreateBodyFiltersOneValuesItemOneValuesItemOperatorDefault = `exact`
+export const errorTrackingTagRulesCreateBodyFiltersOneValuesItemOneValuesItemTypeDefault = `event`
+export const errorTrackingTagRulesCreateBodyFiltersOneValuesItemTwoOperatorDefault = `exact`
+export const errorTrackingTagRulesCreateBodyFiltersOneValuesItemTwoTypeDefault = `event`
+export const errorTrackingTagRulesCreateBodyQuestionMax = 500
+
+export const errorTrackingTagRulesCreateBodyOrderKeyDefault = 0
+export const errorTrackingTagRulesCreateBodyOrderKeyMin = -2147483648
+export const errorTrackingTagRulesCreateBodyOrderKeyMax = 2147483647
+
+export const ErrorTrackingTagRulesCreateBody = /* @__PURE__ */ zod.object({
+    label: zod
+        .string()
+        .max(errorTrackingTagRulesCreateBodyLabelMax)
+        .describe('Display name of the tag the rule applies to matching issues.'),
+    description: zod
+        .string()
+        .max(errorTrackingTagRulesCreateBodyDescriptionMax)
+        .default(errorTrackingTagRulesCreateBodyDescriptionDefault)
+        .describe('What the tag means. Shown with the tag. Defaults to empty.'),
+    color: zod
+        .union([
+            zod
+                .enum(['blue', 'teal', 'green', 'yellow', 'orange', 'red', 'pink', 'purple'])
+                .describe(
+                    '\* `blue` - Blue\n\* `teal` - Teal\n\* `green` - Green\n\* `yellow` - Yellow\n\* `orange` - Orange\n\* `red` - Red\n\* `pink` - Pink\n\* `purple` - Purple'
+                ),
+            zod.null(),
+        ])
+        .optional()
+        .describe(
+            'Color of the tag, from a fixed set of named colors. Null shows the tag in a color picked from its label. Defaults to null.\n\n\* `blue` - Blue\n\* `teal` - Teal\n\* `green` - Green\n\* `yellow` - Yellow\n\* `orange` - Orange\n\* `red` - Red\n\* `pink` - Pink\n\* `purple` - Purple'
+        ),
+    kind: zod
+        .enum(['property', 'decision_model'])
+        .describe('\* `property` - Properties match\n\* `decision_model` - Decision model says yes')
+        .default(errorTrackingTagRulesCreateBodyKindDefault)
+        .describe(
+            'How the rule decides which issues get the tag. A `property` rule tags issues whose event properties match `filters`. A `decision_model` rule asks the decision model, an AI model that answers yes\/no questions about an error. It reads the first exception of each new issue, and the issue gets the tag when its answer to `question` is yes. Existing issues are not checked. A rule keeps the kind it was created with. Defaults to `property`.\n\n\* `property` - Properties match\n\* `decision_model` - Decision model says yes'
+        ),
+    filters: zod
+        .object({
+            type: zod.enum(['AND', 'OR']),
+            values: zod.array(
+                zod.union([
+                    zod.object({
+                        type: zod.enum(['AND', 'OR']),
+                        values: zod.array(
+                            zod.object({
+                                key: zod.string(),
+                                label: zod.union([zod.string(), zod.null()]).optional(),
+                                operator: zod
+                                    .union([
+                                        zod.enum([
+                                            'exact',
+                                            'is_not',
+                                            'icontains',
+                                            'not_icontains',
+                                            'starts_with',
+                                            'not_starts_with',
+                                            'ends_with',
+                                            'not_ends_with',
+                                            'regex',
+                                            'not_regex',
+                                            'gt',
+                                            'gte',
+                                            'lt',
+                                            'lte',
+                                            'is_set',
+                                            'is_not_set',
+                                            'is_date_exact',
+                                            'is_date_before',
+                                            'is_date_after',
+                                            'between',
+                                            'not_between',
+                                            'min',
+                                            'max',
+                                            'in',
+                                            'not_in',
+                                            'is_cleaned_path_exact',
+                                            'is_cleaned_path_not_exact',
+                                            'flag_evaluates_to',
+                                            'semver_eq',
+                                            'semver_neq',
+                                            'semver_gt',
+                                            'semver_gte',
+                                            'semver_lt',
+                                            'semver_lte',
+                                            'semver_tilde',
+                                            'semver_caret',
+                                            'semver_wildcard',
+                                            'icontains_multi',
+                                            'not_icontains_multi',
+                                        ]),
+                                        zod.null(),
+                                    ])
+                                    .default(
+                                        errorTrackingTagRulesCreateBodyFiltersOneValuesItemOneValuesItemOperatorDefault
+                                    ),
+                                type: zod
+                                    .literal('event')
+                                    .default(
+                                        errorTrackingTagRulesCreateBodyFiltersOneValuesItemOneValuesItemTypeDefault
+                                    )
+                                    .describe('Event properties'),
+                                value: zod
+                                    .union([
+                                        zod.array(zod.union([zod.string(), zod.number(), zod.boolean()])),
+                                        zod.string(),
+                                        zod.number(),
+                                        zod.boolean(),
+                                        zod.null(),
+                                    ])
+                                    .optional(),
+                            })
+                        ),
+                    }),
+                    zod.object({
+                        key: zod.string(),
+                        label: zod.union([zod.string(), zod.null()]).optional(),
+                        operator: zod
+                            .union([
+                                zod.enum([
+                                    'exact',
+                                    'is_not',
+                                    'icontains',
+                                    'not_icontains',
+                                    'starts_with',
+                                    'not_starts_with',
+                                    'ends_with',
+                                    'not_ends_with',
+                                    'regex',
+                                    'not_regex',
+                                    'gt',
+                                    'gte',
+                                    'lt',
+                                    'lte',
+                                    'is_set',
+                                    'is_not_set',
+                                    'is_date_exact',
+                                    'is_date_before',
+                                    'is_date_after',
+                                    'between',
+                                    'not_between',
+                                    'min',
+                                    'max',
+                                    'in',
+                                    'not_in',
+                                    'is_cleaned_path_exact',
+                                    'is_cleaned_path_not_exact',
+                                    'flag_evaluates_to',
+                                    'semver_eq',
+                                    'semver_neq',
+                                    'semver_gt',
+                                    'semver_gte',
+                                    'semver_lt',
+                                    'semver_lte',
+                                    'semver_tilde',
+                                    'semver_caret',
+                                    'semver_wildcard',
+                                    'icontains_multi',
+                                    'not_icontains_multi',
+                                ]),
+                                zod.null(),
+                            ])
+                            .default(errorTrackingTagRulesCreateBodyFiltersOneValuesItemTwoOperatorDefault),
+                        type: zod
+                            .literal('event')
+                            .default(errorTrackingTagRulesCreateBodyFiltersOneValuesItemTwoTypeDefault)
+                            .describe('Event properties'),
+                        value: zod
+                            .union([
+                                zod.array(zod.union([zod.string(), zod.number(), zod.boolean()])),
+                                zod.string(),
+                                zod.number(),
+                                zod.boolean(),
+                                zod.null(),
+                            ])
+                            .optional(),
+                    }),
+                ])
+            ),
+        })
+        .optional()
+        .describe(
+            'Property-group filters on event properties, for a `property` rule. They are checked against the first event of each new issue, and once a day against the events of the past day. A rule that filters on `$exception_list` is checked against the first event only. At least one filter is required. Person, cohort, HogQL and other filter types are rejected. Required for a `property` rule. A `decision_model` rule does not take filters.'
+        ),
+    question: zod
+        .string()
+        .max(errorTrackingTagRulesCreateBodyQuestionMax)
+        .optional()
+        .describe(
+            'The yes\/no question of a `decision_model` rule. Required for that kind. A `property` rule does not take a question. Ask what caused the error, for example \"Did this error happen because a network request failed or timed out?\". The decision model is rarely confident about how an error affects a person, so those questions tag few issues. The decision model reads the error type and message, the stack trace, the error level, the page URL without query parameters, the SDK, and whether the error was handled. It does not read custom properties or the person. To tag by those, use a `property` rule. When the decision model is not confident that the answer is yes, the issue gets no tag.'
+        ),
+    order_key: zod
+        .number()
+        .min(errorTrackingTagRulesCreateBodyOrderKeyMin)
+        .max(errorTrackingTagRulesCreateBodyOrderKeyMax)
+        .default(errorTrackingTagRulesCreateBodyOrderKeyDefault)
+        .describe('Position in the list of tag rules. Lower values come first. Defaults to 0.'),
+})
+
+export const errorTrackingTagRulesUpdateBodyLabelMax = 128
+
+export const errorTrackingTagRulesUpdateBodyDescriptionMax = 1000
+
+export const errorTrackingTagRulesUpdateBodyFiltersOneValuesItemOneValuesItemOperatorDefault = `exact`
+export const errorTrackingTagRulesUpdateBodyFiltersOneValuesItemOneValuesItemTypeDefault = `event`
+export const errorTrackingTagRulesUpdateBodyFiltersOneValuesItemTwoOperatorDefault = `exact`
+export const errorTrackingTagRulesUpdateBodyFiltersOneValuesItemTwoTypeDefault = `event`
+export const errorTrackingTagRulesUpdateBodyQuestionMax = 500
+
+export const ErrorTrackingTagRulesUpdateBody = /* @__PURE__ */ zod.object({
+    label: zod
+        .string()
+        .max(errorTrackingTagRulesUpdateBodyLabelMax)
+        .optional()
+        .describe('Replacement display name for the tag. Omit to keep the existing label.'),
+    description: zod
+        .string()
+        .max(errorTrackingTagRulesUpdateBodyDescriptionMax)
+        .optional()
+        .describe('Replacement description. Omit to keep the existing description.'),
+    color: zod
+        .union([
+            zod
+                .enum(['blue', 'teal', 'green', 'yellow', 'orange', 'red', 'pink', 'purple'])
+                .describe(
+                    '\* `blue` - Blue\n\* `teal` - Teal\n\* `green` - Green\n\* `yellow` - Yellow\n\* `orange` - Orange\n\* `red` - Red\n\* `pink` - Pink\n\* `purple` - Purple'
+                ),
+            zod.null(),
+        ])
+        .optional()
+        .describe(
+            'Replacement color. Null switches to a color picked from the label. Omit to keep the existing color.\n\n\* `blue` - Blue\n\* `teal` - Teal\n\* `green` - Green\n\* `yellow` - Yellow\n\* `orange` - Orange\n\* `red` - Red\n\* `pink` - Pink\n\* `purple` - Purple'
+        ),
+    filters: zod
+        .object({
+            type: zod.enum(['AND', 'OR']),
+            values: zod.array(
+                zod.union([
+                    zod.object({
+                        type: zod.enum(['AND', 'OR']),
+                        values: zod.array(
+                            zod.object({
+                                key: zod.string(),
+                                label: zod.union([zod.string(), zod.null()]).optional(),
+                                operator: zod
+                                    .union([
+                                        zod.enum([
+                                            'exact',
+                                            'is_not',
+                                            'icontains',
+                                            'not_icontains',
+                                            'starts_with',
+                                            'not_starts_with',
+                                            'ends_with',
+                                            'not_ends_with',
+                                            'regex',
+                                            'not_regex',
+                                            'gt',
+                                            'gte',
+                                            'lt',
+                                            'lte',
+                                            'is_set',
+                                            'is_not_set',
+                                            'is_date_exact',
+                                            'is_date_before',
+                                            'is_date_after',
+                                            'between',
+                                            'not_between',
+                                            'min',
+                                            'max',
+                                            'in',
+                                            'not_in',
+                                            'is_cleaned_path_exact',
+                                            'is_cleaned_path_not_exact',
+                                            'flag_evaluates_to',
+                                            'semver_eq',
+                                            'semver_neq',
+                                            'semver_gt',
+                                            'semver_gte',
+                                            'semver_lt',
+                                            'semver_lte',
+                                            'semver_tilde',
+                                            'semver_caret',
+                                            'semver_wildcard',
+                                            'icontains_multi',
+                                            'not_icontains_multi',
+                                        ]),
+                                        zod.null(),
+                                    ])
+                                    .default(
+                                        errorTrackingTagRulesUpdateBodyFiltersOneValuesItemOneValuesItemOperatorDefault
+                                    ),
+                                type: zod
+                                    .literal('event')
+                                    .default(
+                                        errorTrackingTagRulesUpdateBodyFiltersOneValuesItemOneValuesItemTypeDefault
+                                    )
+                                    .describe('Event properties'),
+                                value: zod
+                                    .union([
+                                        zod.array(zod.union([zod.string(), zod.number(), zod.boolean()])),
+                                        zod.string(),
+                                        zod.number(),
+                                        zod.boolean(),
+                                        zod.null(),
+                                    ])
+                                    .optional(),
+                            })
+                        ),
+                    }),
+                    zod.object({
+                        key: zod.string(),
+                        label: zod.union([zod.string(), zod.null()]).optional(),
+                        operator: zod
+                            .union([
+                                zod.enum([
+                                    'exact',
+                                    'is_not',
+                                    'icontains',
+                                    'not_icontains',
+                                    'starts_with',
+                                    'not_starts_with',
+                                    'ends_with',
+                                    'not_ends_with',
+                                    'regex',
+                                    'not_regex',
+                                    'gt',
+                                    'gte',
+                                    'lt',
+                                    'lte',
+                                    'is_set',
+                                    'is_not_set',
+                                    'is_date_exact',
+                                    'is_date_before',
+                                    'is_date_after',
+                                    'between',
+                                    'not_between',
+                                    'min',
+                                    'max',
+                                    'in',
+                                    'not_in',
+                                    'is_cleaned_path_exact',
+                                    'is_cleaned_path_not_exact',
+                                    'flag_evaluates_to',
+                                    'semver_eq',
+                                    'semver_neq',
+                                    'semver_gt',
+                                    'semver_gte',
+                                    'semver_lt',
+                                    'semver_lte',
+                                    'semver_tilde',
+                                    'semver_caret',
+                                    'semver_wildcard',
+                                    'icontains_multi',
+                                    'not_icontains_multi',
+                                ]),
+                                zod.null(),
+                            ])
+                            .default(errorTrackingTagRulesUpdateBodyFiltersOneValuesItemTwoOperatorDefault),
+                        type: zod
+                            .literal('event')
+                            .default(errorTrackingTagRulesUpdateBodyFiltersOneValuesItemTwoTypeDefault)
+                            .describe('Event properties'),
+                        value: zod
+                            .union([
+                                zod.array(zod.union([zod.string(), zod.number(), zod.boolean()])),
+                                zod.string(),
+                                zod.number(),
+                                zod.boolean(),
+                                zod.null(),
+                            ])
+                            .optional(),
+                    }),
+                ])
+            ),
+        })
+        .optional()
+        .describe(
+            'Replacement event property filters, with at least one filter. Omit to keep the existing filters. New filters apply to new issues, and once a day to other issues that had a matching event in the past day. Existing tags stay when the new filters read the same properties. When they read different properties, the rule gets a new key and loses its tags. A `decision_model` rule does not take filters.'
+        ),
+    question: zod
+        .string()
+        .max(errorTrackingTagRulesUpdateBodyQuestionMax)
+        .optional()
+        .describe(
+            'Replacement yes\/no question for a `decision_model` rule. Omit to keep the existing question. A `property` rule does not take a question. A new question applies to new issues. Issues that already have the tag keep it, and the rule keeps its key. Ask what caused the error, for example \"Did this error happen because a network request failed or timed out?\". The decision model is rarely confident about how an error affects a person, so those questions tag few issues. The decision model reads the error type and message, the stack trace, the error level, the page URL without query parameters, the SDK, and whether the error was handled. It does not read custom properties or the person. To tag by those, use a `property` rule. When the decision model is not confident that the answer is yes, the issue gets no tag.'
+        ),
+})
+
+export const errorTrackingTagRulesPartialUpdateBodyLabelMax = 128
+
+export const errorTrackingTagRulesPartialUpdateBodyDescriptionMax = 1000
+
+export const errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemOneValuesItemOperatorDefault = `exact`
+export const errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemOneValuesItemTypeDefault = `event`
+export const errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemTwoOperatorDefault = `exact`
+export const errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemTwoTypeDefault = `event`
+export const errorTrackingTagRulesPartialUpdateBodyQuestionMax = 500
+
+export const ErrorTrackingTagRulesPartialUpdateBody = /* @__PURE__ */ zod.object({
+    label: zod
+        .string()
+        .max(errorTrackingTagRulesPartialUpdateBodyLabelMax)
+        .optional()
+        .describe('Replacement display name for the tag. Omit to keep the existing label.'),
+    description: zod
+        .string()
+        .max(errorTrackingTagRulesPartialUpdateBodyDescriptionMax)
+        .optional()
+        .describe('Replacement description. Omit to keep the existing description.'),
+    color: zod
+        .union([
+            zod
+                .enum(['blue', 'teal', 'green', 'yellow', 'orange', 'red', 'pink', 'purple'])
+                .describe(
+                    '\* `blue` - Blue\n\* `teal` - Teal\n\* `green` - Green\n\* `yellow` - Yellow\n\* `orange` - Orange\n\* `red` - Red\n\* `pink` - Pink\n\* `purple` - Purple'
+                ),
+            zod.null(),
+        ])
+        .optional()
+        .describe(
+            'Replacement color. Null switches to a color picked from the label. Omit to keep the existing color.\n\n\* `blue` - Blue\n\* `teal` - Teal\n\* `green` - Green\n\* `yellow` - Yellow\n\* `orange` - Orange\n\* `red` - Red\n\* `pink` - Pink\n\* `purple` - Purple'
+        ),
+    filters: zod
+        .object({
+            type: zod.enum(['AND', 'OR']),
+            values: zod.array(
+                zod.union([
+                    zod.object({
+                        type: zod.enum(['AND', 'OR']),
+                        values: zod.array(
+                            zod.object({
+                                key: zod.string(),
+                                label: zod.union([zod.string(), zod.null()]).optional(),
+                                operator: zod
+                                    .union([
+                                        zod.enum([
+                                            'exact',
+                                            'is_not',
+                                            'icontains',
+                                            'not_icontains',
+                                            'starts_with',
+                                            'not_starts_with',
+                                            'ends_with',
+                                            'not_ends_with',
+                                            'regex',
+                                            'not_regex',
+                                            'gt',
+                                            'gte',
+                                            'lt',
+                                            'lte',
+                                            'is_set',
+                                            'is_not_set',
+                                            'is_date_exact',
+                                            'is_date_before',
+                                            'is_date_after',
+                                            'between',
+                                            'not_between',
+                                            'min',
+                                            'max',
+                                            'in',
+                                            'not_in',
+                                            'is_cleaned_path_exact',
+                                            'is_cleaned_path_not_exact',
+                                            'flag_evaluates_to',
+                                            'semver_eq',
+                                            'semver_neq',
+                                            'semver_gt',
+                                            'semver_gte',
+                                            'semver_lt',
+                                            'semver_lte',
+                                            'semver_tilde',
+                                            'semver_caret',
+                                            'semver_wildcard',
+                                            'icontains_multi',
+                                            'not_icontains_multi',
+                                        ]),
+                                        zod.null(),
+                                    ])
+                                    .default(
+                                        errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemOneValuesItemOperatorDefault
+                                    ),
+                                type: zod
+                                    .literal('event')
+                                    .default(
+                                        errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemOneValuesItemTypeDefault
+                                    )
+                                    .describe('Event properties'),
+                                value: zod
+                                    .union([
+                                        zod.array(zod.union([zod.string(), zod.number(), zod.boolean()])),
+                                        zod.string(),
+                                        zod.number(),
+                                        zod.boolean(),
+                                        zod.null(),
+                                    ])
+                                    .optional(),
+                            })
+                        ),
+                    }),
+                    zod.object({
+                        key: zod.string(),
+                        label: zod.union([zod.string(), zod.null()]).optional(),
+                        operator: zod
+                            .union([
+                                zod.enum([
+                                    'exact',
+                                    'is_not',
+                                    'icontains',
+                                    'not_icontains',
+                                    'starts_with',
+                                    'not_starts_with',
+                                    'ends_with',
+                                    'not_ends_with',
+                                    'regex',
+                                    'not_regex',
+                                    'gt',
+                                    'gte',
+                                    'lt',
+                                    'lte',
+                                    'is_set',
+                                    'is_not_set',
+                                    'is_date_exact',
+                                    'is_date_before',
+                                    'is_date_after',
+                                    'between',
+                                    'not_between',
+                                    'min',
+                                    'max',
+                                    'in',
+                                    'not_in',
+                                    'is_cleaned_path_exact',
+                                    'is_cleaned_path_not_exact',
+                                    'flag_evaluates_to',
+                                    'semver_eq',
+                                    'semver_neq',
+                                    'semver_gt',
+                                    'semver_gte',
+                                    'semver_lt',
+                                    'semver_lte',
+                                    'semver_tilde',
+                                    'semver_caret',
+                                    'semver_wildcard',
+                                    'icontains_multi',
+                                    'not_icontains_multi',
+                                ]),
+                                zod.null(),
+                            ])
+                            .default(errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemTwoOperatorDefault),
+                        type: zod
+                            .literal('event')
+                            .default(errorTrackingTagRulesPartialUpdateBodyFiltersOneValuesItemTwoTypeDefault)
+                            .describe('Event properties'),
+                        value: zod
+                            .union([
+                                zod.array(zod.union([zod.string(), zod.number(), zod.boolean()])),
+                                zod.string(),
+                                zod.number(),
+                                zod.boolean(),
+                                zod.null(),
+                            ])
+                            .optional(),
+                    }),
+                ])
+            ),
+        })
+        .optional()
+        .describe(
+            'Replacement event property filters, with at least one filter. Omit to keep the existing filters. New filters apply to new issues, and once a day to other issues that had a matching event in the past day. Existing tags stay when the new filters read the same properties. When they read different properties, the rule gets a new key and loses its tags. A `decision_model` rule does not take filters.'
+        ),
+    question: zod
+        .string()
+        .max(errorTrackingTagRulesPartialUpdateBodyQuestionMax)
+        .optional()
+        .describe(
+            'Replacement yes\/no question for a `decision_model` rule. Omit to keep the existing question. A `property` rule does not take a question. A new question applies to new issues. Issues that already have the tag keep it, and the rule keeps its key. Ask what caused the error, for example \"Did this error happen because a network request failed or timed out?\". The decision model is rarely confident about how an error affects a person, so those questions tag few issues. The decision model reads the error type and message, the stack trace, the error level, the page URL without query parameters, the SDK, and whether the error was handled. It does not read custom properties or the person. To tag by those, use a `property` rule. When the decision model is not confident that the answer is yes, the issue gets no tag.'
+        ),
+})
+
+export const errorTrackingTagRulesReorderPartialUpdateBodyOrdersMinOne = -2147483648
+export const errorTrackingTagRulesReorderPartialUpdateBodyOrdersMaxOne = 2147483647
+
+export const ErrorTrackingTagRulesReorderPartialUpdateBody = /* @__PURE__ */ zod.object({
+    orders: zod
+        .record(
+            zod.string(),
+            zod
+                .number()
+                .min(errorTrackingTagRulesReorderPartialUpdateBodyOrdersMinOne)
+                .max(errorTrackingTagRulesReorderPartialUpdateBodyOrdersMaxOne)
+        )
+        .optional()
+        .describe('Mapping from tag rule UUID to its new order key.'),
 })

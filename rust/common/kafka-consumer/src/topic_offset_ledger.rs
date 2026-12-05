@@ -1,10 +1,20 @@
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+
+use metrics::counter;
+use tracing::warn;
 
 use crate::charge::Charge;
-use crate::partition_offset_ledger::{Held, LedgerError, PartitionOffsetLedger};
+use crate::partition_offset_ledger::{Held, LedgerError, PartitionOffsetLedger, TakenFrontier};
 use crate::types::Offset;
+
+/// Charges and settlements dropped because their stamp predates the
+/// partition's current generation: a reassignment or a violation reset.
+const STALE_SLICES: &str = "kafka_consumer_ledger_stale_slices_total";
+/// Contract violations in the ledger's accounting; must stay at zero.
+const ERRORS: &str = "kafka_consumer_ledger_errors_total";
+/// Offsets a frontier commit walked over that Kafka never delivered.
+const GAP_OFFSETS: &str = "kafka_consumer_ledger_gap_offsets_total";
 
 /// A partition of a named topic, the key for everything the ledger tracks.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -25,8 +35,9 @@ impl TopicPartition {
 /// Why a charge or settlement did not land on its partition's ledger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejection {
-    /// The work predates the partition's current assignment. Kafka
-    /// redelivers its offsets under the current one, so nothing is lost.
+    /// The work's stamp predates the partition's current generation: the
+    /// partition was reassigned, or its ledger was reset after a violation.
+    /// After a reassignment Kafka redelivers the offsets, so nothing is lost.
     Stale { stamp: u64, generation: u64 },
     /// The work violated the ledger's contract. The partition's window is
     /// unknown after this, so its ledger was reset to a new generation: work
@@ -40,18 +51,6 @@ pub enum Rejection {
     },
 }
 
-/// One batch's settled view of its partition ledger: the frontier after its
-/// offsets landed, plus the context a mismatch report needs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Settlement {
-    /// Next-to-read frontier, `None` while the first offset of the window is
-    /// still incomplete.
-    pub frontier: Option<Offset>,
-    /// What the window still holds after the completion.
-    pub held: Held,
-    pub generation: u64,
-}
-
 /// One [`PartitionOffsetLedger`] per partition, each founded under a
 /// per-partition generation. Forgetting a partition advances its generation and
 /// replaces its ledger in one step, so charges and completions stamped with an
@@ -60,14 +59,11 @@ pub struct Settlement {
 /// Staleness is one rule: work whose stamp is below the partition's current
 /// generation is stale. Generations are independent per partition, so one
 /// partition's reassignment never affects another's in-flight work.
+///
+/// The ledger counts its rejections and the gap offsets a take walks over.
 #[derive(Default)]
 pub struct TopicOffsetLedger {
     partitions: Mutex<HashMap<TopicPartition, PartitionOffsetLedger>>,
-    /// Version of the per-partition generation map: moves whenever any
-    /// partition's generation does. A caller stamping work outside the lock
-    /// reads this per message and only re-reads the partition's generation
-    /// when it moved.
-    generations_version: AtomicU64,
 }
 
 impl TopicOffsetLedger {
@@ -86,13 +82,6 @@ impl TopicOffsetLedger {
             .unwrap_or_default()
     }
 
-    /// Version of the per-partition generation map. Cheaper than
-    /// `generation` and moves whenever any generation does, so a caller
-    /// compares it per message and consults `generation` only on a change.
-    pub fn generations_version(&self) -> u64 {
-        self.generations_version.load(Ordering::Relaxed)
-    }
-
     /// Record one slice of delivered offsets on the partition's ledger,
     /// founding the ledger when the slice is the partition's first delivery.
     /// Returns what the partition's window holds after the charge, or why
@@ -103,79 +92,96 @@ impl TopicOffsetLedger {
         stamp: u64,
         offset_charges: impl IntoIterator<Item = (Offset, Charge)>,
     ) -> Result<Held, Rejection> {
-        let mut partitions = self.partitions.lock().unwrap();
-        let ledger = partitions
-            .entry(topic_partition.clone())
-            .or_insert_with(|| PartitionOffsetLedger::new(0));
-        let generation = ledger.generation();
-        if stamp < generation {
-            return Err(Rejection::Stale { stamp, generation });
-        }
-        match ledger.charge(offset_charges) {
-            Ok(_) => Ok(ledger.held()),
-            Err(error) => {
-                let held = ledger.held();
-                *ledger = PartitionOffsetLedger::new(generation + 1);
-                self.generations_version.fetch_add(1, Ordering::Relaxed);
-                Err(Rejection::Violation {
-                    error,
-                    stamp,
-                    generation,
-                    held,
-                })
+        let result = {
+            let mut partitions = self.partitions.lock().unwrap();
+            let ledger = partitions
+                .entry(topic_partition.clone())
+                .or_insert_with(|| PartitionOffsetLedger::new(0));
+            let generation = ledger.generation();
+            if stamp < generation {
+                Err(Rejection::Stale { stamp, generation })
+            } else {
+                match ledger.charge(offset_charges) {
+                    Ok(_) => Ok(ledger.held()),
+                    Err(error) => {
+                        let held = ledger.held();
+                        *ledger = PartitionOffsetLedger::new(generation + 1);
+                        Err(Rejection::Violation {
+                            error,
+                            stamp,
+                            generation,
+                            held,
+                        })
+                    }
+                }
             }
+        };
+        if let Err(rejection) = result {
+            count_rejection("charge", rejection);
         }
+        result
     }
 
     /// Settle one batch's offsets, stamped with the generation they were
     /// buffered under: mark them complete on the partition's ledger and
-    /// report the frontier that results. The window holds the offsets until
-    /// `take_frontier` drains them.
+    /// report the next-to-read frontier that results, `None` while the first
+    /// offset of the window is still incomplete. The window holds the offsets
+    /// until `take_frontier` drains them.
     pub fn settle(
         &self,
         topic_partition: &TopicPartition,
         stamp: u64,
         offsets: impl IntoIterator<Item = Offset>,
-    ) -> Result<Settlement, Rejection> {
-        let mut partitions = self.partitions.lock().unwrap();
-        let Some(ledger) = partitions.get_mut(topic_partition) else {
-            // Nothing was ever charged, so the batch cannot have been either.
-            return Err(Rejection::Stale {
-                stamp,
-                generation: 0,
-            });
-        };
-        let generation = ledger.generation();
-        if stamp < generation {
-            return Err(Rejection::Stale { stamp, generation });
-        }
-        match ledger.complete(offsets) {
-            Ok(()) => Ok(Settlement {
-                frontier: ledger.frontier(),
-                held: ledger.held(),
-                generation,
-            }),
-            Err(error) => {
-                let held = ledger.held();
-                *ledger = PartitionOffsetLedger::new(generation + 1);
-                self.generations_version.fetch_add(1, Ordering::Relaxed);
-                Err(Rejection::Violation {
-                    error,
+    ) -> Result<Option<Offset>, Rejection> {
+        let result = {
+            let mut partitions = self.partitions.lock().unwrap();
+            match partitions.get_mut(topic_partition) {
+                // Nothing was ever charged, so the batch cannot have been either.
+                None => Err(Rejection::Stale {
                     stamp,
-                    generation,
-                    held,
-                })
+                    generation: 0,
+                }),
+                Some(ledger) => {
+                    let generation = ledger.generation();
+                    if stamp < generation {
+                        Err(Rejection::Stale { stamp, generation })
+                    } else {
+                        match ledger.complete(offsets) {
+                            Ok(()) => Ok(ledger.frontier()),
+                            Err(error) => {
+                                let held = ledger.held();
+                                *ledger = PartitionOffsetLedger::new(generation + 1);
+                                Err(Rejection::Violation {
+                                    error,
+                                    stamp,
+                                    generation,
+                                    held,
+                                })
+                            }
+                        }
+                    }
+                }
             }
+        };
+        if let Err(rejection) = result {
+            count_rejection("settle", rejection);
         }
+        result
     }
 
-    /// Drain the completed prefix and return the frontier it reached; `None`
-    /// when the partition has no ledger or nothing has completed at the front
-    /// of its window.
-    pub fn take_frontier(&self, topic_partition: &TopicPartition) -> Option<Offset> {
-        let mut partitions = self.partitions.lock().unwrap();
-        let ledger = partitions.get_mut(topic_partition)?;
-        ledger.take_frontier().map(|taken| taken.offset)
+    /// Drain the completed prefix and return the span it covers: the window
+    /// base it started from and the frontier it reached. `None` when the
+    /// partition has no ledger or nothing has completed at the front of its
+    /// window.
+    pub fn take_frontier(&self, topic_partition: &TopicPartition) -> Option<TakenFrontier> {
+        let taken = self
+            .partitions
+            .lock()
+            .unwrap()
+            .get_mut(topic_partition)?
+            .take_frontier()?;
+        report_gap_offsets(topic_partition, &taken);
+        Some(taken)
     }
 
     /// What the partition's window still holds; nothing without a ledger.
@@ -198,7 +204,6 @@ impl TopicOffsetLedger {
         topic_partitions: impl IntoIterator<Item = (&'a str, i32)>,
     ) {
         let mut partitions = self.partitions.lock().unwrap();
-        let mut forgotten = 0;
         for (topic, partition) in topic_partitions {
             let key = TopicPartition::new(topic, partition);
             let generation = partitions
@@ -206,11 +211,47 @@ impl TopicOffsetLedger {
                 .map(PartitionOffsetLedger::generation)
                 .unwrap_or_default();
             partitions.insert(key, PartitionOffsetLedger::new(generation + 1));
-            forgotten += 1;
         }
-        self.generations_version
-            .fetch_add(forgotten, Ordering::Relaxed);
     }
+}
+
+fn report_gap_offsets(topic_partition: &TopicPartition, taken: &TakenFrontier) {
+    if taken.gap_offset_count == 0 {
+        return;
+    }
+    let (topic, partition) = labels(topic_partition);
+    counter!(GAP_OFFSETS, "topic" => topic, "partition" => partition)
+        .increment(taken.gap_offset_count as u64);
+    warn!(
+        topic = %topic_partition.topic,
+        partition = topic_partition.partition,
+        window_base = taken.first.0,
+        frontier = taken.offset.0,
+        gap_offsets = taken.gap_offset_count,
+        "Commit frontier walked over offsets Kafka never delivered"
+    );
+}
+
+/// Count one charge or settlement the ledger rejected. A stale slice is
+/// expected around a rebalance; a violation is a bug in the accounting. The
+/// rejection is returned to the caller, which alone still holds the slice
+/// and so is the place to log it.
+fn count_rejection(stage: &'static str, rejection: Rejection) {
+    match rejection {
+        Rejection::Stale { .. } => {
+            counter!(STALE_SLICES, "stage" => stage).increment(1);
+        }
+        Rejection::Violation { error, .. } => {
+            counter!(ERRORS, "stage" => stage, "kind" => error.kind()).increment(1);
+        }
+    }
+}
+
+fn labels(topic_partition: &TopicPartition) -> (Arc<str>, Arc<str>) {
+    (
+        Arc::from(topic_partition.topic.as_str()),
+        Arc::from(topic_partition.partition.to_string()),
+    )
 }
 
 #[cfg(test)]
@@ -238,12 +279,15 @@ mod tests {
         charge(&ledger, &p0, 0, &[10]);
         charge(&ledger, &p0, 0, &[11]);
 
-        let settlement = ledger
+        let frontier = ledger
             .settle(&p0, 0, [Offset(10), Offset(11)])
             .expect("live ledger settles");
-        assert_eq!(settlement.frontier, Some(Offset(12)));
+        assert_eq!(frontier, Some(Offset(12)));
 
-        assert_eq!(ledger.take_frontier(&p0), Some(Offset(12)));
+        assert_eq!(
+            ledger.take_frontier(&p0).map(|taken| taken.offset),
+            Some(Offset(12))
+        );
         assert_eq!(ledger.held(&p0).offsets, 0);
     }
 
@@ -252,19 +296,15 @@ mod tests {
         let ledger = TopicOffsetLedger::new();
         let p0 = tp("events", 0);
         charge(&ledger, &p0, 0, &[10]);
-        assert_eq!(ledger.generations_version(), 0);
 
         ledger.forget_partitions([("events", 0)]);
 
         assert_eq!(ledger.held(&p0).offsets, 0);
         assert_eq!(ledger.generation(&p0), 1);
-        assert_eq!(ledger.generations_version(), 1);
     }
 
     #[test]
     fn forgetting_an_unseen_partition_still_opens_a_generation() {
-        // A slice buffered before the revoke carries stamp 0; without a new
-        // generation it would found the new assignment's ledger with stale offsets.
         let ledger = TopicOffsetLedger::new();
         let p0 = tp("events", 0);
         ledger.forget_partitions([("events", 0)]);
@@ -292,21 +332,21 @@ mod tests {
         charge(&ledger, &p0, 0, &[10]);
         charge(&ledger, &p0, 0, &[11]);
 
-        let settlement = ledger
+        let frontier = ledger
             .settle(&p0, 0, [Offset(11)])
             .expect("live ledger settles");
-        assert_eq!(settlement.frontier, None);
-        assert_eq!(settlement.held.offsets, 2);
-        assert_eq!(ledger.take_frontier(&p0), None);
+        assert_eq!(frontier, None);
+        assert!(ledger.take_frontier(&p0).is_none());
         assert_eq!(ledger.held(&p0).offsets, 2);
 
-        // The late completion arrives with the next batch and the held
-        // offsets drain.
-        let settlement = ledger
+        let frontier = ledger
             .settle(&p0, 0, [Offset(10)])
             .expect("live ledger settles");
-        assert_eq!(settlement.frontier, Some(Offset(12)));
-        assert_eq!(ledger.take_frontier(&p0), Some(Offset(12)));
+        assert_eq!(frontier, Some(Offset(12)));
+        assert_eq!(
+            ledger.take_frontier(&p0).map(|taken| taken.offset),
+            Some(Offset(12))
+        );
         assert_eq!(ledger.held(&p0).offsets, 0);
     }
 
@@ -321,11 +361,11 @@ mod tests {
         let settled = ledger
             .settle(&p0, 0, [Offset(10), Offset(11)])
             .expect("live ledger settles");
-        assert_eq!(settled.frontier, Some(Offset(12)));
+        assert_eq!(settled, Some(Offset(12)));
         let held = ledger
             .settle(&p1, 0, [Offset(21)])
             .expect("live ledger settles");
-        assert_eq!(held.frontier, None);
+        assert_eq!(held, None);
 
         ledger.take_frontier(&p0);
         ledger.take_frontier(&p1);
@@ -388,8 +428,7 @@ mod tests {
         let p0 = tp("events", 0);
         charge(&ledger, &p0, 0, &[10]);
 
-        // The partition is revoked and reassigned to this consumer while the
-        // batch is still in flight; the redelivery recharges the same offset.
+        // Revoke and reassign while the batch is in flight.
         ledger.forget_partitions([("events", 0)]);
         charge(&ledger, &p0, 1, &[10]);
 
@@ -406,7 +445,6 @@ mod tests {
             "the redelivered offset stays uncompleted"
         );
 
-        // The redelivery's own completion settles the new assignment's ledger.
         ledger
             .settle(&p0, 1, [Offset(10)])
             .expect("current-generation batch settles");
@@ -422,7 +460,6 @@ mod tests {
         charge(&ledger, &p0, 0, &[10]);
         charge(&ledger, &p1, 0, &[20]);
 
-        // Only partition 0 is revoked and reassigned.
         ledger.forget_partitions([("events", 0)]);
         charge(&ledger, &p0, 1, &[10]);
         assert_eq!(
@@ -461,10 +498,7 @@ mod tests {
         let p1 = tp("events", 1);
         charge(&ledger, &p1, 0, &[20]);
 
-        // Another partition's reassignment moves the generations version;
-        // this partition's generation and ledger are untouched.
         ledger.forget_partitions([("events", 0)]);
-        assert_eq!(ledger.generations_version(), 1);
         charge(&ledger, &p1, 0, &[21]);
         assert_eq!(ledger.held(&p1).offsets, 2);
 
@@ -481,8 +515,7 @@ mod tests {
         let p0 = tp("events", 0);
         charge(&ledger, &p0, 0, &[10]);
 
-        // The partition leaves for another consumer and returns later; both
-        // callbacks forget it, and the in-flight batch settles in between.
+        // The revoke and the later assign both forget the partition.
         ledger.forget_partitions([("events", 0)]);
         ledger.forget_partitions([("events", 0)]);
         assert_eq!(ledger.generation(&p0), 2);
@@ -542,8 +575,6 @@ mod tests {
         let p0 = tp("events", 0);
         charge(&ledger, &p0, 0, &[10, 11]);
 
-        // A duplicate delivery under the same generation is a contract
-        // violation, not a rebalance: the ledger cannot trust its window.
         assert_eq!(
             ledger.charge(&p0, 0, [(Offset(11), Charge::ZERO)]),
             Err(Rejection::Violation {
@@ -561,10 +592,7 @@ mod tests {
         );
         assert_eq!(ledger.held(&p0).offsets, 0, "the window is discarded");
         assert_eq!(ledger.generation(&p0), 1);
-        assert_eq!(ledger.generations_version(), 1);
 
-        // In-flight work from before the reset drops as stale; the next
-        // delivery under the new generation founds a fresh ledger.
         assert_eq!(
             ledger.settle(&p0, 0, [Offset(10)]),
             Err(Rejection::Stale {
@@ -600,6 +628,6 @@ mod tests {
         );
         assert_eq!(ledger.held(&p0).offsets, 0);
         assert_eq!(ledger.generation(&p0), 1);
-        assert_eq!(ledger.take_frontier(&p0), None);
+        assert!(ledger.take_frontier(&p0).is_none());
     }
 }

@@ -16,7 +16,12 @@ import pytest
 
 from click.testing import CliRunner
 from hogli_commands.workflow_lint.check import CheckResult, WorkflowCheck
-from hogli_commands.workflow_lint.checks import CHECKS, _build_lookup, get_check
+from hogli_commands.workflow_lint.checks import (
+    CHECKS,
+    _build_lookup,
+    get_check,
+    shell_split_action_args as _ssaa,
+)
 from hogli_commands.workflow_lint.checks.cache_writes import (
     _can_run_on_branch_ref,
     _is_gated,
@@ -26,12 +31,25 @@ from hogli_commands.workflow_lint.checks.cache_writes import (
 )
 from hogli_commands.workflow_lint.checks.checkout_full_depth import CheckoutFullDepthCheck
 from hogli_commands.workflow_lint.checks.dorny_negation import DornyNegationCheck
+from hogli_commands.workflow_lint.checks.explicit_permissions import ExplicitPermissionsCheck
 from hogli_commands.workflow_lint.checks.job_timeouts import JobTimeoutsCheck
 from hogli_commands.workflow_lint.checks.mcp_filter_coverage import McpFilterCoverageCheck, _resolve
+from hogli_commands.workflow_lint.checks.paused_public_image_pulls import PausedPublicImagePullsCheck
+from hogli_commands.workflow_lint.checks.pinned_runner_images import PinnedRunnerImagesCheck
 from hogli_commands.workflow_lint.checks.pr_concurrency import PrConcurrencyCheck
 from hogli_commands.workflow_lint.checks.pr_event_fanout import PrEventFanoutCheck
 from hogli_commands.workflow_lint.checks.required_gates import RequiredGateCheck
+from hogli_commands.workflow_lint.checks.required_status_checks import RequiredStatusChecksCheck
+from hogli_commands.workflow_lint.checks.reusable_secret_passthrough import ReusableSecretPassthroughCheck
 from hogli_commands.workflow_lint.checks.semgrep_services_coverage import SemgrepServicesCoverageCheck
+from hogli_commands.workflow_lint.checks.shell_split_action_args import (
+    SHELL_SPLIT_INPUTS,
+    ShellSplitActionArgsCheck,
+    derive_shell_split_inputs,
+    unparseable_actions,
+)
+from hogli_commands.workflow_lint.checks.storybook_static_dirs_coverage import StorybookStaticDirsCoverageCheck
+from hogli_commands.workflow_lint.checks.untrusted_trigger_checkout import UntrustedTriggerCheckoutCheck
 from hogli_commands.workflow_lint.cli import cmd_lint_workflows
 from hogli_commands.workflow_lint.model import PR_TRIGGERS, Workflow, WorkflowParseError, read_workflows
 
@@ -40,6 +58,18 @@ def _write(dir_: Path, name: str, content: str) -> Path:
     path = dir_ / name
     path.write_text(textwrap.dedent(content).lstrip())
     return path
+
+
+def _sparse_out(repo_root: Path, *paths: str) -> None:
+    """Track every file in ``repo_root``, then leave ``paths`` out of the worktree the way a sparse checkout does."""
+    for command in (("init",), ("add", "-A"), ("update-index", "--skip-worktree", *paths)):
+        subprocess.run(["git", *command], cwd=repo_root, check=True, capture_output=True)
+    for path in paths:
+        (repo_root / path).unlink()
+        for parent in (repo_root / path).parents:
+            if parent == repo_root or any(parent.iterdir()):
+                break
+            parent.rmdir()
 
 
 def _read_all(dir_: Path) -> list[Workflow]:
@@ -206,6 +236,199 @@ class TestJobTimeoutsCheck:
         )
         result = JobTimeoutsCheck().run(_read_all(tmp_path))
         assert result.issues == []
+
+
+# ---------------------------------------------------------------------------
+# PinnedRunnerImagesCheck
+# ---------------------------------------------------------------------------
+
+
+class TestPinnedRunnerImagesCheck:
+    @pytest.mark.parametrize(
+        "job_body",
+        [
+            "runs-on: ubuntu-24.04",
+            "runs-on: depot-ubuntu-24.04-4",
+            "runs-on: [self-hosted, linux]",
+            "runs-on: ${{ matrix.browser == 'webkit' && 'depot-ubuntu-24.04' || 'ubuntu-24.04' }}",
+            "runs-on: ${{ matrix.runner }}\n    strategy:\n      matrix:\n        runner: [ubuntu-24.04, macos-15]",
+            "runs-on: ubuntu-24.04\n    strategy:\n      matrix:\n        artifact: [cli-macos-latest, cli-windows-latest]",
+            "runs-on: ${{ matrix.runner }}\n    strategy:\n      matrix:\n        runner: [ubuntu-24.04]\n        artifact: [cli-macos-latest]",
+        ],
+        ids=["plain", "depot", "label-list", "expression", "matrix", "non-runner-matrix", "unreferenced-matrix-key"],
+    )
+    def test_passes_pinned_labels(self, tmp_path: Path, job_body: str) -> None:
+        _write(
+            tmp_path,
+            "wf.yml",
+            f"""
+            name: My
+            on: [pull_request]
+            jobs:
+              build:
+                {job_body.replace(chr(10), chr(10) + "            ")}
+                timeout-minutes: 10
+                steps:
+                  - run: echo ok
+            """,
+        )
+        assert PinnedRunnerImagesCheck().run(_read_all(tmp_path)).issues == []
+
+    @pytest.mark.parametrize(
+        "job_body,source,label",
+        [
+            ("runs-on: ubuntu-latest", "runs-on", "ubuntu-latest"),
+            ("runs-on: depot-ubuntu-latest-4", "runs-on", "depot-ubuntu-latest-4"),
+            ("runs-on: [macos-latest]", "runs-on", "macos-latest"),
+            (
+                "runs-on: ${{ matrix.browser == 'webkit' && 'depot-ubuntu-24.04' || 'ubuntu-latest' }}",
+                "runs-on",
+                "ubuntu-latest",
+            ),
+            (
+                "runs-on: ${{ matrix.runner }}\n    strategy:\n      matrix:\n        runner: [ubuntu-latest, depot-ubuntu-24.04]",
+                "strategy.matrix.runner",
+                "ubuntu-latest",
+            ),
+            (
+                "runs-on: ${{ matrix.os }}\n    strategy:\n      matrix:\n        include:\n          - os: windows-latest",
+                "strategy.matrix.os",
+                "windows-latest",
+            ),
+            (
+                "runs-on: ${{ matrix['runner'] }}\n    strategy:\n      matrix:\n        runner: [ubuntu-latest]",
+                "strategy.matrix.runner",
+                "ubuntu-latest",
+            ),
+        ],
+        ids=["plain", "depot-suffixed", "label-list", "expression", "matrix-list", "matrix-include", "matrix-bracket"],
+    )
+    def test_fails_floating_labels(self, tmp_path: Path, job_body: str, source: str, label: str) -> None:
+        _write(
+            tmp_path,
+            "wf.yml",
+            f"""
+            name: My
+            on: [pull_request]
+            jobs:
+              build:
+                {job_body.replace(chr(10), chr(10) + "            ")}
+                timeout-minutes: 10
+                steps:
+                  - run: echo ok
+            """,
+        )
+        [issue] = PinnedRunnerImagesCheck().run(_read_all(tmp_path)).issues
+        assert issue.job == "build"
+        assert issue.message.startswith(source)
+        assert label in issue.message
+
+    def test_generated_runner_matrix_fails_closed_without_marker(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "wf.yml",
+            """
+            name: My
+            on: [pull_request]
+            jobs:
+              plan:
+                runs-on: ubuntu-24.04
+                timeout-minutes: 10
+                outputs:
+                  matrix: ${{ steps.plan.outputs.matrix }}
+                steps:
+                  - id: plan
+                    run: echo ok
+              build:
+                needs: [plan]
+                runs-on: ${{ matrix.runner }}
+                timeout-minutes: 10
+                strategy:
+                  matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+                steps:
+                  - run: echo ok
+            """,
+        )
+        [issue] = PinnedRunnerImagesCheck().run(_read_all(tmp_path)).issues
+        assert issue.job == "build"
+        assert "allow-generated-runner-matrix" in issue.message
+
+    def test_generated_matrix_used_only_in_a_comparison_needs_no_marker(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "wf.yml",
+            """
+            name: My
+            on: [pull_request]
+            jobs:
+              build:
+                runs-on: ${{ matrix.browser == 'webkit' && 'depot-ubuntu-24.04' || 'ubuntu-24.04' }}
+                timeout-minutes: 10
+                strategy:
+                  matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+                steps:
+                  - run: echo ok
+            """,
+        )
+        assert PinnedRunnerImagesCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_generated_runner_matrix_passes_with_marker_and_reason(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "wf.yml",
+            """
+            name: My
+            on: [pull_request]
+            jobs:
+              # hogli-lint: allow-generated-runner-matrix -- labels are pinned in dist-workspace.toml
+              build:
+                runs-on: ${{ matrix.runner }}
+                timeout-minutes: 10
+                strategy:
+                  matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+                steps:
+                  - run: echo ok
+            """,
+        )
+        assert PinnedRunnerImagesCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_generated_runner_matrix_marker_without_reason_still_fails(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "wf.yml",
+            """
+            name: My
+            on: [pull_request]
+            jobs:
+              # hogli-lint: allow-generated-runner-matrix
+              build:
+                runs-on: ${{ matrix.runner }}
+                timeout-minutes: 10
+                strategy:
+                  matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+                steps:
+                  - run: echo ok
+            """,
+        )
+        [issue] = PinnedRunnerImagesCheck().run(_read_all(tmp_path)).issues
+        assert issue.job == "build"
+
+    def test_ignores_latest_outside_runner_fields(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "wf.yml",
+            """
+            name: My
+            on: [pull_request]
+            jobs:
+              build:
+                runs-on: ubuntu-24.04
+                timeout-minutes: 10
+                steps:
+                  - run: docker pull ghcr.io/example/ubuntu-latest
+            """,
+        )
+        assert PinnedRunnerImagesCheck().run(_read_all(tmp_path)).issues == []
 
 
 # ---------------------------------------------------------------------------
@@ -701,9 +924,12 @@ class TestSemgrepServicesCoverageCheck:
                 runs-on: ubuntu-latest
                 timeout-minutes: 5
                 steps:
-                  - run: |
-                      semgrep scan services/api/
-                      semgrep scan services/worker/
+                  - run: semgrep scan services/api/
+              semgrep-go:
+                runs-on: ubuntu-latest
+                timeout-minutes: 5
+                steps:
+                  - run: semgrep scan services/worker/
               semgrep-js:
                 runs-on: ubuntu-latest
                 timeout-minutes: 5
@@ -774,6 +1000,16 @@ class TestSemgrepServicesCoverageCheck:
                   - run: echo ok
             """,
         )
+        [issue] = SemgrepServicesCoverageCheck(repo_root=repo_root).run(_read_all(workflows_dir)).issues
+        assert "services/worker/" in issue.message
+
+    def test_judges_services_a_sparse_checkout_left_out(self, tmp_path: Path) -> None:
+        repo_root = tmp_path
+        _write_file(repo_root / "services" / "worker" / "main.py", "x = 1\n")
+        workflows_dir = repo_root / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        _write(workflows_dir, "ci-security.yaml", "name: Security\non: [pull_request]\njobs: {}\n")
+        _sparse_out(repo_root, "services/worker/main.py")
         [issue] = SemgrepServicesCoverageCheck(repo_root=repo_root).run(_read_all(workflows_dir)).issues
         assert "services/worker/" in issue.message
 
@@ -1419,6 +1655,52 @@ def _nested_allow_marker_gate() -> str:
     )
 
 
+_CHAIN_GUARD = """
+    if [[ "${{ needs.DEP.result }}" != "success" && "${{ needs.DEP.result }}" != "skipped" ]]; then
+      exit 1
+    fi
+"""
+
+
+def _chained_gate(*dependencies: str, build_if: str | None = None) -> str:
+    """A gate over `build`, which itself needs `detect`.
+
+    GitHub skips `build` when `detect` fails, and the gate reads that skip as a
+    pass, so `detect` has to be a dependency of the gate too. `build_if` sets the
+    condition on `build`, which is what decides whether the skip travels: a job that
+    runs past a failed `detect` recovers, and the gate must not demand it.
+    """
+    body = "".join(_CHAIN_GUARD.replace("DEP", dep) for dep in dependencies)
+    build_condition = f"        if: {build_if}\n" if build_if else ""
+    return (
+        """
+    name: ci-thing
+    on: pull_request
+    jobs:
+      detect:
+        timeout-minutes: 5
+        steps:
+          - run: echo detect
+      build:
+        needs: [detect]
+"""
+        + build_condition
+        + """        timeout-minutes: 5
+        steps:
+          - run: echo build
+      thing_tests:
+        name: Thing Tests Pass
+        needs: [DEPENDENCIES]
+        timeout-minutes: 5
+        if: ${{ !cancelled() }}
+        steps:
+          - run: |
+""".replace("DEPENDENCIES", ", ".join(dependencies))
+        + textwrap.indent(textwrap.dedent(body).strip(), " " * 14)
+        + "\n"
+    )
+
+
 class TestRequiredGateCheck:
     @pytest.mark.parametrize(
         "content",
@@ -1522,6 +1804,39 @@ class TestRequiredGateCheck:
         issues = RequiredGateCheck().run(_read_all(tmp_path)).issues
         assert [i.message.split("'")[1] for i in issues] == ["lint"]
         assert "never reaches" in issues[0].message
+
+    # Each row is a shape our workflows really use: a worker with no condition, a gate
+    # that names the whole chain, a suite that runs past a failed selector, a job held
+    # behind success(), a recovery job that reads the failure, and a consumer that
+    # demands a detector's output.
+    @pytest.mark.parametrize(
+        "dependencies,build_if,expected_missing",
+        [
+            (("build",), None, ["detect"]),
+            (("detect", "build"), None, []),
+            (("build",), "${{ !cancelled() }}", []),
+            (("build",), "${{ success() }}", ["detect"]),
+            (("build",), "${{ failure() && needs.detect.result == 'failure' }}", []),
+            (("build",), "${{ !cancelled() && success() }}", ["detect"]),
+            (("build",), "${{ !cancelled() && needs.detect.outputs.mode == 'go' }}", ["detect"]),
+        ],
+        ids=[
+            "upstream-of-a-dependency-unnamed",
+            "whole-chain-named",
+            "dependency-recovers-from-upstream",
+            "dependency-held-behind-success",
+            "dependency-recovers-on-the-failure-itself",
+            "dependency-mixes-a-surviving-and-a-skipping-status-call",
+            "dependency-demands-an-upstream-output",
+        ],
+    )
+    def test_flags_upstream_of_a_dependency_that_the_gate_never_tests(
+        self, tmp_path: Path, dependencies: tuple[str, ...], build_if: str | None, expected_missing: list[str]
+    ) -> None:
+        _write(tmp_path, "ci-thing.yml", _chained_gate(*dependencies, build_if=build_if))
+        issues = RequiredGateCheck().run(_read_all(tmp_path)).issues
+        assert [i.message.split("'")[1] for i in issues] == expected_missing
+        assert all("is not a dependency of this gate" in i.message for i in issues)
 
     def test_ignores_non_gate_jobs(self, tmp_path: Path) -> None:
         # Worker jobs share the !cancelled() condition, but they gate nothing,
@@ -1737,6 +2052,15 @@ class TestMcpFilterCoverageCheck:
         assert bool(messages) is reported
         assert not reported or "compilerOptions.paths" in messages[0]
 
+    def test_walks_files_a_sparse_checkout_left_out(self, tmp_path: Path) -> None:
+        # CI lints from a sparse checkout. A tsconfig or imported module it left out
+        # is still tracked, so the walk must read it rather than stop short.
+        patterns = ["services/mcp/**", "packages/quill/**"]
+        workflows_dir = _mcp_repo(tmp_path, mcp_patterns=patterns, ui_apps_patterns=patterns)
+        _sparse_out(tmp_path, "services/mcp/tsconfig.json", f"{_INSIGHTS_TRENDS}/transforms.ts")
+        messages = _coverage_issues(tmp_path, workflows_dir, "ci-mcp.yml")
+        assert sorted(message.split("'")[1] for message in messages) == [_INSIGHTS_SHARED, _INSIGHTS_TRENDS]
+
     def test_a_relative_import_out_of_the_mcp_tree_needs_coverage(self, tmp_path: Path) -> None:
         # The MCP tests reach the frontend insight fixtures this way, so a relative
         # specifier that leaves services/mcp/ counts like an aliased one.
@@ -1786,6 +2110,81 @@ class TestMcpFilterCoverageCheck:
         ]
 
 
+# ---------------------------------------------------------------------------
+# StorybookStaticDirsCoverageCheck
+# ---------------------------------------------------------------------------
+
+_STORYBOOK_MAIN = """
+const config = {
+    staticDirs: [
+        'public',
+        { from: '../../../frontend/public', to: '/static' },
+        // { from: '../../../commented/out', to: '/x' },
+        { from: '../../../frontend/node_modules/emojibase-data/en', to: '/static/emoji/en' },
+        { from: '../../../posthog/templates/replay_player_frame', to: '/replay_player_frame' },
+    ],
+}
+"""
+
+
+def _storybook_repo(repo_root: Path, filters: dict[str, list[str]], main: str = _STORYBOOK_MAIN) -> Path:
+    _write_file(repo_root / "common" / "storybook" / ".storybook" / "main.ts", main)
+    lines = ["name: x", "on: [pull_request]", "jobs:", "  changes:", "    runs-on: ubuntu-24.04"]
+    lines += ["    timeout-minutes: 5", "    steps:", "      - uses: ./.github/actions/paths-filter"]
+    lines += ["        with:", "          filters: |"]
+    for name, patterns in filters.items():
+        lines += [f"            {name}:", *(f"              - '{pattern}'" for pattern in patterns)]
+    workflows_dir = repo_root / ".github" / "workflows"
+    workflows_dir.mkdir(parents=True)
+    _write(workflows_dir, "ci-storybook.yml", "\n".join([*lines, ""]))
+    return workflows_dir
+
+
+class TestStorybookStaticDirsCoverageCheck:
+    @pytest.mark.parametrize(
+        "filters, uncovered",
+        [
+            pytest.param(
+                {
+                    "frontend": [
+                        "frontend/**",
+                        "common/{mosaic,storybook}/**",
+                        "posthog/templates/replay_player_frame/**",
+                    ]
+                },
+                [],
+                id="covered-with-a-brace-group",
+            ),
+            pytest.param(
+                {"frontend": ["frontend/**", "common/{mosaic,storybook}/**"]},
+                ["posthog/templates/replay_player_frame"],
+                id="template-dir-missing",
+            ),
+            pytest.param(
+                {"frontend": ["frontend/**", "common/storybook/**"], "other": ["posthog/templates/**"]},
+                ["posthog/templates/replay_player_frame"],
+                id="covered-only-by-another-filter",
+            ),
+            pytest.param(
+                {"frontend": ["frontend/**", "common/storybook/**", "{a,b,c,d,e,f,g,h,i,j}" * 9]},
+                ["posthog/templates/replay_player_frame"],
+                id="brace-groups-over-the-expansion-cap",
+            ),
+        ],
+    )
+    def test_flags_static_dirs_the_frontend_filter_misses(
+        self, tmp_path: Path, filters: dict[str, list[str]], uncovered: list[str]
+    ) -> None:
+        workflows_dir = _storybook_repo(tmp_path, filters)
+        issues = StorybookStaticDirsCoverageCheck(repo_root=tmp_path).run(_read_all(workflows_dir)).issues
+        assert [issue.message.split("'")[1] for issue in issues] == uncovered
+
+    def test_a_config_with_no_readable_static_dirs_is_reported(self, tmp_path: Path) -> None:
+        workflows_dir = _storybook_repo(tmp_path, {"frontend": ["frontend/**"]}, main="const config = {}\n")
+        issues = StorybookStaticDirsCoverageCheck(repo_root=tmp_path).run(_read_all(workflows_dir)).issues
+        assert len(issues) == 1 and "staticDirs" in issues[0].message
+
+
 class TestLiveTreeSmoke:
     """Smoke test against the live ``.github/workflows/`` tree.
 
@@ -1803,3 +2202,1213 @@ class TestLiveTreeSmoke:
         workflows = list(read_workflows(workflows_dir))
         for check in CHECKS:
             assert isinstance(check.run(workflows), CheckResult)
+
+
+class TestReusableSecretPassthroughCheck:
+    @staticmethod
+    def _callee(required: bool, reads: bool = True) -> str:
+        env = "T: ${{ secrets.NEEDED }}" if reads else "T: static"
+        return f"""
+        name: R
+        on:
+          workflow_call:
+            secrets:
+              NEEDED:
+                required: {str(required).lower()}
+        jobs:
+          build:
+            runs-on: ubuntu-latest
+            timeout-minutes: 5
+            steps:
+              - run: echo
+                env:
+                  {env}
+        """
+
+    @pytest.mark.parametrize(
+        "on_block",
+        ["on:\n  workflow_call:", "on: workflow_call", "on: [workflow_call, push]"],
+        ids=["empty-mapping", "scalar", "list"],
+    )
+    def test_flags_a_read_the_callee_never_declares(self, tmp_path: Path, on_block: str) -> None:
+        _write(
+            tmp_path,
+            "_callee.yml",
+            "name: R\n"
+            + on_block
+            + "\njobs:\n  build:\n    runs-on: ubuntu-latest\n    timeout-minutes: 5\n"
+            + "    steps:\n      - run: echo\n        env:\n          T: ${{ secrets.NEVER_ARRIVES }}\n",
+        )
+        issues = ReusableSecretPassthroughCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "does not declare it" in issues[0].message
+
+    def test_reads_come_only_from_expressions(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path,
+            "_callee.yml",
+            """
+            name: R
+            # Needs secrets.COMMENTED_ONLY to be configured in the repo.
+            on:
+              workflow_call:
+            jobs:
+              build:
+                runs-on: ubuntu-latest
+                timeout-minutes: 5
+                steps:
+                  - run: echo secrets.SHELL_LITERAL_ONLY
+                    env:
+                      T: ${{ secrets['BRACKETED'] }}
+            """,
+        )
+        issues = ReusableSecretPassthroughCheck().run(_read_all(tmp_path)).issues
+        assert [i.message.split(" ")[1] for i in issues] == ["secrets.BRACKETED"], [i.render() for i in issues]
+
+    @pytest.mark.parametrize("reads", [True, False], ids=["read", "declared-only"])
+    def test_flags_a_caller_omitting_a_required_secret(self, tmp_path: Path, reads: bool) -> None:
+        _write(tmp_path, "_callee.yml", self._callee(required=True, reads=reads))
+        _write(
+            tmp_path,
+            "caller.yml",
+            """
+            name: C
+            on: [push]
+            jobs:
+              call:
+                uses: ./.github/workflows/_callee.yml
+            """,
+        )
+        issues = ReusableSecretPassthroughCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert issues[0].job == "call"
+        assert "does not pass it" in issues[0].message
+
+    def test_allows_a_caller_omitting_an_optional_secret(self, tmp_path: Path) -> None:
+        # `required: false` is the callee sanctioning absence, which callers rely on
+        # to withhold a publish credential from a dry-run build.
+        _write(tmp_path, "_callee.yml", self._callee(required=False))
+        _write(
+            tmp_path,
+            "caller.yml",
+            """
+            name: C
+            on: [push]
+            jobs:
+              call:
+                uses: ./.github/workflows/_callee.yml
+            """,
+        )
+        assert ReusableSecretPassthroughCheck().run(_read_all(tmp_path)).issues == []
+
+    @pytest.mark.parametrize(
+        "secrets_block",
+        [
+            "        secrets: inherit",
+            "        secrets:\n            NEEDED: ${{ secrets.SOME_OTHER_NAME }}",
+        ],
+        ids=["inherit", "renamed-passthrough"],
+    )
+    def test_satisfied_by_inherit_or_a_renamed_passthrough(self, tmp_path: Path, secrets_block: str) -> None:
+        _write(tmp_path, "_callee.yml", self._callee(required=True))
+        _write(
+            tmp_path,
+            "caller.yml",
+            "name: C\non: [push]\njobs:\n    call:\n        uses: ./.github/workflows/_callee.yml\n"
+            + secrets_block
+            + "\n",
+        )
+        issues = ReusableSecretPassthroughCheck().run(_read_all(tmp_path)).issues
+        assert issues == [], [i.render() for i in issues]
+
+
+# ---------------------------------------------------------------------------
+# ShellSplitActionArgsCheck
+# ---------------------------------------------------------------------------
+
+
+def _write_table_actions(repo_root: Path, *, declared: bool = True) -> None:
+    for action, names in _ssaa.SHELL_SPLIT_INPUTS.items():
+        directory = repo_root / action
+        directory.mkdir(parents=True, exist_ok=True)
+        declarations = sorted(names) if declared else ["renamed"]
+        lines = ["name: A", "description: A", "inputs:"]
+        lines += [f"  {name}:\n    description: d\n    required: true" for name in declarations]
+        lines += ["runs:", "  using: composite", "  steps:", "    - shell: bash", "      env:"]
+        lines += [f"        {name.upper()}: ${{{{ inputs.{name} }}}}" for name in declarations]
+        refs = " ".join(f"${name.upper()}" for name in declarations)
+        lines += [f'      run: sh -c "echo {refs}"']
+        (directory / "action.yml").write_text("\n".join(lines) + "\n")
+
+
+def _caller(args: str, *, uses: str = "./.github/actions/semgrep-ci") -> str:
+    return f"""
+    name: Security
+    on: [pull_request]
+    jobs:
+      semgrep:
+        runs-on: ubuntu-24.04
+        timeout-minutes: 5
+        steps:
+          - uses: {uses}
+            with:
+              image: semgrep/semgrep:1.0.0
+              args: >-
+                {args}
+    """
+
+
+class TestShellSplitActionArgsCheck:
+    @pytest.fixture(autouse=True)
+    def _hazardous_action(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The live table is empty because semgrep-ci stopped splicing. Enforcement
+        # still has to work for any action that has not been fixed yet, so these
+        # tests supply one.
+        monkeypatch.setattr(_ssaa, "SHELL_SPLIT_INPUTS", {".github/actions/semgrep-ci": frozenset({"args"})})
+
+    @staticmethod
+    def _run(repo_root: Path, workflow: str) -> list[str]:
+        workflows_dir = repo_root / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True, exist_ok=True)
+        _write(workflows_dir, "ci-security.yaml", workflow)
+        check = ShellSplitActionArgsCheck(repo_root=repo_root)
+        return [issue.render() for issue in check.run(_read_all(workflows_dir)).issues]
+
+    def test_flags_a_hash_in_a_listed_input(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path)
+        [issue] = self._run(
+            tmp_path,
+            _caller("--config p/security-audit\n                # temporarily off\n                --config p/python"),
+        )
+        assert "with.args" in issue, issue
+        assert "'#'" in issue and "hands this value to a shell" in issue, issue
+
+    def test_flags_a_semicolon_the_inner_shell_would_treat_as_a_terminator(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path)
+        [issue] = self._run(tmp_path, _caller("--config p/python ; --include /posthog"))
+        assert "';'" in issue, issue
+
+    def test_flags_a_newline_a_more_indented_line_leaves_unfolded(self, tmp_path: Path) -> None:
+        # A folded scalar does not fold a MORE-INDENTED line: YAML keeps the breaks
+        # around it, so an author indenting one flag for readability ships a literal
+        # newline, which truncates the command exactly as a '#' does.
+        _write_table_actions(tmp_path)
+        [issue] = self._run(
+            tmp_path,
+            _caller("--config p/python\n                  --indented /posthog\n                --jobs 4"),
+        )
+        assert "\\n" in issue or "newline" in issue, issue
+
+    def test_derivation_reads_a_single_quoted_shell_c_operand(self, tmp_path: Path) -> None:
+        # Actions substitutes `${{ inputs.x }}` before the shell parses, so a
+        # single-quoted script splices an input exactly as a double-quoted one does.
+        action_dir = tmp_path / ".github" / "actions" / "singlequoted"
+        action_dir.mkdir(parents=True)
+        (action_dir / "action.yml").write_text(
+            "name: A\ndescription: A\ninputs:\n  flags:\n    description: d\n    required: true\n"
+            "runs:\n  using: composite\n  steps:\n    - shell: bash\n"
+            "      run: sh -c 'tool ${{ inputs.flags }}'\n",
+            encoding="utf-8",
+        )
+        derived = derive_shell_split_inputs(tmp_path)
+        assert derived.get(".github/actions/singlequoted") == frozenset({"flags"}), derived
+
+    @staticmethod
+    def _shipped_split() -> str:
+        """The `set -f` … `set +f` block from the real action, so these cannot drift from it."""
+        from hogli.manifest import REPO_ROOT
+
+        text = (REPO_ROOT / ".github" / "actions" / "semgrep-ci" / "action.yml").read_text(encoding="utf-8")
+        lines = text.splitlines()
+        first = next(i for i, line in enumerate(lines) if line.strip() == "set -f")
+        last = next(i for i in range(first, len(lines)) if lines[i].strip() == "set +f")
+        return textwrap.dedent("\n".join(line.strip() for line in lines[first : last + 1]))
+
+    @staticmethod
+    def _dispatch(script: str, args: str) -> str:
+        done = subprocess.run(
+            ["bash", "-c", script + '\nsh -c \'printf "[%s]" "$@"\' sh "${semgrep_args[@]}"'],
+            env={"SEMGREP_ARGS": args, "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        assert done.returncode == 0, done.stderr
+        return done.stdout
+
+    def test_the_shipped_action_still_passes_arguments_positionally(self) -> None:
+        from hogli.manifest import REPO_ROOT
+
+        text = (REPO_ROOT / ".github" / "actions" / "semgrep-ci" / "action.yml").read_text(encoding="utf-8")
+        assert '"$@"' in text, "the action must hand semgrep positional parameters"
+        assert "$SEMGREP_ARGS" not in text.split("docker run")[1], (
+            "the value must not be spliced into the command the container shell parses"
+        )
+
+    @pytest.mark.parametrize(
+        ("args", "expected"),
+        [
+            ("--config p/python --jobs 4", "[--config][p/python][--jobs][4]"),
+            # the three terminators that used to truncate the scan silently
+            ("--config p/python # note --jobs 4", "[--config][p/python][#][note][--jobs][4]"),
+            ("--config p/python ; --jobs 4", "[--config][p/python][;][--jobs][4]"),
+            ("--config p/python\n--jobs 4", "[--config][p/python][--jobs][4]"),
+            # globs reach semgrep unexpanded; semgrep does its own matching
+            ("--include *.py --exclude tests/**", "[--include][*.py][--exclude][tests/**]"),
+            ("--config p/python\t--jobs 4", "[--config][p/python][--jobs][4]"),
+        ],
+    )
+    def test_the_shipped_split_hands_over_every_argument(self, args: str, expected: str) -> None:
+        assert self._dispatch(self._shipped_split(), args) == expected
+
+    @pytest.mark.parametrize("args", ["", "   ", "\n"])
+    def test_an_empty_args_value_passes_no_arguments_at_all(self, args: str) -> None:
+        # An empty string must not become one EMPTY argument: semgrep would read
+        # that as a target path and scan the wrong tree. Count the arguments
+        # rather than rendering them -- `printf "[%s]"` runs its format once even
+        # with nothing to substitute, so a rendering cannot tell 0 from 1 here.
+        script = self._shipped_split() + '\nsh -c \'printf %s "$#"\' sh "${semgrep_args[@]}"'
+        done = subprocess.run(
+            ["bash", "-c", script],
+            env={"SEMGREP_ARGS": args, "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        assert done.stdout == "0", done.stdout
+
+    def test_the_shipped_split_leaves_globbing_enabled_afterwards(self) -> None:
+        # `set -f` suppresses expansion for the split. Leaving it set would change
+        # every later command in the step.
+        script = self._shipped_split() + "\ncase $- in *f*) echo LEAKED ;; *) echo restored ;; esac"
+        done = subprocess.run(
+            ["bash", "-c", script],
+            env={"SEMGREP_ARGS": "--config p/python", "PATH": "/usr/bin:/bin"},
+            capture_output=True,
+            text=True,
+        )
+        assert done.stdout.strip() == "restored", done.stdout
+
+    def test_derivation_follows_an_input_through_an_env_hop(self, tmp_path: Path) -> None:
+        # The shape the real action used: `env:` binds the input, the script reads
+        # the variable. Derivation has to follow that hop, not just direct interpolation.
+        action_dir = tmp_path / ".github" / "actions" / "envhop"
+        action_dir.mkdir(parents=True)
+        (action_dir / "action.yml").write_text(
+            "name: A\ndescription: A\ninputs:\n  flags:\n    description: d\n    required: true\n"
+            "runs:\n  using: composite\n  steps:\n    - shell: bash\n      env:\n"
+            "        FLAGS: ${{ inputs.flags }}\n"
+            '      run: sh -c "tool $FLAGS"\n',
+            encoding="utf-8",
+        )
+        assert derive_shell_split_inputs(tmp_path).get(".github/actions/envhop") == frozenset({"flags"})
+
+    @staticmethod
+    def _write_action(repo_root: Path, name: str, run: str, *, env: bool = True) -> None:
+        directory = repo_root / ".github" / "actions" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        env_block = "      env:\n        ARGS: ${{ inputs.flags }}\n" if env else ""
+        (directory / "action.yml").write_text(
+            "name: A\ndescription: A\ninputs:\n  flags:\n    description: d\n    required: true\n"
+            f"runs:\n  using: composite\n  steps:\n    - shell: bash\n{env_block}      run: {run}\n",
+            encoding="utf-8",
+        )
+
+    @pytest.mark.parametrize(
+        ("run", "spliced"),
+        [
+            # unquoted: the action, not the caller, decides where the value
+            # splits into flags, and a `*` in it globs against the container
+            ('sh -c "tool $ARGS"', True),
+            ("sh -c 'tool $ARGS'", True),
+            # double-quoted -- ONE argument, nothing re-parses it
+            ("sh -c 'tool \"$ARGS\"'", False),
+            ("sh -c 'tool --flag \"${ARGS}\" --other'", False),
+            # quoted somewhere, unquoted somewhere else: still listed
+            ("sh -c 'tool \"$OTHER\" $ARGS'", True),
+            # A GitHub expression is NOT a shell variable: Actions substitutes it into
+            # the script text before any shell parses, so a quote in the value closes the
+            # quote around it. Quoting cannot protect it -- both forms are hazards.
+            ("sh -c \"tool '${{ inputs.flags }}'\"", True),
+            ('sh -c "tool ${{ inputs.flags }}"', True),
+        ],
+    )
+    def test_derivation_ignores_a_reference_the_inner_shell_cannot_split(
+        self, tmp_path: Path, run: str, spliced: bool
+    ) -> None:
+        self._write_action(tmp_path, "probe", run)
+        derived = derive_shell_split_inputs(tmp_path)
+        assert (".github/actions/probe" in derived) is spliced, derived
+
+    @pytest.mark.parametrize("metadata", ["action.yml", "action.yaml"])
+    def test_an_action_whose_metadata_does_not_parse_is_reported(self, tmp_path: Path, metadata: str) -> None:
+        # An unreadable action returns None exactly as an absent one does, so
+        # without this the derivation finds nothing and the check passes clean --
+        # the check silently doing nothing, which is what it exists to catch.
+        # Both spellings are reported under the name actually on disk, so the
+        # annotation has a real file to attach to.
+        broken = tmp_path / ".github" / "actions" / "broken"
+        broken.mkdir(parents=True)
+        (broken / metadata).write_text("name: A\n  bad: [unclosed\n", encoding="utf-8")
+        assert unparseable_actions(tmp_path) == [f".github/actions/broken/{metadata}"]
+        issues = self._run(tmp_path, _caller("--config p/python"))
+        assert any(f"broken/{metadata}: does not parse" in issue for issue in issues), issues
+
+    def test_derivation_reads_an_unquoted_shell_c_operand(self, tmp_path: Path) -> None:
+        # `sh -c $FLAGS` is if anything worse than a quoted operand: the value is
+        # split before the inner shell even sees it. It must not go uninspected.
+        self._write_action(tmp_path, "bare", "sh -c $ARGS")
+        assert derive_shell_split_inputs(tmp_path).get(".github/actions/bare") == frozenset({"flags"})
+
+    @pytest.mark.parametrize(
+        ("run", "spliced"),
+        [
+            # quoting makes the reference one argument, but `eval` parses that
+            # argument a second time, so the value is read as script anyway
+            ("""sh -c 'eval "$ARGS"'""", True),
+            ("""sh -c 'tool "$OTHER" && eval "$ARGS"'""", True),
+            # eval's command ends at the terminator: $ARGS is tool's argument
+            ("""sh -c 'eval "$OTHER"; tool "$ARGS"'""", False),
+            # `eval` as a literal or an argument re-parses nothing
+            ("""sh -c 'echo "eval $ARGS"'""", False),
+            ("""sh -c 'tool --eval "$ARGS"'""", False),
+            # a nested `-c` parses its argument exactly as `eval` does
+            ("""sh -c 'bash -c "$ARGS"'""", True),
+            ("""sh -c 'docker exec c sh -c "$ARGS"'""", True),
+            ("""sh -c 'sh -c "$OTHER"; tool "$ARGS"'""", False),
+        ],
+    )
+    def test_derivation_reads_a_quoted_reference_handed_to_a_second_parse(
+        self, tmp_path: Path, run: str, spliced: bool
+    ) -> None:
+        # The quoted-reference skip cleared these as safe, which is worse than
+        # missing them: the check affirmatively said a hazardous script had none.
+        self._write_action(tmp_path, "evaluator", run)
+        assert (".github/actions/evaluator" in derive_shell_split_inputs(tmp_path)) is spliced, run
+
+    @pytest.mark.parametrize(
+        ("run", "spliced"),
+        [
+            # a shell joins adjacent segments into ONE word, and the outer shell
+            # expands the double-quoted and bare ones while doing so
+            ("sh -c 'tool '\"$ARGS\"", True),
+            ('sh -c "tool "$ARGS', True),
+            # both segments single-quoted: the text reaches the inner shell
+            # untouched, so its own quotes still protect the variable
+            ("sh -c 'tool \"$ARGS\"'' --flag'", False),
+        ],
+    )
+    def test_derivation_reads_a_concatenated_shell_c_operand(self, tmp_path: Path, run: str, spliced: bool) -> None:
+        # Reading only the first segment left the rest of the operand uninspected.
+        self._write_action(tmp_path, "joined", run)
+        assert (".github/actions/joined" in derive_shell_split_inputs(tmp_path)) is spliced, run
+
+    @pytest.mark.parametrize(
+        "invocation",
+        [
+            "bash -lc",
+            "sh -lc",
+            "bash -euxc",
+            "sh -c",
+            "bash --norc -c",
+            # options whose value is a separate token: the value is not a flag, so
+            # a repetition that accepted only flags stopped there
+            "bash -O extglob -c",
+            "bash -o pipefail -c",
+            "bash +o history -c",
+            "bash --rcfile /dev/null -c",
+        ],
+    )
+    def test_derivation_reads_shell_options_before_c(self, tmp_path: Path, invocation: str) -> None:
+        # `bash -lc "..."` is the same hazard as `bash -l -c "..."`; requiring a
+        # separate -c left those actions uninspected.
+        self._write_action(tmp_path, "bundled", f'{invocation} "tool $ARGS"')
+        assert derive_shell_split_inputs(tmp_path).get(".github/actions/bundled") == frozenset({"flags"}), invocation
+
+    @pytest.mark.parametrize("content", ["", "- a list\n", "just a scalar\n"])
+    def test_action_metadata_that_parses_but_is_unusable_is_reported(self, tmp_path: Path, content: str) -> None:
+        # Parsing is not the bar. These parse fine and are then discarded exactly
+        # as an absent action is, so without this they read as safe.
+        directory = tmp_path / ".github" / "actions" / "odd"
+        directory.mkdir(parents=True)
+        (directory / "action.yml").write_text(content, encoding="utf-8")
+        assert unparseable_actions(tmp_path) == [".github/actions/odd/action.yml"], content
+
+    @pytest.mark.parametrize(
+        ("run", "spliced"),
+        [
+            # single-quoted OPERAND: the outer shell passes the text through, the
+            # inner shell expands "$ARGS" itself -> genuinely one argument
+            ("sh -c 'tool \"$ARGS\"'", False),
+            # double-quoted or bare OPERAND: the OUTER shell expands $ARGS into the
+            # script text first, so inner quoting cannot protect it
+            ("sh -c \"tool '$ARGS'\"", True),
+            ('sh -c "tool \\"$ARGS\\""', True),
+            ('sh -c "$ARGS"', True),
+        ],
+    )
+    def test_inner_quotes_only_protect_inside_a_single_quoted_operand(
+        self, tmp_path: Path, run: str, spliced: bool
+    ) -> None:
+        self._write_action(tmp_path, "operand", run)
+        assert (".github/actions/operand" in derive_shell_split_inputs(tmp_path)) is spliced, run
+
+    @pytest.mark.parametrize(
+        "expression",
+        [
+            "${{ inputs.flags }}",
+            "${{ inputs.flags || '' }}",
+            "${{ format('{0}', inputs.flags) }}",
+            "${{ inputs['flags'] }}",
+        ],
+    )
+    def test_derivation_reads_a_transformed_input_expression(self, tmp_path: Path, expression: str) -> None:
+        # These interpolate exactly the same text as a bare reference; matching
+        # only the bare form left the transformed ones unchecked.
+        self._write_action(tmp_path, "expr", f'sh -c "tool {expression}"', env=False)
+        assert derive_shell_split_inputs(tmp_path).get(".github/actions/expr") == frozenset({"flags"}), expression
+
+    def test_undecodable_action_metadata_is_reported_not_raised(self, tmp_path: Path) -> None:
+        # read_text raises UnicodeDecodeError, which is a ValueError and not an
+        # OSError -- so this used to take the whole lint down rather than report.
+        directory = tmp_path / ".github" / "actions" / "binary"
+        directory.mkdir(parents=True)
+        (directory / "action.yml").write_bytes(b"name: A\ndescription: \xff\xfe\n")
+        assert unparseable_actions(tmp_path) == [".github/actions/binary/action.yml"]
+
+    def test_a_nested_action_with_unreadable_metadata_is_reported(self, tmp_path: Path) -> None:
+        # The derivation scans `.github/actions/**` recursively; this alarm has to
+        # reach as far, or a nested action it would have scanned goes unmentioned.
+        nested = tmp_path / ".github" / "actions" / "group" / "inner"
+        nested.mkdir(parents=True)
+        (nested / "action.yml").write_text("name: A\n  bad: [unclosed\n", encoding="utf-8")
+        assert unparseable_actions(tmp_path) == [".github/actions/group/inner/action.yml"]
+
+    def test_a_parseable_action_is_not_reported_as_unparseable(self, tmp_path: Path) -> None:
+        self._write_action(tmp_path, "fine", """sh -c 'tool "$ARGS"'""")
+        assert unparseable_actions(tmp_path) == []
+
+    def test_reverse_drift_stays_quiet_while_the_action_still_splices(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path)
+        issues = self._run(tmp_path, _caller("--config p/python"))
+        assert not any("no longer splices" in issue or "nothing there splices" in issue for issue in issues), issues
+
+    def test_flags_a_table_entry_the_tree_no_longer_splices(self, tmp_path: Path) -> None:
+        # Reverse drift. Without this, a table entry outlives the hazard and keeps
+        # callers being checked against something that is gone.
+        action_dir = tmp_path / ".github" / "actions" / "semgrep-ci"
+        action_dir.mkdir(parents=True)
+        (action_dir / "action.yml").write_text(
+            "name: A\ndescription: A\ninputs:\n  args:\n    description: d\n    required: true\n"
+            "runs:\n  using: composite\n  steps:\n    - shell: bash\n"
+            "      run: sh -c 'tool \"$@\"' sh $ARGS\n",
+            encoding="utf-8",
+        )
+        issues = self._run(tmp_path, _caller("--config p/python"))
+        assert any("no longer splices" in issue or "nothing there splices" in issue for issue in issues), issues
+
+    def test_a_foreign_action_sharing_our_layout_is_not_matched(self, tmp_path: Path) -> None:
+        # `OtherOrg/repo/.github/actions/semgrep-ci` is a different action. Matching it
+        # would fail a workflow over semantics that action does not have.
+        _write_table_actions(tmp_path)
+        assert (
+            self._run(
+                tmp_path,
+                _caller("--config p/python # off", uses="OtherOrg/repo/.github/actions/semgrep-ci@abc123"),
+            )
+            == []
+        )
+
+    def test_allows_a_value_with_no_hash(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path)
+        assert self._run(tmp_path, _caller("--config p/python\n                --include /posthog")) == []
+
+    def test_ignores_an_input_the_table_does_not_list(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path)
+        workflows_dir = tmp_path / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        _write(
+            workflows_dir,
+            "ci-security.yaml",
+            """
+            name: Security
+            on: [pull_request]
+            jobs:
+              semgrep:
+                runs-on: ubuntu-24.04
+                timeout-minutes: 5
+                steps:
+                  - uses: ./.github/actions/semgrep-ci
+                    with:
+                      image: semgrep/semgrep@sha256:abc # pinned
+                      args: --config p/python
+            """,
+        )
+        check = ShellSplitActionArgsCheck(repo_root=tmp_path)
+        assert check.run(_read_all(workflows_dir)).issues == []
+
+    def test_ignores_an_action_the_table_does_not_list(self, tmp_path: Path) -> None:
+        # 38 `with:` inputs in this repo carry a `#` legitimately, so the rule
+        # has to stay per-input rather than blanket.
+        _write_table_actions(tmp_path)
+        workflows_dir = tmp_path / ".github" / "workflows"
+        workflows_dir.mkdir(parents=True)
+        _write(
+            workflows_dir,
+            "ci-other.yml",
+            """
+            name: Other
+            on: [pull_request]
+            jobs:
+              changes:
+                runs-on: ubuntu-24.04
+                timeout-minutes: 5
+                steps:
+                  - uses: dorny/paths-filter@v3
+                    with:
+                      filters: |
+                        # the backend tree, minus docs
+                        backend:
+                          - 'posthog/**'
+                  - uses: actions/github-script@v7
+                    with:
+                      script: |
+                        // #1 in the queue
+                        core.info('ok')
+            """,
+        )
+        check = ShellSplitActionArgsCheck(repo_root=tmp_path)
+        assert check.run(_read_all(workflows_dir)).issues == []
+
+    def test_matches_a_repo_qualified_uses(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path)
+        issues = self._run(
+            tmp_path,
+            _caller("--config p/python # off", uses="PostHog/posthog/.github/actions/semgrep-ci@abc123"),
+        )
+        assert len(issues) == 1, issues
+
+    def test_reports_an_action_missing_from_the_table(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path)
+        made_up = tmp_path / ".github" / "actions" / "made-up"
+        made_up.mkdir(parents=True)
+        (made_up / "action.yml").write_text(
+            "name: M\ndescription: M\ninputs:\n  flags:\n    description: d\n    required: true\n"
+            "runs:\n  using: composite\n  steps:\n    - shell: bash\n      env:\n"
+            '        FLAGS: ${{ inputs.flags }}\n      run: sh -c "tool $FLAGS"\n'
+        )
+        [issue] = self._run(tmp_path, _caller("--config p/python"))
+        assert ".github/actions/made-up" in issue, issue
+        assert "missing from SHELL_SPLIT_INPUTS" in issue, issue
+
+    def test_reports_a_table_entry_whose_action_was_renamed_away(self, tmp_path: Path) -> None:
+        issues = self._run(tmp_path, _caller("--config p/python"))
+        assert len(issues) == len(_ssaa.SHELL_SPLIT_INPUTS), issues
+        assert all("no action there" in issue for issue in issues), issues
+
+    def test_reports_a_table_input_the_action_no_longer_declares(self, tmp_path: Path) -> None:
+        _write_table_actions(tmp_path, declared=False)
+        issues = self._run(tmp_path, _caller("--config p/python"))
+        assert any("no longer declares" in issue for issue in issues), issues
+
+    def test_derivation_reads_only_the_shell_c_operand(self, tmp_path: Path) -> None:
+        # Harvesting the whole run body would derive `image` too and fire a
+        # drift alarm on a correctly written action.
+        action = tmp_path / ".github" / "actions" / "runner"
+        action.mkdir(parents=True)
+        (action / "action.yml").write_text(
+            "name: R\ndescription: R\ninputs:\n  args:\n    description: d\n  image:\n    description: d\n"
+            "runs:\n  using: composite\n  steps:\n    - shell: bash\n      env:\n"
+            "        A: ${{ inputs.args }}\n        I: ${{ inputs.image }}\n"
+            '      run: |\n        docker run "$I" sh -c "tool $A"\n'
+        )
+        assert derive_shell_split_inputs(tmp_path) == {".github/actions/runner": frozenset({"args"})}
+
+    def test_live_tree_is_clean(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        # The real table, not the class fixture's hazardous stand-in.
+        monkeypatch.setattr(_ssaa, "SHELL_SPLIT_INPUTS", SHELL_SPLIT_INPUTS)
+        from hogli.manifest import REPO_ROOT
+
+        workflows_dir = REPO_ROOT / ".github" / "workflows"
+        if not workflows_dir.exists():
+            pytest.skip("no .github/workflows directory in this checkout")
+        check = ShellSplitActionArgsCheck(repo_root=REPO_ROOT)
+        issues = check.run(list(read_workflows(workflows_dir))).issues
+        assert issues == [], [issue.render() for issue in issues]
+        assert derive_shell_split_inputs(REPO_ROOT) == SHELL_SPLIT_INPUTS
+
+
+# ---------------------------------------------------------------------------
+# PausedPublicImagePullsCheck
+# ---------------------------------------------------------------------------
+
+
+def _image_job(push_to_ghcr: str, verify_step: str) -> str:
+    return f"""
+    name: x
+    on: [push]
+    jobs:
+      build:
+        runs-on: ubuntu-latest
+        timeout-minutes: 5
+        steps:
+          - id: docker-meta
+            uses: ./.github/actions/docker-meta
+            with:
+              image-name: app
+              push-to-ghcr: {push_to_ghcr}
+{textwrap.indent(textwrap.dedent(verify_step).strip(), " " * 10)}
+    """
+
+
+PAUSABLE = "${{ vars.PUBLIC_IMAGE_PUSH_PAUSED != 'true' }}"
+
+
+class TestPausedPublicImagePullsCheck:
+    @pytest.mark.parametrize(
+        "verify_step",
+        [
+            pytest.param(
+                """
+                - env:
+                    IMAGE: ghcr.io/posthog/app:${{ github.sha }}
+                  run: docker pull "$IMAGE"
+                """,
+                id="ghcr-via-env",
+            ),
+            pytest.param("- run: docker run --rm posthog/app:latest true", id="dockerhub-inline"),
+            pytest.param("- run: docker buildx imagetools inspect docker.io/posthog/app:latest", id="imagetools"),
+        ],
+    )
+    def test_flags_public_reads_when_push_can_pause(self, tmp_path: Path, verify_step: str) -> None:
+        _write(tmp_path, "wf.yml", _image_job(PAUSABLE, verify_step))
+        issues = PausedPublicImagePullsCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert issues[0].job == "build"
+
+    @pytest.mark.parametrize(
+        "push_to_ghcr, verify_step",
+        [
+            pytest.param(
+                PAUSABLE,
+                """
+                - env:
+                    IMAGE: ${{ steps.docker-meta.outputs.ecr-registry }}/app@${{ steps.image.outputs.digest }}
+                  run: docker pull "$IMAGE"
+                """,
+                id="ecr-by-digest",
+            ),
+            pytest.param("'true'", "- run: docker pull ghcr.io/posthog/app:latest", id="push-never-pauses"),
+            pytest.param(
+                PAUSABLE,
+                """
+                - run: |
+                    echo "tags=ghcr.io/posthog/app:1.0" >> "$GITHUB_OUTPUT"
+                """,
+                id="tag-list-not-a-read",
+            ),
+        ],
+    )
+    def test_passes(self, tmp_path: Path, push_to_ghcr: str, verify_step: str) -> None:
+        _write(tmp_path, "wf.yml", _image_job(push_to_ghcr, verify_step))
+        assert PausedPublicImagePullsCheck().run(_read_all(tmp_path)).issues == []
+
+
+# ---------------------------------------------------------------------------
+# WF015 explicit permissions
+# ---------------------------------------------------------------------------
+
+_PERM_JOB = """
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+{perms}    steps:
+      - run: echo hi
+"""
+
+
+def _perm_workflow(on: str, job_perms: str, top_level: str = "") -> str:
+    return f"""
+name: T
+on: {on}
+{top_level}{_PERM_JOB.format(perms=job_perms)}"""
+
+
+class TestExplicitPermissionsCheck:
+    @pytest.mark.parametrize("trigger", ["pull_request", "pull_request_target", "issue_comment", "workflow_run"])
+    def test_fails_without_any_permissions(self, tmp_path: Path, trigger: str) -> None:
+        _write(tmp_path, "wf.yml", _perm_workflow(trigger, ""))
+        assert len(ExplicitPermissionsCheck().run(_read_all(tmp_path)).issues) == 1
+
+    def test_passes_with_top_level_block(self, tmp_path: Path) -> None:
+        _write(tmp_path, "wf.yml", _perm_workflow("pull_request", "", "permissions:\n  contents: read\n"))
+        assert ExplicitPermissionsCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_passes_with_per_job_block(self, tmp_path: Path) -> None:
+        _write(tmp_path, "wf.yml", _perm_workflow("pull_request", "    permissions:\n      contents: read\n"))
+        assert ExplicitPermissionsCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_skips_trusted_trigger(self, tmp_path: Path) -> None:
+        _write(tmp_path, "wf.yml", _perm_workflow("push", ""))
+        assert ExplicitPermissionsCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_passes_when_the_caller_job_declares_permissions(self, tmp_path: Path) -> None:
+        # GitHub applies the calling job's permissions to the callee, so a caller that
+        # declares them is safe and must not be failed for the callee's silence.
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    permissions:\n      contents: read\n"
+            "    uses: ./.github/workflows/callee.yml\n",
+        )
+        _write(wf_dir, "callee.yml", "name: C\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-24.04\n")
+        assert ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues == []
+
+    def test_fails_when_only_one_callee_job_declares_permissions(self, tmp_path: Path) -> None:
+        # `any(...)` let a partially-declared callee through, so its bare job inherited
+        # the repository default. Every reachable job has to declare.
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/callee.yml\n",
+        )
+        _write(
+            wf_dir,
+            "callee.yml",
+            "name: C\non: workflow_call\njobs:\n  a:\n    permissions:\n      contents: read\n"
+            "    runs-on: ubuntu-24.04\n  b:\n    runs-on: ubuntu-24.04\n",
+        )
+        issues = ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_fails_when_the_called_workflow_declares_no_permissions(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/callee.yml\n",
+        )
+        _write(wf_dir, "callee.yml", "name: C\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-24.04\n")
+        issues = ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "declares no permissions" in issues[0].message
+
+    def test_passes_when_the_called_workflow_declares_permissions(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/callee.yml\n",
+        )
+        _write(
+            wf_dir,
+            "callee.yml",
+            "name: C\non: workflow_call\npermissions:\n  contents: read\njobs:\n  run:\n    runs-on: ubuntu-24.04\n",
+        )
+        assert ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues == []
+
+    def test_fails_on_a_two_deep_chain_ending_in_a_bare_job(self, tmp_path: Path) -> None:
+        # Skipping the relay job in `relay.yml` without following it passed this chain,
+        # and the bare job in `leaf.yml` inherited the repository default.
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/relay.yml\n",
+        )
+        _write(
+            wf_dir, "relay.yml", "name: R\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/leaf.yml\n"
+        )
+        _write(wf_dir, "leaf.yml", "name: L\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-24.04\n")
+        issues = ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert issues[0].workflow == "caller.yml"
+
+    def test_passes_on_a_two_deep_chain_that_declares_permissions(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/relay.yml\n",
+        )
+        _write(
+            wf_dir, "relay.yml", "name: R\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/leaf.yml\n"
+        )
+        _write(
+            wf_dir,
+            "leaf.yml",
+            "name: L\non: workflow_call\njobs:\n  run:\n    permissions:\n      contents: read\n"
+            "    runs-on: ubuntu-24.04\n",
+        )
+        assert ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues == []
+
+    def test_passes_when_the_relay_job_declares_permissions(self, tmp_path: Path) -> None:
+        # The relay job's own `permissions:` caps everything below it.
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/relay.yml\n",
+        )
+        _write(
+            wf_dir,
+            "relay.yml",
+            "name: R\non: workflow_call\njobs:\n  hop:\n    permissions:\n      contents: read\n"
+            "    uses: ./.github/workflows/leaf.yml\n",
+        )
+        _write(wf_dir, "leaf.yml", "name: L\non: workflow_call\njobs:\n  run:\n    runs-on: ubuntu-24.04\n")
+        assert ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues == []
+
+    def test_a_reusable_call_cycle_terminates(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/a.yml\n",
+        )
+        _write(wf_dir, "a.yml", "name: A\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/b.yml\n")
+        _write(wf_dir, "b.yml", "name: B\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/a.yml\n")
+        assert ExplicitPermissionsCheck().run(_read_all(wf_dir)).issues == []
+
+
+# ---------------------------------------------------------------------------
+# WF016 untrusted trigger checkout
+# ---------------------------------------------------------------------------
+
+
+def _checkout_workflow(on: str, ref: str) -> str:
+    return f"""
+name: T
+on: {on}
+permissions:
+  contents: read
+jobs:
+  act:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: {ref}
+"""
+
+
+class TestUntrustedTriggerCheckoutCheck:
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "${{ github.event.pull_request.head.sha }}",
+            "${{ github.head_ref }}",
+            "refs/pull/${{ github.event.number }}/head",
+            "${{ github.event.workflow_run.head_sha }}",
+            "${{ github.event.workflow_run.head_branch }}",
+            "${{ github.event.pull_request.merge_commit_sha }}",
+            "refs/pull/12/merge",
+        ],
+    )
+    def test_fails_on_head_ref_under_pull_request_target(self, tmp_path: Path, ref: str) -> None:
+        _write(tmp_path, "wf.yml", _checkout_workflow("pull_request_target", f"'{ref}'"))
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_passes_on_base_ref(self, tmp_path: Path) -> None:
+        _write(
+            tmp_path, "wf.yml", _checkout_workflow("pull_request_target", "${{ github.event.pull_request.base.sha }}")
+        )
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues == []
+
+    @pytest.mark.parametrize("trigger", ["pull_request_review", "pull_request_review_comment"])
+    def test_fails_on_head_ref_under_review_events(self, tmp_path: Path, trigger: str) -> None:
+        # Review events carry base-repo context and expose pull_request.head.*, the same
+        # escape as pull_request_target. WF015 already lists both as untrusted.
+        _write(tmp_path, "wf.yml", _checkout_workflow(trigger, "${{ github.event.pull_request.head.sha }}"))
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_follows_a_local_reusable_workflow(self, tmp_path: Path) -> None:
+        # The callee has no trigger of its own, so filtering workflows by trigger alone
+        # exempted it entirely while the caller reached it.
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/callee.yml\n",
+        )
+        _write(wf_dir, "callee.yml", _checkout_workflow("workflow_call", "${{ github.event.pull_request.head.sha }}"))
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(wf_dir)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "reusable workflow" in issues[0].message
+
+    def test_ignores_head_ref_on_plain_pull_request(self, tmp_path: Path) -> None:
+        _write(tmp_path, "wf.yml", _checkout_workflow("pull_request", "${{ github.event.pull_request.head.sha }}"))
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_fails_on_a_fork_repository_with_a_base_ref(self, tmp_path: Path) -> None:
+        workflow = _checkout_workflow("workflow_run", "${{ github.event.repository.default_branch }}").replace(
+            "          ref:",
+            "          repository: ${{ github.event.workflow_run.head_repository.full_name }}\n          ref:",
+        )
+        _write(tmp_path, "wf.yml", workflow)
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "fork" in issues[0].message
+
+    def test_passes_on_the_base_branch_under_workflow_run(self, tmp_path: Path) -> None:
+        _write(tmp_path, "wf.yml", _checkout_workflow("workflow_run", "${{ github.event.repository.default_branch }}"))
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues == []
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "${{ github.event.pull_request['head'].sha }}",
+            "${{ github['head_ref'] }}",
+        ],
+    )
+    def test_fails_on_bracket_notation(self, tmp_path: Path, ref: str) -> None:
+        # Bracketed property access evaluates to the same contributor-controlled ref.
+        _write(tmp_path, "wf.yml", _checkout_workflow("pull_request_target", f'"{ref}"'))
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_follows_nested_reusable_workflows(self, tmp_path: Path) -> None:
+        # One level of following missed a head checkout one call deeper.
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/relay.yml\n",
+        )
+        _write(
+            wf_dir, "relay.yml", "name: R\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/leaf.yml\n"
+        )
+        _write(wf_dir, "leaf.yml", _checkout_workflow("workflow_call", "${{ github.event.pull_request.head.sha }}"))
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(wf_dir)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "relay.yml -> leaf.yml" in issues[0].message
+
+    @pytest.mark.parametrize("nested", [False, True])
+    def test_follows_a_head_ref_passed_as_an_input(self, tmp_path: Path, nested: bool) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        first = "relay.yml" if nested else "leaf.yml"
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n"
+            f"    uses: ./.github/workflows/{first}\n"
+            "    with:\n      sha: ${{ github.event.pull_request.head.sha }}\n",
+        )
+        if nested:
+            _write(
+                wf_dir,
+                "relay.yml",
+                "name: R\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/leaf.yml\n"
+                "    with:\n      commit: ${{ inputs.sha }}\n",
+            )
+        leaf_input = "commit" if nested else "sha"
+        _write(wf_dir, "leaf.yml", _checkout_workflow("workflow_call", f"${{{{ inputs.{leaf_input} }}}}"))
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(wf_dir)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_ignores_an_input_that_carries_the_base_ref(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/leaf.yml\n"
+            "    with:\n      sha: ${{ github.event.pull_request.base.sha }}\n",
+        )
+        _write(wf_dir, "leaf.yml", _checkout_workflow("workflow_call", "${{ inputs.sha }}"))
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(wf_dir)).issues == []
+
+    def test_a_reusable_call_cycle_terminates(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/a.yml\n",
+        )
+        _write(wf_dir, "a.yml", "name: A\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/b.yml\n")
+        _write(wf_dir, "b.yml", "name: B\non: workflow_call\njobs:\n  hop:\n    uses: ./.github/workflows/a.yml\n")
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(wf_dir)).issues == []
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "${{ env.PR_HEAD }}",
+            "${{ matrix.sha }}",
+            "${{ needs.preflight.outputs.sha }}",
+            "${{ steps.pr.outputs.sha }}",
+            "${{ github.event.comment.body }}",
+        ],
+    )
+    def test_fails_closed_on_a_ref_it_cannot_prove_is_the_base(self, tmp_path: Path, ref: str) -> None:
+        # `env:` aliases, `$GITHUB_ENV`, matrix entries and job outputs are each one
+        # assignment away from the head SHA, so the rule does not try to trace them.
+        _write(tmp_path, "wf.yml", _checkout_workflow("pull_request_target", ref))
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "cannot prove" in issues[0].message
+
+    @pytest.mark.parametrize(
+        "ref",
+        [
+            "master",
+            "${{ github.sha }}",
+            "${{ github.event.pull_request.base.ref || 'master' }}",
+            "${{ vars.RELEASE_BRANCH }}",
+            "${{ format('refs/heads/{0}', github.event.repository.default_branch) }}",
+        ],
+    )
+    def test_passes_on_a_ref_built_from_base_contexts(self, tmp_path: Path, ref: str) -> None:
+        _write(tmp_path, "wf.yml", _checkout_workflow("pull_request_target", f'"{ref}"'))
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_the_allow_marker_exempts_a_deliberate_head_build(self, tmp_path: Path) -> None:
+        workflow = _checkout_workflow("issue_comment", "${{ needs.preflight.outputs.pr_head_sha }}").replace(
+            "  act:\n", "  # hogli-lint: allow-trusted-checkout -- approval-gated canary build\n  act:\n"
+        )
+        _write(tmp_path, "wf.yml", workflow)
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues == []
+
+    def test_the_allow_marker_needs_a_reason(self, tmp_path: Path) -> None:
+        workflow = _checkout_workflow("issue_comment", "${{ needs.preflight.outputs.pr_head_sha }}").replace(
+            "  act:\n", "  # hogli-lint: allow-trusted-checkout\n  act:\n"
+        )
+        _write(tmp_path, "wf.yml", workflow)
+        assert len(UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues) == 1
+
+    def test_judges_an_omitted_input_by_its_default(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        _write(
+            wf_dir,
+            "caller.yml",
+            "name: T\non: pull_request_target\njobs:\n  act:\n    uses: ./.github/workflows/leaf.yml\n",
+        )
+        leaf = _checkout_workflow("workflow_call", "${{ inputs.sha }}").replace(
+            "on: workflow_call\n",
+            "on:\n  workflow_call:\n    inputs:\n      sha:\n        type: string\n"
+            "        default: ${{ github.event.pull_request.head.sha }}\n",
+        )
+        _write(wf_dir, "leaf.yml", leaf)
+        issues = UntrustedTriggerCheckoutCheck().run(_read_all(wf_dir)).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "defaults to" in issues[0].message
+
+    def test_passes_a_dispatch_input_at_the_top_level(self, tmp_path: Path) -> None:
+        # Top-level `inputs.*` only come from workflow_dispatch, which a maintainer runs.
+        _write(tmp_path, "wf.yml", _checkout_workflow("[workflow_run, workflow_dispatch]", "${{ inputs.ref }}"))
+        assert UntrustedTriggerCheckoutCheck().run(_read_all(tmp_path)).issues == []
+
+
+# ---------------------------------------------------------------------------
+# WF017 required status checks
+# ---------------------------------------------------------------------------
+
+
+def _repo_with_snapshot(tmp_path: Path, snapshot: str, workflow: str) -> list[Workflow]:
+    wf_dir = tmp_path / ".github" / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    (wf_dir / "wf.yml").write_text(textwrap.dedent(workflow).lstrip())
+    (tmp_path / ".github" / "required-status-checks.txt").write_text(snapshot)
+    return _read_all(wf_dir)
+
+
+_REQUIRED_WF = """
+name: T
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  gate:
+    name: Gate Checks Pass
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: echo hi
+"""
+
+
+class TestRequiredStatusChecksCheck:
+    def test_passes_when_the_named_job_exists(self, tmp_path: Path) -> None:
+        wfs = _repo_with_snapshot(tmp_path, "Gate Checks Pass\n", _REQUIRED_WF)
+        assert RequiredStatusChecksCheck().run(wfs).issues == []
+
+    def test_fails_when_the_required_job_is_renamed(self, tmp_path: Path) -> None:
+        wfs = _repo_with_snapshot(tmp_path, "Gate Checks Pass\nOld Name\n", _REQUIRED_WF)
+        issues = [i for i in RequiredStatusChecksCheck().run(wfs).issues if "Old Name" in i.message]
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_fails_when_the_required_job_cannot_fail(self, tmp_path: Path) -> None:
+        workflow = _REQUIRED_WF.replace(
+            "    timeout-minutes: 5\n", "    timeout-minutes: 5\n    continue-on-error: true\n"
+        )
+        wfs = _repo_with_snapshot(tmp_path, "Gate Checks Pass\n", workflow)
+        issues = RequiredStatusChecksCheck().run(wfs).issues
+        assert len(issues) == 1, [i.render() for i in issues]
+        assert "cannot fail" in issues[0].message
+
+    def test_accepts_a_check_posted_through_the_checks_api(self, tmp_path: Path) -> None:
+        # `.depot/workflows/ci-backend.yml` posts its `Test results` check from a step.
+        posting = (
+            "      - name: Post\n"
+            "        env:\n"
+            "          GATE_CHECK: Some Posted Check\n"
+            '        run: gh api "repos/$REPO/check-runs" --method POST -f name="$GATE_CHECK"'
+        )
+        workflow = _REQUIRED_WF.replace("      - run: echo hi", posting)
+        wfs = _repo_with_snapshot(tmp_path, "Some Posted Check\n", workflow)
+        assert RequiredStatusChecksCheck().run(wfs).issues == []
+
+    def test_does_not_accept_a_name_that_only_appears_in_a_script(self, tmp_path: Path) -> None:
+        workflow = _REQUIRED_WF.replace("      - run: echo hi", "      - run: echo Posting Some Posted Check")
+        wfs = _repo_with_snapshot(tmp_path, "Some Posted Check\n", workflow)
+        issues = [i for i in RequiredStatusChecksCheck().run(wfs).issues if "Some Posted Check" in i.message]
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_does_not_accept_a_renamed_check_sharing_a_prefix(self, tmp_path: Path) -> None:
+        # `name in blob` accepted `Test results v2` as a producer of `Test results`.
+        posting = (
+            "      - name: Post\n"
+            "        env:\n"
+            "          GATE_CHECK: Some Posted Check v2\n"
+            '        run: gh api "repos/$REPO/check-runs" --method POST -f name="$GATE_CHECK"'
+        )
+        workflow = _REQUIRED_WF.replace("      - run: echo hi", posting)
+        wfs = _repo_with_snapshot(tmp_path, "Some Posted Check\n", workflow)
+        issues = [i for i in RequiredStatusChecksCheck().run(wfs).issues if "Some Posted Check" in i.message]
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_does_not_accept_a_telemetry_input_of_a_posting_step(self, tmp_path: Path) -> None:
+        # A posting step's action input can mention another check for telemetry; that is
+        # not a producer. Only the name the call actually posts counts.
+        posting = (
+            "      - name: Post\n"
+            "        with:\n"
+            "          status-job: Some Posted Check\n"
+            '        run: gh api "repos/$REPO/check-runs" --method POST -f name="Other Check"'
+        )
+        workflow = _REQUIRED_WF.replace("      - run: echo hi", posting)
+        wfs = _repo_with_snapshot(tmp_path, "Some Posted Check\n", workflow)
+        issues = [i for i in RequiredStatusChecksCheck().run(wfs).issues if "Some Posted Check" in i.message]
+        assert len(issues) == 1, [i.render() for i in issues]
+
+    def test_skips_when_no_snapshot_exists(self, tmp_path: Path) -> None:
+        wf_dir = tmp_path / ".github" / "workflows"
+        wf_dir.mkdir(parents=True)
+        (wf_dir / "wf.yml").write_text(textwrap.dedent(_REQUIRED_WF).lstrip())
+        assert RequiredStatusChecksCheck().run(_read_all(wf_dir)).issues == []

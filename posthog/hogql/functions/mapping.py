@@ -33,6 +33,8 @@ HOGQL_COMPARISON_MAPPING: dict[str, ast.CompareOperationOp] = {
     "notILike": ast.CompareOperationOp.NotILike,
     "in": ast.CompareOperationOp.In,
     "notIn": ast.CompareOperationOp.NotIn,
+    "globalIn": ast.CompareOperationOp.GlobalIn,
+    "globalNotIn": ast.CompareOperationOp.GlobalNotIn,
 }
 
 HOGQL_CLICKHOUSE_FUNCTIONS: dict[str, HogQLFunctionMeta] = {
@@ -54,6 +56,8 @@ HOGQL_CLICKHOUSE_FUNCTIONS: dict[str, HogQLFunctionMeta] = {
     # in
     "in": HogQLFunctionMeta("in", 2, 2),
     "notIn": HogQLFunctionMeta("notIn", 2, 2),
+    "globalIn": HogQLFunctionMeta("globalIn", 2, 2),
+    "globalNotIn": HogQLFunctionMeta("globalNotIn", 2, 2),
     # logical
     "and": HogQLFunctionMeta("and", 2, None),
     "or": HogQLFunctionMeta("or", 2, None),
@@ -77,6 +81,7 @@ HOGQL_CLICKHOUSE_FUNCTIONS: dict[str, HogQLFunctionMeta] = {
     "mapExtractKeyLike": HogQLFunctionMeta("mapExtractKeyLike", 2, 2),
     "mapApply": HogQLFunctionMeta("mapApply", 2, 2),
     "mapFilter": HogQLFunctionMeta("mapFilter", 2, 2),
+    "mapExists": HogQLFunctionMeta("mapExists", 2, 2),
     "mapUpdate": HogQLFunctionMeta("mapUpdate", 2, 2),
     # bit
     "bitAnd": HogQLFunctionMeta("bitAnd", 2, 2),
@@ -192,8 +197,8 @@ HOGQL_CLICKHOUSE_FUNCTIONS: dict[str, HogQLFunctionMeta] = {
     "formatReadableSize": HogQLFunctionMeta("formatReadableSize", 1, 1),
     "formatReadableQuantity": HogQLFunctionMeta("formatReadableQuantity", 1, 1),
     "formatReadableTimeDelta": HogQLFunctionMeta("formatReadableTimeDelta", 1, 2),
-    "least": HogQLFunctionMeta("least", 2, 2, case_sensitive=False),
-    "greatest": HogQLFunctionMeta("greatest", 2, 2, case_sensitive=False),
+    "least": HogQLFunctionMeta("least", 2, None, case_sensitive=False),
+    "greatest": HogQLFunctionMeta("greatest", 2, None, case_sensitive=False),
     "indexHint": HogQLFunctionMeta("indexHint", 1, 1),
     "extractIPv4Substrings": HogQLFunctionMeta("extractIPv4Substrings", 1, 1),
     # time window
@@ -218,6 +223,7 @@ HOGQL_CLICKHOUSE_FUNCTIONS: dict[str, HogQLFunctionMeta] = {
     "LpNormalize": HogQLFunctionMeta("LpNormalize", 2, 2),
     "cosineDistance": HogQLFunctionMeta("cosineDistance", 2, 2),
     # window functions
+    "grouping": HogQLFunctionMeta("grouping", 1, None, signatures=[((UnknownType(),), IntegerType())]),
     "rank": HogQLFunctionMeta("rank"),
     "dense_rank": HogQLFunctionMeta("dense_rank"),
     "row_number": HogQLFunctionMeta("row_number"),
@@ -267,6 +273,29 @@ HOGQL_CLICKHOUSE_FUNCTIONS: dict[str, HogQLFunctionMeta] = {
 
 
 HOGQL_CLICKHOUSE_FUNCTIONS.update(UDFS)
+
+# ClickHouse spellings of HogQL functions that behave the same. The resolver renames each one before anything else
+# reads the name, so dialect printers and transforms only ever see the HogQL name.
+FUNCTION_ALIASES: dict[str, str] = {
+    # Narrower widths stay unsupported because an alias would hide their overflow.
+    "toInt64": "toInt",
+    "toInt64OrNull": "toInt",
+    "toIntOrNull": "toInt",
+    "toInt64OrZero": "toIntOrZero",
+    "toInt64OrDefault": "toIntOrDefault",
+    "toFloat64": "toFloat",
+    "toFloat64OrZero": "toFloatOrZero",
+    "toFloat64OrDefault": "toFloatOrDefault",
+    "parseDateTimeBestEffortOrNull": "parseDateTimeBestEffort",
+    "toDateTimeOrNull": "toDateTime",
+    "toDateOrNull": "toDate",
+    "toTimezone": "toTimeZone",
+    "toStartOfFiveMinute": "toStartOfFiveMinutes",
+    "trimBoth": "trim",
+    "leftUTF8": "left",
+    "rightUTF8": "right",
+}
+HOGQL_CLICKHOUSE_FUNCTIONS.update({alias: HOGQL_CLICKHOUSE_FUNCTIONS[name] for alias, name in FUNCTION_ALIASES.items()})
 
 ALL_EXPOSED_FUNCTION_NAMES = [
     name

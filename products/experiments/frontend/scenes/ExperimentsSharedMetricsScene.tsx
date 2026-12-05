@@ -1,11 +1,11 @@
 import { useActions, useValues } from 'kea'
 import { router } from 'kea-router'
+import { useState } from 'react'
 
 import { IconChevronLeft, IconChevronRight, IconCopy, IconPencil, IconTrash } from '@posthog/icons'
 import {
     LemonBanner,
     LemonButton,
-    LemonDialog,
     LemonInput,
     LemonTable,
     LemonTableColumn,
@@ -20,15 +20,19 @@ import { LemonTableLink } from 'lib/lemon-ui/LemonTable/LemonTableLink'
 import { pluralize } from 'lib/utils/strings'
 import stringWithWBR from 'lib/utils/stringWithWBR'
 import { MetricTypeTag } from 'scenes/experiments/MetricsView/shared/MetricTypeTag'
-import { InlineTagEditor } from 'scenes/experiments/SharedMetrics/InlineTagEditor'
-import { SharedMetric } from 'scenes/experiments/SharedMetrics/sharedMetricLogic'
-import { PAGE_SIZE, sharedMetricsLogic } from 'scenes/experiments/SharedMetrics/sharedMetricsLogic'
-import { isLegacySharedMetric } from 'scenes/experiments/utils'
 import { SceneExport } from 'scenes/sceneTypes'
+import { teamLogic } from 'scenes/teamLogic'
 import { urls } from 'scenes/urls'
 
-import { tagsModel } from '~/models/tagsModel'
 import type { ExperimentFunnelsQuery, ExperimentMetric, ExperimentTrendsQuery } from '~/queries/schema/schema-general'
+
+import { InlineTagEditor } from 'products/experiments/frontend/components/InlineTagEditor'
+import { openDeleteSharedMetricDialog } from 'products/experiments/frontend/scenes/deleteSharedMetricDialog'
+import { SharedMetric } from 'products/experiments/frontend/scenes/sharedMetricLogic'
+import { PAGE_SIZE, sharedMetricsLogic } from 'products/experiments/frontend/scenes/sharedMetricsLogic'
+import { isLegacySharedMetric } from 'products/experiments/frontend/utils'
+
+import { SharedMetricsFilterBar } from '../components/SharedMetricsFilterBar'
 
 export const scene: SceneExport = {
     component: ExperimentsSharedMetricsScene,
@@ -36,10 +40,27 @@ export const scene: SceneExport = {
 }
 
 export function ExperimentsSharedMetricsScene(): JSX.Element {
-    const { sharedMetrics, sharedMetricsLoading, searchTerm, savingTagsMetricId, count, page } =
+    const { sharedMetrics, sharedMetricsLoading, searchTerm, savingTagsMetricId, count, page, hasActiveFilters } =
         useValues(sharedMetricsLogic)
     const { setSearchTerm, setPage, updateSharedMetricTags, deleteSharedMetric } = useActions(sharedMetricsLogic)
-    const { tags: allTags } = useValues(tagsModel)
+    const { currentProjectId } = useValues(teamLogic)
+    const [deleteCheckMetricId, setDeleteCheckMetricId] = useState<number | null>(null)
+
+    const handleDelete = async (sharedMetricId: number): Promise<void> => {
+        if (deleteCheckMetricId !== null) {
+            return
+        }
+        setDeleteCheckMetricId(sharedMetricId)
+        try {
+            await openDeleteSharedMetricDialog({
+                projectId: currentProjectId,
+                sharedMetricId,
+                onDelete: () => deleteSharedMetric(sharedMetricId),
+            })
+        } finally {
+            setDeleteCheckMetricId(null)
+        }
+    }
 
     const startCount = count === 0 ? 0 : (page - 1) * PAGE_SIZE + 1
     const endCount = page * PAGE_SIZE < count ? page * PAGE_SIZE : count
@@ -57,7 +78,7 @@ export function ExperimentsSharedMetricsScene(): JSX.Element {
                                 {stringWithWBR(sharedMetric.name, 17)}
                                 {isLegacySharedMetric(sharedMetric) && (
                                     <Tooltip
-                                        title="This metric uses the legacy engine, so some features and improvements may be missing."
+                                        title="This metric uses the legacy engine, so it can no longer be edited."
                                         docLink="https://posthog.com/docs/experiments/new-experimentation-engine"
                                     >
                                         <LemonTag type="warning" className="ml-1">
@@ -83,7 +104,6 @@ export function ExperimentsSharedMetricsScene(): JSX.Element {
                 return (
                     <InlineTagEditor
                         metric={metric}
-                        allTags={allTags}
                         onSave={(newTags) => updateSharedMetricTags(metric.id, newTags)}
                         saving={savingTagsMetricId === metric.id}
                     />
@@ -125,6 +145,11 @@ export function ExperimentsSharedMetricsScene(): JSX.Element {
                                     fullWidth
                                     size="small"
                                     icon={<IconCopy />}
+                                    disabledReason={
+                                        isLegacySharedMetric(sharedMetric)
+                                            ? 'Legacy shared metrics can no longer be duplicated'
+                                            : undefined
+                                    }
                                     onClick={() => {
                                         router.actions.push(urls.experimentsSharedMetric(sharedMetric.id, 'duplicate'))
                                     }}
@@ -136,27 +161,8 @@ export function ExperimentsSharedMetricsScene(): JSX.Element {
                                     size="small"
                                     icon={<IconTrash />}
                                     status="danger"
-                                    onClick={() => {
-                                        LemonDialog.open({
-                                            title: 'Delete this metric?',
-                                            content: (
-                                                <div className="text-sm text-secondary">
-                                                    This action cannot be undone.
-                                                </div>
-                                            ),
-                                            primaryButton: {
-                                                children: 'Delete',
-                                                type: 'primary',
-                                                onClick: () => deleteSharedMetric(sharedMetric.id),
-                                                size: 'small',
-                                            },
-                                            secondaryButton: {
-                                                children: 'Cancel',
-                                                type: 'tertiary',
-                                                size: 'small',
-                                            },
-                                        })
-                                    }}
+                                    loading={deleteCheckMetricId === sharedMetric.id}
+                                    onClick={() => void handleDelete(sharedMetric.id)}
                                 >
                                     Delete
                                 </LemonButton>
@@ -175,14 +181,15 @@ export function ExperimentsSharedMetricsScene(): JSX.Element {
                 ideal for tracking key metrics like conversion rates or revenue across different experiments without
                 having to set them up each time.
             </LemonBanner>
-            <div className="flex justify-between items-center gap-2">
-                <div className="flex items-center gap-2">
+            <div className="flex justify-between items-center gap-2 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
                     <LemonInput
                         type="search"
                         placeholder="Search shared metrics..."
                         value={searchTerm}
                         onChange={setSearchTerm}
                     />
+                    <SharedMetricsFilterBar />
                     {count ? (
                         <span className="text-secondary whitespace-nowrap">
                             {`${startCount}${endCount > startCount ? '-' + endCount : ''} of ${pluralize(
@@ -200,7 +207,13 @@ export function ExperimentsSharedMetricsScene(): JSX.Element {
                 columns={columns}
                 dataSource={sharedMetrics}
                 loading={sharedMetricsLoading}
-                emptyState={<div>You haven't created any shared metrics yet.</div>}
+                emptyState={
+                    <div>
+                        {hasActiveFilters
+                            ? 'No shared metrics match these filters. Try changing or clearing them.'
+                            : "You haven't created any shared metrics yet."}
+                    </div>
+                }
             />
             {count > PAGE_SIZE ? (
                 <div className="flex items-center justify-end gap-1">

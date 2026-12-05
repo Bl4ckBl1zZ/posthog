@@ -3,14 +3,22 @@ import { loaders } from 'kea-loaders'
 
 import { ApiConfig, ApiError } from 'lib/api'
 import { intervals } from 'lib/components/IntervalFilter/intervals'
+import { teamLogic } from 'scenes/teamLogic'
 
 import type { BoxPlotBucket } from '../components/LeadTimeBoxPlot'
 import { engineeringAnalyticsDora } from '../generated/api'
 import type { DoraOverviewApi } from '../generated/api.schemas'
 import { engineeringAnalyticsFiltersLogic } from './engineeringAnalyticsFiltersLogic'
-import { engineeringAnalyticsLogic, formatBucket, type WorkflowGranularity } from './engineeringAnalyticsLogic'
+import {
+    awaitsRepoForward,
+    engineeringAnalyticsLogic,
+    formatBuckets,
+    type WorkflowGranularity,
+} from './engineeringAnalyticsLogic'
 
 const projectId = (): string => String(ApiConfig.getCurrentProjectId())
+
+export const UNATTRIBUTED_WARNING_SHARE = 0.1
 
 type LeadTimeSeriesApi = DoraOverviewApi['merge_to_deploy_series']
 
@@ -27,9 +35,19 @@ function hasSameNormalizedEnvironmentSet(requested: string[], selected: string[]
     return normalizedRequested.size === selected.length && selected.every((name) => normalizedRequested.has(name))
 }
 
-function toBoxPlotBuckets(series: LeadTimeSeriesApi | undefined, granularity: string): BoxPlotBucket[] {
-    return (series ?? []).map((bucket) => ({
-        label: formatBucket(bucket.bucket_start, granularity as WorkflowGranularity),
+function toBoxPlotBuckets(
+    series: LeadTimeSeriesApi | undefined,
+    granularity: string,
+    timezone: string
+): BoxPlotBucket[] {
+    const buckets = series ?? []
+    const labels = formatBuckets(
+        buckets.map((bucket) => bucket.bucket_start),
+        granularity as WorkflowGranularity,
+        timezone
+    )
+    return buckets.map((bucket, index) => ({
+        label: labels[index],
         count: bucket.deployed_pr_count,
         minSeconds: bucket.min_seconds,
         p05Seconds: bucket.p05_seconds,
@@ -56,6 +74,7 @@ export interface doraLogicValues {
     notConnected: boolean // engineeringAnalyticsLogic
     scopeRepo: string | null // engineeringAnalyticsLogic
     sourceId: string | null // engineeringAnalyticsLogic
+    timezone: string // teamLogic
     boxPlotBuckets: BoxPlotBucket[]
     dora: DoraOverviewApi | null
     doraFailed: boolean
@@ -124,9 +143,9 @@ export interface doraLogicMeta {
     __keaTypeGenInternalSelectorTypes: {
         showUnattributedWarning: (dora: DoraOverviewApi | null) => boolean
         selectedEnvironments: (dora: DoraOverviewApi | null, doraLoading: boolean, environments: string[]) => string[]
-        boxPlotBuckets: (dora: DoraOverviewApi | null) => BoxPlotBucket[]
-        openToMergeBuckets: (dora: DoraOverviewApi | null) => BoxPlotBucket[]
-        openToDeployBuckets: (dora: DoraOverviewApi | null) => BoxPlotBucket[]
+        boxPlotBuckets: (dora: DoraOverviewApi | null, timezone: string) => BoxPlotBucket[]
+        openToMergeBuckets: (dora: DoraOverviewApi | null, timezone: string) => BoxPlotBucket[]
+        openToDeployBuckets: (dora: DoraOverviewApi | null, timezone: string) => BoxPlotBucket[]
         frequencyCounts: (dora: DoraOverviewApi | null) => number[]
         frequencyIsoLabels: (dora: DoraOverviewApi | null) => string[]
         environmentScopeLabel: (dora: DoraOverviewApi | null, selectedEnvironments: string[]) => string
@@ -149,6 +168,8 @@ export const doraLogic = kea<doraLogicType>([
             ['dateFrom', 'dateTo'],
             engineeringAnalyticsLogic,
             ['sourceId', 'scopeRepo', 'notConnected'],
+            teamLogic,
+            ['timezone'],
         ],
     })),
 
@@ -248,7 +269,8 @@ export const doraLogic = kea<doraLogicType>([
     selectors({
         showUnattributedWarning: [
             (s) => [s.dora],
-            (dora: DoraOverviewApi | null): boolean => (dora?.unattributed_merged_pr_share ?? 0) > 0.1,
+            (dora: DoraOverviewApi | null): boolean =>
+                (dora?.unattributed_merged_pr_share ?? 0) > UNATTRIBUTED_WARNING_SHARE,
         ],
         selectedEnvironments: [
             (s) => [s.dora, s.doraLoading, s.environments],
@@ -264,27 +286,27 @@ export const doraLogic = kea<doraLogicType>([
             },
         ],
         boxPlotBuckets: [
-            (s) => [s.dora],
-            (dora: DoraOverviewApi | null): BoxPlotBucket[] =>
-                toBoxPlotBuckets(dora?.merge_to_deploy_series, dora?.series_granularity ?? 'day'),
+            (s) => [s.dora, s.timezone],
+            (dora: DoraOverviewApi | null, timezone: string): BoxPlotBucket[] =>
+                toBoxPlotBuckets(dora?.merge_to_deploy_series, dora?.series_granularity ?? 'day', timezone),
         ],
         openToMergeBuckets: [
-            (s) => [s.dora],
-            (dora: DoraOverviewApi | null): BoxPlotBucket[] =>
-                toBoxPlotBuckets(dora?.open_to_merge_series, dora?.series_granularity ?? 'day'),
+            (s) => [s.dora, s.timezone],
+            (dora: DoraOverviewApi | null, timezone: string): BoxPlotBucket[] =>
+                toBoxPlotBuckets(dora?.open_to_merge_series, dora?.series_granularity ?? 'day', timezone),
         ],
         openToDeployBuckets: [
-            (s) => [s.dora],
-            (dora: DoraOverviewApi | null): BoxPlotBucket[] =>
-                toBoxPlotBuckets(dora?.open_to_deploy_series, dora?.series_granularity ?? 'day'),
+            (s) => [s.dora, s.timezone],
+            (dora: DoraOverviewApi | null, timezone: string): BoxPlotBucket[] =>
+                toBoxPlotBuckets(dora?.open_to_deploy_series, dora?.series_granularity ?? 'day', timezone),
         ],
         frequencyCounts: [
             (s) => [s.dora],
             (dora: DoraOverviewApi | null): number[] =>
                 (dora?.deployment_frequency_series ?? []).map((bucket) => bucket.deployment_count),
         ],
-        // ISO bucket starts for the time-series frequency chart — it formats its own axis and
-        // tooltip labels from the granularity, so it needs the raw timestamps, not display strings.
+        // The frequency chart formats its own axis and tooltip labels from the granularity, so it
+        // needs the raw ISO bucket starts.
         frequencyIsoLabels: [
             (s) => [s.dora],
             (dora: DoraOverviewApi | null): string[] =>
@@ -330,10 +352,9 @@ export const doraLogic = kea<doraLogicType>([
         },
         setEnvironments: () => actions.loadDora(),
         setGithubTeam: () => actions.loadDora(),
-        // Grouping and the date range co-adjust, sharing insights' interval mechanism: picking a
-        // grouping snaps the range to one that fits it (the shared intervals map, e.g. hour ->
-        // today), and a range change hands grouping back to the backend's automatic fit — so an
-        // hour grouping can never span a year's worth of buckets.
+        // Picking a grouping snaps the range to one that fits it, through insights' shared intervals
+        // map. A range change hands grouping back to the backend's automatic fit, so an hour grouping
+        // can never span a year of buckets.
         setGranularity: ({ granularity }) => {
             const newDateFrom = granularity ? intervals[granularity].newDateFrom : undefined
             if (newDateFrom) {
@@ -356,6 +377,8 @@ export const doraLogic = kea<doraLogicType>([
     })),
 
     afterMount(({ actions }) => {
-        actions.loadDora()
+        if (!awaitsRepoForward()) {
+            actions.loadDora()
+        }
     }),
 ])

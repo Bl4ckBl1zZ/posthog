@@ -10,19 +10,62 @@ from parameterized import parameterized
 from rest_framework import status
 from rest_framework.response import Response
 
+from posthog.models.organization import OrganizationMembership
+from posthog.models.team import Team
+
 from products.dashboards.backend.models.dashboard import Dashboard
 from products.dashboards.backend.models.dashboard_tile import DashboardTile
 from products.data_modeling.backend.facade.models import DataModelingJob, DataModelingJobEngine, DataWarehouseSavedQuery
 from products.data_warehouse.backend.models.team_data_warehouse_config import TeamDataWarehouseConfig
+from products.data_warehouse.backend.presentation.views.data_warehouse import _pipeline_stats_cache_key
 from products.warehouse_sources.backend.facade.models import (
     DataWarehouseTable,
     ExternalDataJob,
     ExternalDataSchema,
     ExternalDataSource,
 )
+from products.warehouse_sources.backend.facade.types import ExternalDataJobStatus
+
+_MW = "products.data_warehouse.backend.presentation.views.data_warehouse.managed_warehouse"
 
 
 class TestDataWarehouseAPI(APIBaseTest):
+    @parameterized.expand([("default", "", 7), ("thirty_days", "?days=30", 30)])
+    def test_landing_history_returns_one_zero_filled_bucket_per_day(self, _name: str, query: str, days: int) -> None:
+        with patch(f"{_MW}.is_enabled", return_value=True):
+            response = self.client.get(
+                f"/api/projects/{self.team.id}/data_warehouse/managed-warehouse-landing-history/{query}"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["days"], days)
+        self.assertEqual(len(response.json()["buckets"]), days)
+        self.assertEqual(response.json()["buckets"][0]["source_failed"], 0)
+
+    def test_landing_history_rejects_an_unsupported_window(self) -> None:
+        with patch(f"{_MW}.is_enabled", return_value=True):
+            response = self.client.get(
+                f"/api/projects/{self.team.id}/data_warehouse/managed-warehouse-landing-history/?days=5"
+            )
+
+        self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @parameterized.expand(
+        [
+            ("data_status", "managed-warehouse-data-status/"),
+            ("source_schemas", "managed-warehouse-source-schemas/?source_id=00000000-0000-0000-0000-000000000000"),
+            ("landing_history", "managed-warehouse-landing-history/"),
+        ]
+    )
+    def test_overview_endpoints_require_a_managed_warehouse_flag(self, _name: str, path: str) -> None:
+        with patch(
+            "products.data_warehouse.backend.presentation.views.data_warehouse.managed_warehouse.is_enabled",
+            return_value=False,
+        ):
+            response = self.client.get(f"/api/projects/{self.team.id}/data_warehouse/{path}")
+
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+
     @parameterized.expand(
         [
             ("onboarded", True, True),
@@ -57,6 +100,92 @@ class TestDataWarehouseAPI(APIBaseTest):
         else:
             ensure_tables.assert_not_called()
 
+    @parameterized.expand([("trino", "trino"), ("duckdb", "duckdb")])
+    def test_warehouse_status_presents_the_connection_for_the_variant(self, _name: str, variant: str) -> None:
+        views = "products.data_warehouse.backend.presentation.views.data_warehouse.managed_warehouse"
+        pgwire = {"host": "my-warehouse.dw.example.com", "port": 5432, "database": "ducklake", "username": "root"}
+        trino_status = {
+            "state": "ready",
+            "ready_at": "2026-09-01T12:00:00Z",
+            "connection": {
+                "host": "my-warehouse.dw.example.com",
+                "port": 443,
+                "catalog": "org_my_warehouse",
+                "username": "root",
+            },
+        }
+        with (
+            patch(f"{views}.status_for", return_value=Response({"state": "ready", "connection": pgwire}, status=200)),
+            patch(f"{views}.team_backfill_state", return_value={"has_backfill": True, "table_suffix": "prod"}),
+            patch(f"{views}.team_onboarding_state", return_value={"team_onboarded": True, "schema_name": "prod"}),
+            patch(f"{views}.ensure_direct_connection_tables"),
+            patch(f"{views}.data_ops_variant", return_value=variant),
+            patch(f"{views}.trino_status_for", return_value=trino_status) as mock_trino_status,
+        ):
+            response = self.client.get(f"/api/projects/{self.team.id}/data_warehouse/warehouse_status/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        if variant == "trino":
+            self.assertIsNone(body["connection"])
+            self.assertEqual(body["trino"], trino_status)
+            mock_trino_status.assert_called_once_with(self.organization.id)
+        else:
+            self.assertEqual(body["connection"], pgwire)
+            self.assertIsNone(body["trino"])
+            mock_trino_status.assert_not_called()
+
+    @parameterized.expand(
+        [
+            ("shared_hoglake_catalog", "hoglake", None),
+            ("per_org_catalog", "org_my_warehouse", "prod"),
+        ]
+    )
+    def test_warehouse_status_presents_the_schema_the_catalog_serves(
+        self, _name: str, catalog: str, expected_schema: str | None
+    ) -> None:
+        views = "products.data_warehouse.backend.presentation.views.data_warehouse.managed_warehouse"
+        trino_status = {
+            "state": "ready",
+            "ready_at": "2026-09-01T12:00:00Z",
+            "connection": {"host": "my-warehouse.dw.example.com", "port": 443, "catalog": catalog, "username": "root"},
+            "hoglake": True,
+        }
+        with (
+            patch(f"{views}.status_for", return_value=Response({"state": "ready"}, status=200)),
+            patch(f"{views}.team_backfill_state", return_value={"has_backfill": False, "table_suffix": None}),
+            patch(f"{views}.team_onboarding_state", return_value={"team_onboarded": True, "schema_name": "prod"}),
+            patch(f"{views}.ensure_direct_connection_tables"),
+            patch(f"{views}.data_ops_variant", return_value="trino"),
+            patch(f"{views}.trino_status_for", return_value=trino_status),
+        ):
+            response = self.client.get(f"/api/projects/{self.team.id}/data_warehouse/warehouse_status/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(response.json()["schema_name"], expected_schema or f"team_{self.team.id}")
+
+    def test_warehouse_status_skips_the_trino_read_until_the_warehouse_is_ready(self) -> None:
+        views = "products.data_warehouse.backend.presentation.views.data_warehouse.managed_warehouse"
+        pgwire = {"host": "my-warehouse.dw.example.com", "port": 5432, "database": "ducklake", "username": "root"}
+        with (
+            patch(
+                f"{views}.status_for",
+                return_value=Response({"state": "provisioning", "connection": pgwire}, status=200),
+            ),
+            patch(f"{views}.team_backfill_state", return_value={"has_backfill": False, "table_suffix": None}),
+            patch(f"{views}.team_onboarding_state", return_value={"team_onboarded": False, "schema_name": None}),
+            patch(f"{views}.ensure_direct_connection_tables"),
+            patch(f"{views}.data_ops_variant", return_value="trino"),
+            patch(f"{views}.trino_status_for") as mock_trino_status,
+        ):
+            response = self.client.get(f"/api/projects/{self.team.id}/data_warehouse/warehouse_status/")
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        body = response.json()
+        self.assertIsNone(body["connection"])
+        self.assertIsNone(body["trino"])
+        mock_trino_status.assert_not_called()
+
     @patch("products.data_warehouse.backend.presentation.views.data_warehouse.execute_hogql_query")
     def test_property_values_returns_results_with_cache_control(self, mock_execute_hogql_query):
         table = DataWarehouseTable.objects.create(
@@ -82,40 +211,57 @@ class TestDataWarehouseAPI(APIBaseTest):
 
     @patch("products.data_warehouse.backend.presentation.views.data_warehouse.BillingManager")
     @patch("products.data_warehouse.backend.presentation.views.data_warehouse.get_cached_instance_license")
-    def test_basic_calculation_with_billing_data(self, mock_license, mock_billing_manager):
-        """trackedBillingRows from billing; pending = db_total - tracked; totalRows = tracked + pending"""
+    def test_total_rows_counts_only_this_teams_billable_rows(self, mock_license, mock_billing_manager):
         endpoint = f"/api/projects/{self.team.id}/data_warehouse/total_rows_stats"
 
+        # Billing's usage summary is organization-wide, so it must not reach this project's total.
         mock_billing_manager.return_value.get_billing.return_value = {
             "billing_period": {
                 "current_period_start": "2023-08-01T00:00:00Z",
                 "current_period_end": "2023-09-01T00:00:00Z",
                 "interval": "month",
             },
-            "usage_summary": {"rows_synced": {"usage": 100}},
+            "usage_summary": {"rows_synced": {"usage": 25_000}},
         }
 
-        source = ExternalDataSource.objects.create(
-            source_id="test-id", connection_id="conn-id", destination_id="dest-id", team=self.team, source_type="Stripe"
-        )
-        schema = ExternalDataSchema.objects.create(name="test", team=self.team, source=source)
-
-        job = ExternalDataJob.objects.create(
-            pipeline_id=source.pk,
-            schema=schema,
-            team=self.team,
-            rows_synced=150,
-            billable=True,
-        )
-        ExternalDataJob.objects.filter(pk=job.pk).update(created_at=datetime(2023, 8, 15, tzinfo=UTC))
+        other_team = Team.objects.create(organization=self.organization, name="Other project")
+        in_period = datetime(2023, 8, 15, tzinfo=UTC)
+        for team, rows_synced, job_status, finished_at, destination_ids, billable in [
+            (self.team, 150, ExternalDataJobStatus.COMPLETED, in_period, [], True),
+            # Bills once per destination.
+            (self.team, 20, ExternalDataJobStatus.COMPLETED, in_period, ["one", "two"], True),
+            # Created before the period, so only its finish puts it inside.
+            (self.team, 5, ExternalDataJobStatus.COMPLETED, datetime(2023, 8, 1, 0, 30, tzinfo=UTC), [], True),
+            (self.team, 80, ExternalDataJobStatus.COMPLETED, in_period, [], False),
+            (self.team, 70, ExternalDataJobStatus.FAILED, in_period, [], True),
+            (self.team, 60, ExternalDataJobStatus.RUNNING, None, [], True),
+            (self.team, 40, ExternalDataJobStatus.COMPLETED, datetime(2023, 7, 31, tzinfo=UTC), [], True),
+            (self.team, 30, ExternalDataJobStatus.COMPLETED, datetime(2023, 9, 1, tzinfo=UTC), [], True),
+            (other_team, 500, ExternalDataJobStatus.COMPLETED, in_period, [], True),
+        ]:
+            source = ExternalDataSource.objects.create(
+                source_id="test-id", connection_id="conn-id", destination_id="dest-id", team=team, source_type="Stripe"
+            )
+            schema = ExternalDataSchema.objects.create(name="test", team=team, source=source)
+            job = ExternalDataJob.objects.create(
+                pipeline_id=source.pk,
+                schema=schema,
+                team=team,
+                rows_synced=rows_synced,
+                billable=billable,
+                status=job_status,
+                finished_at=finished_at,
+                destination_ids=destination_ids,
+            )
+            ExternalDataJob.objects.filter(pk=job.pk).update(created_at=datetime(2023, 7, 31, 23, 0, tzinfo=UTC))
 
         response = self.client.get(endpoint)
         data = response.json()
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(data["tracked_billing_rows"], 100)
-        self.assertEqual(data["pending_billing_rows"], 50)
-        self.assertEqual(data["total_rows"], 150)
+        self.assertEqual(data["total_rows"], 195)
+        self.assertNotIn("tracked_billing_rows", data)
+        self.assertNotIn("pending_billing_rows", data)
 
     @patch("products.data_warehouse.backend.presentation.views.data_warehouse.BillingManager")
     @patch("products.data_warehouse.backend.presentation.views.data_warehouse.get_cached_instance_license")
@@ -175,6 +321,266 @@ class TestDataWarehouseAPI(APIBaseTest):
         self.assertIn("breakdown", data)
         self.assertIn("cutoff_time", data)
 
+    @parameterized.expand(
+        [
+            ("billing_limit_reached", ExternalDataJob.Status.BILLING_LIMIT_REACHED),
+            ("billing_limit_too_low", ExternalDataJob.Status.BILLING_LIMIT_TOO_LOW),
+        ]
+    )
+    def test_job_stats_counts_a_billing_stopped_run_as_failed(self, _name: str, job_status: str) -> None:
+        # A run billing stopped is not successful, so leaving it out of the failed count reports it
+        # as neither and the totals stop adding up.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/job_stats"
+        source = ExternalDataSource.objects.create(
+            source_id="billing-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+        )
+        schema = ExternalDataSchema.objects.create(name="charges", team=self.team, source=source)
+
+        ExternalDataJob.objects.create(
+            pipeline_id=source.pk,
+            schema=schema,
+            team=self.team,
+            status=job_status,
+            rows_synced=0,
+            finished_at=timezone.now(),
+        )
+
+        data = self.client.get(endpoint).json()
+
+        self.assertEqual(data["external_data_jobs"]["total"], 1)
+        self.assertEqual(data["external_data_jobs"]["failed"], 1)
+        self.assertEqual(data["external_data_jobs"]["successful"], 0)
+        self.assertEqual(data["failed_jobs"], 1)
+
+    @parameterized.expand(
+        [
+            ("failed", ExternalDataSchema.Status.FAILED, "failed"),
+            ("billing_limit_reached", ExternalDataSchema.Status.BILLING_LIMIT_REACHED, "billing_limit"),
+            ("billing_limit_too_low", ExternalDataSchema.Status.BILLING_LIMIT_TOO_LOW, "billing_limit"),
+        ]
+    )
+    def test_data_health_issues_reports_a_stopped_sync(
+        self, _name: str, schema_status: str, expected_status: str
+    ) -> None:
+        # A sync billing stopped used to be absent from the health list entirely, so the one place
+        # that says why a pipeline stopped said nothing at all.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/data_health_issues"
+        source = ExternalDataSource.objects.create(
+            source_id="health-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+        )
+        ExternalDataSchema.objects.create(
+            name="charges",
+            team=self.team,
+            source=source,
+            should_sync=True,
+            status=schema_status,
+            latest_error="it broke",
+        )
+
+        results = self.client.get(endpoint).json()["results"]
+
+        syncs = [issue for issue in results if issue["type"] == "external_data_sync"]
+        self.assertEqual(len(syncs), 1)
+        self.assertEqual(syncs[0]["status"], expected_status)
+        self.assertEqual(syncs[0]["name"], "charges")
+        self.assertEqual(syncs[0]["error"], "it broke")
+        # The source scene keys on a prefixed id, so a bare UUID renders a broken page.
+        self.assertEqual(syncs[0]["url"], f"/data-warehouse/sources/managed-{source.id}")
+
+    def test_data_health_issues_reports_the_sync_type(self) -> None:
+        # A webhook table is pushed to, never pulled, so a caller about scheduled imports needs
+        # to tell it apart rather than calling it stopped.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/data_health_issues"
+        source = ExternalDataSource.objects.create(
+            source_id="hook-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+        )
+        ExternalDataSchema.objects.create(
+            name="messages",
+            team=self.team,
+            source=source,
+            should_sync=True,
+            status=ExternalDataSchema.Status.FAILED,
+            sync_type=ExternalDataSchema.SyncType.WEBHOOK,
+        )
+
+        results = self.client.get(endpoint).json()["results"]
+
+        syncs = [issue for issue in results if issue["type"] == "external_data_sync"]
+        self.assertEqual(len(syncs), 1)
+        self.assertEqual(syncs[0]["sync_type"], "webhook")
+
+    def test_completed_activity_filters_by_kind(self) -> None:
+        # Without a kind filter a team with many failing views fills every page with them, and a
+        # caller that only wants imports sees none of its own runs.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/completed_activity"
+
+        both = self.client.get(f"{endpoint}?outcome=failed&kind=all").json()["results"]
+        imports = self.client.get(f"{endpoint}?outcome=failed&kind=import").json()["results"]
+        models = self.client.get(f"{endpoint}?outcome=failed&kind=model").json()["results"]
+
+        self.assertTrue(all(row["type"] != "Materialized view" for row in imports))
+        self.assertTrue(all(row["type"] == "Materialized view" for row in models))
+        self.assertEqual(len(both), len(imports) + len(models))
+
+    def test_completed_activity_all_outcome_returns_both(self) -> None:
+        # The ETL runs list shows every sync, not only the failures, so a caller needs one
+        # request that spans both rather than two it has to merge.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/completed_activity"
+        source = ExternalDataSource.objects.create(
+            source_id="both-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+        )
+        schema = ExternalDataSchema.objects.create(name="charges", team=self.team, source=source)
+        ExternalDataJob.objects.create(
+            pipeline_id=source.pk, schema=schema, team=self.team, rows_synced=5, status="Completed"
+        )
+        ExternalDataJob.objects.create(
+            pipeline_id=source.pk, schema=schema, team=self.team, rows_synced=0, status="Failed"
+        )
+
+        statuses = {row["status"] for row in self.client.get(f"{endpoint}?outcome=all").json()["results"]}
+
+        self.assertIn("Completed", statuses)
+        self.assertIn("Failed", statuses)
+
+    def test_completed_activity_reports_the_source_id(self) -> None:
+        # Without this the runs list cannot link a run back to its source.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/completed_activity"
+        source = ExternalDataSource.objects.create(
+            source_id="link-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+        )
+        schema = ExternalDataSchema.objects.create(name="charges", team=self.team, source=source)
+        ExternalDataJob.objects.create(
+            pipeline_id=source.pk, schema=schema, team=self.team, rows_synced=5, status="Completed"
+        )
+
+        results = self.client.get(f"{endpoint}?outcome=completed&kind=import").json()["results"]
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["source_id"], str(source.id))
+
+    def test_completed_activity_rejects_an_unknown_kind(self) -> None:
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/completed_activity"
+        response = self.client.get(f"{endpoint}?kind=nonsense")
+        self.assertEqual(response.status_code, 400)
+
+    def test_data_health_issues_links_a_failed_source_with_a_prefixed_id(self) -> None:
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/data_health_issues"
+        source = ExternalDataSource.objects.create(
+            source_id="broken-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+            status=ExternalDataSource.Status.ERROR,
+        )
+
+        results = self.client.get(endpoint).json()["results"]
+
+        sources = [issue for issue in results if issue["type"] == "source"]
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0]["url"], f"/data-warehouse/sources/managed-{source.id}")
+
+    def test_data_health_issues_ignores_a_sync_that_is_switched_off(self) -> None:
+        # A table the user turned off is not a problem to report, however it last ended.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/data_health_issues"
+        source = ExternalDataSource.objects.create(
+            source_id="off-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+        )
+        ExternalDataSchema.objects.create(
+            name="charges",
+            team=self.team,
+            source=source,
+            should_sync=False,
+            status=ExternalDataSchema.Status.FAILED,
+        )
+
+        results = self.client.get(endpoint).json()["results"]
+
+        self.assertEqual([issue for issue in results if issue["type"] == "external_data_sync"], [])
+
+    @parameterized.expand(
+        [
+            ("failed", ExternalDataJob.Status.FAILED),
+            ("billing_limit_reached", ExternalDataJob.Status.BILLING_LIMIT_REACHED),
+            ("billing_limit_too_low", ExternalDataJob.Status.BILLING_LIMIT_TOO_LOW),
+        ]
+    )
+    def test_completed_activity_can_return_failed_runs(self, _name: str, job_status: str) -> None:
+        # Before this parameter, no endpoint listed failed runs across sources: running_activity
+        # is Running-only and this one was Completed-only, so a failure was visible only by
+        # opening each source in turn.
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/completed_activity"
+        source = ExternalDataSource.objects.create(
+            source_id="activity-id",
+            connection_id="conn-id",
+            destination_id="dest-id",
+            team=self.team,
+            source_type="Stripe",
+        )
+        schema = ExternalDataSchema.objects.create(name="charges", team=self.team, source=source)
+        ExternalDataJob.objects.create(
+            pipeline_id=source.pk,
+            schema=schema,
+            team=self.team,
+            status=job_status,
+            rows_synced=0,
+            finished_at=timezone.now(),
+        )
+        ExternalDataJob.objects.create(
+            pipeline_id=source.pk,
+            schema=schema,
+            team=self.team,
+            status=ExternalDataJob.Status.COMPLETED,
+            rows_synced=5,
+            finished_at=timezone.now(),
+        )
+
+        failed = self.client.get(f"{endpoint}?outcome=failed").json()["results"]
+        completed = self.client.get(endpoint).json()["results"]
+
+        self.assertEqual([run["status"] for run in failed], [job_status])
+        # The default is unchanged, so existing callers keep seeing only successful runs.
+        self.assertEqual([run["status"] for run in completed], [ExternalDataJob.Status.COMPLETED])
+
+    def test_completed_activity_rejects_an_unknown_outcome(self) -> None:
+        endpoint = f"/api/projects/{self.team.id}/data_warehouse/completed_activity"
+
+        response = self.client.get(f"{endpoint}?outcome=sideways")
+
+        self.assertEqual(response.status_code, 400)
+
+    def test_the_cache_key_separates_teams_windows_and_aggregates(self) -> None:
+        # The team is part of the key rather than a filter applied to a cached answer. A key that
+        # dropped it would serve one team another team's totals for the whole TTL.
+        self.assertNotEqual(_pipeline_stats_cache_key("job_stats", 1, 7), _pipeline_stats_cache_key("job_stats", 2, 7))
+        # Without the window, asking for 30 days right after 1 day returns the one-day answer.
+        self.assertNotEqual(_pipeline_stats_cache_key("job_stats", 1, 1), _pipeline_stats_cache_key("job_stats", 1, 30))
+        self.assertNotEqual(_pipeline_stats_cache_key("job_stats", 1), _pipeline_stats_cache_key("total_rows_stats", 1))
+
     def test_job_stats_1_day_hourly_breakdown(self):
         """Test job_stats endpoint with 1-day period returns hourly breakdown"""
         endpoint = f"/api/projects/{self.team.id}/data_warehouse/job_stats"
@@ -193,7 +599,7 @@ class TestDataWarehouseAPI(APIBaseTest):
             finished_at=timezone.now(),
         )
 
-        with self.assertNumQueries(14):
+        with self.assertNumQueries(11):
             response = self.client.get(f"{endpoint}?days=1")
             data = response.json()
 
@@ -229,7 +635,7 @@ class TestDataWarehouseAPI(APIBaseTest):
             finished_at=timezone.now() - timedelta(days=10),
         )
 
-        with self.assertNumQueries(14):
+        with self.assertNumQueries(11):
             response = self.client.get(f"{endpoint}?days=30")
             data = response.json()
 
@@ -335,7 +741,7 @@ class TestDataWarehouseAPI(APIBaseTest):
         )
         DataModelingJob.objects.filter(pk=modeling_job.pk).update(created_at=today_start + timedelta(hours=4))
 
-        with self.assertNumQueries(14):
+        with self.assertNumQueries(11):
             response = self.client.get(f"{endpoint}?days=7")
             data = response.json()
 
@@ -381,6 +787,27 @@ class TestDataWarehouseAPI(APIBaseTest):
         types = [activity["type"] for activity in data["results"]]
         self.assertIn("Stripe", types)
         self.assertIn("Materialized view", types)
+
+    def test_activity_uses_pipeline_id_for_schema_less_jobs(self):
+        source = ExternalDataSource.objects.create(
+            source_id="test-id", connection_id="conn-id", destination_id="dest-id", team=self.team, source_type="Stripe"
+        )
+        running_job = ExternalDataJob.objects.create(
+            pipeline=source, schema=None, team=self.team, status=ExternalDataJob.Status.RUNNING
+        )
+        completed_job = ExternalDataJob.objects.create(
+            pipeline=source, schema=None, team=self.team, status=ExternalDataJob.Status.COMPLETED
+        )
+
+        running_response = self.client.get(f"/api/projects/{self.team.id}/data_warehouse/running_activity?kind=import")
+        completed_response = self.client.get(
+            f"/api/projects/{self.team.id}/data_warehouse/completed_activity?kind=import"
+        )
+
+        self.assertEqual(running_response.json()["results"][0]["id"], str(running_job.id))
+        self.assertEqual(running_response.json()["results"][0]["source_id"], str(source.id))
+        self.assertEqual(completed_response.json()["results"][0]["id"], str(completed_job.id))
+        self.assertEqual(completed_response.json()["results"][0]["source_id"], str(source.id))
 
     def test_completed_activity_returns_only_completed_jobs(self):
         """Test completed_activity endpoint returns only jobs with status 'Completed'"""
@@ -626,9 +1053,7 @@ class TestDataWarehouseAPI(APIBaseTest):
     def test_data_ops_dashboard_creates_dashboard_on_first_call(self):
         endpoint = f"/api/projects/{self.team.pk}/data_warehouse/data_ops_dashboard"
 
-        # Config is auto-created by the team extension signal, but starts with no dashboards
-        config = TeamDataWarehouseConfig.objects.get(team=self.team)
-        self.assertEqual(config.overview_dashboards.count(), 0)
+        self.assertFalse(TeamDataWarehouseConfig.objects.filter(team=self.team).exists())
 
         response = self.client.get(endpoint)
         self.assertEqual(response.status_code, 200)
@@ -698,10 +1123,13 @@ class TestDataHealthIssuesPersonalAPIKey(APIBaseTest):
     The custom action is not one of the default read actions, so without an explicit
     `required_scopes` it returned None and rejected all personal API key access with a 403.
     The action now declares `warehouse_view:read` + `external_data_source:read`, matching the
-    MCP tool definition.
+    MCP tool definition, plus `batch_export:read` and `hog_function:read` since the response
+    also includes batch export and HogFunction names, ids, statuses, and error messages.
     """
 
     CONFIG_AUTO_LOGIN = False
+
+    ALL_REQUIRED_SCOPES = ["warehouse_view:read", "external_data_source:read", "batch_export:read", "hog_function:read"]
 
     def _get(self, value: str):
         return self.client.get(
@@ -711,7 +1139,7 @@ class TestDataHealthIssuesPersonalAPIKey(APIBaseTest):
 
     @parameterized.expand(
         [
-            ("both_read_scopes", ["warehouse_view:read", "external_data_source:read"]),
+            ("all_read_scopes", ALL_REQUIRED_SCOPES),
             ("wildcard", ["*"]),
         ]
     )
@@ -723,9 +1151,13 @@ class TestDataHealthIssuesPersonalAPIKey(APIBaseTest):
 
     @parameterized.expand(
         [
-            # Both scopes are required; only one is insufficient.
+            # All four scopes are required; missing any one is insufficient.
             ("only_warehouse_view", ["warehouse_view:read"]),
             ("only_external_data_source", ["external_data_source:read"]),
+            ("only_batch_export", ["batch_export:read"]),
+            ("only_hog_function", ["hog_function:read"]),
+            ("missing_batch_export", ["warehouse_view:read", "external_data_source:read", "hog_function:read"]),
+            ("missing_hog_function", ["warehouse_view:read", "external_data_source:read", "batch_export:read"]),
             ("unrelated_scope", ["insight:read"]),
         ]
     )
@@ -733,6 +1165,73 @@ class TestDataHealthIssuesPersonalAPIKey(APIBaseTest):
         value = self.create_personal_api_key_with_scopes(scopes)
         response = self._get(value)
         assert response.status_code == status.HTTP_403_FORBIDDEN, response.json()
+
+
+class TestHoglakeCredentialsPersonalAPIKeyScopes(APIBaseTest):
+    """GET and POST /hoglake_credentials share one route, and DRF gives the POST the GET's
+    action kwargs. The viewset's dangerously_get_required_scopes splits them, so a read-only
+    key can list but not mint a credential."""
+
+    CONFIG_AUTO_LOGIN = False
+
+    def setUp(self):
+        super().setUp()
+        self.organization_membership.level = OrganizationMembership.Level.ADMIN
+        self.organization_membership.save()
+
+    def _call(self, method: str, value: str):
+        return getattr(self.client, method)(
+            f"/api/projects/{self.team.id}/data_warehouse/hoglake_credentials/",
+            {"name": "laptop", "scope": "read"},
+            content_type="application/json",
+            headers={"authorization": f"Bearer {value}"},
+        )
+
+    @patch(f"{_MW}.list_hoglake_credentials", return_value=Response({"hoglake_credentials": []}))
+    @patch(f"{_MW}.create_hoglake_credential", return_value=Response({"client_id": "hlc_0"}, status=201))
+    def test_read_key_lists_but_cannot_create(self, create, list_):
+        value = self.create_personal_api_key_with_scopes(["warehouse_view:read"])
+
+        assert self._call("get", value).status_code == status.HTTP_200_OK
+        assert self._call("post", value).status_code == status.HTTP_403_FORBIDDEN
+        create.assert_not_called()
+
+    @patch(f"{_MW}.create_hoglake_credential", return_value=Response({"client_id": "hlc_0"}, status=201))
+    def test_write_key_creates(self, create):
+        value = self.create_personal_api_key_with_scopes(["warehouse_view:write"])
+
+        assert self._call("post", value).status_code == status.HTTP_201_CREATED
+        create.assert_called_once()
+
+
+class TestMyHoglakeCredentialsPersonalAPIKeyScopes(APIBaseTest):
+    """GET and POST /my_hoglake_credentials share one route, like /hoglake_credentials."""
+
+    CONFIG_AUTO_LOGIN = False
+
+    def _call(self, method: str, value: str):
+        return getattr(self.client, method)(
+            f"/api/projects/{self.team.id}/data_warehouse/my_hoglake_credentials/",
+            {"name": "laptop", "scope": "read", "team_ids": [self.team.id]},
+            content_type="application/json",
+            headers={"authorization": f"Bearer {value}"},
+        )
+
+    @patch(f"{_MW}.list_my_hoglake_credentials", return_value=Response({"hoglake_credentials": []}))
+    @patch(f"{_MW}.create_my_hoglake_credential", return_value=Response({"client_id": "hlc_0"}, status=201))
+    def test_read_key_lists_but_cannot_create(self, create, list_):
+        value = self.create_personal_api_key_with_scopes(["warehouse_view:read"])
+
+        assert self._call("get", value).status_code == status.HTTP_200_OK
+        assert self._call("post", value).status_code == status.HTTP_403_FORBIDDEN
+        create.assert_not_called()
+
+    @patch(f"{_MW}.create_my_hoglake_credential", return_value=Response({"client_id": "hlc_0"}, status=201))
+    def test_write_key_creates(self, create):
+        value = self.create_personal_api_key_with_scopes(["warehouse_view:write"])
+
+        assert self._call("post", value).status_code == status.HTTP_201_CREATED
+        create.assert_called_once()
 
 
 class TestDataHealthIssuesReadsTheNewestRun(APIBaseTest):
@@ -785,10 +1284,15 @@ class TestDataHealthIssuesReadsTheNewestRun(APIBaseTest):
 
         assert "orders" not in self._reported()
 
-    def test_a_duckgres_shadow_success_does_not_stand_in_for_the_serving_run(self):
+    def test_a_managed_warehouse_shadow_success_does_not_stand_in_for_the_serving_run(self):
         view = self._view("orders")
         self._run(view, DataModelingJob.Status.FAILED, error="Serving run failed", minutes_ago=10)
-        self._run(view, DataModelingJob.Status.COMPLETED, engine=DataModelingJobEngine.DUCKGRES, minutes_ago=1)
+        self._run(
+            view,
+            DataModelingJob.Status.COMPLETED,
+            engine=DataModelingJobEngine.MANAGED_WAREHOUSE,
+            minutes_ago=1,
+        )
 
         reported = self._reported()
 

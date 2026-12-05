@@ -53,6 +53,7 @@ const USER_WITH_IDENTITY_PROVIDER_FEATURES = {
         ...MOCK_DEFAULT_ORGANIZATION,
         available_product_features: [
             AvailableFeature.SAML,
+            AvailableFeature.OIDC,
             AvailableFeature.SCIM,
             AvailableFeature.XAA_AUTHENTICATION,
         ].map((feature) => ({ key: feature, name: feature })),
@@ -136,12 +137,62 @@ const needsUpgradeDecorator = mswDecorator({
 })
 
 export const SAML: Story = { args: { configScope: ConfigScopeEnumApi.Saml } }
+export const OIDC: Story = {
+    args: { configScope: ConfigScopeEnumApi.Oidc },
+    decorators: [
+        mswDecorator({
+            get: {
+                '/api/organizations/:id/identity_provider_configs/:configId': {
+                    ...IDENTITY_PROVIDER_CONFIG,
+                    config_scope: ConfigScopeEnumApi.Oidc,
+                    oidc_issuer_url: 'https://idp.example.com',
+                    oidc_client_id: 'example-client',
+                    has_oidc: true,
+                    has_oidc_client_secret: true,
+                },
+            },
+        }),
+    ],
+}
+export const OIDCNeedsUpgrade: Story = {
+    args: { configScope: ConfigScopeEnumApi.Oidc },
+    decorators: [
+        mswDecorator({
+            get: {
+                '/api/users/@me': USER_WITHOUT_IDENTITY_PROVIDER_FEATURES,
+                '/api/organizations/:id/identity_provider_configs/:configId': {
+                    ...IDENTITY_PROVIDER_CONFIG,
+                    config_scope: ConfigScopeEnumApi.Oidc,
+                    has_oidc: true,
+                    has_oidc_client_secret: true,
+                },
+            },
+        }),
+    ],
+}
 export const SAMLNeedsUpgrade: Story = {
     args: { configScope: ConfigScopeEnumApi.Saml },
     decorators: [needsUpgradeDecorator],
 }
 export const SCIM: Story = { args: { configScope: ConfigScopeEnumApi.Scim } }
 export const XAA: Story = { args: { configScope: ConfigScopeEnumApi.Xaa } }
+export const XAASetUpByClient: Story = {
+    args: { configScope: ConfigScopeEnumApi.Xaa },
+    decorators: [
+        mswDecorator({
+            get: {
+                '/api/organizations/:id/identity_provider_configs/:configId': {
+                    ...IDENTITY_PROVIDER_CONFIG,
+                    name: 'Claude',
+                    config_scope: ConfigScopeEnumApi.Xaa,
+                    id_jag_issuer_url: 'https://identity.example.com/issuers/example',
+                    id_jag_jwks_url: null,
+                    id_jag_registered_by_application_name: 'Claude',
+                },
+            },
+        }),
+    ],
+}
 export const XAANeedsUpgrade: Story = {
     args: { configScope: ConfigScopeEnumApi.Xaa },
     decorators: [needsUpgradeDecorator],
