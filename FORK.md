@@ -14,7 +14,9 @@ of changes for running PostHog self-hosted.
   evaluated locally instead of against PostHog Cloud. Upstream refuses Replay Vision on
   self-hosted installs because its Gemini path needs the AI gateway. Setting
   `REPLAY_VISION_PROVIDER=anthropic` (with `ANTHROPIC_API_KEY`) opens the API and the UI again,
-  and scans read frames sampled from the rendered video instead.
+  and scans read frames sampled from the rendered video instead. Without a billing service,
+  every organization has zero scan credits until `REPLAY_VISION_MONTHLY_CREDIT_QUOTA` sets a
+  monthly allowance.
 - **Retention settings on self-hosted.** Team and project retention overrides stay
   editable when the instance is not running on Cloud.
 - **A low-memory ClickHouse profile** for small self-hosted deployments.

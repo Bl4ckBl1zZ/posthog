@@ -32,7 +32,7 @@ from posthog.cloud_utils import is_replay_vision_self_hosted
 from posthog.storage import object_storage
 
 from products.exports.backend.models.exported_asset import ExportedAsset
-from products.replay_vision.backend.core.scanners.base import STEP_LOOKUPS, STEP_MAX_OUTPUT_TOKENS, MissionStep
+from products.replay_vision.backend.core.scanners.base import STEP_LOOKUPS, MissionStep
 from products.replay_vision.backend.distinct_ids import replay_vision_distinct_id
 from products.replay_vision.backend.temporal.errors import FailureKind, ScannerFailureError
 from products.replay_vision.backend.temporal.lookups import (
@@ -47,6 +47,8 @@ logger = structlog.get_logger(__name__)
 PROVIDER = "anthropic"
 DEFAULT_MODEL = "claude-3-5-sonnet-20241022"
 
+# Well under the output cap of every Claude model the setting may name.
+_MAX_OUTPUT_TOKENS = 4096
 _MAX_LLM_ATTEMPTS = 2
 _MAX_MISSION_ATTEMPTS = 2
 _MAX_RAW_FRAME_BYTES = 16 * 1024 * 1024
@@ -124,7 +126,7 @@ async def run_anthropic_steps(
         await session.client.close()
 
 
-@dataclass
+@dataclass(frozen=True)
 class _AnthropicSession:
     client: anthropic.AsyncAnthropic
     model: str
@@ -195,7 +197,7 @@ class _AnthropicSession:
             try:
                 response = await self.client.messages.create(
                     model=self.model,
-                    max_tokens=STEP_MAX_OUTPUT_TOKENS,
+                    max_tokens=_MAX_OUTPUT_TOKENS,
                     system=self.system,
                     messages=cast(list[MessageParam], messages),
                     tools=cast(list[ToolParam], [_result_tool(step)]),
