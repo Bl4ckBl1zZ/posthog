@@ -26,6 +26,10 @@ of changes for running PostHog self-hosted.
   The multi-org image builds on every push to `master`, upstream syncs included, and is
   tagged `multi-org-<commit sha>` and `multi-org-latest`. Its base is the
   `posthog/posthog:<sha>` image of the newest upstream commit that this fork contains.
+  After a master build passes its boot check, the workflow calls the Dokploy deploy webhook
+  stored in the `DOKPLOY_DEPLOY_WEBHOOK` secret. The Dokploy compose pulls `multi-org-latest`
+  with `pull_policy: always`, so every master build is deployed. To hold a deploy, pin those
+  services to a `multi-org-<sha>` tag in Dokploy.
 
 Only the MIT-licensed core organization permission, preflight, and organization creation
 UI paths are changed. The separate license in `ee/LICENSE` still governs any enterprise
