@@ -46,9 +46,7 @@ action_rewrites:
 # To bring a workflow back, add its filename here and re-run the normalizer.
 enabled_workflows:
     - fork-ci-guard.yml
-    - ci-actionlint.yml
     - build-multi-org-image.yml
-    - ci-recording-rasterizer-container.yml
 
 keep_triggers: [workflow_call, workflow_dispatch]
 

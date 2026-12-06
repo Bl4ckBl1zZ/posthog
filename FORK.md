@@ -20,8 +20,9 @@ of changes for running PostHog self-hosted.
 - **Retention settings on self-hosted.** Team and project retention overrides stay
   editable when the instance is not running on Cloud.
 - **A low-memory ClickHouse profile** for small self-hosted deployments.
-- **Container images** built from `Dockerfile.multi-org`, `Dockerfile.replay-overlay`, and
-  `Dockerfile.recording-rasterizer`, published to `ghcr.io/bl4ckbl1zz/posthog`.
+- **Container images** published to `ghcr.io/bl4ckbl1zz/posthog`. CI builds only the
+  `Dockerfile.multi-org` image. `Dockerfile.replay-overlay` and
+  `Dockerfile.recording-rasterizer` images are built by hand.
   The multi-org image builds on every push to `master`, upstream syncs included, and is
   tagged `multi-org-<commit sha>` and `multi-org-latest`. Its base is the
   `posthog/posthog:<sha>` image of the newest upstream commit that this fork contains.
@@ -77,8 +78,9 @@ repository.
 
 PostHog's full CI is around 190 jobs sized for a paid fleet. Running all of it on free
 runners would queue for hours and never go green, which would block the sync from merging.
-So only the workflows this fork maintains keep their upstream triggers. Every other
-workflow keeps `workflow_dispatch` and can still be run by hand from the Actions tab.
+So only two workflows run on their own: `build-multi-org-image.yml`, which publishes the
+image the deployment pulls, and `fork-ci-guard.yml`. Every other workflow keeps only
+`workflow_dispatch` and can still be run by hand from the Actions tab.
 
 To bring a workflow back into the automatic set, add its filename to `enabled_workflows` in
 `.github/fork-ci-policy.yml` and run:
