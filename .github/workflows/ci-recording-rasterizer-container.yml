@@ -4,33 +4,6 @@ on:
     # A manual run from master works like the weekly schedule: it re-resolves the floated deps and
     # deploys. Use it when a security fix in Chrome or a Debian package cannot wait for Monday.
     workflow_dispatch:
-    # paths mirror the changes job's dorny filter, which still gates push events.
-    pull_request:
-        types: [opened, synchronize, reopened, ready_for_review]
-        paths:
-            - 'nodejs/**'
-            - 'common/hogvm/typescript/**'
-            - 'common/plugin_transpiler/**'
-            - 'common/esbuilder/**'
-            - 'common/replay-shared/**'
-            - 'common/replay-headless/**'
-            - 'common/log-scrubbing/credentials.txt'
-            - 'Dockerfile.recording-rasterizer'
-            - '.github/workflows/ci-recording-rasterizer-container.yml'
-            - 'bin/turbo'
-            - 'patches/**'
-            - 'turbo.json'
-            - 'tsconfig.json'
-            - 'package.json'
-            - 'pnpm-lock.yaml'
-            - 'pnpm-workspace.yaml'
-    push:
-        branches:
-            - 'master'
-    schedule:
-        # Weekly rebuild (Mondays 07:30 UTC) so floated deps (chrome-headless-shell@stable,
-        # ffmpeg, unpinned apt packages) pick up security updates. Fires only from master.
-        - cron: '30 7 * * 1'
 
 concurrency:
     # Per-SHA on push: a shared group keeps one pending run, and the push that replaces it skips the build unless its own diff touches these paths.

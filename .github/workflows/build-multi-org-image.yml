@@ -1,29 +1,15 @@
 name: Build multi-organization image
 
+# Builds on every master push, upstream sync merges included, so the image always matches master.
 on:
     workflow_dispatch:
     push:
         branches:
             - master
-        paths:
-            - 'Dockerfile.multi-org'
-            - 'frontend/src/lib/components/Account/NewAccountMenu.tsx'
-            - 'frontend/src/lib/components/Account/OrgCombobox.tsx'
-            - 'frontend/src/lib/components/Account/OrgSwitcher.tsx'
-            - 'ee/settings.py'
-            - 'posthog/api/organization.py'
-            - 'posthog/models/organization.py'
-            - 'posthog/utils.py'
-            - 'posthog/api/project.py'
-            - 'posthog/api/team/team_serializer.py'
-            - 'posthog/cloud_utils.py'
-            - 'posthog/views.py'
-            - 'frontend/src/lib/logic/preflightLogic.tsx'
-            - 'frontend/src/scenes/settings/environment/SessionRecordingSettings.tsx'
-            - 'frontend/src/scenes/session-recordings/**'
-            - 'products/replay_vision/frontend/**'
-            - 'products/replay_vision/backend/**'
-            - '.github/workflows/build-multi-org-image.yml'
+
+concurrency:
+    group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}
+    cancel-in-progress: false
 
 permissions:
     contents: read
@@ -36,6 +22,29 @@ jobs:
         steps:
             - name: Check out
               uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+
+            # The final stage copies this fork's Python files over the upstream image, so that image
+            # must come from the upstream commit this branch was synced to, not whatever :latest is.
+            - name: Pick the upstream base image
+              id: base
+              run: |
+                  set -euo pipefail
+                  # Commits only (tree:0): merge-base and rev-list read nothing else.
+                  git fetch --no-tags --filter=tree:0 --unshallow origin "$GITHUB_SHA"
+                  git fetch --no-tags --filter=tree:0 https://github.com/PostHog/posthog.git master
+                  synced="$(git merge-base HEAD FETCH_HEAD)"
+                  for sha in $(git rev-list --first-parent --max-count=50 "$synced"); do
+                      archs="$(curl -fsS --retry 3 --connect-timeout 10 \
+                          "https://hub.docker.com/v2/repositories/posthog/posthog/tags/$sha" 2>/dev/null \
+                          | jq -r '[.images[].architecture] | join(",")' || true)"
+                      if [[ ",$archs," == *,arm64,* ]]; then
+                          echo "image=posthog/posthog:$sha" >>"$GITHUB_OUTPUT"
+                          echo "Synced through upstream $synced; base image posthog/posthog:$sha"
+                          exit 0
+                      fi
+                  done
+                  echo "::error::No arm64 posthog/posthog image found for the 50 upstream commits up to $synced"
+                  exit 1
 
             - name: Free runner disk space
               run: |
@@ -68,9 +77,14 @@ jobs:
                   file: Dockerfile.multi-org
                   platforms: linux/arm64
                   push: true
+                  build-args: |
+                      POSTHOG_BASE_IMAGE=${{ steps.base.outputs.image }}
+                  # Only master moves multi-org-latest; branch builds publish their SHA tag alone.
                   tags: |
-                      ghcr.io/bl4ckbl1zz/posthog:multi-org-latest
                       ghcr.io/bl4ckbl1zz/posthog:multi-org-${{ github.sha }}
+                      ${{ github.ref == 'refs/heads/master' && 'ghcr.io/bl4ckbl1zz/posthog:multi-org-latest' || '' }}
+                  labels: |
+                      org.opencontainers.image.base.name=${{ steps.base.outputs.image }}
                   cache-from: type=gha
 
             - name: Verify image boots
