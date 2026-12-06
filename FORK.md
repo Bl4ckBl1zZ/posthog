@@ -30,6 +30,11 @@ of changes for running PostHog self-hosted.
   stored in the `DOKPLOY_DEPLOY_WEBHOOK` secret. The Dokploy compose pulls `multi-org-latest`
   with `pull_policy: always`, so every master build is deployed. To hold a deploy, pin those
   services to a `multi-org-<sha>` tag in Dokploy.
+  ClickHouse loads its user-defined functions from files on the host, so the image also
+  carries `docker/clickhouse/user_defined_function.xml` next to `posthog/user_scripts`. A
+  one-shot `posthog-files-sync` service in the compose copies both onto the host before
+  `web` runs migrations. The workflow then waits for `/_health` (the `POSTHOG_HEALTH_URL`
+  secret) and fails if PostHog is not healthy within 50 minutes.
 
 Only the MIT-licensed core organization permission, preflight, and organization creation
 UI paths are changed. The separate license in `ee/LICENSE` still governs any enterprise
