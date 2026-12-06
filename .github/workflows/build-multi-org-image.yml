@@ -18,7 +18,7 @@ permissions:
 jobs:
     build:
         runs-on: ubuntu-24.04-arm
-        timeout-minutes: 60
+        timeout-minutes: 120
         steps:
             - name: Check out
               uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
@@ -113,3 +113,28 @@ jobs:
                   fi
                   curl -fsS --retry 3 --connect-timeout 10 -X POST \
                       -H 'Content-Type: application/json' -d '{}' "$DOKPLOY_DEPLOY_WEBHOOK"
+
+            # The webhook only queues the deploy. Wait for Dokploy to recreate the containers, then
+            # for web to finish its migrations and answer /_health. A deploy that never comes back
+            # fails this run, so a broken release shows up as a red build.
+            - name: Wait for PostHog to be healthy
+              if: github.ref == 'refs/heads/master'
+              env:
+                  DOKPLOY_DEPLOY_WEBHOOK: ${{ secrets.DOKPLOY_DEPLOY_WEBHOOK }}
+                  POSTHOG_HEALTH_URL: ${{ secrets.POSTHOG_HEALTH_URL }}
+              run: |
+                  if [ -z "$DOKPLOY_DEPLOY_WEBHOOK" ] || [ -z "$POSTHOG_HEALTH_URL" ]; then
+                      echo "::warning::DOKPLOY_DEPLOY_WEBHOOK or POSTHOG_HEALTH_URL is not set, so the deploy was not checked."
+                      exit 0
+                  fi
+                  sleep 300
+                  for attempt in $(seq 1 90); do
+                      code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$POSTHOG_HEALTH_URL" || true)"
+                      echo "attempt $attempt: /_health returned $code"
+                      if [ "$code" = 200 ]; then
+                          exit 0
+                      fi
+                      sleep 30
+                  done
+                  echo "::error::PostHog did not report healthy within 50 minutes of the deploy. Check the web container's migration logs in Dokploy."
+                  exit 1

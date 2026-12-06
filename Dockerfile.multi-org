@@ -54,6 +54,9 @@ COPY posthog/cloud_utils.py /code/posthog/cloud_utils.py
 COPY posthog/views.py /code/posthog/views.py
 COPY products/replay_vision/backend/api/cloud_only.py /code/products/replay_vision/backend/api/cloud_only.py
 COPY products/replay_vision/backend/temporal/ /code/products/replay_vision/backend/temporal/
+# ClickHouse reads its user-defined functions from host files, not from this image. The
+# posthog-files-sync service in the Dokploy compose copies these onto the host each deploy.
+COPY docker/clickhouse/user_defined_function.xml /code/docker/clickhouse/user_defined_function.xml
 COPY --from=frontend-build /code/frontend/dist /code/frontend/dist
 RUN SKIP_SERVICE_VERSION_REQUIREMENTS=1 \
     STATIC_COLLECTION=1 \
