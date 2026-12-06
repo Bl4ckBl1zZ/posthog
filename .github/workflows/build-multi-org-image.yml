@@ -98,3 +98,18 @@ jobs:
                       -e REDIS_URL=redis:/// \
                       -e INTERNAL_API_SECRET=ci-boot-test-dummy-secret \
                       "$IMAGE" sh -ec 'python -c "import posthog.asgi" && python manage.py check'
+
+            # The Dokploy compose pulls multi-org-latest with pull_policy: always, so a redeploy
+            # picks up the image this run just pushed. The webhook URL carries a token that can
+            # only redeploy that one compose.
+            - name: Deploy to Dokploy
+              if: github.ref == 'refs/heads/master'
+              env:
+                  DOKPLOY_DEPLOY_WEBHOOK: ${{ secrets.DOKPLOY_DEPLOY_WEBHOOK }}
+              run: |
+                  if [ -z "$DOKPLOY_DEPLOY_WEBHOOK" ]; then
+                      echo "::warning::DOKPLOY_DEPLOY_WEBHOOK is not set, so nothing was deployed."
+                      exit 0
+                  fi
+                  curl -fsS --retry 3 --connect-timeout 10 -X POST \
+                      -H 'Content-Type: application/json' -d '{}' "$DOKPLOY_DEPLOY_WEBHOOK"
