@@ -22,6 +22,9 @@ of changes for running PostHog self-hosted.
 - **A low-memory ClickHouse profile** for small self-hosted deployments.
 - **Container images** built from `Dockerfile.multi-org`, `Dockerfile.replay-overlay`, and
   `Dockerfile.recording-rasterizer`, published to `ghcr.io/bl4ckbl1zz/posthog`.
+  The multi-org image builds on every push to `master`, upstream syncs included, and is
+  tagged `multi-org-<commit sha>` and `multi-org-latest`. Its base is the
+  `posthog/posthog:<sha>` image of the newest upstream commit that this fork contains.
 
 Only the MIT-licensed core organization permission, preflight, and organization creation
 UI paths are changed. The separate license in `ee/LICENSE` still governs any enterprise
