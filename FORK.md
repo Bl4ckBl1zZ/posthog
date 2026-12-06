@@ -32,34 +32,31 @@ code included in or used by the upstream base image, including production use.
 
 ## Staying current with upstream
 
-`.github/workflows/fork-upstream-sync.yml` runs daily. It merges `PostHog/posthog@master`
-into `automation/upstream-sync`, re-applies the CI policy below, checks that the fork's own
-changes survived, then opens a PR and merges it.
+Syncing is manual. An automated sync would need a personal access token stored as a repository
+secret: every upstream merge changes files under `.github/workflows/`, and GitHub refuses to
+let the built-in `GITHUB_TOKEN` push those.
 
-The merge is a real merge commit, not a squash. Squashing would drop the link to the
+To sync, from a clone with an `upstream` remote pointing at `PostHog/posthog`:
+
+```bash
+git fetch upstream master
+git checkout -b sync/upstream origin/master
+git merge --no-ff --no-commit upstream/master
+python3 bin/fork-sync-resolve.py   # resolves conflicts in the paths the policy owns
+python3 bin/fork-ci-normalize.py   # re-applies the CI policy below
+git add -A && git commit -m "chore(sync): merge upstream PostHog through <sha>"
+python3 bin/fork-ci-normalize.py --check
+```
+
+Then push the branch, open a PR against `master`, and merge it with a merge commit. Pushing
+needs a GitHub login with `workflow` scope.
+
+The merge must be a real merge commit, not a squash. Squashing would drop the link to the
 upstream parent, so every later sync would try to replay thousands of commits it already
 has.
 
-When a merge conflicts outside the paths the policy owns, the automation stops: the PR is
-left as a draft with the conflict markers in place, listing the files that need attention.
-Resolve them on the branch and mark the PR ready.
-
-To sync early, or to sync a different upstream ref, run the workflow from the Actions tab.
-
-### Required: the FORK_SYNC_TOKEN secret
-
-The sync needs a personal access token with **`repo` and `workflow` scope**, stored as the
-`FORK_SYNC_TOKEN` repository secret. Without it the workflow fails on its first step.
-
-Merging upstream always rewrites files under `.github/workflows/`, and GitHub refuses to let
-the built-in `GITHUB_TOKEN` push those. No `permissions:` block can grant it the `workflow`
-scope, so a PAT (or a GitHub App token with `workflows: write`) is the only option.
-
-A PAT has a second benefit: pushes made with `GITHUB_TOKEN` never trigger workflows, so the
-sync PR would otherwise run no checks beyond the sync's own `verify` job.
-
-Create it at **Settings > Developer settings > Personal access tokens**, then add it under
-**Settings > Secrets and variables > Actions** in this repository.
+If `fork-sync-resolve.py` reports conflicts outside the paths the policy owns, resolve them
+by hand before committing.
 
 ## CI policy
 

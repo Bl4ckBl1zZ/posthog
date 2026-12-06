@@ -39,13 +39,12 @@ action_rewrites:
       drop_inputs: [project, token, buildx-fallback, save, lint, lint-fail-on]
 
 # PostHog's CI is ~190 jobs sized for a paid fleet. Fanning that out on free runners
-# would queue for hours and never go green, which would block the sync auto-merge. So
+# would queue for hours and never go green, which would block every sync PR. So
 # only the workflows this fork actually maintains keep their upstream triggers;
 # everything else is reduced to `keep_triggers` and stays available on demand.
 #
 # To bring a workflow back, add its filename here and re-run the normalizer.
 enabled_workflows:
-    - fork-upstream-sync.yml
     - fork-ci-guard.yml
     - ci-actionlint.yml
     - build-multi-org-image.yml
@@ -54,12 +53,11 @@ enabled_workflows:
 keep_triggers: [workflow_call, workflow_dispatch]
 
 # Which side wins when an upstream merge conflicts, before the normalizer re-runs.
-# Anything not listed needs a human — the sync opens a draft PR instead of merging.
+# Anything not listed needs a human to resolve by hand.
 conflict_resolution:
     ours:
         - FORK.md
         - .github/fork-ci-policy.yml
-        - .github/workflows/fork-upstream-sync.yml
         - .github/workflows/fork-ci-guard.yml
         - bin/fork-sync-resolve.py
         - .github/workflows/build-multi-org-image.yml
